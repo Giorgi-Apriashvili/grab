@@ -98,7 +98,10 @@ const ops = {
   clip: null,
   running: null,    // the change (or a paste's look) running: { token, op, what, text, progress }
   result: null,     // the last one's result in the footer: { text, bad, title, until }
-  refusal: null,    // a refusal said while one runs, over its progress for a while: { text, until }
+  // Said while one runs (a refusal, a pin's "Unpinned tv · Undo"), over its progress for a while:
+  // { text, bad, title, act, until, queue }; `queue`: the change that just ended says its result
+  // after it, rather than cut an Undo short.
+  over: null,
   waits: new Map(), // token -> { done(msg), progress(msg) }: who takes the backend's answers
 };
 
@@ -3388,35 +3391,51 @@ function renderClip() {
 
 // ---- the footer's line: the change running, then its result ----
 
+// An Undo showing (or waiting behind a change's result) keeps the rest of its time.
+function liveAct(said, now) {
+  return said && said.act && (said.from || 0) <= now && said.until > now ? said : null;
+}
+
 function setRunning(r) {
+  const now = Date.now();
+  const keep = liveAct(ops.over, now) || liveAct(ops.result, now);
+  ops.over = keep ? { ...keep, queue: false } : null;
   ops.running = r;
   ops.result = null;
-  ops.refusal = null;
   renderOps();
 }
 
 function endRunning(token) {
   if (!ops.running || ops.running.token !== token) return;
   ops.running = null;
-  ops.refusal = null;
+  const keep = liveAct(ops.over, Date.now());
+  ops.over = keep ? { ...keep, queue: true } : null;
   renderOps();
 }
 
-// A result or refusal in the footer, for a while (`title`: more on hover). A refusal while a
-// change or look runs (another change asked for meanwhile) shows over its progress for a while;
-// the progress comes back after it (the browse bar's flash hides while the list refreshes).
-// `act`: the result's own action beside it while it shows ({ label, run }: Unpin's Undo).
+// A result or refusal in the footer, for a while (`title`: more on hover). Anything said while a
+// change or look runs (another change asked for meanwhile, a pin's "Unpinned tv · Undo") shows over
+// its progress for a while, Cancel kept; the progress comes back after it (the browse bar's flash
+// hides while the list refreshes). `act`: its own action beside it while it shows ({ label, run }:
+// Unpin's Undo). A change that ends while an Undo shows says its result once the Undo has had its
+// time.
 function opsSay(text, bad = false, title = '', act = null) {
-  if (bad && ops.running) {
-    ops.refusal = { text, until: Date.now() + OPS_RESULT_MS };
+  const now = Date.now();
+  if (ops.running) {
+    ops.over = { text, bad, title, act, until: now + OPS_RESULT_MS, queue: false };
     renderOps();
     setTimeout(renderOps, OPS_RESULT_MS + 50);
     return;
   }
   const ms = bad ? OPS_ERROR_MS : OPS_RESULT_MS;
-  ops.result = { text, bad, title, until: Date.now() + ms, act };
+  const over = ops.over && ops.over.until > now ? ops.over : null;
+  const from = over && over.queue ? over.until : now;
+  if (over && over.queue) over.queue = false;
+  else ops.over = null;
+  ops.result = { text, bad, title, from, until: from + ms, act };
   renderOps();
-  setTimeout(renderOps, ms + 50);
+  if (from > now) setTimeout(renderOps, from - now + 50);
+  setTimeout(renderOps, from - now + ms + 50);
 }
 
 // "1.2 of 3.4 GiB": the bytes done in the unit of their total.
@@ -3440,21 +3459,23 @@ function runningText(r) {
 
 function renderOps() {
   const el = $('#ops');
+  const now = Date.now();
   const r = ops.running;
-  const res = !r && ops.result && ops.result.until > Date.now() ? ops.result : null;
-  const no = r && ops.refusal && ops.refusal.until > Date.now() ? ops.refusal : null;
-  el.hidden = !r && !res;
-  el.classList.toggle('bad', (!!res && res.bad) || !!no);
+  const over = ops.over && ops.over.until > now ? ops.over : null;
+  const res = !r && !over && ops.result && (ops.result.from || 0) <= now && ops.result.until > now ? ops.result : null;
+  el.hidden = !r && !res && !over;
+  el.classList.toggle('bad', over ? !!over.bad : !!res && !!res.bad);
   el.classList.toggle('running', !!r);
   $('#ops-cancel').hidden = !r;
-  const act = res && res.act;
+  const act = over ? over.act : res && res.act;
   $('#ops-act').hidden = !act;
   $('#ops-sep').hidden = !act;
   if (act && $('#ops-act').textContent !== act.label) $('#ops-act').textContent = act.label;
-  const text = no ? no.text : r ? runningText(r) : res ? res.text : '';
+  const text = over ? over.text : r ? runningText(r) : res ? res.text : '';
   const shown = bidiVisible(text);
   if ($('#ops-text').textContent !== shown) $('#ops-text').textContent = shown;
-  el.title = bidiVisible(no ? `${no.text}\n${runningText(r)}` : r ? text : res ? [res.text, res.title].filter(Boolean).join('\n') : '');
+  el.title = bidiVisible(over ? [over.text, r ? runningText(r) : over.title].filter(Boolean).join('\n')
+    : r ? text : res ? [res.text, res.title].filter(Boolean).join('\n') : '');
 }
 
 // Cancel stops the change running. A paste's look is only a look: its answer is dropped at once
@@ -3472,11 +3493,23 @@ $('#ops-cancel').addEventListener('click', () => {
 });
 // A result's action (Undo): once, while it shows.
 $('#ops-act').addEventListener('click', () => {
-  const res = ops.result;
-  if (!res || !res.act || res.until <= Date.now()) return;
-  ops.result = null;
+  const now = Date.now();
+  const over = liveAct(ops.over, now);
+  const said = over || (!ops.over || ops.over.until <= now ? liveAct(ops.result, now) : null);
+  if (!said) return;
+  if (over) {
+    ops.over = null;
+    // A result waiting behind the Undo comes now, with its own time.
+    const res = ops.result;
+    if (res && res.from > now) {
+      res.until -= res.from - now;
+      res.from = now;
+    }
+  } else {
+    ops.result = null;
+  }
   renderOps();
-  res.act.run();
+  said.act.run();
 });
 
 function onFilesDone(msg) {

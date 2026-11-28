@@ -907,8 +907,7 @@ pin lists its folder, from the file list when the list holds it.
   search folder's row at the top of a server with several, a folder in search results (pinned on
   its own server, in All servers too), the list's empty part (the open folder) or a folder's crumb
   in the address bar. **Ctrl+D** pins the open folder, and so does "Pin this folder" at the bottom
-  of the list. The status bar says "Pinned tv to Quick access" (unless a change on the server is
-  running, see Unpin below), and the new pin goes last.
+  of the list. The status bar says "Pinned tv to Quick access", and the new pin goes last.
   - On a pinned folder the entry reads **Unpin from Quick access**. Ctrl+D never unpins: on a
     pinned folder it says "tv is already in Quick access". (Ctrl+D deletes in Explorer; in grab
     Del deletes, see [Changing files on the server](#changing-files-on-the-server).)
@@ -942,8 +941,10 @@ pin lists its folder, from the file list when the list holds it.
   (pins are skipped); with only pins listed and none highlighted, Tab leaves the field. In All
   servers a pin shows as `Main:downloads/tv`.
 - **Unpin never asks.** The status bar says "Unpinned tv · Undo" for 8 seconds, and Undo puts the
-  pin back with its name and place. While a copy, move or delete on the server runs, its progress
-  holds that line, so the message and its Undo don't show; pin the folder again instead.
+  pin back with its name and place. While a copy, move or delete on the server runs, the message
+  shows over its progress for those 8 seconds (Cancel stays), then the progress comes back; a
+  change that ends meanwhile says its result once the Undo has had its time, or at once after
+  Undo.
 - **Rename…** (in the pin's menu, or F2 in the list) changes only the pin's name: "Only the pin's
   name changes: the folder on Main keeps its name." A pin without a name of its own shows its
   folder's name, which follows the folder's renames; an empty name, or the folder's own, makes it

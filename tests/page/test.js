@@ -3307,7 +3307,7 @@ try {
       sent.length = 0;
       ops.result = null;
       ops.running = null;
-      ops.refusal = null;
+      ops.over = null;
       ops.waits.clear();
       clearClip();
       if (modal) closeModal(false);
@@ -3539,7 +3539,7 @@ try {
     check('ops: ... the progress still on hover', $('#ops').title, 'Copying a.txt is still going: wait until it ends, or cancel it first\nCopying a.txt to Main:/srv · 1.2 of 3.4 GiB');
     entry(resultMenu(), 'Rename…').act();
     check('ops: ... Rename from the menu too', [line().text, !!modal], ['Copying a.txt is still going: wait until it ends, or cancel it first', false]);
-    ops.refusal.until = 0;
+    ops.over.until = 0;
     renderOps();
     check('ops: ... then the progress again', line(), { shown: true, text: 'Copying a.txt to Main:/srv · 1.2 of 3.4 GiB', cancel: true, bad: false });
     sent.length = 0;
@@ -3974,7 +3974,7 @@ try {
       sent.length = 0;
       ops.result = null;
       ops.running = null;
-      ops.refusal = null;
+      ops.over = null;
       quick.want = null;
       closeMenu();
       if (modal) closeModal(false);
@@ -4226,6 +4226,33 @@ try {
     sent.length = 0;
     $('#ops-act').click();
     check('pins: Undo goes after its 8 s', [$('#ops-act').hidden, sent.length, OPS_RESULT_MS], [true, 0, 8000]);
+    // While a change runs, "Unpinned tv · Undo" shows over its progress, Cancel kept; the change
+    // ending meanwhile says its result once the Undo has had its time (or at once after Undo).
+    pinsMsg(three());
+    setRunning({ token: 9101, op: 'copy', what: 'a.txt', text: 'Copying a.txt to Main:/srv', progress: null });
+    unpinFolder('Main', '/srv/tv');
+    pinsMsg({ ...three(), Main: three().Main.slice(1) });
+    check('pins: Undo over a change running, Cancel kept', [undoLine(), $('#ops-cancel').hidden],
+      [{ text: 'Unpinned tv', act: 'Undo', sep: true, bad: false }, false]);
+    endRunning(9101);
+    opsSay('Copied a.txt to Main:/srv');
+    check('pins: ... the change ending keeps the Undo; its result waits behind it',
+      [undoLine().text, undoLine().act, ops.result.text, ops.result.from > Date.now()], ['Unpinned tv', 'Undo', 'Copied a.txt to Main:/srv', true]);
+    sent.length = 0;
+    $('#ops-act').click();
+    check('pins: ... Undo still works, then the result shows', [sent, $('#ops-text').textContent, $('#ops-act').hidden],
+      [[{ type: 'pinsAdd', server: 'Main', path: '/srv/tv', at: 0 }], 'Copied a.txt to Main:/srv', true]);
+    // A change starting while an Undo shows keeps it over the new progress.
+    pinsMsg(three());
+    unpinFolder('Main', '/srv/tv');
+    pinsMsg({ ...three(), Main: three().Main.slice(1) });
+    setRunning({ token: 9102, op: 'delete', what: 'b', text: 'Deleting b', progress: null });
+    check('pins: ... a change starting keeps the Undo over its progress', [undoLine().text, undoLine().act, $('#ops-cancel').hidden],
+      ['Unpinned tv', 'Undo', false]);
+    ops.over.until = Date.now() - 1;
+    renderOps();
+    check('pins: ... then the progress again', [$('#ops-text').textContent, $('#ops-act').hidden], ['Deleting b…', true]);
+    endRunning(9102);
     // The backend's refusal, in red.
     pinsMsg(three());
     pinFolder('Main', '/srv/x');
