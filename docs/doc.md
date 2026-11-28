@@ -12,6 +12,7 @@ This is grab's full documentation; [README.md](../README.md) is the short introd
   - [Updating](#updating)
   - [From source](#from-source)
 - [GUI](#gui)
+  - [Quick access](#quick-access)
   - [Changing files on the server](#changing-files-on-the-server)
 - [Configure](#configure)
   - [Servers](#servers)
@@ -245,8 +246,19 @@ them.
   - Folders open instantly from the server's saved file list (see [File lists](#file-lists)),
     with their date and item count. Folders deeper than the list (past `max_depth`) are listed
     from the server (one SFTP listing) and remembered while the window is open.
+  - **A folder the list shows empty is listed from the server** when it opens (one SFTP listing,
+    about 0.3 s), since a folder your account can't read looks empty in the list too. The listing
+    is remembered while the window is open, as deeper folders' are, so it reopens at once until a
+    newer file list arrives. One that
+    can't be listed then says "Main doesn't let you list downloads/private", and one that has
+    gone says "Not found on Main: downloads/old", in place of the rows, with the address bar
+    naming it. A typed path or a pin says the same words (see below), and the folder on screen
+    stays. A folder that is really empty shows empty, "listed from the server".
+    - While the server seems out of reach (its file list's last refresh failed, or such a listing
+      couldn't reach it in the last minute), empty folders open from the list at once, as before,
+      rather than wait on a connection.
   - Each start opens the server at its top; while the window is open, each server reopens
-    where you left it.
+    where you left it. To keep a folder across starts, pin it (see [Quick access](#quick-access)).
   - **Type-ahead**, as in Explorer: with the list focused, typing a name's first letters picks
     it ("mob" finds `MobLand…`); the same letter again steps through the names starting with
     it, and a pause of a second starts over. What you typed shows at the bottom of the list,
@@ -263,11 +275,23 @@ them.
     - The path can be anywhere the server lets you list, not only inside the searched folders.
       Such folders are listed live, and the address bar shows them from `/`.
     - A file's path (from Copy path, say) opens its folder with the file picked.
-    - A path that doesn't exist leaves the field open with a message, and the folder on screen
-      stays as it was.
-    - While you type, a list suggests the folders that start with what you typed. ↑/↓ pick
-      one; Tab completes it and adds `/` to go on into it. The suggestions come from the file
-      list and from folders already opened, so they never wait on the server.
+    - A path that doesn't open says why under the field, which stays open with what you typed
+      to correct it: "Not found on Main: downloads/tvv", "Main doesn't let you list /root", or
+      the server's own error. The folder on screen stays as it was. Once the field closes (Esc,
+      or a click elsewhere), the message moves to the status bar, where it stays until Browse
+      goes somewhere; typing in the field, or opening it again, clears it.
+    - When the field opens, Quick access's pins come first in its list, under "Quick access"
+      (see [Quick access](#quick-access)); with pins listed, the first Esc closes the list and the
+      second the field.
+    - While you type, a list suggests the folders that start with what you typed, below up to 5
+      pins whose name or path holds it. ↑/↓ pick one, and the field shows it; Enter opens it (a
+      pin as it was pinned). Tab completes the one picked, or else the first folder, and adds `/`
+      to go on into it. The suggestions come from the file list and from folders already opened,
+      so they never wait on the server.
+- **Quick access** (pinned folders): the folders you go back to, kept for each server across
+  restarts. The button between ↑ and the address bar lists the server's pins; Ctrl+D pins the
+  open folder, Alt+1 to Alt+9 open the first nine, and the right-click menus of folders and
+  crumbs pin and unpin. All of it is in [Quick access](#quick-access).
 - **Search** (the box beside the address bar):
   - Typing filters the folder at once. Enter searches the folder and every folder below it,
     folders and files together; at a server's top that is the whole server. The address bar
@@ -436,14 +460,20 @@ them.
   Ctrl+X / C / V, Ctrl+Shift+N, Alt+Enter). All of it is in
   [Changing files on the server](#changing-files-on-the-server).
 - **Right-click menus:**
-  - **On a row:** Open (folders), Download, Download to… (pick a folder for this download only;
-    Save to stays), Open folder location (search results), Cut, Copy, Paste (into a folder row;
-    on a file row Paste into *the open folder*), Rename… and Delete…, Upload files here… and
-    Upload folder here… (one folder; on other rows Upload files to *folder*… and Upload folder to
-    *folder*…, into the folder that is open), Copy path (the server path), Copy name and
-    Properties. With several rows selected, they act on all of them (Rename and Properties on
-    one at a time). The list's empty part has Paste, New folder…, the upload entries and
-    Properties for the open folder.
+  - **On a row:** Open (folders), Pin to Quick access or Unpin from Quick access (one folder),
+    Download, Download to… (pick a folder for this download only; Save to stays), Open folder
+    location (search results), Cut, Copy, Paste (into a folder row; on a file row Paste into
+    *the open folder*), Rename… and Delete…, Upload files here… and Upload folder here… (one
+    folder; on other rows Upload files to *folder*… and Upload folder to *folder*…, into the
+    folder that is open), Copy path (the server path), Copy name and Properties. With several
+    rows selected, they act on all of them (Rename and Properties on one at a time). The list's
+    empty part has Pin to Quick access (or Unpin) for the open folder, then Paste, New folder…,
+    the upload entries and Properties for it.
+  - **On a crumb** of the address bar (a folder's): Pin to Quick access or Unpin from Quick
+    access, Copy path and Edit address (Ctrl+L); the server's crumb, All servers and "Search
+    results for …" have Edit address only.
+  - **On a pin** in Quick access: Open, Rename…, Move up, Move down, Copy path and Unpin from
+    Quick access (see [Quick access](#quick-access)).
   - **On a download:** Open (a finished file download: the file in its app) or Open folder (a
     finished folder download: its folder in Explorer), Pause, Resume or Retry, Cancel, Priority,
     Set all files to High / Normal / Low (a listed folder: its unfinished files' own priority),
@@ -459,7 +489,8 @@ them.
     and Copy error. Nothing opens or deletes a local file. A file of a folder upload has the same,
     for that file.
   - Shift+F10 or the menu key opens the menu for the row under the cursor, or in Downloads for
-    the selected rows (the cursor's row when none is selected).
+    the selected rows (the cursor's row when none is selected); on a crumb that has the focus,
+    its menu, and in Quick access the highlighted pin's.
 - **The Downloads table** has a row per download, and one per upload: "↑ holiday → Main:/srv/tv",
   Uploading while it runs, its speed what the server acknowledged; the head adds "· 1 uploading"
   while uploads run. Fixed columns: Name (with where it goes),
@@ -822,7 +853,8 @@ them.
   - Later hides the banner until the window opens again. Settings → Updates has the daily
     check's switch and "Check now".
 - **Settings** (the gear, or Ctrl+,) manages servers like `grab server` does: add, edit,
-  test, trust, make default and remove. Each server's search folders and depth are edited
+  test, trust, make default and remove (Remove drops the server's pins in Quick access too, and
+  its dialog says so; Edit keeps them). Each server's search folders and depth are edited
   there too, and its proxy: the Connect row (Directly, SOCKS5 proxy or HTTP proxy, see
   [Through a proxy](#through-a-proxy)). Adding a server, or changing its address, shows the host key fingerprints
   and writes nothing until you trust them. A saved password stays with the user, host and port
@@ -861,6 +893,125 @@ them.
 The GUI is built with the rest (`GRAB_BUILD_GUI=ON` by default); in a source build run
 `build\<preset>\grab-gui.exe`, or `cmake --install` it with grab.
 
+### Quick access
+
+Quick access keeps the folders you go back to, for each server, across restarts: pin a folder
+once, and it is a click or a key away from then on. Pins are kept on this PC only. Showing,
+pinning, unpinning, renaming and reordering them never ask the server anything; only opening a
+pin lists its folder, from the file list when the list holds it.
+
+- **The Quick access button** (a pin with ▾) sits between ↑ and the address bar. It opens the
+  list of the server on screen, and its pin is filled while the open folder is pinned. From the
+  keyboard, Tab to it: Enter, Space or ↓ open the list on its first pin, ↑ on its last.
+- **Pinning:** right-click a folder and choose **Pin to Quick access**: a folder row in Browse, a
+  search folder's row at the top of a server with several, a folder in search results (pinned on
+  its own server, in All servers too), the list's empty part (the open folder) or a folder's crumb
+  in the address bar. **Ctrl+D** pins the open folder, and so does "Pin this folder" at the bottom
+  of the list. The status bar says "Pinned tv to Quick access" (unless a change on the server is
+  running, see Unpin below), and the new pin goes last.
+  - On a pinned folder the entry reads **Unpin from Quick access**. Ctrl+D never unpins: on a
+    pinned folder it says "tv is already in Quick access". (Ctrl+D deletes in Explorer; in grab
+    Del deletes, see [Changing files on the server](#changing-files-on-the-server).)
+  - Ctrl+D works anywhere in the window but in dialogs, Settings and previews.
+  - Folders only: files, a server's top, the login folder (`~`) and All servers' top can't be
+    pinned, nor search results as a whole; Ctrl+D there says "Open a folder of a server first."
+    Folders of a read-only server (Box.Guest) can, since pinning changes nothing on the server.
+  - A folder is pinned at most once per server, however its path is spelled: `downloads/tv` and
+    `/home/you/downloads/tv` are one.
+- **The list** ("Quick access on Main") shows each pin's name, its path dimmed (hover for the
+  server and the whole path) and Alt+1 to Alt+9 beside the first nine. A click opens a pin, and
+  the × at its end (on hover) unpins it. "Pin this folder" or "Unpin this folder" at the bottom
+  acts on the open folder (greyed, saying why, where no folder is open). Past about 12 pins the
+  list scrolls; a click outside, Esc or Tab closes it. With no pins it says "Nothing pinned on
+  Main yet. Right-click a folder and choose Pin to Quick access."
+- **Keys in the list:** ↑/↓, Home/End and Page Up/Page Down move; **Enter** opens the pin; a letter
+  goes to the next pin whose name starts with it; **Del** unpins; **F2** renames; **Alt+↑** /
+  **Alt+↓** move the pin up or down; Shift+F10 or the menu key opens its menu; Esc or Tab close the
+  list, back to the button.
+- **Alt+1 to Alt+9** open the first nine pins, in the order the list shows them, from anywhere in
+  the window but dialogs, Settings and previews. With fewer pins the status bar says so ("Quick
+  access has 3 pins on Main."). Only Alt with the digits above the letters counts: AltGr
+  (Ctrl+Alt), which types characters with digits on some keyboards, and the number pad's digits
+  (Alt codes) are left alone.
+- **In the address field:** when it opens (a click on the address bar, Ctrl+L, Alt+D or F4), its
+  list starts with the pins, under "Quick access" (up to 12), before you type anything. Typing
+  filters them by name or path, anywhere in them and ignoring case, and up to 5 stay above the
+  folder suggestions. ↑/↓ highlight one (the field shows its path), and Enter opens it as pinned.
+  Tab puts a highlighted pin's path in the field with `/`, to go on below it. Otherwise Tab works
+  as before: it completes the highlighted folder, or with nothing highlighted the first folder
+  (pins are skipped); with only pins listed and none highlighted, Tab leaves the field. In All
+  servers a pin shows as `Main:downloads/tv`.
+- **Unpin never asks.** The status bar says "Unpinned tv · Undo" for 8 seconds, and Undo puts the
+  pin back with its name and place. While a copy, move or delete on the server runs, its progress
+  holds that line, so the message and its Undo don't show; pin the folder again instead.
+- **Rename…** (in the pin's menu, or F2 in the list) changes only the pin's name: "Only the pin's
+  name changes: the folder on Main keeps its name." A pin without a name of its own shows its
+  folder's name, which follows the folder's renames; an empty name, or the folder's own, makes it
+  so again. A name has 1 to 255 characters, none of them control characters.
+- **The order is yours.** A new pin goes last. Drag a pin up or down the list (a line shows where
+  it goes), press Alt+↑ / Alt+↓, or choose Move up or Move down in its menu; Alt+1 to Alt+9 follow
+  the order. A pin moves among its own server's pins.
+- **Per server, and All servers.** With a server picked, the list holds that server's pins. Under
+  All servers it holds every server's, each under its name: the server on screen first, then the
+  others in the picker's order, leaving out servers without pins. Opening one there stays in All
+  servers. At All servers' own top every server's pins are listed, and "Pin this folder" is
+  greyed ("Open a folder of a server first.").
+- **Opening a pin** works as typing its path in the address bar does, with the path exactly as it
+  was pinned (spaces at its ends too): the folder on screen stays until the pin's folder has
+  opened. A folder the file list holds opens from it at once (one the list shows empty is listed
+  from the server, see Folders above); one it doesn't hold (deeper, or outside the search folders)
+  is listed from the server.
+  - **A folder that's gone** says "Not found on Main: downloads/tv" in red, with **Unpin** beside
+    it, and the window stays where it was. The message shows in the status bar, or, when the pin
+    was opened while the address field was open (from its list, or Alt+1 to Alt+9 there), under
+    the field, moving to the status bar once the field closes. The pin shows dimmed in the list,
+    marked "not found", until it opens again. One your account can't read says "Main doesn't let
+    you list downloads/tv", marked "can't be listed". The mark is never saved, and grab never
+    unpins by itself.
+  - Any other failure (the server out of reach, a timeout, the proxy) shows as a typed address's
+    does: red text in the status bar (or under the open field), without Unpin. The pin isn't
+    marked.
+  - A folder deleted outside grab since its file list was fetched may still open from the list, as
+    any folder can, until the list's refresh arrives (a list older than 15 minutes is refreshed as
+    it's used); ⟳ lists it from the server.
+- **grab's own changes carry pins** (see
+  [Changing files on the server](#changing-files-on-the-server)): renaming a pinned folder in
+  Browse, or moving it with Cut and Paste (to Keep both's "tv (2)" too), takes its pin, and the
+  pins of folders inside it, to the new place. A pin with a name of its own keeps that name; one
+  without shows the folder's new name. A copy leaves pins alone.
+  - Deleting a pinned folder in grab, or a folder that holds pinned ones, unpins them. The Delete
+    confirmation says so first ("tv is in Quick access: its pin goes too.", or "2 of these
+    folders are in Quick access: their pins go too."), and the result ends with "; unpinned tv".
+    A delete that ended early (cancelled, refused, the connection lost) keeps every pin, since
+    which of them went isn't known.
+  - Pins go by their paths as written, not through links: a change made through a link's target
+    doesn't move a pin spelled through the link, or the other way round.
+- **Folders that go outside grab** (another program, a job on the server) keep their pins:
+  opening one says Not found, with Unpin beside it.
+- **Servers:** Remove (in Settings, or `grab server remove`) drops the server's pins, and the
+  Remove dialog says so ("…its file list, its pinned folders and what grab learned about it are
+  deleted…"). Edit keeps them, also when the host, port or user changes, as it keeps the Save-to
+  folder. A server added under an old name starts with no pins, also when an older grab's Remove
+  left some under it. A section renamed in grab.conf by hand hides its pins; they come back if
+  the name does.
+- **At most 100 pins per server.** One more says "Quick access holds 100 folders per server:
+  unpin one first." A pin's path can be up to 4 KiB.
+- **Where they're kept:** `%APPDATA%\grab\pins` (a configuration elsewhere keeps its own, see
+  [grab.conf](#grabconf)), encrypted for your Windows account (DPAPI) as recent searches and file
+  lists are. It can't be read or edited by hand, and another Windows account can't read it, nor
+  your own on another PC (a profile restored elsewhere). The file goes when the last pin does.
+  - A pins file that can't be read (damaged, or another account's) is kept as
+    `pins.bad-<date>-<time>`, Quick access starts empty, and the window says so once: "Quick
+    access couldn't be read (it can't be decrypted: another Windows account's, or damaged), so
+    it starts empty; the old file is kept as …". One that can't be opened at all (another
+    program holding it) is left as it is, and no pin can be changed until it can be read.
+  - A pins file of a newer grab is shown, and never written over: each change says "These pins
+    were saved by a newer grab: update grab to change them."
+  - grab 0.26 and older don't read it: after going back to one, the window shows no pins, and
+    they come back with the next update. An older `grab server remove` leaves that server's pins
+    in the file, hidden, until a server of that name is added again, which drops them.
+- **In the window only.** `grab` has no pin commands; a pin's Copy path gives its path for one.
+
 ### Changing files on the server
 
 Browse can change a server's own files too: rename them, make folders, move and copy them within
@@ -885,7 +1036,8 @@ choose so.
   shows Properties (the open folder's when no row is picked); **Esc** lets go of what Cut or
   Copy holds (in search results it closes them first). They work only in the file list
   (Browse's rows and search results), never while you type in a box. Del keeps its own meaning
-  in the Downloads table (cancel or skip) and in the recent searches (remove one).
+  in the Downloads table (cancel or skip), in the recent searches (remove one) and in Quick
+  access (unpin), and F2 in Quick access renames the pin, not its folder.
 - **Cut, Copy and Paste** move or copy files and folders within one server.
   - Cut or Copy holds the rows in grab, not on Windows' clipboard: the status bar says "2 items
     ready to paste · Esc clears" (hover it for their names), and cut rows show faded until they
@@ -937,10 +1089,17 @@ choose so.
   "..", or holding a /) is said as you type. A name already taken says so ("notes.txt is
   already taken in /srv") and keeps the dialog open: Rename never replaces anything. A folder
   renames at once, whatever it holds. Afterwards Browse picks the renamed item or the new folder.
+- **Pinned folders follow:** a folder in [Quick access](#quick-access) that you rename or move
+  (with Keep both's new name too), or that holds pinned folders, takes its pins along to the new
+  place; a copy leaves them. A delete unpins what it deletes (below).
 - **Delete** asks first: "Delete holiday?", the first names, what goes ("1,204 files, 3 links and
   25 folders · 3.2 GiB"; folders are counted first, with their progress) and "From Main, for
   good: a server has no Recycle Bin to bring it back from." Delete is red, and Cancel has the
   focus.
+  - **Pins go too:** when what goes is pinned in [Quick access](#quick-access), or holds pinned
+    folders, the dialog says so ("tv is in Quick access: its pin goes too."), and a delete that
+    runs to its end unpins them ("Deleted …; unpinned tv"). One that ends early, cancelled or
+    refused, keeps every pin.
   - **Deleting is permanent:** a server has no Recycle Bin, and grab keeps no copy.
   - Everything inside a folder goes, hidden files too. A link is removed itself, never what it
     points to, and a folder is never entered through a link.
@@ -1074,12 +1233,18 @@ Then it:
   `md5sum_command` and `sha1sum_command`.
 
 `grab server edit NAME` asks the same questions with the current answers in brackets; Enter
-keeps one. The name stays, since partial downloads, file lists, limits and the saved password
-go by it. Enter keeps the saved password only while user, host and port stay the same: for
-another login it asks again, so a password never goes to a machine or account it wasn't typed
-for. A new host or port shows the host key to trust first; a new user, host or port also drops
-what grab learned about the old one (its connection limit, the window's timings, the shell and
-checksum commands). A section without connection details is filled in the same way.
+keeps one. The name stays, since partial downloads, file lists, limits, the saved password and
+the window's pins (see [Quick access](#quick-access)) go by it. Enter keeps the saved password
+only while user, host and port stay the same: for another login it asks again, so a password
+never goes to a machine or account it wasn't typed for. A new host or port shows the host key to
+trust first; a new user, host or port also drops what grab learned about the old one (its
+connection limit, the window's timings, the shell and checksum commands). A section without
+connection details is filled in the same way.
+
+`grab server remove NAME`, like Remove in Settings, takes the server's section out of grab.conf
+and deletes its saved password, its file list, what grab learned about it and its pins in the
+window's Quick access, and its host keys unless another server uses that address. Files you
+downloaded stay where they are. A server added again under that name starts with no pins.
 
 `grab server list` shows each server's login (`password saved` or `no password saved`, a key
 file's `passphrase saved`), how it is searched (`search with find or by listing folders`),
@@ -1413,7 +1578,7 @@ max_depth     = 4
 All keys and their defaults are documented in [grab.conf.example](../grab.conf.example).
 The config path can be overridden with `--config PATH` or the `GRAB_CONFIG` env var.
 grab-gui then runs one window per configuration folder, and each configuration other than the
-default keeps its own window settings, queue and recent searches in
+default keeps its own window settings, queue, recent searches and pins in
 `%APPDATA%\grab\configs\<folder>-<id>` and its file lists in
 `%LOCALAPPDATA%\grab\lists\<folder>-<id>` (the command reads the same), and its saved passwords
 there too, since two configurations can have servers of the same name. Moving such a
@@ -2042,6 +2207,7 @@ src/rclone_encoding.* rclone's own name encoding, which grab's paths and local n
 src/existing.*  a different file already there: replace, keep both ("name (2).ext") or skip
 src/file_type.* file kinds by extension (as the window's icons and filters), --type/--min-size
 src/browse.*    browse mode: a server's folders from its file list, deeper ones live
+src/pins.*      Quick access: the window's pinned folders, sealed; grab's own changes carry them
 src/file_list.* saved file lists: fetch, search, freshness, the .list files
 src/secrets.*   0.19's 'secrets' store, read by the import; rclone's obscured form
 src/ui_origin.* what the window may show and whose messages count (exact addresses)

@@ -54,6 +54,9 @@ connections, building and releasing) is in the full documentation,
   Ctrl+X / C / V), to rename, delete, make folders, and cut, copy and paste within a server,
   which copies the data itself; deletes are confirmed first, and Properties shows permissions,
   owners, folder sizes and checksums.
+- **Quick access.** Pin the folders you go back to, per server: a button beside the window's
+  address bar lists them, Ctrl+D pins the open folder and Alt+1 to Alt+9 open the first nine.
+  Pins stay on your PC, encrypted, and follow grab's own renames and moves.
 
 ## Requirements
 
@@ -192,7 +195,8 @@ PATH. More in [Build](docs/doc.md#build) and [From source](docs/doc.md#from-sour
 - [How it works](docs/doc.md#how-it-works): the steps of a run
 - [GUI](docs/doc.md#gui): the window's folders, search and filters, previews and Play,
   downloads, the queue, priorities, speed limit and schedule, Verify downloads, connections per
-  server, updates, [changing files on the server](docs/doc.md#changing-files-on-the-server)
+  server, updates, [Quick access](docs/doc.md#quick-access),
+  [changing files on the server](docs/doc.md#changing-files-on-the-server)
 - [Configure](docs/doc.md#configure): servers, logins, grab's password store and host keys,
   [grab.conf](docs/doc.md#grabconf),
   [servers grab won't connect to](docs/doc.md#servers-grab-wont-connect-to),
