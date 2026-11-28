@@ -1274,6 +1274,9 @@ void App::pins_message(const std::string& type, const Value& msg) {
         if (to == nullptr || to->kind != Value::Kind::number) return;
         index = static_cast<std::ptrdiff_t>(std::clamp(to->number, -1.0, static_cast<double>(pins::max_per_server)));
         edit = [&](pins::Pins& p) -> std::expected<bool, std::string> { return pins::move(p, server, path, index, home); };
+    } else if (type == "pinsClear") {
+        // Unpin all on the server: every pin of it in this one change, one write under the lock.
+        edit = [&](pins::Pins& p) -> std::expected<bool, std::string> { return pins::forget_server(p, server); };
     } else {
         return;
     }

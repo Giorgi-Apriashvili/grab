@@ -765,11 +765,12 @@ private:
     // ---- Quick access: the pinned folders (pins.hpp; PINS.md, chunk 1) ----
     // The page's pinsAdd {server, path, name?, at?} (`name` and `at`, a place in the server's list,
     // only from Undo), pinsRemove {server, path}, pinsRename {server, path, name} ("" the folder's
-    // own name again) and pinsMove {server, path, to} (an index in the server's list): one change,
-    // checked (a server of grab.conf's; the path and name in their limits), made to the file as it
-    // is then (pins::update), and answered with the whole list ("pins"), with `error` when it was
-    // refused or couldn't be saved. The page never sends its list: a follow or a Remove made
-    // meanwhile would be undone. UI thread.
+    // own name again), pinsMove {server, path, to} (an index in the server's list) and pinsClear
+    // {server} (Unpin all: every pin of the server, the others' kept): one change, checked (a
+    // server of grab.conf's; the path and name in their limits), made to the file as it is then
+    // (pins::update), and answered with the whole list ("pins"), with `error` when it was refused
+    // or couldn't be saved. The page never sends its list: a follow or a Remove made meanwhile
+    // would be undone. UI thread.
     void pins_message(const std::string& type, const json::Value& msg);
     // `edit` made to the pins file, pins_ replaced and posted. Any thread.
     void change_pins(const std::function<std::expected<bool, std::string>(pins::Pins&)>& edit);

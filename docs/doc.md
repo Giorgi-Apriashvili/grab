@@ -472,8 +472,8 @@ them.
   - **On a crumb** of the address bar (a folder's): Pin to Quick access or Unpin from Quick
     access, Copy path and Edit address (Ctrl+L); the server's crumb, All servers and "Search
     results for …" have Edit address only.
-  - **On a pin** in Quick access: Open, Rename…, Move up, Move down, Copy path and Unpin from
-    Quick access (see [Quick access](#quick-access)).
+  - **On a pin** in Quick access: Open, Rename…, Move up, Move down, Copy path, Unpin from Quick
+    access and Unpin all on *server*… (see [Quick access](#quick-access)).
   - **On a download:** Open (a finished file download: the file in its app) or Open folder (a
     finished folder download: its folder in Explorer), Pause, Resume or Retry, Cancel, Priority,
     Set all files to High / Normal / Low (a listed folder: its unfinished files' own priority),
@@ -945,6 +945,15 @@ pin lists its folder, from the file list when the list holds it.
   shows over its progress for those 8 seconds (Cancel stays), then the progress comes back; a
   change that ends meanwhile says its result once the Undo has had its time, or at once after
   Undo.
+- **Unpin all…** unpins every pin of one server, after asking. It is at the bottom of the list,
+  under "Pin this folder", while the server picked has pins; under All servers each server's
+  heading has its own (the one at the bottom is greyed: "Use Unpin all beside a server's name.");
+  and a pin's menu ends with **Unpin all on Main…**. The question names how many ("Unpin all from
+  Quick access on Main?": "The pins of all 7 folders go from Quick access. The folders on Main
+  stay as they are."), with Cancel picked. **Unpin all** says "Unpinned 7 folders from Quick
+  access on Main"; there is no Undo, and only the pins go. From the keyboard, ↓ past the last pin
+  reaches "Pin this folder" and "Unpin all…" (Enter presses one, ↑ goes back to the pins), and
+  Shift+F10 on a pin opens its menu.
 - **Rename…** (in the pin's menu, or F2 in the list) changes only the pin's name: "Only the pin's
   name changes: the folder on Main keeps its name." A pin without a name of its own shows its
   folder's name, which follows the folder's renames; an empty name, or the folder's own, makes it

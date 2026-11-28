@@ -8,7 +8,7 @@
 //                 setUploadExisting, setTheme,
 //                 Browse's changes on servers: filesAccount, filesRename, filesMkdir, filesLook, filesPaste,
 //                 filesSize, filesDelete, filesProps, filesHash, filesCancel,
-//                 Quick access: pinsAdd, pinsRemove, pinsRename, pinsMove,
+//                 Quick access: pinsAdd, pinsRemove, pinsRename, pinsMove, pinsClear,
 //                 updates: updateCheckNow, setUpdateCheck, updateStart, updateRestart, updateDismiss, openReleasePage,
 //                 settings: servers, serverSave, serverConfirm, serverCancel, serverTrust,
 //                 serverTest, serverRemove, serverDefault, pickFile, openConfig
@@ -112,7 +112,7 @@ const ops = {
 // none); `drag`: a press or drag on a row; `want`: the change asked for, said in the footer once
 // the backend's list shows it done ({ done(), text, act }); `follow`: "server\npath" of a pin
 // moved, whose row stays highlighted.
-const quick = { pins: {}, gone: new Map(), open: false, sel: -1, drag: null, want: null, follow: '' };
+const quick = { pins: {}, gone: new Map(), open: false, sel: -1, drag: null, want: null, follow: '', asking: null };
 // Beside a pin's "Not found on Main: …" (the footer, the address field's list).
 const UNPIN_GONE = ' · <button type="button" class="link" data-act="unpin-gone">Unpin</button>';
 
@@ -2006,11 +2006,12 @@ function crumbMenu(s) {
 // (under All servers, every server's under its name, the one on screen first); the same pins come
 // first in the address field's list. A folder row's, a folder hit's, the list's empty part's and a
 // crumb's menus pin and unpin, as Ctrl+D pins the open folder (never unpins); Alt+1 to Alt+9 open
-// the first nine. The backend owns the list: the page asks one change at a time (pinsAdd,
-// pinsRemove, pinsRename, pinsMove) and shows what "pins" posts back, also after grab's own
-// renames, moves and deletes carried pins along. Nothing asks a server anything but opening a pin,
-// which goes as a typed address does: its folder exactly as saved, the window where it was until
-// the answer, a failure said in the footer with Unpin beside it.
+// the first nine; Unpin all… unpins a server's every pin after a question. The backend owns the
+// list: the page asks one change at a time (pinsAdd, pinsRemove, pinsRename, pinsMove, pinsClear)
+// and shows what "pins" posts back, also after grab's own renames, moves and deletes carried pins
+// along. Nothing asks a server anything but opening a pin, which goes as a typed address does: its
+// folder exactly as saved, the window where it was until the answer, a failure said in the footer
+// with Unpin beside it.
 
 const pinsOf = (server) => (server && Array.isArray(quick.pins[server]) ? quick.pins[server] : []);
 const goneKey = (server, path) => `${server}\n${path}`;
@@ -2134,6 +2135,60 @@ function unpinGone() {
   renderSuggest();
 }
 
+// Unpin all… (the list's footer with a server picked, a server's heading under All servers, a
+// pin's menu): every pin of `server`, after a question naming how many, the focus on its Cancel.
+// One pinsClear, which the backend makes one change to the file. Only the pins go, so no Undo.
+function askUnpinAll(server) {
+  const n = pinsOf(server).length;
+  if (!n) return;
+  showModal({
+    title: `Unpin all from Quick access on ${server}?`,
+    html: unpinAllText(server, n),
+    ok: 'Unpin all',
+    danger: true,
+    onOk: () => {
+      quick.asking = null;
+      unpinAll(server);
+    },
+    onCancel: () => { quick.asking = null; },
+  });
+  quick.asking = { server, modal };
+}
+
+function unpinAllText(server, n) {
+  return `<p>${esc(n === 1 ? `The pin of 1 folder goes from Quick access. The folder on ${server} stays as it is.`
+    : `The pins of all ${fmtNum(n)} folders go from Quick access. The folders on ${server} stay as they are.`)}</p>`;
+}
+
+// The question still open while that server's pins changed (a rename, move or delete elsewhere
+// carried them): its count follows; with none left, it goes, as it would have nothing to do.
+function followUnpinAll() {
+  const a = quick.asking;
+  if (!a) return;
+  if (modal !== a.modal) { // closed, or another dialog took its place
+    quick.asking = null;
+    return;
+  }
+  const n = pinsOf(a.server).length;
+  if (n) {
+    $('#modal-body').innerHTML = unpinAllText(a.server, n);
+    return;
+  }
+  quick.asking = null;
+  // The list keeps the keys (the entry or link that asked goes when it's drawn again).
+  if (quick.open && modalReturn && $('#pins').contains(modalReturn)) modalReturn = $('#pins-list');
+  dropModal();
+}
+
+// "Unpinned 7 folders from Quick access on Main" once the backend's list has none there.
+function unpinAll(server) {
+  const list = pinsOf(server);
+  if (!list.length) return;
+  for (const p of list) quick.gone.delete(goneKey(server, p.path));
+  quick.want = { done: () => !pinsOf(server).length, text: `Unpinned ${counted(list.length, 'folder')} from Quick access on ${server}`, act: null };
+  send({ type: 'pinsClear', server });
+}
+
 // A pin one place up (-1) or down (+1) in its server's list (Alt+↑/↓, Move up/down), or to `to`
 // (a drop); its row stays highlighted.
 function movePin(r, to) {
@@ -2202,6 +2257,7 @@ function pinMenu(r) {
     { label: 'Copy path', act: () => copyText([r.path]) },
     '-',
     { label: 'Unpin from Quick access', key: 'Del', act: () => unpinFolder(r.server, r.path) },
+    { label: `Unpin all on ${r.server}…`, act: () => askUnpinAll(r.server) },
   ];
 }
 
@@ -2257,6 +2313,7 @@ $('#modal-body').addEventListener('keydown', (ev) => {
 // refusal said in the footer, or the change asked for once done.
 function takePins(pins) {
   quick.pins = pins && typeof pins === 'object' && !Array.isArray(pins) ? pins : {};
+  followUnpinAll();
 }
 
 function onPins(msg) {
@@ -2303,20 +2360,53 @@ function renderPinsList() {
       `${k < 9 ? `<span class="p-key">Alt+${k + 1}</span>` : ''}` +
       `<button type="button" class="p-del" data-del="${k}" tabindex="-1" title="Unpin from Quick access" aria-hidden="true">×</button></div>`;
   };
+  // Under All servers each server's heading has its own Unpin all… (the keys have it in a pin's
+  // menu, so it is hidden from a screen reader as the × is).
+  const whole = state.remote === ALL;
+  const clear = (g, gi) => (whole ? `<button type="button" class="link p-clear" data-clear="${gi}" tabindex="-1" aria-hidden="true"` +
+    ` title="${esc(`Unpin all on ${g.server}…`)}">Unpin all…</button>` : '');
   const list = $('#pins-list');
+  // A dialog open from a heading's Unpin all…: its focus comes back to the list, as that link is
+  // drawn again here.
+  if (modalReturn && modalReturn !== list && list.contains(modalReturn)) modalReturn = list;
   list.innerHTML = !groups.length
     ? '<div class="p-empty">Nothing pinned yet. Right-click a folder and choose Pin to Quick access.</div>'
-    : groups.map((g, gi) => `<div role="group" aria-labelledby="pins-g${gi}"><div class="p-head" id="pins-g${gi}">${esc(`Quick access on ${g.server}`)}</div>` +
+    : groups.map((g, gi) => `<div role="group" aria-labelledby="pins-g${gi}"><div class="p-headrow">` +
+      `<div class="p-head" id="pins-g${gi}">${esc(`Quick access on ${g.server}`)}</div>${clear(g, gi)}</div>` +
       (g.pins.length ? g.pins.map(option).join('')
         : `<div class="p-empty">${esc(`Nothing pinned on ${g.server} yet. Right-click a folder and choose Pin to Quick access.`)}</div>`) +
       '</div>').join('');
   if (quick.sel >= 0) list.setAttribute('aria-activedescendant', `pin-o${quick.sel}`);
   else list.removeAttribute('aria-activedescendant');
-  // The footer: the open folder, pinned or not (greyed with the reason where none is open).
+  // The footer: the open folder, pinned or not (greyed with the reason where none is open); under
+  // it Unpin all… for the server picked, there only while it has pins, and greyed under All
+  // servers, whose headings have their own.
   const b = state.browse;
   const why = pinHereWhy();
   const pinned = !why && pinIndex(b.server, b.path) >= 0;
   const here = $('#pins-here');
+  const all = $('#pins-all');
+  const allWhy = whole ? 'Use Unpin all beside a server’s name.' : '';
+  // An entry the keys are on that goes or greys: the keys back in the list first, so the list
+  // keeps the focus (and stays open).
+  const hereOff = !!why;
+  const allOff = !rows.length || !!allWhy;
+  const off = (el, gone) => gone && document.activeElement === el;
+  if (off(here, hereOff) || off(all, allOff)) {
+    shadeFoot(null);
+    list.focus({ preventScroll: true });
+  }
+  // Nor is it shaded any more (the keys may have left it for a dialog it opened).
+  if (hereOff) here.classList.remove('hot');
+  if (allOff) all.classList.remove('hot');
+  // The same for the dialog an entry opened (Unpin all…'s question), whose focus comes back to it.
+  if ((modalReturn === here && hereOff) || (modalReturn === all && allOff)) modalReturn = list;
+  all.hidden = !rows.length;
+  all.disabled = !!allWhy;
+  all.title = allWhy;
+  if (allWhy) all.setAttribute('aria-description', allWhy);
+  else all.removeAttribute('aria-description');
+  all.innerHTML = `<span class="text">Unpin all…</span>${allWhy ? `<span class="note">${esc(allWhy)}</span>` : ''}`;
   here.disabled = !!why;
   here.title = why;
   if (why) here.setAttribute('aria-description', why);
@@ -2336,6 +2426,7 @@ function showPins(open, at = '') {
   if (!open) {
     endPinDrag(false);
     quick.sel = -1;
+    shadeFoot(null);
     return;
   }
   const n = pinRows().length;
@@ -2354,6 +2445,26 @@ function closePins(focusButton = false) {
 function setPinSel(i) {
   quick.sel = i;
   renderPinsList();
+}
+
+// The footer's entries the keys reach after the last pin (↓) and back (↑): shown and not greyed,
+// as a menu's keys skip a greyed entry.
+const pinFoot = () => [$('#pins-here'), $('#pins-all')];
+const footEntries = () => pinFoot().filter((el) => !el.hidden && !el.disabled);
+
+// The footer entry shaded (null: none), by the pointer or the keys: one shaded entry in the whole
+// list, as in the menus.
+function shadeFoot(el) {
+  for (const f of pinFoot()) f.classList.toggle('hot', f === el);
+}
+
+// The keys onto a footer entry: no row highlighted, the entry shaded and focused (Enter and Space
+// press it).
+function footTo(el) {
+  quick.sel = -1;
+  renderPinsList();
+  shadeFoot(el);
+  el.focus({ preventScroll: true });
 }
 
 // Dragging a pin within its server's pins: the pointer captured from the press, a drop line
@@ -2429,9 +2540,10 @@ function endPinDrag(drop) {
   document.addEventListener('mousedown', (ev) => {
     if (quick.open && ev.target instanceof Element && !ev.target.closest('#pins, #pins-btn, #menu, #modal')) closePins();
   });
-  // The keys (PINS.md 3.6): ↑/↓, Home/End, PageUp/PageDown move; Enter opens; Esc (and Tab) close,
-  // the focus back on the button; Del unpins (with Undo), F2 renames, Alt+↑/↓ move the pin; a
-  // letter goes to the next pin whose name starts with it; Shift+F10 or the menu key open its menu.
+  // The keys (PINS.md 3.6): ↑/↓, Home/End, PageUp/PageDown move (↓ past the last pin to the
+  // footer's entries); Enter opens; Esc (and Tab) close, the focus back on the button; Del unpins
+  // (with Undo), F2 renames, Alt+↑/↓ move the pin; a letter goes to the next pin whose name starts
+  // with it; Shift+F10 or the menu key open its menu.
   list.addEventListener('keydown', (ev) => {
     const rows = pinRows();
     const n = rows.length;
@@ -2443,8 +2555,12 @@ function endPinDrag(drop) {
       if (r) movePin(r, r.i + (k === 'ArrowUp' ? -1 : 1));
     } else if (ev.altKey || ev.ctrlKey || ev.metaKey) {
       return; // Alt+1-9, Ctrl+D and the window's keys
+    } else if (k === 'ArrowDown' && quick.sel >= n - 1 && footEntries().length) {
+      footTo(footEntries()[0]); // past the last pin (or with none): Pin this folder, Unpin all…
     } else if (k === 'ArrowDown') {
       to = quick.sel < 0 ? 0 : quick.sel + 1;
+    } else if (k === 'ArrowUp' && !n && footEntries().length) {
+      footTo(footEntries().at(-1));
     } else if (k === 'ArrowUp') {
       to = quick.sel < 0 ? n - 1 : quick.sel - 1;
     } else if (k === 'PageDown' || k === 'PageUp') {
@@ -2481,14 +2597,60 @@ function endPinDrag(drop) {
     ev.preventDefault();
     ev.stopPropagation(); // not also the window's (Esc stops a search)
     if (to !== null && n) {
-      $('#pins-here').classList.remove('hot'); // the keys' row is the one shaded
+      shadeFoot(null); // the keys' row is the one shaded
       setPinSel(Math.max(0, Math.min(n - 1, to)));
     }
   });
-  // The footer is shaded while the pointer is on it, until the keys move the highlight: one entry
-  // shaded, as in the menus.
-  $('#pins-here').addEventListener('pointerenter', (ev) => ev.currentTarget.classList.add('hot'));
-  $('#pins-here').addEventListener('pointerleave', (ev) => ev.currentTarget.classList.remove('hot'));
+  // On a footer entry (the keys brought it there): ↑/↓ move among them, ↑ from the first back to
+  // the last pin; Home and Page Up back to the pins, End and Page Down to the last entry; Enter and
+  // Space press it; Esc and Tab close the list.
+  $('#pins .pins-foot').addEventListener('keydown', (ev) => {
+    if (ev.altKey || ev.ctrlKey || ev.metaKey) return; // Alt+1-9, Ctrl+D and the window's keys
+    const foot = footEntries();
+    const at = foot.indexOf(ev.target);
+    const n = pinRows().length;
+    const k = ev.key;
+    if (k === 'ArrowDown' || k === 'End' || k === 'PageDown') {
+      const to = foot[k === 'ArrowDown' ? Math.min(at + 1, foot.length - 1) : foot.length - 1];
+      if (to) footTo(to);
+    } else if (k === 'ArrowUp' && at > 0) {
+      footTo(foot[at - 1]);
+    } else if (k === 'ArrowUp' || k === 'Home' || k === 'PageUp') {
+      if (n) {
+        shadeFoot(null);
+        list.focus({ preventScroll: true });
+        setPinSel(k === 'Home' ? 0 : k === 'PageUp' ? Math.max(0, n - 10) : n - 1);
+      } else if (foot.length) {
+        footTo(foot[0]);
+      }
+    } else if (k === 'Escape' || k === 'Tab') {
+      closePins(true);
+    } else if (k === 'Enter' || k === ' ') {
+      ev.stopPropagation(); // the button's own press, not also the window's keys
+      return;
+    } else {
+      return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation(); // not also the window's (Esc stops a search)
+  });
+  // A footer entry is shaded while the pointer is on it, until the keys move the highlight: one
+  // entry shaded, as in the menus. The keys go on from the one under the pointer; over a greyed
+  // one or off them, from the list with nothing highlighted.
+  for (const el of pinFoot()) {
+    el.addEventListener('pointerenter', () => {
+      // A row the keys highlighted loses it first (the pointer may come from below, never
+      // crossing the list).
+      if (quick.sel >= 0) setPinSel(-1);
+      shadeFoot(el.disabled ? null : el);
+      if (!$('#pins .pins-foot').contains(document.activeElement)) return;
+      (el.disabled ? list : el).focus({ preventScroll: true });
+    });
+    el.addEventListener('pointerleave', () => {
+      el.classList.remove('hot');
+      if (document.activeElement === el) list.focus({ preventScroll: true });
+    });
+  }
   // The focus gone elsewhere by the keyboard (Ctrl+F, say), or the window left: the list closes.
   // Not for a pin's menu or a dialog it opened, nor the button.
   box.addEventListener('focusout', (ev) => {
@@ -2508,6 +2670,9 @@ function endPinDrag(drop) {
       pinDropAt(ev.clientY);
       return;
     }
+    // The pointer in the list: no footer entry shaded, the keys going on from the list.
+    if ($('#pins .pins-foot').contains(document.activeElement)) list.focus({ preventScroll: true });
+    shadeFoot(null);
     const i = rowAt(ev);
     if (i !== quick.sel) setPinSel(i);
   });
@@ -2532,10 +2697,17 @@ function endPinDrag(drop) {
   list.addEventListener('lostpointercapture', (ev) => {
     if (quick.drag && ev.pointerId === quick.drag.pointerId) endPinDrag(false);
   });
-  // The ×: unpin. A click with no pointer behind it (a screen reader's) opens the row's pin.
+  // The ×: unpin; a heading's Unpin all…: its question. A click with no pointer behind it (a screen
+  // reader's) opens the row's pin.
   list.addEventListener('click', (ev) => {
     const del = ev.target instanceof Element ? ev.target.closest('[data-del]') : null;
+    const clear = ev.target instanceof Element ? ev.target.closest('[data-clear]') : null;
     const rows = pinRows();
+    if (clear) {
+      const g = pinGroups()[Number(clear.dataset.clear)];
+      if (g) askUnpinAll(g.server);
+      return;
+    }
     if (del) {
       const r = rows[Number(del.dataset.del)];
       if (r) unpinFolder(r.server, r.path);
@@ -2556,7 +2728,12 @@ function endPinDrag(drop) {
     const b = state.browse;
     if (!pinHereWhy() && pinIndex(b.server, b.path) >= 0) unpinFolder(b.server, b.path);
     else pinHere();
-    list.focus({ preventScroll: true });
+    // The keys stay on it (pressed by Enter or Space); else the list keeps the focus.
+    if (document.activeElement !== $('#pins-here')) list.focus({ preventScroll: true });
+  });
+  // Unpin all… of the server picked (greyed under All servers): the question first.
+  $('#pins-all').addEventListener('click', () => {
+    if (state.remote !== ALL) askUnpinAll(state.remote);
   });
 }
 $('#browse-up').addEventListener('click', browseUp);

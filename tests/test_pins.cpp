@@ -457,3 +457,44 @@ TEST_CASE("pins: a delete that ran to its end unpins what went and what was belo
     CHECK_FALSE(pins::forget_server(p, "Box"));
     CHECK(p.empty());
 }
+
+TEST_CASE("pins: Unpin all on a server (the window's pinsClear) drops only its pins, in one change to the file") {
+    const Dir d("grab-test-pins-clear");
+    for (const char* path : {"downloads/tv", "/srv/media/movies", "sp ", "~"}) add_to(d.file, "Main", path);
+    add_to(d.file, "Main2", "/m2/x", "X");
+    add_to(d.file, "Main2", "/m2/y");
+    add_to(d.file, "Box", "downloads/tv");
+    const Pins before = pins::load(d.file).pins;
+    REQUIRE(before.at("Main").size() == 4);
+    // As the host's pinsClear makes it: one update whose edit drops every pin of the server, so the
+    // file is read and written once under the lock, never once per pin.
+    int edits = 0;
+    const auto clear = [&](std::string_view server) {
+        return pins::update(d.file, [&](Pins& p) -> std::expected<bool, std::string> {
+            ++edits;
+            return pins::forget_server(p, server);
+        });
+    };
+    const auto done = clear("Main");
+    CHECK(edits == 1);
+    CHECK(done.changed);
+    CHECK(done.error.empty());
+    CHECK_FALSE(done.pins.contains("Main"));
+    // The others' as they were, their names and order kept: in the change's answer and in the file.
+    Pins others = before;
+    others.erase("Main");
+    CHECK(done.pins == others);
+    CHECK(pins::load(d.file).pins == others);
+    // Again, with none left there: nothing changes and nothing is written (a write seals anew, so the
+    // bytes would differ).
+    const auto bytes = util::read_file(d.file).value_or("");
+    const auto again = clear("Main");
+    CHECK_FALSE(again.changed);
+    CHECK(again.error.empty());
+    CHECK(again.pins == others);
+    CHECK(util::read_file(d.file).value_or("") == bytes);
+    // The last server's: the file goes with its last pin.
+    CHECK(clear("Main2").changed);
+    CHECK(clear("Box").changed);
+    CHECK_FALSE(std::filesystem::exists(d.file));
+}

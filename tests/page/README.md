@@ -18,7 +18,7 @@ uploadDrop, never a file WebView2 couldn't get; 2,000 files at once; the page op
 window), Settings → Appearance (its radio group's keys and ARIA, setTheme, the backend's word),
 Browse's changes on a server, Quick access's pinned folders (the button and its list per server and
 under All servers, its keys and ARIA, Pin and Unpin in every menu, Ctrl+D and Alt+1-9, Undo,
-Rename, reordering by keys and by a drag kept apart from Explorer's drops, the pins in the address
+Rename, Unpin all and its question, reordering by keys and by a drag kept apart from Explorer's drops, the pins in the address
 field's list, a pin that didn't open with Unpin, the Delete and Remove dialogs' words, 100 pins),
 the address field's error shown while it is open, and timing budgets for 10,000 and 177,191 files. It stubs what the host would send and records what the page sends back.
 

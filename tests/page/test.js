@@ -3916,10 +3916,11 @@ try {
   // The button between Up and the address bar (filled while the open folder is pinned) and its list:
   // per server and grouped under All servers, the empty text, the Alt+n hints, a dimmed pin, the
   // scroll, its ARIA and keys; Pin and Unpin in the menus (rows, hits, the empty part, the crumbs) and
-  // a pin's own menu; Ctrl+D and Alt+1-9; Undo; Rename; reordering by keys and by a drag (apart from
-  // the drops from Explorer); the pins first in the address field's list; a pin that didn't open, with
-  // Unpin; the Delete confirmation and the Remove dialog naming pins; the address field's error shown
-  // while it is open (3.10); 100 pins; the theme's colours.
+  // a pin's own menu; Ctrl+D and Alt+1-9; Undo; Rename; Unpin all… with its question (the footer, a
+  // pin's menu, each server's heading under All servers) and the footer's keys; reordering by keys
+  // and by a drag (apart from the drops from Explorer); the pins first in the address field's list;
+  // a pin that didn't open, with Unpin; the Delete confirmation and the Remove dialog naming pins;
+  // the address field's error shown while it is open (3.10); 100 pins; the theme's colours.
   {
     const b = state.browse;
     const browseWas = { ...b };
@@ -4029,12 +4030,46 @@ try {
       optEl(0).getAttribute('aria-selected'), optEl(0).classList.contains('on'), optEl(1).getAttribute('aria-selected')], [0, 'pin-o0', 'true', true, 'false']);
     lk('End');
     const atEnd = quick.sel;
-    lk('ArrowDown');
+    lk('PageDown');
     const pastEnd = quick.sel;
     lk('Home');
     const atHome = quick.sel;
     lk('ArrowUp');
-    check('pins: End, ↓ at the end, Home, ↑ at the top', [atEnd, pastEnd, atHome, quick.sel], [2, 2, 0, 0]);
+    check('pins: End, Page Down at the end, Home, ↑ at the top', [atEnd, pastEnd, atHome, quick.sel], [2, 2, 0, 0]);
+    // ↓ past the last pin: the footer's entries, Pin this folder then Unpin all…, each shaded and
+    // focused in turn with no row highlighted; ↓ on the last stays; ↑ goes back up to the last pin.
+    const footNow = () => [document.activeElement.id, quick.sel, [...document.querySelectorAll('.pins-foot .hot')].map((e) => e.id),
+      list.querySelectorAll('.opt.on').length];
+    const fk = (k, mods) => key(document.activeElement, k, mods);
+    lk('End');
+    lk('ArrowDown');
+    const onHere = footNow();
+    fk('ArrowDown');
+    const onAll = footNow();
+    fk('ArrowDown');
+    const lastStays = footNow();
+    fk('ArrowUp');
+    const upHere = footNow();
+    fk('ArrowUp');
+    check('pins: ↓ past the last pin: Pin this folder, then Unpin all…, one entry shaded; ↑ back to the last pin',
+      [onHere, onAll, lastStays, upHere, footNow()],
+      [['pins-here', -1, ['pins-here'], 0], ['pins-all', -1, ['pins-all'], 0], ['pins-all', -1, ['pins-all'], 0], ['pins-here', -1, ['pins-here'], 0],
+        ['pins-list', 2, [], 1]]);
+    lk('ArrowDown');
+    fk('End');
+    const endAll = footNow();
+    fk('Home');
+    const homeRow = footNow();
+    lk('End');
+    lk('ArrowDown');
+    const enterFree = fk('Enter');
+    const spaceFree = fk(' ');
+    fk('Escape');
+    check('pins: on the footer: End to Unpin all…, Home to the first pin; Enter and Space left to the button; Esc closes, back to the button',
+      [endAll, homeRow, enterFree, spaceFree, $('#pins').hidden, document.activeElement === btn],
+      [['pins-all', -1, ['pins-all'], 0], ['pins-list', 0, [], 1], false, false, true, true]);
+    btn.click();
+    lk('ArrowDown');
     lk('m');
     const typedM = quick.sel;
     lk('I');
@@ -4286,8 +4321,9 @@ try {
     pinsMsg(three());
     // A pin's menu: right-click, or Shift+F10 on the highlighted row.
     optEl(0).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 60, clientY: 60 }));
-    check('pins: a pin\'s menu: Open, Rename, Move up and down, Copy path, Unpin; the first can\'t move up', menuShown(),
-      ['Open [Enter]', 'Rename… [F2]', '-', 'Move up (off) [Alt+↑]', 'Move down [Alt+↓]', '-', 'Copy path', '-', 'Unpin from Quick access [Del]']);
+    check('pins: a pin\'s menu: Open, Rename, Move up and down, Copy path, Unpin, Unpin all on its server; the first can\'t move up', menuShown(),
+      ['Open [Enter]', 'Rename… [F2]', '-', 'Move up (off) [Alt+↑]', 'Move down [Alt+↓]', '-', 'Copy path', '-', 'Unpin from Quick access [Del]',
+        'Unpin all on Main…']);
     check('pins: ... the greyed Move up says why', [...$('#menu').querySelectorAll('button')][2].title, 'tv is first in Quick access on Main');
     closeMenu();
     quick.sel = 2;
@@ -4347,6 +4383,121 @@ try {
     check('pins: ... a pin without a name kept as its folder\'s: nothing sent', sent.length, 0);
     quiet();
 
+    // Unpin all… (the footer with a server picked, a pin's menu): a question naming the count, the
+    // focus on its Cancel; OK sends one pinsClear (never a pinsRemove per pin), said once the
+    // backend's list has none there, with no Undo. Only while the server picked has pins.
+    const unpinAllBtn = $('#pins-all');
+    const hotFoot = () => [...document.querySelectorAll('.pins-foot .hot')].map((e) => e.id);
+    reset();
+    pinsMsg(three());
+    btn.click();
+    check('pins: Unpin all… under Pin this folder while the server has pins; no heading has its own', [unpinAllBtn.hidden, unpinAllBtn.disabled,
+      unpinAllBtn.textContent, unpinAllBtn.previousElementSibling === $('#pins-here'), list.querySelectorAll('.p-clear').length], [false, false, 'Unpin all…', true, 0]);
+    sent.length = 0;
+    unpinAllBtn.click();
+    check('pins: ... it asks first: the count, the folders kept, OK Unpin all, the focus on Cancel, the list open behind',
+      [$('#modal').hidden, $('#modal-title').textContent, $('#modal-body').textContent, $('#modal-ok').textContent, $('#modal-ok').classList.contains('danger'),
+        document.activeElement === $('#modal-cancel'), sent.length, !$('#pins').hidden],
+      [false, 'Unpin all from Quick access on Main?', 'The pins of all 3 folders go from Quick access. The folders on Main stay as they are.', 'Unpin all', true,
+        true, 0, true]);
+    $('#modal-cancel').click();
+    check('pins: ... Cancel keeps them all: nothing sent, the list open, the focus back in it', [sent.length, $('#modal').hidden, !$('#pins').hidden,
+      document.activeElement === list, rowsShown().length], [0, true, true, true, 3]);
+    unpinAllBtn.click();
+    $('#modal-ok').click();
+    check('pins: ... OK sends one pinsClear for the server, says nothing before the answer', [sent, said()], [[{ type: 'pinsClear', server: 'Main' }], '']);
+    pinsMsg({ Main2: three().Main2 });
+    check('pins: ... then "Unpinned 3 folders from Quick access on Main", no Undo; Unpin all… gone with them',
+      [said(), ops.result.bad, $('#ops-act').hidden, unpinAllBtn.hidden, list.querySelector('.p-empty').textContent],
+      ['Unpinned 3 folders from Quick access on Main', false, true, true, 'Nothing pinned on Main yet. Right-click a folder and choose Pin to Quick access.']);
+    quiet();
+    pinsMsg(three());
+    btn.click();
+    unpinAllBtn.click();
+    $('#modal-ok').click();
+    pinsMsg(three(), { error: 'These pins were saved by a newer grab: update grab to change them.' });
+    check('pins: ... a refusal said in red, the pins kept', [said(), ops.result.bad, rowsShown().length],
+      ['These pins were saved by a newer grab: update grab to change them.', true, 3]);
+    // A pin's menu: Unpin all on its server…, the same question; one pin said as one.
+    quiet();
+    pinsMsg({ Main: [{ path: '/srv/tv' }], Main2: three().Main2 });
+    btn.click();
+    optEl(0).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 60, clientY: 60 }));
+    const clearEntry = menuItems.find((m) => m.label === 'Unpin all on Main…');
+    closeMenu(true);
+    sent.length = 0;
+    clearEntry.act();
+    check('pins: a pin\'s menu: Unpin all on Main… asks the same; one pin said as one', [$('#modal-title').textContent, $('#modal-body').textContent],
+      ['Unpin all from Quick access on Main?', 'The pin of 1 folder goes from Quick access. The folder on Main stays as it is.']);
+    $('#modal-ok').click();
+    pinsMsg({ Main2: three().Main2 });
+    check('pins: ... OK: pinsClear, then "Unpinned 1 folder from Quick access on Main"', [sent, said()],
+      [[{ type: 'pinsClear', server: 'Main' }], 'Unpinned 1 folder from Quick access on Main']);
+    // Pressed by the keys: the focus back on it after the question, then in the list once it goes
+    // (the list stays open), nothing shaded.
+    quiet();
+    pinsMsg(three());
+    btn.click();
+    lk('End');
+    lk('ArrowDown');
+    fk('ArrowDown');
+    const keysOn = document.activeElement === unpinAllBtn;
+    unpinAllBtn.click(); // as Enter presses it
+    $('#modal-ok').click();
+    const backOn = document.activeElement === unpinAllBtn;
+    pinsMsg({ Main2: three().Main2 });
+    check('pins: ... pressed by the keys: back on it after the question, in the list once it goes, the list open, nothing shaded',
+      [keysOn, backOn, document.activeElement === list, !$('#pins').hidden, hotFoot()], [true, true, true, true, []]);
+    // One shaded entry: the pointer on Unpin all… takes the shading (and the keys) from Pin this
+    // folder; the pointer on a row, the row alone.
+    quiet();
+    pinsMsg(three());
+    btn.click();
+    lk('End');
+    lk('ArrowDown');
+    unpinAllBtn.dispatchEvent(new PointerEvent('pointerenter'));
+    const hotMoved = [hotFoot(), document.activeElement.id];
+    optEl(1).dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientY: 5 }));
+    check('pins: the pointer on Unpin all… takes the shading and the keys from Pin this folder; on a row, the row alone',
+      [hotMoved, hotFoot(), quick.sel, document.activeElement === list], [[['pins-all'], 'pins-all'], [], 1, true]);
+    // The pointer onto the footer from outside the list (from below) while the keys have a row:
+    // the row loses it, so one entry stays shaded.
+    quiet();
+    pinsMsg(three());
+    btn.click();
+    lk('ArrowDown');
+    const rowFirst = quick.sel;
+    unpinAllBtn.dispatchEvent(new PointerEvent('pointerenter'));
+    check('pins: the pointer onto Unpin all… from outside the list takes the keys\' row\'s shading: one entry shaded',
+      [rowFirst, quick.sel, list.querySelectorAll('.opt.on').length, hotFoot()], [0, -1, 0, ['pins-all']]);
+    // The question follows the server's pins while it is open (a rename or delete elsewhere carried
+    // some): its count, then OK's words; with none left it goes, the keys back in the open list.
+    quiet();
+    pinsMsg(three());
+    btn.click();
+    unpinAllBtn.click();
+    pinsMsg({ Main: three().Main.slice(0, 2), Main2: three().Main2 });
+    const bodyAfter = $('#modal-body').textContent;
+    sent.length = 0;
+    $('#modal-ok').click();
+    pinsMsg({ Main2: three().Main2 });
+    check('pins: ... the open question follows the pins: its count, then the status line', [bodyAfter, sent, said()],
+      ['The pins of all 2 folders go from Quick access. The folders on Main stay as they are.', [{ type: 'pinsClear', server: 'Main' }],
+        'Unpinned 2 folders from Quick access on Main']);
+    quiet();
+    pinsMsg(three());
+    btn.click();
+    lk('End');
+    lk('ArrowDown');
+    fk('ArrowDown');
+    unpinAllBtn.click(); // as Enter presses it
+    sent.length = 0;
+    pinsMsg({ Main2: three().Main2 });
+    check('pins: ... with none left it goes: nothing sent, the keys in the open list, nothing shaded',
+      [$('#modal').hidden, sent.length, document.activeElement === list, !$('#pins').hidden, hotFoot(), quick.asking], [true, 0, true, true, [], null]);
+    pinsMsg(three());
+    quiet();
+
     // A drag reorders within the server's pins; a press that doesn't move opens the pin. Pointer
     // events only: the drops from Explorer never start one, nor does one show their overlay.
     reset();
@@ -4399,6 +4550,28 @@ try {
     btn.click();
     check('pins: All servers: grouped, the server on screen first', [heads(), rowsShown()],
       [['Quick access on Main2', 'Quick access on Main'], [['x', '/m2/x', 'Alt+1'], ['tv', '/srv/tv', 'Alt+2'], ['Movies', '/data/films', 'Alt+3'], ['in', 'up/in', 'Alt+4']]]);
+    // Each server's heading has its own Unpin all… (for the mouse: the keys have it in a pin's menu);
+    // the footer's is greyed, saying where they are, and the keys pass it by.
+    const clears = () => [...list.querySelectorAll('.p-clear')].map((c) => [c.textContent, c.title, c.getAttribute('aria-hidden'), c.closest('.p-headrow') !== null]);
+    check('pins: ... each server\'s heading has its own Unpin all…; the footer\'s greyed, saying where they are',
+      [clears(), unpinAllBtn.hidden, unpinAllBtn.disabled, unpinAllBtn.title, unpinAllBtn.querySelector('.note').textContent],
+      [[['Unpin all…', 'Unpin all on Main2…', 'true', true], ['Unpin all…', 'Unpin all on Main…', 'true', true]], false, true,
+        'Use Unpin all beside a server’s name.', 'Use Unpin all beside a server’s name.']);
+    sent.length = 0;
+    list.querySelectorAll('.p-clear')[1].click();
+    check('pins: ... a heading\'s asks for its server', [$('#modal-title').textContent, $('#modal-body').textContent, document.activeElement === $('#modal-cancel')],
+      ['Unpin all from Quick access on Main?', 'The pins of all 3 folders go from Quick access. The folders on Main stay as they are.', true]);
+    $('#modal-ok').click();
+    pinsMsg({ Main2: three().Main2 });
+    check('pins: ... OK clears that server only, said; the other server\'s group and its Unpin all… stay', [sent, said(), heads(), clears().length],
+      [[{ type: 'pinsClear', server: 'Main' }], 'Unpinned 3 folders from Quick access on Main', ['Quick access on Main2'], 1]);
+    pinsMsg(three());
+    lk('End');
+    lk('ArrowDown');
+    const passBy = document.activeElement.id;
+    fk('ArrowDown');
+    check('pins: ... the keys reach Pin this folder, never the greyed Unpin all…', [passBy, document.activeElement.id], ['pins-here', 'pins-here']);
+    fk('Home');
     reset('', '', { top: true });
     renderPinsList();
     check('pins: ... at All servers\' top in the picker\'s order; Pin this folder greyed, saying why',
@@ -4414,6 +4587,7 @@ try {
     pinsMsg({});
     btn.click();
     check('pins: ... none pinned anywhere: says how to pin', [heads(), list.textContent], [[], 'Nothing pinned yet. Right-click a folder and choose Pin to Quick access.']);
+    check('pins: ... and no Unpin all…', unpinAllBtn.hidden, true);
     quiet();
     state.remote = 'Main';
     reset();
@@ -4663,6 +4837,15 @@ try {
       getComputedStyle(optEl(0).querySelector('.p-path')).color === token('muted'), getComputedStyle(optEl(1).querySelector('.p-note')).color === token('danger'),
       getComputedStyle(list.querySelector('.p-head')).color === token('muted'), getComputedStyle($('#pins')).backgroundColor === token('panel', 'backgroundColor'),
       getComputedStyle($('#pins-drop')).backgroundColor === token('accent', 'backgroundColor')];
+    // Unpin all…: a heading's (All servers) a link in the accent, the footer's reason muted, a footer
+    // entry shaded with the hover colour.
+    state.remote = ALL;
+    renderPinsList();
+    shadeFoot($('#pins-here'));
+    colours.push(getComputedStyle(list.querySelector('.p-clear')).color === token('accent'), getComputedStyle($('#pins-all .note')).color === token('muted'),
+      getComputedStyle($('#pins-here')).backgroundColor === token('hover', 'backgroundColor'),
+      getComputedStyle($('#pins-all')).backgroundColor !== token('hover', 'backgroundColor'));
+    state.remote = 'Main';
     closePins();
     unpinFolder('Main', '/srv/tv');
     pinsMsg({ ...three(), Main: three().Main.slice(1) });

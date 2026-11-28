@@ -155,7 +155,8 @@ bool drop_below(Pins& pins, std::string_view server, std::string_view home, std:
 // that ended early keeps every pin, since which of them went isn't known. Whether one went.
 bool deleted(Pins& pins, std::string_view server, std::string_view home, std::span<const std::string> paths,
              const server_files::Report& report);
-// A server removed, or a new one taking the name of pins left by an older grab: all its pins go.
+// A server removed, a new one taking the name of pins left by an older grab, or the window's Unpin
+// all on it (pinsClear): all its pins go, the other servers' stay. Whether one went.
 bool forget_server(Pins& pins, std::string_view server);
 
 } // namespace grab::pins
