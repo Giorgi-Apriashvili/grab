@@ -24,6 +24,7 @@
 #include "rclone_encoding.hpp"
 #include "rclone_import.hpp"
 #include "remote.hpp"
+#include "schedule.hpp"
 #include "space.hpp"
 #include "speed.hpp"
 #include "ssh.hpp"
@@ -49,6 +50,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <expected>
 #include <format>
 #include <fstream>
 #include <iterator>
@@ -433,6 +435,20 @@ void App::close() {
 }
 
 void App::save_state() const { report_save("the window's settings", save_gui_state(state_path_, state_), state_unsaved_); }
+
+std::expected<void, std::string> App::save_state_said() const {
+    auto saved = save_gui_state(state_path_, state_);
+    report_save("the window's settings", saved, state_unsaved_);
+    return saved;
+}
+
+void App::post_setting(SettingAnswer answer, Value value, const std::expected<void, std::string>& saved) const {
+    Value message = Value::make_object();
+    message.set("type", str(std::string(answer.type)));
+    message.set(std::string(answer.key), std::move(value));
+    if (!saved) message.set("error", str(saved.error()));
+    post(message);
+}
 
 // The one-time notice after an import, once: a reloaded page doesn't get it again.
 void App::post_import_banner() {
@@ -940,8 +956,9 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
     } else if (type == "updateCheckNow") {
         start_update_check(true);
     } else if (type == "setUpdateCheck") {
+        // Settings → Updates, answered with "updateCheck" (SETTINGS.md 3.11).
         state_.update_check = bool_of(*msg, "on");
-        save_state();
+        post_setting({.type = "updateCheck", .key = "on"}, Value::make_bool(state_.update_check), save_state_said());
     } else if (type == "updateStart") {
         start_update();
     } else if (type == "updateRestart") {
@@ -1100,23 +1117,22 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
     } else if (type == "setRecent") {
         if (const Value* items = msg->find("items")) save_recent(recent_path_, *items);
     } else if (type == "setVerify") {
+        // Settings → Transfers → Checksums, answered with "verify".
         state_.verify_downloads = bool_of(*msg, "on");
         verify_downloads_ = state_.verify_downloads;
-        save_state();
+        post_setting({.type = "verify", .key = "on"}, Value::make_bool(state_.verify_downloads), save_state_said());
     } else if (type == "setTheme") {
-        // Settings → Appearance: {mode: 'auto' | 'light' | 'dark'}, applied at once (the page's
-        // colours and the title bar) and said back; anything else changes nothing.
+        // Settings → Interface → Appearance: {mode: 'auto' | 'light' | 'dark'}, applied at once (the
+        // page's colours and the title bar) and said back; anything else changes nothing.
         const std::string mode = msg->string_of("mode").value_or("");
         if (!is_theme(mode)) return;
+        std::expected<void, std::string> saved;
         if (mode != state_.theme) {
             state_.theme = mode;
-            save_state();
+            saved = save_state_said();
             if (host_.theme_changed) host_.theme_changed();
         }
-        Value v = Value::make_object();
-        v.set("type", str("theme"));
-        v.set("mode", str(state_.theme));
-        post(v);
+        post_setting({.type = "theme", .key = "mode"}, str(state_.theme), saved);
     } else if (type == "setSchedule") {
         if (const Value* rules = msg->find("rules")) set_schedule(*rules);
     } else if (type == "setParallel") {
@@ -3277,8 +3293,10 @@ void App::set_schedule(const Value& rules) {
     state_.speed_schedule = schedule::from_json(rules);
     state_.limit_change.reset(); // the new rules apply at once, to both directions
     state_.upload_limit_change.reset();
-    save_state();
+    const auto saved = save_state_said();
     update_limit();
+    // Settings' answer, after the limits the rules set: the rules as kept.
+    post_setting({.type = "schedule", .key = "rules"}, schedule::to_json(state_.speed_schedule), saved);
 }
 
 void App::tick() {
@@ -3410,13 +3428,15 @@ void App::set_priority(int id, int weight) {
 void App::set_parallel(int n) {
     n = std::clamp(n, min_parallel, max_parallel);
     state_.parallel = n;
-    save_state();
+    const auto saved = save_state_said();
     {
         std::lock_guard lock(mutex_);
         parallel_ = n; // more: waiting workers start now; fewer: running ones finish first
     }
     wake_.notify_all();
     dirty_ = true;
+    // Downloads' At once learns it from the queue's next message; Settings' Files at once from this.
+    post_setting({.type = "parallel", .key = "value"}, num(n), saved);
 }
 
 void App::clear_finished() {

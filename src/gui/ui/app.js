@@ -16,6 +16,7 @@
 //                 files, fileDelta, speed, openAsk, downloadsNote, error, update, spaceShort, existing,
 //                 updateChecked, limit, played, uploadCheck, uploadExisting, theme, pageRestored (from the window itself),
 //                 filesAccount, filesDone, filesProgress, pins,
+//                 Settings' answers to its changes: verify, updateCheck, parallel, schedule (and theme, uploadExisting),
 //                 settings: servers, settingsBusy, hostKeys, serverSaved, serverTested,
 //                 serverError, filePicked, importBanner
 
@@ -3220,7 +3221,7 @@ function clashHtml(c) {
   // A paste has no setting to keep: it asks each time (SERVER-OPS.md decision 4).
   if (!c.paste) {
     html += `<label class="up-always"><input type="checkbox" id="up-always"${c.always ? ' checked' : ''}> Always do this: ` +
-      `<span class="up-always-what">${esc(upChoiceName(c.forAll))}</span> without asking (Settings → Uploads)</label>`;
+      `<span class="up-always-what">${esc(upChoiceName(c.forAll))}</span> without asking (Settings → Transfers)</label>`;
   }
   return `${html}</section>`;
 }
@@ -3287,13 +3288,15 @@ function upLateDialog(q) {
   modal.clash = c;
 }
 
-// Settings → Uploads: what an upload does with a file already on the server. `tell`: the backend
-// too (it says so back with "uploadExisting").
+// Settings → Transfers → Uploads: what an upload does with a file already on the server. `tell`:
+// the backend too (it says so back with "uploadExisting", and Settings says "Saved").
 function setUploadExisting(choice, tell = true) {
   state.uploadExisting = choice;
   const sel = $('#up-existing-set');
   if (sel && sel.value !== choice) sel.value = choice;
-  if (tell) send({ type: 'setUploadExisting', choice });
+  if (!tell) return;
+  askSaved('uploadExisting');
+  send({ type: 'setUploadExisting', choice });
 }
 
 // The backend's check of a pick (UPLOADS.md 5.10): the dialog opens with the first, shows each
@@ -6899,7 +6902,7 @@ function renderLimitHint() {
   const hint = $('#limit-hint');
   hint.textContent = !u ? d : !d ? `↑ ${u}` : d === u ? d : `↓ ${d} · ↑ ${u}`;
   hint.hidden = !d && !u;
-  hint.title = `Speed schedule (Settings)${d ? `\nDownloads: ${d}` : ''}${u ? `\nUploads: ${u}` : ''}`;
+  hint.title = `Speed schedule (Settings → Transfers)${d ? `\nDownloads: ${d}` : ''}${u ? `\nUploads: ${u}` : ''}`;
 }
 
 function fmtLimit(v) {
@@ -6928,8 +6931,7 @@ function onLimit(msg) {
   // Re-rendered only when they differ (by field: WebView2 hands over objects with sorted keys),
   // so the echo of an edit doesn't take the focus from the next field.
   const rules = msg.rules || [];
-  const key = (list) => JSON.stringify(list.map((r) => [r.days, r.from, r.to, r.mibps, r.upMiBps]));
-  if (key(rules) !== key(state.schedule)) {
+  if (scheduleKey(rules) !== scheduleKey(state.schedule)) {
     state.schedule = rules;
     renderSchedule();
   }
@@ -7157,18 +7159,30 @@ function endLimitBadge(c) {
   c.badge.querySelector('.said').textContent = '';
 }
 
+// At once in Downloads and Files at once in Settings → Transfers: one value (gui.json parallel).
 function renderParallel() {
-  $('#parallel').textContent = String(state.parallel);
-  $('#parallel-down').disabled = state.parallel <= 1;
-  $('#parallel-up').disabled = state.parallel >= 8;
+  for (const id of ['parallel', 'set-parallel']) {
+    $(`#${id}`).textContent = String(state.parallel);
+    $(`#${id}-down`).disabled = state.parallel <= 1;
+    $(`#${id}-up`).disabled = state.parallel >= 8;
+  }
 }
 
-function setParallel(n) {
+// `asked`: from Settings, which says "Saved" once the backend answers ("parallel").
+function setParallel(n, asked = false) {
   n = Math.max(1, Math.min(8, n));
   if (n === state.parallel) return;
   state.parallel = n;
   renderParallel();
+  if (asked) askSaved('parallel');
   send({ type: 'setParallel', value: n });
+}
+
+// The backend's answer to setParallel: the value it holds, in both places.
+function onParallelAnswer(msg) {
+  if (msg.value) state.parallel = msg.value;
+  renderParallel();
+  onSettingAnswer('parallel', msg);
 }
 
 function cancelAll() {
@@ -7222,6 +7236,7 @@ function onInit(msg) {
   }
   state.defaultDest = msg.defaultDest;
   if (msg.parallel) state.parallel = msg.parallel;
+  renderParallel();
   if (msg.limit) onLimit(msg.limit);
   $('#version').textContent = `v${msg.version}`;
   if (typeof msg.updateCheck === 'boolean') $('#update-auto').checked = msg.updateCheck;
@@ -7312,15 +7327,28 @@ $('#import-banner').addEventListener('click', (ev) => {
   const el = ev.target.closest('[data-act]');
   if (!el) return;
   showImportBanner('');
-  if (el.dataset.act === 'settings' && !settings.open) openSettings();
+  if (el.dataset.act === 'settings') openSettings(false, 'servers');
 });
 
-$('#update-auto').addEventListener('change', (ev) => send({ type: 'setUpdateCheck', on: ev.target.checked }));
-$('#verify-on').addEventListener('change', (ev) => send({ type: 'setVerify', on: ev.target.checked }));
+// Settings → Updates and Transfers' Checksums: the backend answers with "updateCheck" and "verify",
+// and the switch shows the value it holds.
+const SWITCH_ANSWERS = { verify: '#verify-on', updateCheck: '#update-auto' };
+function onSwitchAnswer(msg) {
+  $(SWITCH_ANSWERS[msg.type]).checked = !!msg.on;
+  onSettingAnswer(msg.type, msg);
+}
+$('#update-auto').addEventListener('change', (ev) => {
+  askSaved('updateCheck');
+  send({ type: 'setUpdateCheck', on: ev.target.checked });
+});
+$('#verify-on').addEventListener('change', (ev) => {
+  askSaved('verify');
+  send({ type: 'setVerify', on: ev.target.checked });
+});
 
-// Settings → Appearance: Auto (follow Windows), Light or Dark, a radio group. The window applies it
-// at once (WebView2's prefers-color-scheme, which app.css's colours follow, and the title bar);
-// `tell`: the backend too (it says so back with "theme"). Anything else is Auto.
+// Settings → Interface → Appearance: Auto (follow Windows), Light or Dark, a radio group. The window
+// applies it at once (WebView2's prefers-color-scheme, which app.css's colours follow, and the title
+// bar); `tell`: the backend too (it says so back with "theme"). Anything else is Auto.
 const THEMES = ['auto', 'light', 'dark'];
 function setTheme(mode, tell = true) {
   if (!THEMES.includes(mode)) mode = 'auto';
@@ -7330,7 +7358,9 @@ function setTheme(mode, tell = true) {
     b.setAttribute('aria-checked', String(on));
     b.tabIndex = on ? 0 : -1; // one Tab stop, the chosen one; the arrows move between them
   }
-  if (tell) send({ type: 'setTheme', mode });
+  if (!tell) return;
+  askSaved('theme');
+  send({ type: 'setTheme', mode });
 }
 $('#theme-set').addEventListener('click', (ev) => {
   const b = ev.target.closest('button[data-mode]');
@@ -7401,10 +7431,11 @@ function ruleRow(r, i) {
   const days = DAYS.map((d, k) =>
     `<button type="button" data-day="${d}" aria-pressed="${r.days.includes(d)}" title="${DAY_NAMES[k]}">${DAY_LABELS[k]}</button>`).join('');
   const nextDay = r.to !== '00:00' && r.to <= r.from;
+  // Each arrow with its box, so a narrow page wraps the row between the two, not inside one.
   const speeds = Object.entries(RULE_SPEEDS).map(([field, s]) =>
-    `<span class="rule-dir" aria-hidden="true">${s.arrow}</span>` +
+    `<span class="rule-speed"><span class="rule-dir" aria-hidden="true">${s.arrow}</span>` +
     `<input type="text" class="num" data-field="${field}" value="${ruleSpeedText(r, field)}" inputmode="decimal" placeholder="–" ` +
-    `aria-label="${s.what} speed in MiB/s" title="${s.what}s at most this fast at these times; blank: not limited by this time">`).join('');
+    `aria-label="${s.what} speed in MiB/s" title="${s.what}s at most this fast at these times; blank: not limited by this time"></span>`).join('');
   return `<div class="rule" data-i="${i}">` +
     `<span class="segmented days" role="group" aria-label="Days">${days}</span>` +
     `<input type="text" class="time" data-field="from" value="${r.from}" aria-label="From" spellcheck="false">` +
@@ -7445,7 +7476,25 @@ function renderScheduleNow() {
 }
 
 function sendSchedule() {
+  askSaved('schedule');
   send({ type: 'setSchedule', rules: state.schedule });
+}
+
+// The rules compared by field (WebView2 hands over objects with sorted keys).
+function scheduleKey(rules) {
+  return JSON.stringify(rules.map((r) => [r.days, r.from, r.to, r.mibps, r.upMiBps]));
+}
+
+// The backend's answer to setSchedule: the rules as it keeps them (shown again only when they
+// differ, so the echo of an edit doesn't take the focus from the next field), and "Saved".
+function onScheduleSaved(msg) {
+  const rules = msg.rules || [];
+  if (scheduleKey(rules) !== scheduleKey(state.schedule)) {
+    state.schedule = rules;
+    renderSchedule();
+    renderScheduleNow();
+  }
+  onSettingAnswer('schedule', msg);
 }
 
 // Why a rule's field didn't take what was typed: said beside the row for a while.
@@ -7545,16 +7594,19 @@ $('#schedule-rules').addEventListener('keydown', (ev) => {
   }
 });
 
+// The status bar's schedule hint: Settings → Transfers, at the schedule (a server form open on
+// Servers stays as it is).
 $('#limit-hint').addEventListener('click', () => {
-  if (!settings.open) openSettings();
-  else if (settings.form) closeForm();
-  $('#schedule-panel').scrollIntoView({ block: 'nearest' });
+  openSettings(false, 'transfers');
+  revealSetting('schedule-panel');
 });
 
-// ---- settings: servers -------------------------------------------------------------------
+// ---- settings: the categories and Find a setting (SETTINGS.md 3.1) ----------------------------
 
 const settings = {
   open: false,
+  // The category shown, kept while the window runs: Settings opens on it again (Servers at first).
+  page: 'servers',
   servers: [],
   form: null,     // null, or { editing, name, origAuth, ... } while the add/edit form is shown
   auth: 'password',
@@ -7564,7 +7616,222 @@ const settings = {
   tests: {},      // server name -> serverTested message, or { pending: true }
   busy: false,
   status: '',
+  // The backend's answers awaited for changes made here (their message types), and what the head
+  // says of the last one for a moment: { ok, text } ("✓ Saved", "Not saved: why").
+  asked: new Set(),
+  saved: null,
+  savedTimer: 0,
+  // Find a setting: the matches listed (SETTINGS_FIND entries), the highlighted one (-1 none), and
+  // the timer of the outline on the setting one opened.
+  found: [],
+  foundSel: -1,
+  foundTimer: 0,
 };
+
+// The categories, in their order: each a tab (#tab-<id>) and a page (#page-<id>). One is listed
+// once its settings are here (SETTINGS.md 4): Connection, Language, Logging and About come with
+// theirs.
+const SETTINGS_PAGES = [
+  { id: 'servers', name: 'Servers' },
+  { id: 'transfers', name: 'Transfers' },
+  { id: 'interface', name: 'Interface' },
+  { id: 'updates', name: 'Updates' },
+];
+
+// What Find a setting reaches, in the pages' order: the page ('' for the list's foot), the element
+// a match opens and outlines (its id), the name the match shows, and words people may look for
+// that the name, its category and its hint (the element's .hint) don't have. Kept up as settings
+// come.
+const SETTINGS_FIND = [
+  { page: 'servers', id: 'server-list', label: 'Servers',
+    words: 'server host address user login password passphrase key file ssh agent sftp port proxy socks http route test trust ' +
+      'fingerprint default remove delete edit search folders depth connections' },
+  { page: 'servers', id: 'add-server', label: 'Add a server', words: 'new server add host' },
+  { page: 'transfers', id: 'parallel-panel', label: 'Files at once',
+    words: 'at once parallel simultaneous concurrent transfers downloads uploads queue' },
+  { page: 'transfers', id: 'downloads-panel', label: 'Verify downloads and uploads',
+    words: 'checksum md5 md5sum integrity hash corrupt check' },
+  { page: 'transfers', id: 'uploads-panel', label: 'When a file is already on the server',
+    words: 'uploads existing overwrite replace skip keep both ask conflict duplicate same name' },
+  { page: 'transfers', id: 'schedule-panel', label: 'Speed schedule',
+    words: 'speed limit bandwidth throttle rate schedule times night day MiB/s slow' },
+  { page: 'interface', id: 'appearance-panel', label: 'Appearance',
+    words: 'theme dark light auto mode colour color look windows title bar night' },
+  { page: 'updates', id: 'updates-panel', label: 'Check for updates once a day',
+    words: 'updates version release new github automatic check now upgrade' },
+  { page: '', id: 'open-config', label: 'Open grab.conf',
+    words: 'advanced config configuration file text edit bind connect_timeout io_timeout timeout find method skip_hidden' },
+];
+const FIND_MAX = 10;
+const FOUND_MS = 2000;    // the outline on the setting a match opened
+const SAVED_MS = LIMIT_BADGE_MS; // "✓ Saved", as the speed limits' badge
+const NOT_SAVED_MS = 8000;
+// What takes the focus in a setting a match opened: its first control.
+const TABBABLE = 'button:not(:disabled):not([tabindex="-1"]), input:not(:disabled), select:not(:disabled), ' +
+  'textarea:not(:disabled), [tabindex="0"]';
+
+// Shows category `id`'s page (one not listed: Servers) and marks its tab, the list's one Tab stop;
+// `focus`: the tab takes the focus (the list's keys, a click, Ctrl+Tab).
+function showSettingsPage(id, focus = false) {
+  if (!SETTINGS_PAGES.some((p) => p.id === id)) id = 'servers';
+  settings.page = id;
+  for (const p of SETTINGS_PAGES) {
+    const on = p.id === id;
+    const tab = $(`#tab-${p.id}`);
+    tab.setAttribute('aria-selected', String(on));
+    tab.tabIndex = on ? 0 : -1;
+    $(`#page-${p.id}`).hidden = !on;
+  }
+  if (focus) $(`#tab-${id}`).focus();
+}
+
+// The category under the pointer (`tab`; null: none), shaded in the chosen one's place (app.css);
+// `pointing`: the pointer is over the list, so the chosen one isn't shaded (none in a gap between
+// two). The keys take the shading back: shadeTab(null).
+function shadeTab(tab, pointing = tab !== null) {
+  for (const t of $('#settings-tabs').querySelectorAll('[role=tab]')) t.classList.toggle('hot', t === tab);
+  $('#settings-tabs').classList.toggle('pointing', pointing);
+}
+
+// Ctrl+Tab and Ctrl+PgDn (`by` 1), Ctrl+Shift+Tab and Ctrl+PgUp (-1): the next or previous category,
+// around the ends.
+function stepSettingsPage(by) {
+  const n = SETTINGS_PAGES.length;
+  const at = SETTINGS_PAGES.findIndex((p) => p.id === settings.page);
+  shadeTab(null);
+  showSettingsPage(SETTINGS_PAGES[(at + by + n) % n].id, true);
+}
+
+// A text's words, lower case: "MiB/s" is "mib" and "s", "io_timeout" "io" and "timeout".
+function findWords(text) {
+  return String(text).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+}
+
+// A setting's words for Find, read once: its name and category (`name`), and all of them with its
+// keywords and hint (`all`).
+const findHay = new Map();
+function findWordsOf(s) {
+  let h = findHay.get(s.id);
+  if (!h) {
+    const el = document.getElementById(s.id);
+    const hints = el ? [...el.querySelectorAll('.hint')].map((x) => x.textContent).join(' ') : '';
+    const name = findWords(`${s.label} ${findWhere(s)}`);
+    h = { name, all: [...name, ...findWords(`${s.words} ${hints}`)] };
+    findHay.set(s.id, h);
+  }
+  return h;
+}
+
+// Where a match is, as its line says it before the name: the category, or Advanced for grab.conf.
+function findWhere(s) {
+  const p = SETTINGS_PAGES.find((x) => x.id === s.page);
+  return p ? p.name : 'Advanced';
+}
+
+// The settings that have every word typed (each the start of one of theirs, in any case): those
+// that have them in their name or category first, then in their hint or keywords; at most FIND_MAX.
+function findSettings(text) {
+  const want = findWords(text);
+  if (!want.length) return [];
+  const has = (words) => want.every((w) => words.some((x) => x.startsWith(w)));
+  const named = [];
+  const other = [];
+  for (const s of SETTINGS_FIND) {
+    const h = findWordsOf(s);
+    if (has(h.name)) named.push(s);
+    else if (has(h.all)) other.push(s);
+  }
+  return [...named, ...other].slice(0, FIND_MAX);
+}
+
+// The matches under the box while it has the focus and words: "Transfers › Files at once", or "No
+// setting matches “xyz”".
+function renderFind() {
+  const input = $('#find-setting');
+  const text = input.value.trim();
+  const open = document.activeElement === input && text !== '';
+  const list = $('#find-list');
+  $('#find-pop').hidden = !open;
+  input.setAttribute('aria-expanded', String(open && settings.found.length > 0));
+  if (!open) {
+    list.innerHTML = '';
+    $('#find-none').textContent = '';
+    input.removeAttribute('aria-activedescendant');
+    return;
+  }
+  list.innerHTML = settings.found.map((s, i) => `<div class="opt" role="option" id="find-opt-${i}" data-i="${i}" ` +
+    `aria-selected="false"><span class="f-where">${esc(findWhere(s))} ›</span> <span class="f-name">${esc(s.label)}</span></div>`).join('');
+  $('#find-none').textContent = settings.found.length ? '' : `No setting matches “${text}”`;
+  setFoundSel(settings.foundSel, true);
+}
+
+// The highlighted match (-1 none): one shaded, the keys' or the pointer's; `scroll`: kept in view.
+function setFoundSel(i, scroll = false) {
+  settings.foundSel = i;
+  const input = $('#find-setting');
+  for (const o of $('#find-list').querySelectorAll('.opt')) {
+    const on = Number(o.dataset.i) === i;
+    o.classList.toggle('on', on);
+    o.setAttribute('aria-selected', String(on));
+    if (on && scroll) o.scrollIntoView({ block: 'nearest' });
+  }
+  if (i >= 0) input.setAttribute('aria-activedescendant', `find-opt-${i}`);
+  else input.removeAttribute('aria-activedescendant');
+}
+
+function clearFind() {
+  $('#find-setting').value = '';
+  settings.found = [];
+  settings.foundSel = -1;
+  renderFind();
+}
+
+// Match `i` chosen (Enter, a click): the box empties and the setting opens.
+function chooseFound(i) {
+  const s = settings.found[i];
+  if (!s) return;
+  clearFind();
+  revealSetting(s.id);
+}
+
+// Opens the page of setting `id` (SETTINGS_FIND's), outlines it for FOUND_MS, puts the focus on its
+// first control (it, when it is one) and scrolls it into view. One hidden (the list of servers
+// while a form is open) only has its page shown.
+function revealSetting(id) {
+  const s = SETTINGS_FIND.find((x) => x.id === id);
+  if (s && s.page) showSettingsPage(s.page);
+  const el = document.getElementById(id);
+  if (!el || el.hidden) return;
+  clearTimeout(settings.foundTimer);
+  for (const x of document.querySelectorAll('#settings-view .found')) x.classList.remove('found');
+  el.classList.add('found');
+  settings.foundTimer = setTimeout(() => el.classList.remove('found'), FOUND_MS);
+  const control = el.matches(TABBABLE) ? el : el.querySelector(TABBABLE);
+  if (control) control.focus({ preventScroll: true });
+  el.scrollIntoView({ block: 'nearest' });
+}
+
+// A change made here waits for the backend's answer (`key`: its message type) before the head says
+// "Saved".
+function askSaved(key) {
+  settings.asked.add(key);
+}
+
+// The backend's answer to a change: "✓ Saved" for SAVED_MS, or "Not saved: why" (gui.json couldn't
+// be written; the change holds until grab closes) for longer. Answers nobody here asked for (the
+// backend's own word, a change from Downloads) say nothing.
+function onSettingAnswer(key, msg) {
+  if (!settings.asked.delete(key) || !settings.open) return;
+  clearTimeout(settings.savedTimer);
+  settings.saved = msg.error ? { ok: false, text: `Not saved: ${msg.error}` } : { ok: true, text: '✓ Saved' };
+  renderStatus();
+  settings.savedTimer = setTimeout(() => {
+    settings.saved = null;
+    renderStatus();
+  }, msg.error ? NOT_SAVED_MS : SAVED_MS);
+}
+
+// ---- settings: servers -------------------------------------------------------------------
 
 const AUTH_TEXT = { password: 'password', key: 'key file', agent: 'ssh-agent', stored_key: 'key in grab\'s store' };
 // How a server is searched (the backend's search_method): find, the folders listed by grab, or
@@ -7591,10 +7858,13 @@ function setStatus(text) {
   renderStatus();
 }
 
+// The head's status: what runs (with a spinner while busy), else the last change's answer.
 function renderStatus() {
   const el = $('#settings-status');
   const text = settings.status || (settings.busy ? 'Working…' : '');
-  el.innerHTML = text ? `${settings.busy ? '<span class="spinner"></span>' : ''}${esc(text)}` : '';
+  const s = settings.saved;
+  el.innerHTML = text ? `${settings.busy ? '<span class="spinner"></span>' : ''}${esc(text)}`
+    : s ? `<span class="${s.ok ? 'good' : 'bad'}">${esc(s.text)}</span>` : '';
   $('#settings-cancel').hidden = !settings.busy;
   $('#form-save').disabled = settings.busy;
   $('#add-server').disabled = settings.busy || !!settings.form;
@@ -7604,23 +7874,51 @@ function refreshServers() {
   if (!settings.busy) send({ type: 'servers' });
 }
 
-function openSettings(addFirst = false) {
-  settings.open = true;
-  document.body.classList.add('in-settings');
-  $('#search-view').hidden = true;
-  $('#settings-view').hidden = false;
-  showSettingsBanner('');
-  refreshServers();
-  if (addFirst) openForm(null); else closeForm();
+// Opens Settings on the category last shown, or on `page` (the import banner's Servers, the
+// schedule hint's Transfers), or on Servers with the add form (`addFirst`: the empty Browse's Add
+// server). Opened afresh it reads the servers again and the focus goes to Find a setting (to
+// `page`'s tab, or the form's first field); already open, it only goes to that category.
+function openSettings(addFirst = false, page = '') {
+  const fresh = !settings.open;
+  if (fresh) {
+    settings.open = true;
+    document.body.classList.add('in-settings');
+    $('#search-view').hidden = true;
+    $('#settings-view').hidden = false;
+    showSettingsBanner('');
+    refreshServers();
+    closeForm();
+  }
+  showSettingsPage(addFirst ? 'servers' : page || settings.page);
+  if (addFirst) openForm(null);
+  else if (page) $(`#tab-${settings.page}`).focus();
+  else if (fresh) $('#find-setting').focus();
 }
 
 function closeSettings() {
   settings.form = null;
   settings.open = false;
+  clearFind();
+  clearTimeout(settings.savedTimer);
+  settings.saved = null;
+  renderStatus();
   document.body.classList.remove('in-settings');
   $('#settings-view').hidden = true;
   $('#search-view').hidden = false;
   $('#query').focus();
+}
+
+// ← Back, Alt+← and Esc (once Find a setting is empty): an open server form is cancelled first,
+// whichever category shows (a Save checking the host key stops, the secrets are cleared), back to
+// the servers; otherwise Settings closes.
+function settingsBack() {
+  if (settings.form) {
+    const inForm = $('#server-form').contains(document.activeElement);
+    $('#form-cancel').click();
+    if (inForm || settings.page !== 'servers') $(`#tab-${settings.page}`).focus();
+  } else {
+    closeSettings();
+  }
 }
 
 // `route`: the proxy the server's card says it goes through ("the SOCKS5 proxy 127.0.0.1:9050"),
@@ -7700,17 +7998,17 @@ function serverCard(s) {
     `<div class="server-status">${status.map((x) => `<span>${x}</span>`).join('')}${test}</div></div>`;
 }
 
+// Servers: the cards, or the add/edit form in their place, a sub-page ("Servers › Add a server")
+// without Add server, kept as it is while another category is open.
 function renderServers() {
   const list = $('#server-list');
-  list.hidden = !!settings.form;
-  $('#updates-panel').hidden = !!settings.form;
-  $('#schedule-panel').hidden = !!settings.form;
-  $('#downloads-panel').hidden = !!settings.form;
-  $('#uploads-panel').hidden = !!settings.form;
-  $('#appearance-panel').hidden = !!settings.form;
-  $('#server-form').hidden = !settings.form;
+  const form = !!settings.form;
+  list.hidden = form;
+  $('#server-form').hidden = !form;
+  $('#form-crumb').hidden = !form;
+  $('#add-server').hidden = form;
   renderStatus();
-  if (settings.form) return;
+  if (form) return;
   list.innerHTML = settings.servers.length ? settings.servers.map(serverCard).join('')
     : '<div class="settings-empty">No servers yet. Add the Linux server you want to download from: ' +
       'grab connects over SFTP/SSH with a password, a key file or ssh-agent.<br>' +
@@ -7855,6 +8153,7 @@ function openForm(name) {
   clearFieldErrors();
   showSettingsBanner('');
   renderServers();
+  showSettingsPage('servers');
   (s ? $('#f-host') : $('#f-name')).focus();
 }
 
@@ -8054,12 +8353,15 @@ if (webview) {
       case 'spaceShort': onSpaceShort(msg); break;
       case 'existing': onExisting(msg); break;
       case 'uploadCheck': onUploadCheck(msg); break;
-      case 'uploadExisting': setUploadExisting(msg.choice, false); break;
+      case 'uploadExisting': setUploadExisting(msg.choice, false); onSettingAnswer('uploadExisting', msg); break;
       case 'filesAccount': onFilesAccount(msg); break;
       case 'filesDone': onFilesDone(msg); break;
       case 'filesProgress': onFilesProgress(msg); break;
       case 'pins': onPins(msg); break;
-      case 'theme': setTheme(msg.mode, false); break;
+      case 'theme': setTheme(msg.mode, false); onSettingAnswer('theme', msg); break;
+      case 'verify': case 'updateCheck': onSwitchAnswer(msg); break;
+      case 'parallel': onParallelAnswer(msg); break;
+      case 'schedule': onScheduleSaved(msg); break;
       case 'activity': onActivity(msg); break;
       case 'suggestions': onSuggestions(msg); break;
       case 'folderPicked': onFolderPicked(msg); break;
@@ -8670,6 +8972,8 @@ for (const c of Object.values(limitCtl)) {
 }
 $('#parallel-down').addEventListener('click', () => setParallel(state.parallel - 1));
 $('#parallel-up').addEventListener('click', () => setParallel(state.parallel + 1));
+$('#set-parallel-down').addEventListener('click', () => setParallel(state.parallel - 1, true));
+$('#set-parallel-up').addEventListener('click', () => setParallel(state.parallel + 1, true));
 
 $('#empty').addEventListener('click', (ev) => {
   if (ev.target.closest('[data-act="add-server"]')) openSettings(true);
@@ -8677,7 +8981,63 @@ $('#empty').addEventListener('click', (ev) => {
 
 // settings
 $('#settings-btn').addEventListener('click', () => (settings.open ? closeSettings() : openSettings()));
-$('#settings-back').addEventListener('click', closeSettings);
+$('#settings-back').addEventListener('click', settingsBack);
+// The categories: a vertical tab list whose page follows the focus; ↑ ↓ around the ends, Home, End.
+$('#settings-tabs').addEventListener('click', (ev) => {
+  const tab = ev.target.closest('[role=tab]');
+  if (tab) showSettingsPage(tab.dataset.page, true);
+});
+// One category shaded at a time, as in the menus: the one under the pointer (the chosen one keeps
+// only its bar meanwhile); none pointed at, the chosen one. The focus stays put: it would choose.
+$('#settings-tabs').addEventListener('pointermove', (ev) => {
+  shadeTab(ev.target instanceof Element ? ev.target.closest('[role=tab]') : null, true);
+});
+$('#settings-tabs').addEventListener('pointerleave', () => shadeTab(null));
+$('#settings-tabs').addEventListener('keydown', (ev) => {
+  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+  const n = SETTINGS_PAGES.length;
+  const at = SETTINGS_PAGES.findIndex((p) => p.id === settings.page);
+  const to = { ArrowUp: at - 1, ArrowDown: at + 1, Home: 0, End: n - 1 }[ev.key];
+  if (to === undefined) return;
+  ev.preventDefault();
+  shadeTab(null);
+  showSettingsPage(SETTINGS_PAGES[(to + n) % n].id, true);
+});
+// Find a setting: the matches follow the typing; ↑ ↓ highlight one (around the ends), Enter opens
+// it (none highlighted: the first), as a click does. Esc is the window's (it empties the box).
+$('#find-setting').addEventListener('input', () => {
+  settings.found = findSettings($('#find-setting').value);
+  settings.foundSel = -1;
+  renderFind();
+});
+$('#find-setting').addEventListener('focus', renderFind);
+$('#find-setting').addEventListener('blur', renderFind);
+$('#find-setting').addEventListener('keydown', (ev) => {
+  const n = settings.found.length;
+  if ((ev.key === 'ArrowDown' || ev.key === 'ArrowUp') && !ev.altKey && !ev.ctrlKey) {
+    if (!n || $('#find-pop').hidden) return;
+    ev.preventDefault();
+    const at = settings.foundSel;
+    setFoundSel(ev.key === 'ArrowDown' ? (at + 1) % n : at <= 0 ? n - 1 : at - 1, true);
+  } else if (ev.key === 'Enter') {
+    ev.preventDefault();
+    if (n) chooseFound(Math.max(0, settings.foundSel));
+  }
+});
+$('#find-pop').addEventListener('mousedown', (ev) => ev.preventDefault()); // the box keeps the focus
+$('#find-list').addEventListener('click', (ev) => {
+  const opt = ev.target.closest('.opt[data-i]');
+  if (opt) chooseFound(Number(opt.dataset.i));
+});
+// The highlight follows the pointer (none outside the matches), so one match is shaded at most.
+$('#find-list').addEventListener('pointermove', (ev) => {
+  const opt = ev.target instanceof Element ? ev.target.closest('.opt[data-i]') : null;
+  const i = opt ? Number(opt.dataset.i) : -1;
+  if (i !== settings.foundSel) setFoundSel(i);
+});
+$('#find-list').addEventListener('pointerleave', () => {
+  if (settings.foundSel >= 0) setFoundSel(-1);
+});
 $('#add-server').addEventListener('click', () => openForm(null));
 $('#open-config').addEventListener('click', () => send({ type: 'openConfig' }));
 $('#server-list').addEventListener('click', (ev) => {
@@ -8727,9 +9087,23 @@ document.addEventListener('keydown', (ev) => {
     ev.preventDefault();
     if (settings.open) closeSettings(); else openSettings();
   } else if (settings.open) {
+    // SETTINGS.md 3.1: Esc empties Find a setting, else goes back as ← Back does (Alt+← too);
+    // Ctrl+F to Find; Ctrl+Tab and Ctrl+PgDn the next category, Ctrl+Shift+Tab and Ctrl+PgUp the
+    // one before.
+    const plainCtrl = ev.ctrlKey && !ev.altKey && !ev.metaKey;
     if (ev.key === 'Escape') {
       ev.preventDefault();
-      if (settings.form) $('#form-cancel').click(); else closeSettings();
+      if ($('#find-setting').value) clearFind(); else settingsBack();
+    } else if ((ev.altKey && !ev.ctrlKey && !ev.shiftKey && !ev.metaKey && ev.key === 'ArrowLeft') || ev.key === 'BrowserBack') {
+      ev.preventDefault();
+      settingsBack();
+    } else if (plainCtrl && !ev.shiftKey && (ev.key === 'f' || ev.key === 'F')) {
+      ev.preventDefault();
+      $('#find-setting').focus();
+      $('#find-setting').select();
+    } else if (plainCtrl && (ev.key === 'Tab' || ev.key === 'PageDown' || ev.key === 'PageUp')) {
+      ev.preventDefault();
+      stepSettingsPage(ev.key === 'PageUp' || (ev.key === 'Tab' && ev.shiftKey) ? -1 : 1);
     }
   } else if ((ev.ctrlKey && !ev.altKey && (ev.key === 'l' || ev.key === 'L')) ||
     (ev.altKey && !ev.ctrlKey && (ev.key === 'd' || ev.key === 'D')) || (ev.key === 'F4' && !ev.altKey && !ev.ctrlKey)) {

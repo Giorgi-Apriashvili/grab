@@ -326,11 +326,7 @@ void App::start_upload(int token, const upload::Answer& answer, bool always) {
 void App::set_upload_existing(upload::Existing choice) {
     state_.upload_existing = std::string(upload::name(choice));
     upload_existing_ = choice;
-    save_state();
-    Value v = Value::make_object();
-    v.set("type", str("uploadExisting"));
-    v.set("choice", str(state_.upload_existing));
-    post(v);
+    post_setting({.type = "uploadExisting", .key = "choice"}, str(state_.upload_existing), save_state_said());
 }
 
 // ---- running an upload -------------------------------------------------------------------------

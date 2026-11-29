@@ -165,196 +165,254 @@
 
 <div id="settings-view" class="view settings" hidden>
   <div class="bar settings-head">
-    <button id="settings-back" type="button" class="subtle">← Back</button>
-    <span class="title">Servers</span>
-    <span id="settings-status" class="muted"></span>
+    <button id="settings-back" type="button" class="subtle" title="Back (Alt+←, Esc)">← Back</button>
+    <span class="title">Settings</span>
+    <!-- What runs (a spinner and its words, Cancel), then "✓ Saved" once the backend said so. -->
+    <span id="settings-status" class="muted" role="status" aria-live="polite"></span>
     <button id="settings-cancel" type="button" class="subtle" hidden>Cancel</button>
     <span class="spacer"></span>
-    <button id="open-config" type="button" class="subtle" title="Connection settings (bind, connect_timeout, io_timeout) and the other advanced settings">Open grab.conf</button>
-    <button id="add-server" type="button" class="primary">Add server</button>
   </div>
   <div id="settings-banner" class="banner" hidden></div>
 
+  <!-- SETTINGS.md 3.1: the categories on the left (a vertical tab list, with Find a setting above it
+       and Open grab.conf at its foot), one category's page on the right; each scrolls on its own.
+       The body is the part the split with Downloads stretches (app.js splitLimits). A category is
+       listed once its settings are here: app.js SETTINGS_PAGES and SETTINGS_FIND name them. -->
   <div class="settings-body">
-    <div id="server-list" class="server-list"></div>
-
-    <section id="appearance-panel" class="updates-panel">
-      <div class="updates-row">
-        <span id="theme-title" class="section-title">Appearance</span>
-        <div class="segmented" id="theme-set" role="radiogroup" aria-labelledby="theme-title">
-          <button type="button" data-mode="auto" role="radio" aria-checked="true" tabindex="0">Auto (follow Windows)</button>
-          <button type="button" data-mode="light" role="radio" aria-checked="false" tabindex="-1">Light</button>
-          <button type="button" data-mode="dark" role="radio" aria-checked="false" tabindex="-1">Dark</button>
+    <nav class="settings-nav" aria-label="Settings">
+      <div class="settings-find">
+        <input id="find-setting" type="text" spellcheck="false" autocomplete="off" placeholder="Find a setting"
+               aria-label="Find a setting" title="Find a setting (Ctrl+F)" role="combobox" aria-autocomplete="list"
+               aria-controls="find-list" aria-expanded="false">
+        <div id="find-pop" class="find-pop" hidden>
+          <div id="find-list" class="find-list" role="listbox" aria-label="Settings found"></div>
+          <div id="find-none" class="find-none" role="status"></div>
         </div>
       </div>
-      <div class="hint">Applies at once, the title bar too. Windows' own dialogs (choosing a folder or a file,
-        questions) and the tray icon's menu keep Windows' look.</div>
-    </section>
-
-    <section id="updates-panel" class="updates-panel">
-      <div class="updates-row">
-        <span class="section-title">Updates</span>
-        <label class="switch" title="Ask GitHub for the latest release at most once a day, when grab starts">
-          <input id="update-auto" type="checkbox" role="switch">
-          <span class="track" aria-hidden="true"></span>
-          <span>Check for updates once a day</span>
-        </label>
-        <span class="spacer"></span>
-        <span id="update-result" class="muted"></span>
-        <button id="update-now" type="button">Check now</button>
+      <div id="settings-tabs" class="settings-tabs" role="tablist" aria-orientation="vertical" aria-label="Categories">
+        <button type="button" role="tab" id="tab-servers" data-page="servers" aria-controls="page-servers" aria-selected="true" tabindex="0">Servers</button>
+        <button type="button" role="tab" id="tab-transfers" data-page="transfers" aria-controls="page-transfers" aria-selected="false" tabindex="-1">Transfers</button>
+        <button type="button" role="tab" id="tab-interface" data-page="interface" aria-controls="page-interface" aria-selected="false" tabindex="-1">Interface</button>
+        <button type="button" role="tab" id="tab-updates" data-page="updates" aria-controls="page-updates" aria-selected="false" tabindex="-1">Updates</button>
       </div>
-    </section>
-
-    <section id="downloads-panel" class="updates-panel">
-      <div class="updates-row">
-        <span class="section-title">Downloads</span>
-        <label class="switch">
-          <input id="verify-on" type="checkbox" role="switch">
-          <span class="track" aria-hidden="true"></span>
-          <span>Verify downloads and uploads against the server's checksum</span>
-        </label>
+      <div class="settings-nav-foot">
+        <button id="open-config" type="button" class="subtle" title="Connection settings (bind, connect_timeout, io_timeout) and the other advanced settings">Open grab.conf</button>
       </div>
-      <div class="hint">After each download, the server computes an MD5 checksum of its copy (md5sum,
-        through grab's own SSH connection) while grab computes yours, here and in the grab command. Both
-        read the file once more, at the same time: about 2 seconds per GB in tests. A downloaded copy that
-        differs is deleted and the download fails, so Retry gets it again; an uploaded one fails the upload,
-        and Retry sends it again over the server's copy (your file is never touched). A copy that changed on
-        either side since, or a server without md5sum, is kept as "not verified".</div>
-    </section>
+    </nav>
 
-    <section id="uploads-panel" class="updates-panel">
-      <div class="updates-row">
-        <span class="section-title">Uploads</span>
-        <label for="up-existing-set">When a file is already on the server</label>
-        <select id="up-existing-set">
-          <option value="ask">Ask</option>
-          <option value="replace">Replace</option>
-          <option value="different">Replace if different</option>
-          <option value="newer">Replace if newer</option>
-          <option value="skip">Skip</option>
-          <option value="both">Keep both</option>
-        </select>
-      </div>
-      <div class="hint">Ask lists the files already there before each upload, with yours beside them, and
-        starts on Skip: choose for all of them or file by file; "Always do this" there saves the choice
-        here. Any other choice goes without asking (the upload dialog says which, and Change picks another
-        for that upload). Replace if different replaces those of another size or time, Replace if newer
-        those older than yours, Keep both sends yours as "name (2)". A folder on the server is never
-        replaced.</div>
-    </section>
-
-    <section id="schedule-panel" class="updates-panel schedule-panel">
-      <div class="updates-row">
-        <span class="section-title">Speed schedule</span>
-        <span id="schedule-now" class="muted"></span>
-        <span class="spacer"></span>
-        <button id="schedule-add" type="button">Add a time</button>
-      </div>
-      <div id="schedule-rules" class="schedule-rules"></div>
-      <div class="hint">Caps the speed of all downloads (↓) and of all uploads (↑) at these times, in this
-        window and the grab command; a blank speed leaves that direction alone. Where times overlap, the
-        lower speed wins. Outside them, the limits in the status bar apply; a change there during these
-        times lasts until the schedule's next change.</div>
-    </section>
-
-    <form id="server-form" class="server-form" autocomplete="off" hidden>
-      <h2 id="form-title">Add a server</h2>
-      <div class="grid">
-        <label for="f-name">Name</label>
-        <div><input id="f-name" type="text" spellcheck="false" placeholder="e.g. home">
-          <div class="hint">Shown in the server list; also used with <code>grab -r NAME</code>.</div>
-          <div class="field-error" data-for="name"></div></div>
-
-        <label for="f-host">Host</label>
-        <div class="inline">
-          <div class="grow"><input id="f-host" type="text" spellcheck="false" placeholder="server.example.com or 203.0.113.10">
-            <div class="field-error" data-for="host"></div></div>
-          <label for="f-port" class="inner-label">Port</label>
-          <div><input id="f-port" type="text" inputmode="numeric" class="num" value="22">
-            <div class="field-error" data-for="port"></div></div>
+    <div class="settings-pages">
+      <section id="page-servers" class="settings-page" role="tabpanel" aria-labelledby="page-servers-title">
+        <!-- The add/edit form is a sub-page: "Servers › Add a server", kept while another category is open. -->
+        <div class="page-head">
+          <h2 id="page-servers-title" class="page-title">Servers<span id="form-crumb" hidden> › <span id="form-title">Add a server</span></span></h2>
+          <span class="spacer"></span>
+          <button id="add-server" type="button" class="primary">Add server</button>
         </div>
+        <div id="server-list" class="server-list"></div>
 
-        <label for="f-user">User</label>
-        <div><input id="f-user" type="text" spellcheck="false">
-          <div class="field-error" data-for="user"></div></div>
+        <form id="server-form" class="server-form" autocomplete="off" hidden>
+          <div class="grid">
+            <label for="f-name">Name</label>
+            <div><input id="f-name" type="text" spellcheck="false" placeholder="e.g. home">
+              <div class="hint">Shown in the server list; also used with <code>grab -r NAME</code>.</div>
+              <div class="field-error" data-for="name"></div></div>
 
-        <span class="grid-label">Log in with</span>
-        <div>
-          <div class="segmented" id="f-auth" role="radiogroup" aria-label="Log in with">
-            <button type="button" data-auth="password" role="radio">Password</button>
-            <button type="button" data-auth="key" role="radio">Key file</button>
-            <button type="button" data-auth="agent" role="radio">ssh-agent</button>
+            <label for="f-host">Host</label>
+            <div class="inline">
+              <div class="grow"><input id="f-host" type="text" spellcheck="false" placeholder="server.example.com or 203.0.113.10">
+                <div class="field-error" data-for="host"></div></div>
+              <label for="f-port" class="inner-label">Port</label>
+              <div><input id="f-port" type="text" inputmode="numeric" class="num" value="22">
+                <div class="field-error" data-for="port"></div></div>
+            </div>
+
+            <label for="f-user">User</label>
+            <div><input id="f-user" type="text" spellcheck="false">
+              <div class="field-error" data-for="user"></div></div>
+
+            <span class="grid-label">Log in with</span>
+            <div>
+              <div class="segmented" id="f-auth" role="radiogroup" aria-label="Log in with">
+                <button type="button" data-auth="password" role="radio">Password</button>
+                <button type="button" data-auth="key" role="radio">Key file</button>
+                <button type="button" data-auth="agent" role="radio">ssh-agent</button>
+              </div>
+              <div class="hint" id="auth-hint"></div>
+            </div>
+
+            <label for="f-key" data-auth-only="key">Key file</label>
+            <div class="inline" data-auth-only="key">
+              <div class="grow"><input id="f-key" type="text" spellcheck="false" placeholder="C:\Users\you\.ssh\id_ed25519">
+                <div class="field-error" data-for="keyFile"></div></div>
+              <button id="f-key-browse" type="button">Browse…</button>
+            </div>
+
+            <label for="f-secret" id="secret-label" data-auth-only="password key">Password</label>
+            <div data-auth-only="password key"><input id="f-secret" type="password" spellcheck="false">
+              <div class="hint" id="secret-hint"></div>
+              <div class="field-error" data-for="secret"></div></div>
+
+            <!-- The route (PROXIES.md 3.5): directly, or through a SOCKS5 or HTTP proxy grab never goes
+                 around. An Edit starts from what a save would keep (the backend's proxyOffer). -->
+            <span class="grid-label" id="proxy-label">Connect</span>
+            <div>
+              <div class="segmented" id="f-proxy" role="radiogroup" aria-labelledby="proxy-label">
+                <button type="button" data-proxy="none" role="radio">Directly</button>
+                <button type="button" data-proxy="socks5" role="radio">SOCKS5 proxy</button>
+                <button type="button" data-proxy="http" role="radio">HTTP proxy</button>
+              </div>
+              <div class="hint proxy-from" id="proxy-from" hidden></div>
+              <div class="field-error" data-for="connect"></div>
+            </div>
+
+            <label for="f-proxy-host" data-proxy-only>Proxy</label>
+            <div class="inline" data-proxy-only>
+              <div class="grow"><input id="f-proxy-host" type="text" spellcheck="false" placeholder="127.0.0.1 or proxy.example.com">
+                <div class="field-error" data-for="proxy"></div></div>
+              <label for="f-proxy-port" class="inner-label">Port</label>
+              <div><input id="f-proxy-port" type="text" inputmode="numeric" class="num">
+                <div class="field-error" data-for="proxyPort"></div></div>
+            </div>
+
+            <label for="f-proxy-user" data-proxy-only>Proxy user</label>
+            <div data-proxy-only><input id="f-proxy-user" type="text" spellcheck="false" placeholder="Only if the proxy wants a login">
+              <div class="field-error" data-for="proxyUser"></div></div>
+
+            <label for="f-proxy-secret" data-proxy-only>Proxy password</label>
+            <div data-proxy-only><input id="f-proxy-secret" type="password" spellcheck="false">
+              <div class="hint" id="proxy-hint">grab never goes around the proxy: if it fails, so does the connection. The proxy
+                looks up the server's name. User names and passwords reach the proxy unencrypted: use them only with a
+                proxy on this PC or a network you trust. Ports: Tor 9050, <code>ssh -D</code> often 1080, Squid 3128.</div>
+              <div class="field-error" data-for="proxySecret"></div></div>
+
+            <label for="f-roots">Search in</label>
+            <div><textarea id="f-roots" rows="3" spellcheck="false" placeholder="One folder per line, e.g. /srv/media or downloads. Blank = the login home."></textarea></div>
+
+            <label for="f-depth">Depth</label>
+            <div><input id="f-depth" type="text" inputmode="numeric" class="num" value="4">
+              <span class="hint inline-hint">folder levels below each search folder</span>
+              <div class="field-error" data-for="depth"></div></div>
+
+            <label for="f-conns">Connections</label>
+            <div><input id="f-conns" type="text" inputmode="numeric" class="num">
+              <span class="hint inline-hint" id="conns-hint">blank = automatic</span>
+              <div class="hint">How many connections downloads may open to this server at once. More is faster on
+                servers that limit each connection; too many get refused. Automatic learns from refusals.</div>
+              <div class="field-error" data-for="connections"></div></div>
           </div>
-          <div class="hint" id="auth-hint"></div>
-        </div>
-
-        <label for="f-key" data-auth-only="key">Key file</label>
-        <div class="inline" data-auth-only="key">
-          <div class="grow"><input id="f-key" type="text" spellcheck="false" placeholder="C:\Users\you\.ssh\id_ed25519">
-            <div class="field-error" data-for="keyFile"></div></div>
-          <button id="f-key-browse" type="button">Browse…</button>
-        </div>
-
-        <label for="f-secret" id="secret-label" data-auth-only="password key">Password</label>
-        <div data-auth-only="password key"><input id="f-secret" type="password" spellcheck="false">
-          <div class="hint" id="secret-hint"></div>
-          <div class="field-error" data-for="secret"></div></div>
-
-        <!-- The route (PROXIES.md 3.5): directly, or through a SOCKS5 or HTTP proxy grab never goes
-             around. An Edit starts from what a save would keep (the backend's proxyOffer). -->
-        <span class="grid-label" id="proxy-label">Connect</span>
-        <div>
-          <div class="segmented" id="f-proxy" role="radiogroup" aria-labelledby="proxy-label">
-            <button type="button" data-proxy="none" role="radio">Directly</button>
-            <button type="button" data-proxy="socks5" role="radio">SOCKS5 proxy</button>
-            <button type="button" data-proxy="http" role="radio">HTTP proxy</button>
+          <div class="form-actions">
+            <span class="muted small">Saving first checks the server's host key.</span>
+            <span class="spacer"></span>
+            <button id="form-cancel" type="button">Cancel</button>
+            <button id="form-save" type="submit" class="primary">Save</button>
           </div>
-          <div class="hint proxy-from" id="proxy-from" hidden></div>
-          <div class="field-error" data-for="connect"></div>
-        </div>
+        </form>
+      </section>
 
-        <label for="f-proxy-host" data-proxy-only>Proxy</label>
-        <div class="inline" data-proxy-only>
-          <div class="grow"><input id="f-proxy-host" type="text" spellcheck="false" placeholder="127.0.0.1 or proxy.example.com">
-            <div class="field-error" data-for="proxy"></div></div>
-          <label for="f-proxy-port" class="inner-label">Port</label>
-          <div><input id="f-proxy-port" type="text" inputmode="numeric" class="num">
-            <div class="field-error" data-for="proxyPort"></div></div>
-        </div>
+      <section id="page-transfers" class="settings-page" role="tabpanel" aria-labelledby="page-transfers-title" hidden>
+        <h2 id="page-transfers-title" class="page-title">Transfers</h2>
 
-        <label for="f-proxy-user" data-proxy-only>Proxy user</label>
-        <div data-proxy-only><input id="f-proxy-user" type="text" spellcheck="false" placeholder="Only if the proxy wants a login">
-          <div class="field-error" data-for="proxyUser"></div></div>
+        <!-- The same value as At once in Downloads (gui.json parallel): either one shows the other's change. -->
+        <section id="parallel-panel" class="setting">
+          <div class="setting-row">
+            <span id="parallel-title" class="section-title">Files at once</span>
+            <span class="stepper" role="group" aria-labelledby="parallel-title">
+              <button id="set-parallel-down" type="button" aria-label="Fewer at once">−</button>
+              <span id="set-parallel" class="count" aria-live="polite">4</span>
+              <button id="set-parallel-up" type="button" aria-label="More at once">+</button>
+            </span>
+          </div>
+          <div class="hint">How many files download or upload at the same time (1–8); each file of a folder counts.
+            Also At once in Downloads; the grab command uses it too.</div>
+        </section>
 
-        <label for="f-proxy-secret" data-proxy-only>Proxy password</label>
-        <div data-proxy-only><input id="f-proxy-secret" type="password" spellcheck="false">
-          <div class="hint" id="proxy-hint">grab never goes around the proxy: if it fails, so does the connection. The proxy
-            looks up the server's name. User names and passwords reach the proxy unencrypted: use them only with a
-            proxy on this PC or a network you trust. Ports: Tor 9050, <code>ssh -D</code> often 1080, Squid 3128.</div>
-          <div class="field-error" data-for="proxySecret"></div></div>
+        <section id="downloads-panel" class="setting">
+          <div class="setting-row">
+            <span class="section-title">Checksums</span>
+            <label class="switch">
+              <input id="verify-on" type="checkbox" role="switch">
+              <span class="track" aria-hidden="true"></span>
+              <span>Verify downloads and uploads against the server's checksum</span>
+            </label>
+          </div>
+          <div class="hint">After each download, the server computes an MD5 checksum of its copy (md5sum,
+            through grab's own SSH connection) while grab computes yours, here and in the grab command. Both
+            read the file once more, at the same time: about 2 seconds per GB in tests. A downloaded copy that
+            differs is deleted and the download fails, so Retry gets it again; an uploaded one fails the upload,
+            and Retry sends it again over the server's copy (your file is never touched). A copy that changed on
+            either side since, or a server without md5sum, is kept as "not verified".</div>
+        </section>
 
-        <label for="f-roots">Search in</label>
-        <div><textarea id="f-roots" rows="3" spellcheck="false" placeholder="One folder per line, e.g. /srv/media or downloads. Blank = the login home."></textarea></div>
+        <section id="uploads-panel" class="setting">
+          <div class="setting-row">
+            <span class="section-title">Uploads</span>
+            <label for="up-existing-set">When a file is already on the server</label>
+            <select id="up-existing-set">
+              <option value="ask">Ask</option>
+              <option value="replace">Replace</option>
+              <option value="different">Replace if different</option>
+              <option value="newer">Replace if newer</option>
+              <option value="skip">Skip</option>
+              <option value="both">Keep both</option>
+            </select>
+          </div>
+          <div class="hint">Ask lists the files already there before each upload, with yours beside them, and
+            starts on Skip: choose for all of them or file by file; "Always do this" there saves the choice
+            here. Any other choice goes without asking (the upload dialog says which, and Change picks another
+            for that upload). Replace if different replaces those of another size or time, Replace if newer
+            those older than yours, Keep both sends yours as "name (2)". A folder on the server is never
+            replaced.</div>
+        </section>
 
-        <label for="f-depth">Depth</label>
-        <div><input id="f-depth" type="text" inputmode="numeric" class="num" value="4">
-          <span class="hint inline-hint">folder levels below each search folder</span>
-          <div class="field-error" data-for="depth"></div></div>
+        <section id="schedule-panel" class="setting schedule-panel">
+          <div class="setting-row">
+            <span class="section-title">Speed schedule</span>
+            <span id="schedule-now" class="muted"></span>
+            <span class="spacer"></span>
+            <button id="schedule-add" type="button">Add a time</button>
+          </div>
+          <div id="schedule-rules" class="schedule-rules"></div>
+          <div class="hint">Caps the speed of all downloads (↓) and of all uploads (↑) at these times, in this
+            window and the grab command; a blank speed leaves that direction alone. Where times overlap, the
+            lower speed wins. Outside them, the limits in the status bar apply; a change there during these
+            times lasts until the schedule's next change.</div>
+        </section>
+      </section>
 
-        <label for="f-conns">Connections</label>
-        <div><input id="f-conns" type="text" inputmode="numeric" class="num">
-          <span class="hint inline-hint" id="conns-hint">blank = automatic</span>
-          <div class="hint">How many connections downloads may open to this server at once. More is faster on
-            servers that limit each connection; too many get refused. Automatic learns from refusals.</div>
-          <div class="field-error" data-for="connections"></div></div>
-      </div>
-      <div class="form-actions">
-        <span class="muted small">Saving first checks the server's host key.</span>
-        <span class="spacer"></span>
-        <button id="form-cancel" type="button">Cancel</button>
-        <button id="form-save" type="submit" class="primary">Save</button>
-      </div>
-    </form>
+      <section id="page-interface" class="settings-page" role="tabpanel" aria-labelledby="page-interface-title" hidden>
+        <h2 id="page-interface-title" class="page-title">Interface</h2>
+
+        <section id="appearance-panel" class="setting">
+          <div class="setting-row">
+            <span id="theme-title" class="section-title">Appearance</span>
+            <div class="segmented" id="theme-set" role="radiogroup" aria-labelledby="theme-title">
+              <button type="button" data-mode="auto" role="radio" aria-checked="true" tabindex="0">Auto (follow Windows)</button>
+              <button type="button" data-mode="light" role="radio" aria-checked="false" tabindex="-1">Light</button>
+              <button type="button" data-mode="dark" role="radio" aria-checked="false" tabindex="-1">Dark</button>
+            </div>
+          </div>
+          <div class="hint">Applies at once, the title bar too. Windows' own dialogs (choosing a folder or a file,
+            questions) and the tray icon's menu keep Windows' look.</div>
+        </section>
+      </section>
+
+      <section id="page-updates" class="settings-page" role="tabpanel" aria-labelledby="page-updates-title" hidden>
+        <h2 id="page-updates-title" class="page-title">Updates</h2>
+
+        <section id="updates-panel" class="setting">
+          <div class="setting-row">
+            <label class="switch" title="Ask GitHub for the latest release at most once a day, when grab starts">
+              <input id="update-auto" type="checkbox" role="switch">
+              <span class="track" aria-hidden="true"></span>
+              <span>Check for updates once a day</span>
+            </label>
+            <span class="spacer"></span>
+            <span id="update-result" class="muted"></span>
+            <button id="update-now" type="button">Check now</button>
+          </div>
+        </section>
+      </section>
+    </div>
   </div>
 </div>
 

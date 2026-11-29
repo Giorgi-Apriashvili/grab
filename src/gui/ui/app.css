@@ -1063,18 +1063,92 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
 /* settings ------------------------------------------------------------------------------ */
 .in-settings .remote, .in-settings #remote-info { visibility: hidden; } /* search-only controls */
 .settings-head .title { font-weight: 600; font-size: 14px; }
-.settings-body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 14px 12px; }
+#settings-status .good, #settings-status .bad { user-select: text; }
+/* SETTINGS.md 3.1: the categories (176 px) and one page beside them, each scrolling on its own, so
+   a short Settings view above a tall Downloads panel still reaches everything. The body is what
+   splitLimits stretches; at the window's least width (760 DIP) the page keeps about 520 px. */
+.settings-body { flex: 1; min-height: 0; display: flex; gap: 14px; padding: 0 14px 12px; }
+.settings-nav { flex: none; display: flex; flex-direction: column; width: 176px; min-height: 0; }
+.settings-find { position: relative; flex: none; margin-bottom: 8px; }
+#find-setting { width: 100%; }
+.settings-tabs { flex: 0 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+/* One shaded entry, as in the menus: the category under the pointer (.hot, app.js, not :hover),
+   while the chosen one keeps only its bar and bold name; with the pointer elsewhere, the chosen one. */
+#settings-tabs [role=tab] {
+  position: relative;
+  flex: none;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px 0 16px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  text-align: left;
+  outline: none;
+}
+#settings-tabs [role=tab].hot { background: var(--hover); }
+#settings-tabs [role=tab][aria-selected=true] { background: var(--sel); font-weight: 600; }
+#settings-tabs.pointing [role=tab][aria-selected=true]:not(.hot) { background: none; }
+.settings-tabs [role=tab][aria-selected=true]::before {
+  content: "";
+  position: absolute;
+  top: 9px;
+  bottom: 9px;
+  left: 5px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.settings-tabs [role=tab]:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+.settings-nav-foot { flex: none; margin-top: auto; padding-top: 8px; border-top: 1px solid var(--line); }
+.settings-nav-foot button { width: 100%; height: 28px; padding: 0 16px; text-align: left; }
+/* Find a setting's matches, under the box and over the page: one shaded, following the keys and
+   the pointer. */
+.find-pop {
+  position: absolute;
+  z-index: 30;
+  top: calc(100% + 4px);
+  left: 0;
+  width: 400px;
+  max-width: calc(100vw - 28px);
+  max-height: 340px;
+  padding: 4px;
+  overflow-y: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18);
+}
+.find-list .opt { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 8px; border-radius: 5px; white-space: nowrap; cursor: default; }
+.find-list .opt.on { background: var(--sel); }
+.find-list .f-where { flex: none; color: var(--muted); }
+.find-list .f-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.find-none { padding: 5px 8px; color: var(--muted); white-space: normal; overflow-wrap: anywhere; }
+.find-none:empty { display: none; }
+.settings-pages { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.settings-page { flex: 1; min-height: 0; overflow-y: auto; }
+.page-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.page-title { margin: 2px 0 10px; font-size: 17px; font-weight: 600; }
+.page-head .page-title { flex: 0 1 auto; min-width: 0; margin: 2px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.page-head button { flex: none; }
 .server-list { display: flex; flex-direction: column; gap: 8px; }
-.updates-panel {
-  margin-top: 14px;
+.setting {
   padding: 10px 12px;
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 8px;
 }
-.updates-row { display: flex; align-items: center; gap: 14px; }
-.updates-row .section-title { font-weight: 600; font-size: 14px; }
-.updates-row button { height: 26px; padding: 0 10px; font-size: 12px; }
+.setting + .setting { margin-top: 10px; }
+/* Where Find a setting (or a link to it) took you: outlined for a moment, inside the setting
+   (.settings-page clips what's drawn outside it, as its overflow does). */
+.found { outline: 2px solid var(--accent); outline-offset: -2px; }
+.setting-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.setting-row .section-title { font-weight: 600; font-size: 14px; }
+.setting-row button { height: 26px; padding: 0 10px; font-size: 12px; }
+.setting-row .stepper { margin-right: 0; font-size: 13px; }
+.stepper .count { min-width: 14px; text-align: center; font-weight: 600; font-variant-numeric: tabular-nums; }
+.setting-row .stepper button { width: 26px; padding: 0; font-size: 14px; }
 .schedule-rules { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
 .schedule-rules:empty { display: none; }
 .rule { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
@@ -1084,11 +1158,12 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
 .rule input.time { width: 56px; text-align: center; font-variant-numeric: tabular-nums; }
 .rule input.num { width: 52px; text-align: right; }
 .rule .rule-dir { font-weight: 600; color: var(--muted); margin-left: 2px; }
+.rule .rule-speed { display: inline-flex; align-items: center; gap: 8px; } /* an arrow with its box */
 .rule .rule-why { font-size: 12px; color: var(--danger); }
 .rule .next-day { font-size: 12px; min-width: 50px; }
 .rule .next-day.off { visibility: hidden; } /* keeps its place, so the rows line up */
 .rule .icon-btn { width: 26px; height: 26px; }
-.schedule-panel .hint, #downloads-panel .hint, #uploads-panel .hint, #appearance-panel .hint { margin-top: 8px; max-width: 720px; }
+.setting .hint { margin-top: 8px; max-width: 720px; }
 #uploads-panel select { height: 26px; font-size: 12px; }
 .server {
   padding: 10px 12px;
@@ -1096,7 +1171,7 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
   border: 1px solid var(--line);
   border-radius: 8px;
 }
-.server-top { display: flex; align-items: center; gap: 10px; }
+.server-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .server-name { font-weight: 600; font-size: 14px; }
 .badge {
   padding: 1px 7px;
@@ -1123,7 +1198,7 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
   border: 1px solid var(--line);
   border-radius: 8px;
 }
-.server-form h2, .modal h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; }
+.modal h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; }
 .grid { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 10px 12px; align-items: start; }
 .grid > label, .grid-label { padding-top: 6px; color: var(--muted); }
 .grid input[type=text], .grid input[type=password], .grid textarea { width: 100%; }

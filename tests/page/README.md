@@ -16,6 +16,10 @@ Browse, the folder row it targets, the refusals and where to drop instead; the o
 a drop, the drag leaving or cancelled, Escape and dragovers stopping; a drop's Files posted beside
 uploadDrop, never a file WebView2 couldn't get; 2,000 files at once; the page opened again by the
 window), Settings → Appearance (its radio group's keys and ARIA, setTheme, the backend's word),
+Settings' categories (the vertical tab list, its keys and ARIA, Ctrl+Tab, Ctrl+F, Esc's steps, Alt+←, Ctrl+,,
+the category kept, the links into it, the server form as Servers' sub-page, Find a setting's
+matches, keys and pointer, each moved setting's message and "Saved" only with the backend's
+answer, the least window and the split),
 Browse's changes on a server, Quick access's pinned folders (the button and its list per server and
 under All servers, its keys and ARIA, Pin and Unpin in every menu, Ctrl+D and Alt+1-9, Undo,
 Rename, Unpin all and its question, reordering by keys and by a drag kept apart from Explorer's drops, the pins in the address

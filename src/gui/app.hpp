@@ -105,6 +105,8 @@ public:
     [[nodiscard]] std::string running_change() const;
     [[nodiscard]] GuiState& state() { return state_; }
     void save_state() const;
+    // gui.json saved as save_state does it, and how that went: for Settings' answer (post_setting).
+    [[nodiscard]] std::expected<void, std::string> save_state_said() const;
     void post_import_banner();
     // UI thread, every second: follows the speed schedule.
     void tick();
@@ -358,6 +360,14 @@ private:
     };
 
     void post(const json::Value& message) const;
+    // The answer to a change Settings made (SETTINGS.md 3.11): {type, <key>: the value grab holds
+    // now}, with `error` when gui.json couldn't be saved (the value holds until grab closes all the
+    // same), so the page says "Saved" only once it is.
+    struct SettingAnswer {
+        std::string_view type; // the message's type: "verify"
+        std::string_view key;  // the value's key in it: "on"
+    };
+    void post_setting(SettingAnswer answer, json::Value value, const std::expected<void, std::string>& saved) const;
     void send_init();
     void start_search(const json::Value& msg);
     // A search of one server, or of all ("*"). `update`: the same search again after a file list

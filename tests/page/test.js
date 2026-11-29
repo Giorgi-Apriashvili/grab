@@ -5,7 +5,8 @@
 // its graph, the MiB/s box and its confirmation, Waiting files, opening finished files, the split's
 // grip and the head's free space; uploads in the window and drops from Explorer, UPLOADS.md chunks 3
 // and 4; Settings → Appearance; Browse's changes on a server; Quick access's pinned folders and the
-// address field's error, PINS.md chunk 2), run in headless Edge by run_page_test.ps1.
+// address field's error, PINS.md chunk 2; Settings' categories and Find a setting, SETTINGS.md chunk
+// 1), run in headless Edge by run_page_test.ps1.
 const out = [];
 window.pageTestOut = out; // read by run_page_test.ps1 when test.js never finishes, to name where it stopped
 let failed = 0;
@@ -40,6 +41,8 @@ try {
   check('fmtSizePair', fmtSizePair(85.7 * 1048576, 8 * 1073741824), '85.7 MiB / 8.0 GiB');
   check('fmtMiBps kept', fmtMiBps(5), '5 MiB/s');
   check('narrow needs', DL_NEED, [1096, 1024, 932, 840]);
+  // Settings opens on Servers the first time (SETTINGS.md 3.1), before any check below moves it.
+  check('settings: Servers at first', [settings.page, $('#tab-servers').getAttribute('aria-selected'), $('#page-servers').hidden], ['servers', 'true', false]);
 
   const folder = (over) => ({
     id: 1, remote: 'Main', mode: 'folder', path: '/tmp/grab-x/f', name: 'f', dest: 'C:\\D', local: 'C:\\D\\f',
@@ -1365,7 +1368,7 @@ try {
     onLimit(msg({ down: { on: true, mibps: 5, source: 'schedule', until: '24:00' }, up: { on: false, mibps: 2, source: 'change', until: '21:30' } }));
     check('6: apart: each marked', $('#limit-hint').textContent, '↓ Scheduled until 24:00 · ↑ Schedule resumes at 21:30');
     check('6: ... its tooltip in words', $('#limit-hint').title,
-      'Speed schedule (Settings)\nDownloads: Scheduled until 24:00\nUploads: Schedule resumes at 21:30');
+      'Speed schedule (Settings → Transfers)\nDownloads: Scheduled until 24:00\nUploads: Schedule resumes at 21:30');
     onLimit(msg({ down: { on: false, mibps: 12, source: 'own' }, up: { on: false, mibps: 4, source: 'own' } }));
     check('6: no schedule: no hint', $('#limit-hint').hidden, true);
     endLimitBadge(d);
@@ -2461,7 +2464,7 @@ try {
         body().includes('A folder of that name there is never replaced: Replace skips it.'), $('#up-always').checked,
         $('#modal-body .up-always').textContent],
       [['skipped', 'skipped', 'skipped', 'skipped', 'skipped'], '37 skipped: nothing on Main is replaced', true, true, false,
-        ' Always do this: Skip without asking (Settings → Uploads)']);
+        ' Always do this: Skip without asking (Settings → Transfers)']);
     check('up ex: ARIA: the section named by its summary, the choices a group, the table and each choice named, the outcome live',
       [$('#modal-body .up-clash').getAttribute('aria-labelledby'), !!$('#up-clash-sum'), $('#modal-body .up-all legend').textContent,
         $('#modal-body .up-clashes').getAttribute('aria-label'), document.querySelectorAll('#modal-body .up-clashes th[scope="col"]').length,
@@ -2604,15 +2607,17 @@ try {
     check('up set: the backend\'s word shows, nothing sent back', [$('#up-existing-set').value, state.uploadExisting, sent.length],
       ['different', 'different', 0]);
     setUploadExisting('ask', false);
-    check('up set: the panel hides with a server form open', (() => {
+    check('up set: on Settings → Transfers, shown beside a server form left on Servers', (() => {
       const was = settings.form;
       settings.form = { editing: false, name: '' };
       renderServers();
-      const hidden = $('#uploads-panel').hidden;
+      showSettingsPage('transfers');
+      const shown = [$('#uploads-panel').closest('.settings-page').id, $('#uploads-panel').hidden, $('#page-transfers').hidden];
       settings.form = was;
       renderServers();
-      return [hidden, $('#uploads-panel').hidden];
-    })(), [true, false]);
+      showSettingsPage('servers');
+      return shown;
+    })(), ['page-transfers', false, false]);
 
     Object.assign(b, browseWas);
     state.hits = [];
@@ -2624,7 +2629,7 @@ try {
     sent.length = 0;
   }
 
-  // ---- Settings → Appearance: Auto (follow Windows), Light, Dark ---------------------------------
+  // ---- Settings → Interface → Appearance: Auto (follow Windows), Light, Dark ----------------------
   // A radio group: one Tab stop (the chosen one), the arrows and Home/End choose as a click does; a
   // choice goes to the backend (setTheme), which applies it and says it back; the backend's word
   // (init, "theme") shows and sends nothing; anything else is Auto.
@@ -2632,7 +2637,8 @@ try {
     const viewWas = $('#settings-view').hidden;
     const openWas = settings.open;
     $('#settings-view').hidden = false; // shown, so its buttons take focus
-    settings.open = true; // the window's keys as in Settings (Alt+← there isn't Back)
+    settings.open = true; // the window's keys as in Settings (Alt+← there is Back)
+    showSettingsPage('interface');
     const group = $('#theme-set');
     const radios = () => [...group.querySelectorAll('button')];
     const look = () => radios().map((r) => `${r.dataset.mode}:${r.getAttribute('aria-checked')}:${r.tabIndex}`);
@@ -2672,7 +2678,7 @@ try {
     sent.length = 0;
     check('theme: Home on the chosen first one sends nothing', [key('Home'), sent.length, focused()], [true, 0, 'auto']);
     check('theme: other keys, and arrows with Ctrl or Alt, are left alone',
-      [key('Enter'), key('a'), key('ArrowRight', { ctrlKey: true }), key('ArrowLeft', { altKey: true }), sent.length, state.theme],
+      [key('Enter'), key('a'), key('ArrowRight', { ctrlKey: true }), key('ArrowDown', { altKey: true }), sent.length, state.theme],
       [false, false, false, false, 0, 'auto']);
     // The backend's word: init's "theme", and its "theme" after a setTheme.
     setTheme('dark', false);
@@ -2680,16 +2686,10 @@ try {
       [['auto:false:-1', 'light:false:-1', 'dark:true:0'], 'dark', 0]);
     for (const odd of [undefined, '', 'sepia', 7]) setTheme(odd, false);
     check('theme: none or an unknown one is Auto', [look(), state.theme, sent.length], [['auto:true:0', 'light:false:-1', 'dark:false:-1'], 'auto', 0]);
-    check('theme: the panel hides with a server form open', (() => {
-      const was = settings.form;
-      settings.form = { editing: false, name: '' };
-      renderServers();
-      const hidden = $('#appearance-panel').hidden;
-      settings.form = was;
-      renderServers();
-      return [hidden, $('#appearance-panel').hidden];
-    })(), [true, false]);
+    check('theme: on Settings → Interface', $('#appearance-panel').closest('.settings-page').id, 'page-interface');
     document.activeElement.blur();
+    showSettingsPage('servers');
+    settings.asked.clear(); // the clicks' answers never came here
     $('#settings-view').hidden = viewWas;
     settings.open = openWas;
     sent.length = 0;
@@ -2912,6 +2912,495 @@ try {
     $('#settings-view').hidden = viewWas;
     settings.open = openWas;
     setStatus('');
+    sent.length = 0;
+  }
+
+  // ---- Settings: the categories, one page at a time, Find a setting (SETTINGS.md 3.1, chunk 1) ----
+  // The vertical tab list (its order, ARIA, ↑ ↓ Home End and clicks with the page following),
+  // Ctrl+Tab and Ctrl+PgDn/PgUp, Ctrl+F, Esc's steps, Alt+← and ← Back, Ctrl+, both ways, the
+  // category kept while the window runs, the deep links (the empty Browse's Add server, the import
+  // banner, the schedule hint), the server form as Servers' sub-page kept while another category
+  // shows, Find's matches (names, hints, keywords, two categories, none) with its keys and pointer,
+  // each moved control's message and the backend's answer before "Saved", the least window and
+  // the split with Downloads, and the theme's colours.
+  {
+    settings.asked.clear();
+    const serversWas = settings.servers;
+    const tabs = () => [...$('#settings-tabs').querySelectorAll('[role=tab]')];
+    const shown = () => [...document.querySelectorAll('#settings-view .settings-page')].filter((p) => !p.hidden).map((p) => p.id);
+    const chosen = () => tabs().filter((t) => t.getAttribute('aria-selected') === 'true').map((t) => t.dataset.page).join();
+    const stops = () => tabs().filter((t) => t.tabIndex === 0).map((t) => t.dataset.page);
+    const page = () => `${chosen()}|${shown().join()}`;
+    const at = () => (document.activeElement ? document.activeElement.id || document.activeElement.tagName : null);
+    const press = (k, mods = {}, target = document.activeElement || document.body) => {
+      const ev = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...mods });
+      target.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+    const status = () => $('#settings-status').textContent;
+    const quietStatus = () => {
+      clearTimeout(settings.savedTimer);
+      settings.saved = null;
+      renderStatus();
+    };
+    const token = (name, prop = 'color') => {
+      const probe = document.createElement('span');
+      probe.style[prop] = `var(--${name})`;
+      document.body.append(probe);
+      const c = getComputedStyle(probe)[prop];
+      probe.remove();
+      return c;
+    };
+    const styleOf = (sel, prop) => { const el = $(sel); return el ? getComputedStyle(el)[prop] : null; }; // null: not there
+    settings.servers = [{ name: 'Main', isDefault: true, roots: [], depth: 4, maxConnections: null, autoConnections: 2, error: '',
+      host: 'main.example', user: 'u', port: 22, auth: 'agent', keyFile: '', search: 'probe', pinned: true, guard: '', connectionKeys: '',
+      secretSaved: null, route: '', routeFrom: '', proxyOffer: { kind: 'none', host: '', port: 0, user: '', said: '', from: '', passwordSaved: false },
+      proxyWhy: '' }];
+    settings.form = null;
+    renderServers();
+    sent.length = 0;
+
+    // The layout: the head, the list and its pages, each of today's settings in its category.
+    check('settings: the head says Settings; the categories are a vertical tab list, in the plan\'s order',
+      [$('.settings-head .title').textContent, $('#settings-tabs').getAttribute('role'), $('#settings-tabs').getAttribute('aria-orientation'),
+        tabs().map((t) => [t.textContent, t.getAttribute('role'), t.getAttribute('aria-controls')])],
+      ['Settings', 'tablist', 'vertical', [['Servers', 'tab', 'page-servers'], ['Transfers', 'tab', 'page-transfers'],
+        ['Interface', 'tab', 'page-interface'], ['Updates', 'tab', 'page-updates']]]);
+    check('settings: each page a tab panel named by its heading',
+      SETTINGS_PAGES.map((p) => {
+        const el = $(`#page-${p.id}`);
+        return [el.getAttribute('role'), $(`#${el.getAttribute('aria-labelledby')}`).firstChild.textContent];
+      }),
+      [['tabpanel', 'Servers'], ['tabpanel', 'Transfers'], ['tabpanel', 'Interface'], ['tabpanel', 'Updates']]);
+    const where = (sel) => $(sel).closest('.settings-page').id;
+    check('settings: each of today\'s settings on its category\'s page',
+      ['#server-list', '#server-form', '#add-server', '#parallel-panel', '#downloads-panel', '#uploads-panel', '#schedule-panel',
+        '#appearance-panel', '#updates-panel'].map(where),
+      ['page-servers', 'page-servers', 'page-servers', 'page-transfers', 'page-transfers', 'page-transfers', 'page-transfers',
+        'page-interface', 'page-updates']);
+    $('#open-config').click();
+    check('settings: Find above the categories, which scroll between it and Open grab.conf at the foot',
+      [$('#find-setting').closest('.settings-nav') !== null, $('#find-setting').getAttribute('role'), $('#find-setting').getAttribute('aria-controls'),
+        $('#settings-tabs').previousElementSibling.contains($('#find-setting')), $('#settings-tabs').nextElementSibling.contains($('#open-config')),
+        getComputedStyle($('#settings-tabs')).overflowY, sent.map((m) => m.type)],
+      [true, 'combobox', 'find-list', true, true, 'auto', ['openConfig']]);
+    check('settings: Find reaches every setting listed, by its name, on a listed page', SETTINGS_FIND.map((s) =>
+      [s.id, !!document.getElementById(s.id), !s.page || SETTINGS_PAGES.some((p) => p.id === s.page), findSettings(s.label).includes(s)]),
+    SETTINGS_FIND.map((s) => [s.id, true, true, true]));
+
+    // Opening: the gear and Ctrl+,; the focus on Find; the category kept while the window runs.
+    sent.length = 0;
+    $('#settings-btn').click();
+    check('settings: the gear opens Settings on Servers, reads the servers again, the focus on Find',
+      [settings.open, $('#settings-view').hidden, $('#search-view').hidden, document.body.classList.contains('in-settings'), page(), at(),
+        sent.map((m) => m.type)], [true, false, true, true, 'servers|page-servers', 'find-setting', ['servers']]);
+    $('#tab-servers').focus();
+    check('settings: one Tab stop in the list, the category shown', stops(), ['servers']);
+    const keyed = [];
+    for (const k of ['ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowUp', 'Home', 'End', 'ArrowDown']) {
+      const prevented = press(k);
+      keyed.push(`${k}:${prevented}:${page()}:${at()}`);
+    }
+    check('settings: ↑ ↓ in the list around the ends, Home and End; the page and the focus follow', keyed, [
+      'ArrowDown:true:transfers|page-transfers:tab-transfers', 'ArrowDown:true:interface|page-interface:tab-interface',
+      'ArrowDown:true:updates|page-updates:tab-updates', 'ArrowDown:true:servers|page-servers:tab-servers',
+      'ArrowUp:true:updates|page-updates:tab-updates', 'Home:true:servers|page-servers:tab-servers',
+      'End:true:updates|page-updates:tab-updates', 'ArrowDown:true:servers|page-servers:tab-servers']);
+    check('settings: ... the shown one is the Tab stop; other keys and Alt+↓ are left alone', [stops(), press('a'), press('ArrowDown', { altKey: true }), page()],
+      [['servers'], false, false, 'servers|page-servers']);
+    $('#tab-transfers').click();
+    check('settings: a click on a category shows it', [page(), at()], ['transfers|page-transfers', 'tab-transfers']);
+    $('#verify-on').focus();
+    const stepped = [];
+    for (const [k, mods] of [['Tab', { ctrlKey: true }], ['Tab', { ctrlKey: true }], ['Tab', { ctrlKey: true }], ['Tab', { ctrlKey: true, shiftKey: true }],
+      ['PageDown', { ctrlKey: true }], ['PageUp', { ctrlKey: true }], ['PageUp', { ctrlKey: true }], ['PageUp', { ctrlKey: true }]]) {
+      stepped.push(`${press(k, mods)}:${chosen()}:${at()}`);
+    }
+    check('settings: Ctrl+Tab and Ctrl+PgDn the next category, Ctrl+Shift+Tab and Ctrl+PgUp the one before, around the ends', stepped,
+      ['true:interface:tab-interface', 'true:updates:tab-updates', 'true:servers:tab-servers', 'true:updates:tab-updates',
+        'true:servers:tab-servers', 'true:updates:tab-updates', 'true:interface:tab-interface', 'true:transfers:tab-transfers']);
+    $('#verify-on').focus();
+    $('#find-setting').value = 'abc';
+    check('settings: Ctrl+F goes to Find, its words selected', [press('f', { ctrlKey: true }), at(), $('#find-setting').selectionStart,
+      $('#find-setting').selectionEnd], [true, 'find-setting', 0, 3]);
+    check('settings: Esc empties Find first, Settings stays open', [press('Escape'), $('#find-setting').value, settings.open, $('#find-pop').hidden],
+      [true, '', true, true]);
+    check('settings: ... then Esc closes Settings, the focus back in the search box', [press('Escape'), settings.open, $('#settings-view').hidden,
+      $('#search-view').hidden, at()], [true, false, true, false, 'query']);
+    sent.length = 0;
+    check('settings: Ctrl+, opens it again on the category last shown', [press(',', { ctrlKey: true }), settings.open, page(), at(),
+      sent.map((m) => m.type)], [true, true, 'transfers|page-transfers', 'find-setting', ['servers']]);
+    check('settings: ... and closes it', [press(',', { ctrlKey: true }), settings.open], [true, false]);
+    openSettings();
+    check('settings: Alt+← goes back as ← Back does: Settings closes', [press('ArrowLeft', { altKey: true }), settings.open], [true, false]);
+    openSettings();
+    $('#settings-back').click();
+    check('settings: ← Back closes it', settings.open, false);
+
+    // The server form: Servers' sub-page, kept while another category shows; Esc, Alt+← and ← Back
+    // cancel it first.
+    openSettings();
+    showSettingsPage('servers');
+    $('#add-server').click();
+    check('settings: Add server: the form as Servers\' sub-page, Add server gone meanwhile, the focus on Name',
+      [$('#server-list').hidden, $('#server-form').hidden, $('#page-servers-title').innerText, $('#add-server').hidden, at()],
+      [true, false, 'Servers › Add a server', true, 'f-name']);
+    $('#f-name').value = 'kept-name';
+    press('Tab', { ctrlKey: true });
+    check('settings: another category leaves the form as it is', [page(), $('#page-servers').hidden, !!settings.form], ['transfers|page-transfers', true, true]);
+    $('#tab-servers').click();
+    check('settings: ... and coming back shows it unchanged', [page(), $('#server-form').hidden, $('#f-name').value, $('#page-servers-title').innerText],
+      ['servers|page-servers', false, 'kept-name', 'Servers › Add a server']);
+    $('#f-name').focus();
+    check('settings: Esc in the form cancels it first, back to the servers', [press('Escape'), settings.open, settings.form, $('#server-list').hidden,
+      $('#page-servers-title').innerText, $('#add-server').hidden, at()], [true, true, null, false, 'Servers', false, 'tab-servers']);
+    $('#add-server').click();
+    $('#f-secret').value = 'typed-secret';
+    settings.busy = true; // a Save checking the host key
+    sent.length = 0;
+    showSettingsPage('updates');
+    $('#update-auto').focus();
+    check('settings: Esc with the form left on Servers and another category shown cancels the form first: the Save stopped, the secret cleared',
+      [press('Escape'), settings.open, settings.form, sent.map((m) => m.type), $('#f-secret').value, page(), $('#server-list').hidden, at()],
+      [true, true, null, ['serverCancel'], '', 'updates|page-updates', false, 'tab-updates']);
+    settings.busy = false;
+    sent.length = 0;
+    check('settings: ... and Esc again closes Settings', [press('Escape'), settings.open], [true, false]);
+    openSettings();
+    openForm('Main');
+    check('settings: Edit: "Servers › Edit Main"', $('#page-servers-title').innerText, 'Servers › Edit Main');
+    check('settings: Alt+← cancels the form first', [press('ArrowLeft', { altKey: true }), settings.open, settings.form], [true, true, null]);
+    $('#add-server').click();
+    $('#settings-back').click();
+    check('settings: ← Back too', [settings.open, settings.form, $('#server-list').hidden], [true, null, false]);
+    closeSettings();
+
+    // The links into Settings.
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.dataset.act = 'add-server';
+    $('#empty').append(add);
+    add.click();
+    add.remove();
+    check('settings: the empty Browse\'s Add server opens Servers with the form', [settings.open, page(), !!settings.form,
+      $('#page-servers-title').innerText, at()], [true, 'servers|page-servers', true, 'Servers › Add a server', 'f-name']);
+    closeSettings();
+    showSettingsPage('updates');
+    showImportBanner('Moved 2 servers from rclone.conf into grab.conf.');
+    $('#import-banner [data-act="settings"]').click();
+    check('settings: the import banner\'s Settings opens Servers', [settings.open, page(), at(), $('#import-banner').hidden],
+      [true, 'servers|page-servers', 'tab-servers', true]);
+    showSettingsPage('interface');
+    showImportBanner('Moved 2 servers from rclone.conf into grab.conf.');
+    $('#import-banner [data-act="settings"]').click();
+    check('settings: ... from another category too, while Settings is open', [settings.open, page()], [true, 'servers|page-servers']);
+    closeSettings();
+    $('#limit-hint').click();
+    check('settings: the schedule hint opens Transfers at the schedule, outlined, Add a time focused',
+      [settings.open, page(), $('#schedule-panel').classList.contains('found'), at()], [true, 'transfers|page-transfers', true, 'schedule-add']);
+    openForm(null);
+    showSettingsPage('updates');
+    $('#limit-hint').click();
+    check('settings: ... a form left on Servers stays as it is', [page(), !!settings.form], ['transfers|page-transfers', true]);
+    closeForm();
+
+    // Find a setting.
+    const type = (v) => {
+      const f = $('#find-setting');
+      f.focus();
+      f.value = v;
+      f.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const lines = () => [...$('#find-list').querySelectorAll('.opt')].map((o) => o.textContent);
+    type('dark');
+    check('settings: Find lists what matches as you type, "Category › Setting", as a listbox',
+      [lines(), $('#find-pop').hidden, $('#find-setting').getAttribute('aria-expanded'), $('#find-list').getAttribute('role'),
+        [...$('#find-list').children].map((o) => o.getAttribute('role'))],
+      [['Interface › Appearance'], false, 'true', 'listbox', ['option']]);
+    type('check');
+    check('settings: a word in two categories: the one with it in its name first, then the one with it in its hint',
+      lines(), ['Updates › Check for updates once a day', 'Transfers › Verify downloads and uploads']);
+    type('MD5');
+    const md5 = lines();
+    type('timeout');
+    const timeout = lines();
+    type('at once');
+    check('settings: hints and keywords match too, in any case; every word typed has to', [md5, timeout, lines()],
+      [['Transfers › Verify downloads and uploads'], ['Advanced › Open grab.conf'],
+        ['Transfers › Files at once', 'Transfers › Verify downloads and uploads', 'Interface › Appearance']]);
+    type('xyzzy');
+    check('settings: no match says so', [lines(), $('#find-none').textContent, $('#find-pop').hidden, $('#find-setting').getAttribute('aria-expanded')],
+      [[], 'No setting matches “xyzzy”', false, 'false']);
+    // More settings than FIND_MAX match: only the first 10 listed.
+    const findWas = SETTINGS_FIND.length;
+    for (let i = 0; i < 12; i++) SETTINGS_FIND.push({ page: 'transfers', id: `zq-${i}`, label: `Zq ${i}`, words: '' });
+    findHay.clear();
+    const many = findSettings('zq').length;
+    type('zq');
+    const manyRows = $('#find-list').querySelectorAll('.opt').length;
+    SETTINGS_FIND.length = findWas;
+    findHay.clear();
+    check('settings: at most 10 matches', [FIND_MAX, many, manyRows], [10, 10, 10]);
+    type('check');
+    const sel = () => [settings.foundSel, $('#find-setting').getAttribute('aria-activedescendant'),
+      [...$('#find-list').querySelectorAll('.opt.on')].map((o) => o.id), [...$('#find-list').querySelectorAll('[aria-selected="true"]')].length];
+    const picks = [sel()];
+    for (const k of ['ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowUp']) {
+      press(k);
+      picks.push(sel());
+    }
+    check('settings: Find: none highlighted at first; ↓ ↑ highlight one around the ends, named by aria-activedescendant', picks,
+      [[-1, null, [], 0], [0, 'find-opt-0', ['find-opt-0'], 1], [1, 'find-opt-1', ['find-opt-1'], 1], [0, 'find-opt-0', ['find-opt-0'], 1],
+        [1, 'find-opt-1', ['find-opt-1'], 1]]);
+    $('#find-opt-0').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
+    const overFirst = sel();
+    $('#find-list').dispatchEvent(new PointerEvent('pointerleave'));
+    check('settings: Find: the highlight follows the pointer, none once it leaves: one match shaded at most', [overFirst, sel()],
+      [[0, 'find-opt-0', ['find-opt-0'], 1], [-1, null, [], 0]]);
+    press('ArrowDown');
+    press('ArrowDown');
+    check('settings: Find: Enter opens the highlighted one\'s page, outlines it, focuses its control, empties the box',
+      [press('Enter'), page(), $('#downloads-panel').classList.contains('found'), at(), $('#find-setting').value, $('#find-pop').hidden],
+      [true, 'transfers|page-transfers', true, 'verify-on', '', true]);
+    type('dark');
+    check('settings: Find: Enter with none highlighted opens the first; one setting outlined at a time',
+      [press('Enter'), page(), $('#appearance-panel').classList.contains('found'), document.querySelectorAll('#settings-view .found').length,
+        $('#appearance-panel').contains(document.activeElement) && document.activeElement.getAttribute('aria-checked')],
+      [true, 'interface|page-interface', true, 1, 'true']);
+    type('replace');
+    const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    $('#find-opt-0').dispatchEvent(down);
+    const kept = at();
+    $('#find-opt-0').click();
+    check('settings: Find: a click opens a match; pressing it leaves the focus in the box', [down.defaultPrevented, kept, page(), at()],
+      [true, 'find-setting', 'transfers|page-transfers', 'up-existing-set']);
+    type('dark');
+    $('#tab-servers').focus();
+    const blurred = [$('#find-pop').hidden, $('#find-setting').value];
+    $('#find-setting').focus();
+    check('settings: Find: its matches go with the focus and come back with it', [blurred, $('#find-pop').hidden, lines()],
+      [[true, 'dark'], false, ['Interface › Appearance']]);
+    type('servers');
+    press('Enter');
+    check('settings: Find: Servers opens the list of servers', [page(), $('#server-list').classList.contains('found')], ['servers|page-servers', true]);
+    clearFind();
+
+    // Each moved control: its message as before, and "Saved" only with the backend's answer.
+    settings.asked.clear();
+    quietStatus();
+    showSettingsPage('transfers');
+    sent.length = 0;
+    const verifyWas = $('#verify-on').checked;
+    $('#verify-on').click();
+    const verifyAsked = [sent.map((m) => JSON.stringify(m)), status()];
+    onSwitchAnswer({ type: 'verify', on: !verifyWas });
+    check('settings: Verify sends setVerify; "✓ Saved" only with the backend\'s answer, in the good colour',
+      [verifyAsked, status(), styleOf('#settings-status .good', 'color') === token('ok')],
+      [[[JSON.stringify({ type: 'setVerify', on: !verifyWas })], ''], '✓ Saved', true]);
+    quietStatus();
+    $('#verify-on').click();
+    onSwitchAnswer({ type: 'verify', on: !verifyWas, error: 'C:\\x\\gui.json: Access is denied.' });
+    check('settings: an answer with an error says Not saved and why; the switch shows what grab holds',
+      [status(), styleOf('#settings-status .bad', 'color') === token('danger'), $('#verify-on').checked],
+      ['Not saved: C:\\x\\gui.json: Access is denied.', true, !verifyWas]);
+    quietStatus();
+    onSwitchAnswer({ type: 'verify', on: verifyWas });
+    check('settings: an answer to nothing asked here shows its value and says nothing', [$('#verify-on').checked, status()], [verifyWas, '']);
+    showSettingsPage('updates');
+    sent.length = 0;
+    $('#update-auto').click();
+    const updateAsked = [sent.map((m) => m.type), status()];
+    onSwitchAnswer({ type: 'updateCheck', on: $('#update-auto').checked });
+    check('settings: Check for updates sends setUpdateCheck; its answer says Saved', [updateAsked, status()], [[['setUpdateCheck'], ''], '✓ Saved']);
+    quietStatus();
+    showSettingsPage('interface');
+    sent.length = 0;
+    const themeWas = state.theme;
+    const otherTheme = themeWas === 'dark' ? 'light' : 'dark';
+    $(`#theme-set [data-mode="${otherTheme}"]`).click();
+    const themeAsked = [sent.map((m) => m.type), status()];
+    setTheme(otherTheme, false);
+    onSettingAnswer('theme', { type: 'theme', mode: otherTheme });
+    check('settings: Appearance sends setTheme; its answer says Saved', [themeAsked, status()], [[['setTheme'], ''], '✓ Saved']);
+    setTheme(themeWas, false);
+    quietStatus();
+    showSettingsPage('transfers');
+    sent.length = 0;
+    $('#up-existing-set').value = 'skip';
+    $('#up-existing-set').dispatchEvent(new Event('change', { bubbles: true }));
+    const upAsked = [sent.map((m) => JSON.stringify(m)), status()];
+    setUploadExisting('skip', false);
+    onSettingAnswer('uploadExisting', { type: 'uploadExisting', choice: 'skip' });
+    check('settings: When a file is already on the server sends setUploadExisting; its answer says Saved', [upAsked, status()],
+      [[[JSON.stringify({ type: 'setUploadExisting', choice: 'skip' })], ''], '✓ Saved']);
+    setUploadExisting('ask', false);
+    quietStatus();
+    const rulesWas = state.schedule;
+    state.schedule = [];
+    renderSchedule();
+    sent.length = 0;
+    $('#schedule-add').click();
+    const scheduleAsked = [sent.map((m) => m.type), status()];
+    onScheduleSaved({ type: 'schedule', rules: [{ days: [...DAYS], from: '18:00', to: '00:00', mibps: 5 }] });
+    const scheduleSaid = status();
+    quietStatus();
+    sendSchedule();
+    onScheduleSaved({ type: 'schedule', rules: [] });
+    check('settings: the schedule sends setSchedule; its answer says Saved, and the rules show as the backend keeps them',
+      [scheduleAsked, scheduleSaid, status(), state.schedule.length, $('#schedule-rules').children.length],
+      [[['setSchedule'], ''], '✓ Saved', '✓ Saved', 0, 0]);
+    state.schedule = rulesWas;
+    renderSchedule();
+    quietStatus();
+    const parallelWas = state.parallel;
+    state.parallel = 4;
+    renderParallel();
+    sent.length = 0;
+    $('#set-parallel-up').click();
+    const parallelAsked = [state.parallel, $('#set-parallel').textContent, $('#parallel').textContent, sent.map((m) => JSON.stringify(m)), status()];
+    onParallelAnswer({ type: 'parallel', value: 5 });
+    check('settings: Files at once: + sends setParallel, At once in Downloads shows it too; Saved with the answer', [parallelAsked, status()],
+      [[5, '5', '5', [JSON.stringify({ type: 'setParallel', value: 5 })], ''], '✓ Saved']);
+    quietStatus();
+    $('#parallel-down').click();
+    onParallelAnswer({ type: 'parallel', value: 4 });
+    check('settings: ... a change of At once in Downloads shows in Files at once, with no Saved (not asked here)',
+      [$('#set-parallel').textContent, status()], ['4', '']);
+    state.parallel = 1;
+    renderParallel();
+    const atOne = [$('#set-parallel-down').disabled, $('#parallel-down').disabled, $('#set-parallel-up').disabled];
+    state.parallel = 8;
+    renderParallel();
+    check('settings: ... − greyed at 1 and + at 8, in both', [atOne, $('#set-parallel-up').disabled, $('#parallel-up').disabled],
+      [[true, true, false], true, true]);
+    state.parallel = parallelWas;
+    renderParallel();
+    // Saved goes after SAVED_MS, the outline after FOUND_MS.
+    quietStatus();
+    revealSetting('downloads-panel');
+    $('#verify-on').click();
+    onSwitchAnswer({ type: 'verify', on: $('#verify-on').checked });
+    const shownNow = [status(), $('#downloads-panel').classList.contains('found')];
+    await new Promise((r) => setTimeout(r, Math.max(SAVED_MS, FOUND_MS) + 200));
+    check('settings: "Saved" goes after a moment, and the outline', [shownNow, status(), document.querySelectorAll('#settings-view .found').length],
+      [['✓ Saved', true], '', 0]);
+    closeSettings();
+    askSaved('verify');
+    onSwitchAnswer({ type: 'verify', on: $('#verify-on').checked });
+    check('settings: an answer while Settings is closed says nothing there', [settings.saved, settings.asked.size], [null, 0]);
+
+    // The least window, 760 × 600 DIP (about 744 × 560 inside its frame): every page fits its width
+    // (and scrolls down); the list keeps its 176 px; the split with Downloads stretches .settings-body.
+    const queueWas = state.queue;
+    state.queue = [file(901, { status: 'queued', position: 1 })];
+    renderQueue();
+    openSettings();
+    const bodyWas = [document.body.style.width, document.body.style.height];
+    document.body.style.width = '744px';
+    document.body.style.height = '560px';
+    // The longest lines these rows show: they wrap rather than widen the page.
+    $('#schedule-now').textContent = '↓ No scheduled limit now; next: Mon 18:00 at 5 MiB/s · ↑ No scheduled limit now; next: Mon 18:00 at 2 MiB/s';
+    $('#update-result').textContent = 'Couldn’t check: GitHub answered 503 Service Unavailable';
+    const scheduleWas = state.schedule;
+    state.schedule = [{ days: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'], from: '09:00', to: '00:00', mibps: 3, upMiBps: 1 }];
+    renderSchedule();
+    const fits = [];
+    for (const p of [...SETTINGS_PAGES.map((x) => x.id), 'form']) {
+      if (p === 'form') openForm('Main'); else showSettingsPage(p);
+      const el = $(`#page-${p === 'form' ? 'servers' : p}`);
+      const right = el.getBoundingClientRect().right;
+      fits.push([p, el.scrollWidth <= el.clientWidth,
+        [...el.querySelectorAll('.setting, .server, .page-head, .server-form, .rule')].every((x) => x.hidden || x.getBoundingClientRect().right <= right + 0.5),
+        getComputedStyle(el).overflowY]);
+    }
+    closeForm();
+    check('settings: at the least window (744 × 560 inside) every page and the form fit their width, scrolling down on their own', fits,
+      [...SETTINGS_PAGES.map((x) => x.id), 'form'].map((p) => [p, true, true, 'auto']));
+    showSettingsPage('transfers');
+    const middle = (el) => { const r = el.getBoundingClientRect(); return r.top + r.height / 2; };
+    check('settings: ... a time\'s row wraps with each arrow beside its box', [...$('#schedule-rules .rule').querySelectorAll('.rule-dir')].map((d) => {
+      const box = d.parentElement.querySelector('input.num');
+      return [d.textContent, !!box, !!box && Math.abs(middle(d) - middle(box)) < 2];
+    }), [['↓', true, true], ['↑', true, true]]);
+    state.schedule = scheduleWas;
+    renderSchedule();
+    applySplit();
+    showSettingsPage('transfers');
+    const sbody = $('#settings-view .settings-body');
+    const navBox = $('.settings-nav').getBoundingClientRect();
+    const pageBox = $('#page-transfers').getBoundingClientRect();
+    const bodyBox = sbody.getBoundingClientRect();
+    check('settings: ... the list (176 px) and the page (about 520) side by side, the page scrolling inside the body; the split stretches ' +
+      '.settings-body, Downloads below it',
+      [navBox.width, pageBox.width >= 500, navBox.right <= pageBox.left, Math.abs(navBox.top - pageBox.top) < 1, pageBox.bottom <= bodyBox.bottom + 1,
+        $('#page-transfers').scrollHeight > $('#page-transfers').clientHeight,
+        Math.abs(fixedHeight($('#settings-view'), sbody) - $('.settings-head').getBoundingClientRect().height) < 1,
+        bodyBox.height >= LIST_MIN - 1, $('#settings-view').getBoundingClientRect().bottom <= $('#downloads').getBoundingClientRect().top + 1],
+      [176, true, true, true, true, true, true, true, true]);
+    document.body.style.width = bodyWas[0];
+    document.body.style.height = bodyWas[1];
+    renderScheduleNow();
+    $('#update-result').textContent = '';
+    state.queue = queueWas;
+    renderQueue();
+    applySplit();
+
+    // Light and dark: the new parts take the theme's tokens (app.css redefines them for dark), and
+    // only one category is shaded at a time.
+    showSettingsPage('transfers');
+    type('check');
+    press('ArrowDown');
+    revealSetting('parallel-panel');
+    type('check');
+    press('ArrowDown');
+    const tab = $('#tab-transfers');
+    check('settings: light and dark: the new parts take the theme\'s colours',
+      [getComputedStyle(tab).backgroundColor === token('sel', 'backgroundColor'), getComputedStyle(tab, '::before').backgroundColor === token('accent', 'backgroundColor'),
+        getComputedStyle($('#find-pop')).backgroundColor === token('panel', 'backgroundColor'),
+        styleOf('#find-list .opt.on', 'backgroundColor') === token('sel', 'backgroundColor'),
+        styleOf('#find-list .f-where', 'color') === token('muted'), getComputedStyle($('#parallel-panel')).outlineColor === token('accent'),
+        getComputedStyle($('#parallel-panel')).backgroundColor === token('panel', 'backgroundColor')],
+      [true, true, true, true, true, true, true]);
+    // The outline inside the setting: the page clips what's drawn outside its own box.
+    const ol = getComputedStyle($('#parallel-panel'));
+    check('settings: the outline drawn inside the setting', [parseFloat(ol.outlineWidth), parseFloat(ol.outlineOffset) + parseFloat(ol.outlineWidth) <= 0],
+      [2, true]);
+    clearFind();
+    // One category shaded at a time: the one under the pointer, the chosen one keeping its bar.
+    const shades = () => tabs().map((t) => {
+      const bg = getComputedStyle(t).backgroundColor;
+      return bg === token('sel', 'backgroundColor') ? 'sel' : bg === token('hover', 'backgroundColor') ? 'hover' : '';
+    });
+    const before = shades();
+    $('#tab-interface').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
+    const over = [shades(), getComputedStyle(tab, '::before').backgroundColor === token('accent', 'backgroundColor'), page()];
+    $('#tab-transfers').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
+    const overChosen = shades();
+    $('#settings-tabs').dispatchEvent(new PointerEvent('pointermove', { bubbles: true })); // a gap between two
+    const overGap = shades();
+    $('#settings-tabs').dispatchEvent(new PointerEvent('pointerleave'));
+    check('settings: one category shaded: the chosen one, or the one under the pointer while the chosen keeps its bar (none in a gap); ' +
+      'the page stays',
+      [before, over, overChosen, overGap, shades()],
+      [['', 'sel', '', ''], [['', '', 'hover', ''], true, 'transfers|page-transfers'], ['', 'sel', '', ''], ['', '', '', ''], ['', 'sel', '', '']]);
+    // The pointer resting on a category, the keys move the choice: the shade goes with it.
+    $('#tab-updates').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
+    tab.focus();
+    press('ArrowDown');
+    const keyedShade = [page(), shades()];
+    $('#tab-servers').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
+    press('Tab', { ctrlKey: true });
+    check('settings: a key after the pointer: only the chosen category shaded (↓, Ctrl+Tab)', [keyedShade, [page(), shades()]],
+      [['interface|page-interface', ['', '', 'sel', '']], ['updates|page-updates', ['', '', '', 'sel']]]);
+    $('#settings-tabs').dispatchEvent(new PointerEvent('pointerleave'));
+    closeSettings();
+    clearTimeout(settings.foundTimer);
+    for (const x of document.querySelectorAll('#settings-view .found')) x.classList.remove('found');
+    showSettingsPage('servers');
+    settings.servers = serversWas;
+    settings.asked.clear();
+    renderServers();
+    renderLimitHint();
     sent.length = 0;
   }
 
