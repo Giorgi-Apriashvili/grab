@@ -4,16 +4,19 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <format>
 #include <fstream>
 #include <iostream>
-#include <iterator>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -101,13 +104,31 @@ std::string join(const std::vector<std::string>& items, std::string_view sep) {
     return out;
 }
 
-std::string format_size(std::uint64_t bytes) {
-    if (bytes < 1024) return std::format("{} B", bytes);
-    constexpr const char* units[] = {"KiB", "MiB", "GiB", "TiB", "PiB"};
-    double value = static_cast<double>(bytes) / 1024.0;
+namespace {
+std::atomic<SizeStyle> size_style_{SizeStyle::iec};
+std::atomic<DateStyle> date_style_{DateStyle::iso};
+} // namespace
+
+void set_size_style(SizeStyle style) { size_style_.store(style); }
+SizeStyle size_style() { return size_style_.load(); }
+void set_date_style(DateStyle style) { date_style_.store(style); }
+DateStyle date_style() { return date_style_.load(); }
+
+std::string format_size(std::uint64_t bytes) { return format_size(bytes, size_style()); }
+
+std::string format_size(std::uint64_t bytes, SizeStyle style) {
+    using Units = std::array<const char*, 5>;
+    constexpr Units iec = {"KiB", "MiB", "GiB", "TiB", "PiB"};
+    constexpr Units explorer = {"KB", "MB", "GB", "TB", "PB"};
+    constexpr Units si = {"kB", "MB", "GB", "TB", "PB"};
+    const Units& units = style == SizeStyle::explorer ? explorer : style == SizeStyle::si ? si : iec;
+    const double base = style == SizeStyle::si ? 1000.0 : 1024.0;
+    if (static_cast<double>(bytes) < base) return std::format("{} B", bytes);
+    double value = static_cast<double>(bytes) / base;
     std::size_t unit = 0;
-    while (value >= 1024.0 && unit + 1 < std::size(units)) {
-        value /= 1024.0;
+    // As written with one decimal: 1023.96 KiB would read "1024.0 KiB".
+    while (std::round(value * 10) / 10 >= base && unit + 1 < units.size()) {
+        value /= base;
         ++unit;
     }
     return std::format("{:.1f} {}", value, units[unit]);
@@ -638,13 +659,30 @@ std::optional<std::int64_t> parse_rfc3339_seconds(std::string_view text) {
     return t->seconds;
 }
 
-std::string local_date(std::int64_t unix_seconds) {
+std::string local_date(std::int64_t unix_seconds) { return local_date(unix_seconds, date_style()); }
+
+std::string local_date(std::int64_t unix_seconds, DateStyle style) {
     const auto t = static_cast<std::time_t>(unix_seconds);
     std::tm tm{};
 #ifdef _WIN32
     if (localtime_s(&tm, &t) != 0) return {};
+    if (style == DateStyle::windows) {
+        // The user's short date (LOCALE_SSHORTDATE), as the page's formatter writes it from the
+        // same pattern; ISO when Windows can't.
+        SYSTEMTIME st{};
+        st.wYear = static_cast<WORD>(tm.tm_year + 1900);
+        st.wMonth = static_cast<WORD>(tm.tm_mon + 1);
+        st.wDayOfWeek = static_cast<WORD>(tm.tm_wday);
+        st.wDay = static_cast<WORD>(tm.tm_mday);
+        std::array<wchar_t, 128> text{};
+        if (GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &st, nullptr, text.data(),
+                            static_cast<int>(text.size()), nullptr) > 0) {
+            return to_utf8(text.data());
+        }
+    }
 #else
     if (localtime_r(&t, &tm) == nullptr) return {};
+    (void)style; // Windows' regional format only
 #endif
     return std::format("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
 }

@@ -348,6 +348,10 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         if (lparam != 0 && std::wstring_view(reinterpret_cast<const wchar_t*>(lparam)) == L"ImmersiveColorSet") {
             apply_theme(hwnd);
         }
+        // Region settings changed the date or time format: the page's "Like Windows" follows.
+        if (lparam != 0 && std::wstring_view(reinterpret_cast<const wchar_t*>(lparam)) == L"intl" && g.app) {
+            g.app->locale_changed();
+        }
         break;
     case wm_post_json: {
         std::unique_ptr<std::string> json(reinterpret_cast<std::string*>(lparam));

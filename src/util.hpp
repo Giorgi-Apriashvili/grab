@@ -148,8 +148,19 @@ private:
 
 [[nodiscard]] std::string join(const std::vector<std::string>& items, std::string_view sep);
 
-// Human-readable byte count: "512 B", "1.5 KiB", "12.4 GiB".
+// How a size is written (Settings → Interface, SETTINGS.md 3.6): KiB, MiB, GiB (1024 apart,
+// grab's own), KB, MB, GB as File Explorer writes them (also 1024), or kB, MB, GB decimal (1000).
+enum class SizeStyle { iec, explorer, si };
+// The style format_size writes in this process. grab-gui sets it from gui.json at its start and
+// when Settings changes it; grab never does, so the command keeps KiB, which scripts read. Any
+// thread.
+void set_size_style(SizeStyle style);
+[[nodiscard]] SizeStyle size_style();
+
+// Human-readable byte count in the process's style: "512 B", "1.5 KiB", "12.4 GiB". One that would
+// round to a whole step of its unit is written in the next ("1.0 MiB", never "1024.0 KiB").
 [[nodiscard]] std::string format_size(std::uint64_t bytes);
+[[nodiscard]] std::string format_size(std::uint64_t bytes, SizeStyle style);
 
 // ASCII lower-casing, for case-insensitive keywords.
 [[nodiscard]] std::string to_lower(std::string_view s);
@@ -171,8 +182,15 @@ private:
 [[nodiscard]] std::optional<std::int64_t> parse_rfc3339(std::string_view text);
 // The same in whole seconds (the fraction dropped), for any year.
 [[nodiscard]] std::optional<std::int64_t> parse_rfc3339_seconds(std::string_view text);
-// "2023-10-15" in local time; "" when the time cannot be shown.
+// How local_date writes a day (Settings → Interface): ISO "2023-10-15" (grab's own) or the user's
+// short date in Windows' regional format ("15.10.2023"). Set by grab-gui only, as the size style.
+enum class DateStyle { iso, windows };
+void set_date_style(DateStyle style);
+[[nodiscard]] DateStyle date_style();
+
+// "2023-10-15" in local time, or in the process's date style; "" when the time cannot be shown.
 [[nodiscard]] std::string local_date(std::int64_t unix_seconds);
+[[nodiscard]] std::string local_date(std::int64_t unix_seconds, DateStyle style);
 
 #ifdef _WIN32
 [[nodiscard]] std::wstring to_wide(std::string_view utf8);

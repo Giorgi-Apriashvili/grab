@@ -233,7 +233,8 @@ button.primary.danger:hover:not(:disabled) { background: color-mix(in srgb, var(
 }
 .row {
   display: grid;
-  grid-template-columns: 22px minmax(0, 1fr) 80px 108px minmax(0, 0.55fr);
+  /* Modified: --date-col fits the dates as Settings → Interface writes them (fitDateColumn). */
+  grid-template-columns: 22px minmax(0, 1fr) 80px var(--date-col, 108px) minmax(0, 0.55fr);
   align-items: center;
   gap: 10px;
   height: var(--row);
@@ -1196,6 +1197,12 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
 .form-group-hint { padding-top: 10px; margin-top: 0; }
 .form-text { color: var(--muted); font-size: 12px; margin-right: 6px; }
 #uploads-panel select { height: 26px; font-size: 12px; }
+/* Settings → Interface's formats (SETTINGS.md 3.6): each choice with its example beside its name; a
+   Windows date too wide for the page shortens with "…" (its whole text in the choice's tooltip). */
+.format-set { max-width: 100%; }
+.format-set button { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.format-set .example { margin-left: 4px; font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }
+.format-set button[aria-checked=true] .example { color: var(--text); }
 .server {
   padding: 10px 12px;
   background: var(--panel);

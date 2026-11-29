@@ -16,7 +16,8 @@
 //                 files, fileDelta, speed, openAsk, downloadsNote, error, update, spaceShort, existing,
 //                 updateChecked, limit, played, uploadCheck, uploadExisting, theme, pageRestored (from the window itself),
 //                 filesAccount, filesDone, filesProgress, pins,
-//                 Settings' answers to its changes: verify, updateCheck, parallel, schedule (and theme, uploadExisting),
+//                 Settings' answers to its changes: verify, updateCheck, parallel, schedule, setting (and theme, uploadExisting),
+//                 locale (Windows' date patterns again, after a change in Region settings),
 //                 settings: servers, settingsBusy, hostKeys, serverSaved, serverTested,
 //                 serverError, filePicked, importBanner
 
@@ -59,6 +60,7 @@ const state = {
   schedule: [],          // speed schedule rules, as the backend keeps them ('mibps' ↓, 'upMiBps' ↑)
   uploadExisting: 'ask', // Settings → Uploads: a file already on the server (ask, replace, different, newer, skip, both)
   theme: 'auto',         // Settings → Appearance: auto (follow Windows), light or dark
+  browseLive: false,     // Settings → Interface: each folder opened is listed from the server (freshly)
   update: { state: '' }, // the backend's update banner: state, version, page, phase, error, completing, note
   lists: [],             // the last search's sources per server: age, live, refreshing, error, notes
   updateLater: false,    // "Later": hidden until grab starts again
@@ -67,7 +69,7 @@ const state = {
   // results show; `typed` the server of an address typed in the path bar, until its answer.
   browse: {
     id: 0, server: '', path: '', top: true, crumbs: [], items: [], severalRoots: false,
-    source: '', age: 0, refreshing: false, listError: '', error: '', loading: false,
+    source: '', age: 0, unreached: false, refreshing: false, listError: '', error: '', loading: false,
     under: null, pendingSelect: null, keepSelection: false, typed: null,
     uploadable: false, // the backend's word: the folder shown takes uploads (not the made-up top of several roots)
   },
@@ -133,13 +135,31 @@ function esc(s) {
   return bidiVisible(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-function fmtSize(bytes) {
+// ---- formats: Settings → Interface's dates and sizes (SETTINGS.md 3.6) ----------------------
+// How the window writes what it shows: `date` 'iso' ("2026-11-30 14:05", grab's own) or 'windows'
+// (the user's own short date and time from Windows' regional format: `locale`, the patterns and
+// names the backend reads at init and again when Windows says they changed); `size` 'iec' (KiB,
+// MiB: 1024, grab's own), 'explorer' (KB, MB as File Explorer writes them: 1024) or 'si' (kB, MB:
+// 1000). What is typed stays MiB whatever this says: the speed limits, the schedule, the size
+// filter. The grab command keeps ISO and KiB.
+const formats = { date: 'iso', size: 'iec', locale: null };
+const SIZE_STYLES = {
+  iec: { base: 1024, units: ['KiB', 'MiB', 'GiB', 'TiB', 'PiB'] },
+  explorer: { base: 1024, units: ['KB', 'MB', 'GB', 'TB', 'PB'] },
+  si: { base: 1000, units: ['kB', 'MB', 'GB', 'TB', 'PB'] },
+};
+const sizeStyle = (style) => SIZE_STYLES[style] || SIZE_STYLES.iec;
+// As written with one decimal: 1023.96 KiB would read "1024.0 KiB", which is the next unit's 1.0.
+const fullStep = (v, base) => Math.round(v * 10) / 10 >= base;
+
+// "512 B", "1.5 KiB", "12.4 GiB" (util::format_size's rules), in the window's style or `style`.
+function fmtSize(bytes, style = formats.size) {
   if (bytes == null) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ['KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
-  let v = bytes / 1024, u = 0;
-  while (v >= 1024 && u < units.length - 1) { v /= 1024; ++u; }
-  return `${v.toFixed(1)} ${units[u]}`;
+  const s = sizeStyle(style);
+  if (bytes < s.base) return `${bytes} B`;
+  let v = bytes / s.base, u = 0;
+  while (fullStep(v, s.base) && u < s.units.length - 1) { v /= s.base; ++u; }
+  return `${v.toFixed(1)} ${s.units[u]}`;
 }
 
 function fmtEta(sec) {
@@ -170,13 +190,77 @@ function fmtAge(sec) {
 const pad2 = (n) => String(n).padStart(2, '0');
 
 // A last-modified time (Unix seconds) in local time: "2026-10-16 14:32", with `seconds`
-// "2026-10-16 14:32:05"; '' when unknown.
-function fmtDate(sec, seconds = false) {
+// "2026-10-16 14:32:05"; like Windows (`style` 'windows', the window's choice by default) the
+// user's short date and short time ("16.10.2026 14:32"), with `seconds` their long time; '' when
+// unknown. Columns sort by the time, never by this text.
+function fmtDate(sec, seconds = false, style = formats.date) {
   if (!Number.isFinite(sec) || sec <= 0) return '';
   const d = new Date(sec * 1000);
   if (Number.isNaN(d.getTime())) return '';
+  const l = formats.locale;
+  if (style === 'windows' && l && l.shortDate) {
+    const time = (seconds && l.longTime) || l.shortTime || 'HH:mm';
+    return `${fmtPattern(d, l.shortDate, l)} ${fmtPattern(d, time, l)}`;
+  }
   const text = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
   return seconds ? `${text}:${pad2(d.getSeconds())}` : text;
+}
+
+// Date `d` in a Windows date or time pattern (LOCALE_SSHORTDATE and the like): d dd ddd dddd, M
+// MM MMM MMMM, y yy yyyy, h hh H HH, m mm, s ss, t tt, g gg (the era), and text in single quotes
+// ('' is a quote). Anything else is written as it stands. `names`: the locale's months, days, AM/PM
+// and era as the backend sends them (English when it has none; no era then); a month written out
+// takes its genitive form in a pattern that has the day's number ("d MMMM": "1 января").
+const EN_NAMES = {
+  months: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'],
+  monthsShort: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'],
+  days: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
+  daysShort: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'],
+  am: 'AM',
+  pm: 'PM',
+};
+function fmtPattern(d, pattern, names = {}) {
+  const own = (list, i) => (Array.isArray(names[list]) && names[list][i]) || '';
+  const name = (list, i) => own(list, i) || EN_NAMES[list][i];
+  const ampm = d.getHours() < 12 ? (names.am ?? EN_NAMES.am) : (names.pm ?? EN_NAMES.pm);
+  const plain = String(pattern).replace(/'(?:[^']|'')*'?/g, '');
+  const genitive = /(?:^|[^d])d{1,2}(?!d)/.test(plain);
+  let out = '';
+  for (let i = 0; i < pattern.length;) {
+    const c = pattern[i];
+    if (c === "'") {
+      if (pattern[i + 1] === "'") { out += "'"; i += 2; continue; }
+      // Quoted text, to the next lone quote (or the end); '' inside it is a quote.
+      let j = i + 1;
+      while (j < pattern.length) {
+        if (pattern[j] !== "'") out += pattern[j++];
+        else if (pattern[j + 1] === "'") { out += "'"; j += 2; } else { ++j; break; }
+      }
+      i = j;
+      continue;
+    }
+    let n = 1;
+    while (pattern[i + n] === c) ++n;
+    i += n;
+    const y = d.getFullYear();
+    const h = d.getHours();
+    switch (c) {
+      case 'd': out += n === 1 ? d.getDate() : n === 2 ? pad2(d.getDate()) : name(n === 3 ? 'daysShort' : 'days', d.getDay()); break;
+      case 'M':
+        out += n === 1 ? d.getMonth() + 1 : n === 2 ? pad2(d.getMonth() + 1)
+          : n === 3 ? name('monthsShort', d.getMonth()) : (genitive && own('monthsGenitive', d.getMonth())) || name('months', d.getMonth());
+        break;
+      case 'y': out += n === 1 ? y % 100 : n === 2 ? pad2(y % 100) : String(y).padStart(4, '0'); break;
+      case 'h': out += n === 1 ? (h % 12 || 12) : pad2(h % 12 || 12); break;
+      case 'H': out += n === 1 ? h : pad2(h); break;
+      case 'm': out += n === 1 ? d.getMinutes() : pad2(d.getMinutes()); break;
+      case 's': out += n === 1 ? d.getSeconds() : pad2(d.getSeconds()); break;
+      case 't': out += n === 1 ? [...ampm].slice(0, 1).join('') : ampm; break;
+      case 'g': out += names.era ?? ''; break; // the era ("A.D."), as Windows writes it; none: nothing
+      default: out += c.repeat(n);
+    }
+  }
+  return out;
 }
 
 // ---- header: the server ------------------------------------------------------------------
@@ -341,6 +425,27 @@ function scheduleRows() {
   requestAnimationFrame(() => { renderQueued = false; renderRows(); });
 }
 
+// The Modified column fits the dates as the window writes them: ISO's 108 px, wider for a Windows
+// pattern with names or AM/PM ("Wed 30.11.2026 10:58 PM"), at most DATE_COL.max, past which a date
+// ends in "…" with the whole of it in its tooltip. Measured over a date in each month and on each
+// weekday, two-digit days and hours. The probe goes in the body, which is always laid out: a date
+// format changes in Settings, which hides the list (the rows have the body's font).
+const DATE_COL = { min: 108, max: 220 };
+function fitDateColumn() {
+  const probe = document.createElement('span');
+  probe.className = 'modified';
+  probe.style.cssText = 'position: absolute; left: -9999px; top: 0; visibility: hidden; white-space: nowrap;';
+  document.body.append(probe);
+  let width = 0;
+  for (let m = 0; m < 12; ++m) {
+    probe.textContent = fmtDate(new Date(2026, m, 28 - (m % 7), 22, 58).getTime() / 1000);
+    width = Math.max(width, probe.getBoundingClientRect().width);
+  }
+  probe.remove();
+  const px = Math.min(DATE_COL.max, Math.max(DATE_COL.min, Math.ceil(width) + 4));
+  document.documentElement.style.setProperty('--date-col', `${px}px`);
+}
+
 function renderRows() {
   const list = $('#results');
   const n = state.hits.length;
@@ -371,13 +476,13 @@ function renderRows() {
     // date ahead of this PC's clock: "in 2 days").
     const date = fmtDate(h.modified);
     const age = now - h.modified;
-    const dateTitle = date ? ` title="${fmtDate(h.modified, true)} · ${age >= 0 ? `${fmtAge(age)} ago` : `in ${fmtAge(-age)}`}"` : '';
+    const dateTitle = date ? ` title="${esc(fmtDate(h.modified, true))} · ${age >= 0 ? `${fmtAge(age)} ago` : `in ${fmtAge(-age)}`}"` : '';
     const cut = ops.clip && ops.clip.keys.has(rowKey(h)); // faded until pasted
     html += `<div class="row${sel ? ' sel' : ''}${i === state.cursor ? ' cursor' : ''}${h.dir ? ' folder' : ''}${cut ? ' cut' : ''}" data-i="${i}">` +
       `<input type="checkbox" tabindex="-1"${sel ? ' checked' : ''}${h.server ? ' disabled' : ''}>` +
       `<span class="name" title="${esc(h.path || h.name)}">${itemIcon(h.name, h.dir)}${esc(h.name)}</span>` +
       `<span class="size">${fmtSize(h.size)}</span>` +
-      `<span class="modified"${dateTitle}>${date}</span>` +
+      `<span class="modified"${dateTitle}>${esc(date)}</span>` +
       `<span class="dir">${third}</span></div>`;
   }
   const rows = $('#rows');
@@ -840,15 +945,19 @@ function moveViewer(step) {
   showViewerItem();
 }
 
+// The viewer's header beside the name: "1.5 MiB · 2026-10-16 14:32", in the window's formats.
+function viewerInfo(h) {
+  return [fmtSize(h.size), fmtDate(h.modified)].filter(Boolean).join(' · ');
+}
+
 function showViewerItem() {
   const h = viewer.list[viewer.index];
   const kind = kindOf(h);
   const url = previewUrl(h);
   const token = ++viewer.token;
-  const info = [fmtSize(h.size), fmtDate(h.modified)].filter(Boolean);
   $('#viewer-name').textContent = bidiVisible(h.name);
   $('#viewer-name').title = bidiVisible(h.path);
-  $('#viewer-info').textContent = info.join(' · ');
+  $('#viewer-info').textContent = viewerInfo(h);
   $('#viewer-pos').textContent = viewer.list.length > 1 ? `${viewer.index + 1} / ${viewer.list.length}` : '';
   $('#viewer-prev').disabled = viewer.index <= 0;
   $('#viewer-next').disabled = viewer.index >= viewer.list.length - 1;
@@ -914,7 +1023,7 @@ function showViewerItem() {
       if (total) {
         const note = document.createElement('div');
         note.className = 'viewer-note';
-        note.textContent = `Showing the first 1.0 MiB of ${fmtSize(total)}`;
+        note.textContent = `Showing the first ${fmtSize(1048576)} of ${fmtSize(total)}`;
         body.append(note);
       }
     }, () => failed(''));
@@ -1094,14 +1203,15 @@ function passesFilters(h, inFolder) {
 }
 const applyFilters = (list, inFolder) => (filtersOn() ? list.filter((h) => passesFilters(h, inFolder)) : list.slice());
 
-// "video or audio · at least 1.0 GiB"
+// "video or audio · at least 1.0 GiB": the size bounds as typed, in KiB, MiB and GiB whatever the
+// window's sizes (Settings → Interface), as the size boxes take them.
 function filtersText() {
   const f = state.filters;
   const parts = [];
   if (f.kinds.size) parts.push([...f.kinds].map((k) => FILTER_LABEL[k]).join(' or '));
-  if (f.min !== null && f.max !== null) parts.push(`${fmtSize(f.min)} to ${fmtSize(f.max)}`);
-  else if (f.min !== null) parts.push(`at least ${fmtSize(f.min)}`);
-  else if (f.max !== null) parts.push(`at most ${fmtSize(f.max)}`);
+  if (f.min !== null && f.max !== null) parts.push(`${fmtSize(f.min, 'iec')} to ${fmtSize(f.max, 'iec')}`);
+  else if (f.min !== null) parts.push(`at least ${fmtSize(f.min, 'iec')}`);
+  else if (f.max !== null) parts.push(`at most ${fmtSize(f.max, 'iec')}`);
   return parts.join(' · ');
 }
 
@@ -1208,9 +1318,10 @@ function recentWhere(e) {
   if (e.exact) extra.push('Exact');
   const kinds = (e.kinds || []).map((k) => FILTER_LABEL[k]).filter(Boolean);
   if (kinds.length) extra.push(kinds.join(' or '));
-  if (typeof e.min === 'number' && typeof e.max === 'number') extra.push(`${fmtSize(e.min)} to ${fmtSize(e.max)}`);
-  else if (typeof e.min === 'number') extra.push(`≥ ${fmtSize(e.min)}`);
-  else if (typeof e.max === 'number') extra.push(`≤ ${fmtSize(e.max)}`);
+  // The size filter's bounds as it takes them: KiB, MiB, GiB (filtersText).
+  if (typeof e.min === 'number' && typeof e.max === 'number') extra.push(`${fmtSize(e.min, 'iec')} to ${fmtSize(e.max, 'iec')}`);
+  else if (typeof e.min === 'number') extra.push(`≥ ${fmtSize(e.min, 'iec')}`);
+  else if (typeof e.max === 'number') extra.push(`≤ ${fmtSize(e.max, 'iec')}`);
   return [where, ...extra].join(' · ');
 }
 
@@ -1344,6 +1455,15 @@ function showFolder({ keep = false, select = null } = {}) {
   if (shown && state.cursor >= 0) keepInView(state.cursor);
 }
 
+// Settings → Interface's "List each folder from the server when I open it" (gui.json browseLive):
+// every way into a folder (a click, Up, Back and Forward, the crumbs, a typed address, a pin) asks
+// for it listed from the server ({ fresh: true }), unless Refresh or F5 already does (`live`). The
+// backend doesn't list one again that it listed in the last few seconds, and opens one from the
+// file list (saying so) when the server can't be reached.
+function freshly(live = false) {
+  return state.browseLive && !live ? { fresh: true } : {};
+}
+
 // Opens a folder: `server` '' is All servers' own top; `top` a server's top. The answer comes
 // as "browseResult"; the old rows stay until then.
 // `history`: a move Back or Forward (not a new place), with the `scroll` the place had.
@@ -1381,7 +1501,7 @@ function browseTo(server, path, top, { select = null, live = false, keep = false
   Object.assign(b, { server, path, top, loading: true, error: '', pendingSelect: select, keepSelection: keep || (live && sameFolder) });
   renderBrowseBar();
   renderEmpty();
-  send({ type: 'browse', id: b.id, remote: server, path, top, live });
+  send({ type: 'browse', id: b.id, remote: server, path, top, live, ...freshly(live) });
 }
 
 // Where browse is, to reopen there while the window runs.
@@ -1443,7 +1563,7 @@ function onBrowseResult(msg) {
   }
   Object.assign(b, {
     loading: false, error: msg.error || '', path: msg.path, top: msg.top, crumbs: msg.crumbs || [],
-    source: msg.source || '', age: msg.age || 0, refreshing: !!msg.refreshing, listError: msg.listError || '',
+    source: msg.source || '', age: msg.age || 0, unreached: !!msg.unreached, refreshing: !!msg.refreshing, listError: msg.listError || '',
     severalRoots: !!msg.severalRoots, uploadable: !!msg.uploadable && !msg.error,
   });
   // `ord`: the backend's order (folders first, A to Z), the default one.
@@ -1681,8 +1801,12 @@ function renderBrowseBar() {
     const parts = [];
     if (b.source === 'list') parts.push(`from the file list, ${fmtAge(b.age)} old`);
     else if (b.source === 'live') parts.push(b.age < 5 ? 'listed from the server' : `listed from the server ${fmtAge(b.age)} ago`);
+    // Settings → Interface lists each folder from the server: this one couldn't be, so it shows what
+    // grab had ("from the file list, 5 min old: Main can't be reached").
+    const unreached = b.unreached && parts.length ? `: <span class="bad">${esc(`${b.server} can’t be reached`)}</span>` : '';
     if (b.refreshing) parts.push('refreshing the list');
-    status.innerHTML = (b.refreshing ? '<span class="spinner"></span>' : '') + esc(parts.join(' · ')) +
+    status.innerHTML = (b.refreshing ? '<span class="spinner"></span>' : '') + esc(parts[0] || '') + unreached +
+      esc(parts.slice(1).map((p) => ` · ${p}`).join('')) +
       (b.listError ? ` · <span class="bad" title="${esc(b.listError)}">list refresh failed</span>` : '');
   }
   status.title = status.textContent; // in full, when a narrow window cuts it short
@@ -1779,7 +1903,7 @@ function goAddress() {
   b.typed = { server };
   b.loading = true;
   renderBrowseBar();
-  send({ type: 'browse', id: b.id, remote: server, path, typed: true });
+  send({ type: 'browse', id: b.id, remote: server, path, typed: true, ...freshly() });
 }
 
 const SUGGEST_MAX = 12;   // rows in the address field's list
@@ -2221,7 +2345,7 @@ function openPin(server, path) {
   b.loading = true;
   renderBrowseBar();
   renderSuggest();
-  send({ type: 'browse', id: b.id, remote: server, path, pin: true });
+  send({ type: 'browse', id: b.id, remote: server, path, pin: true, ...freshly() });
 }
 
 // Alt+1 to Alt+9: the nth pin as the list shows it.
@@ -2747,12 +2871,14 @@ document.addEventListener('mouseup', (ev) => {
   ev.preventDefault();
   navGo(ev.button === 3 ? -1 : 1);
 }, true);
-$('#browse-refresh').addEventListener('click', () => {
+// ⟳ and F5: the open folder listed from the server again.
+function refreshFolder() {
   const b = state.browse;
   if (b.server) askAccount(b.server, true); // read-only or not, asked again too
   if (b.server) browseTo(b.server, b.path, b.top, { live: true });
   else enterBrowse(); // the list of servers: built again
-});
+}
+$('#browse-refresh').addEventListener('click', refreshFolder);
 $('#query').addEventListener('input', () => {
   showRecent(false);
   if (!state.browse.under) showFolder({ keep: true });
@@ -3618,13 +3744,13 @@ function opsSay(text, bad = false, title = '', act = null) {
   setTimeout(renderOps, from - now + ms + 50);
 }
 
-// "1.2 of 3.4 GiB": the bytes done in the unit of their total.
-function fmtSizeOf(done, total) {
-  if (total < 1024) return `${done} of ${total} B`;
-  const units = ['KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
-  let d = done / 1024, t = total / 1024, u = 0;
-  while (t >= 1024 && u < units.length - 1) { d /= 1024; t /= 1024; ++u; }
-  return `${d.toFixed(1)} of ${t.toFixed(1)} ${units[u]}`;
+// "1.2 of 3.4 GiB": the bytes done in the unit of their total, as fmtSize writes it.
+function fmtSizeOf(done, total, style = formats.size) {
+  const s = sizeStyle(style);
+  if (total < s.base) return `${done} of ${total} B`;
+  let d = done / s.base, t = total / s.base, u = 0;
+  while (fullStep(t, s.base) && u < s.units.length - 1) { d /= s.base; t /= s.base; ++u; }
+  return `${d.toFixed(1)} of ${t.toFixed(1)} ${s.units[u]}`;
 }
 
 // What the change running says now: "Copying holiday to Main:/srv · 1.2 of 3.4 GiB", "Deleting
@@ -5202,7 +5328,7 @@ function fileView(q, st, i) {
     eta: running ? fmtClock(c.eta) : '',
     etaTip: running ? fmtEta(c.eta) : '',
     prio,
-    prioTip: 'Priority in the folder: higher ones start first, and running files of 2 MiB and more share ' +
+    prioTip: `Priority in the folder: higher ones start first, and running files of ${fmtSize(2 * 1048576)} and more share ` +
       'the folder’s connections and speed by it',
     slots: fileSlots(c, s, up),
   };
@@ -6833,10 +6959,10 @@ function renderTotalSpeed() {
   el.replaceChildren(part('↓', speeds.texts[0], down), ' · ', part('↑', speeds.texts[1], up), ` ${speeds.unit}${counts}`);
 }
 
-// Speeds side by side in one unit, the larger one's (as fmtSpeed would show it), or MiB/s (`mib`:
-// the limits' unit, while one shows beside them): { texts, unit }.
+// Speeds side by side in one unit, the larger one's (as fmtSpeed would show it, in the window's
+// sizes), or MiB/s (`mib`: the limits' unit, while one shows beside them): { texts, unit }.
 function sharedSpeeds(values, mib) {
-  const units = ['KiB/s', 'MiB/s', 'GiB/s', 'TiB/s', 'PiB/s'];
+  const s = sizeStyle(formats.size);
   let div = 1;
   let unit = 'B/s';
   if (mib) {
@@ -6844,12 +6970,12 @@ function sharedSpeeds(values, mib) {
     unit = 'MiB/s';
   } else {
     let v = Math.max(...values.map((x) => Math.round(x)));
-    if (v >= 1024) {
+    if (v >= s.base) {
       let u = 0;
-      v /= 1024;
-      div = 1024;
-      while (v >= 1024 && u < units.length - 1) { v /= 1024; div *= 1024; ++u; }
-      unit = units[u];
+      v /= s.base;
+      div = s.base;
+      while (fullStep(v, s.base) && u < s.units.length - 1) { v /= s.base; div *= s.base; ++u; }
+      unit = `${s.units[u]}/s`;
     }
   }
   return { texts: values.map((x) => (div === 1 ? String(Math.round(x)) : (x / div).toFixed(1))), unit };
@@ -7256,6 +7382,7 @@ function onInit(msg) {
   if (typeof msg.verifyDownloads === 'boolean') $('#verify-on').checked = msg.verifyDownloads;
   if (msg.uploadExisting) setUploadExisting(msg.uploadExisting, false);
   setTheme(msg.theme, false);
+  takeInterface(msg); // browseLive, dateFormat, sizeFormat and Windows' date patterns (locale)
   if (msg.ssh) conn.ssh = msg.ssh;
   takeConnection(msg.connection);
   renderRemotes();
@@ -7393,6 +7520,110 @@ $('#theme-set').addEventListener('keydown', (ev) => {
   if (mode !== state.theme) setTheme(mode);
   $('#theme-set').querySelector(`[data-mode="${mode}"]`).focus();
 });
+
+// ---- settings: interface's folders and formats (SETTINGS.md 3.6, chunk 3) -----------------------
+// gui.json's browseLive (each folder opened is listed from the server: freshly), dateFormat and
+// sizeFormat (formats). A choice applies here at once and goes to the backend as setSetting, whose
+// answer ("setting") says what it holds before the head says "Saved". init brings them with
+// Windows' date patterns; "locale" brings the patterns again when Windows' Region settings change.
+const FORMAT_SETS = {
+  dateFormat: { group: '#date-set', values: ['iso', 'windows'], get: () => formats.date, set: (v) => { formats.date = v; } },
+  sizeFormat: { group: '#size-set', values: ['iec', 'explorer', 'si'], get: () => formats.size, set: (v) => { formats.size = v; } },
+};
+const SIZE_EXAMPLE = 1572864; // 1.5 MiB: "1.5 MiB", "1.5 MB", "1.6 MB"
+
+// The page as the settings are: the switch, each group's checked choice (its one Tab stop), the
+// examples (now, as ISO and like Windows; 1.5 MiB in each size) and Windows' patterns in the hint.
+function renderInterface() {
+  $('#browse-live').checked = !!state.browseLive;
+  for (const f of Object.values(FORMAT_SETS)) {
+    for (const b of $(f.group).querySelectorAll('button[data-format]')) {
+      const on = b.dataset.format === f.get();
+      b.setAttribute('aria-checked', String(on));
+      b.tabIndex = on ? 0 : -1;
+    }
+  }
+  const now = Date.now() / 1000;
+  for (const b of $('#date-set').querySelectorAll('button[data-format]')) {
+    b.querySelector('.example').textContent = fmtDate(now, false, b.dataset.format);
+    b.title = b.textContent.replace(/\s+/g, ' ').trim(); // in full when a wide date is cut short
+  }
+  for (const b of $('#size-set').querySelectorAll('button[data-format]')) {
+    b.querySelector('.example').textContent = fmtSize(SIZE_EXAMPLE, b.dataset.format);
+  }
+  const l = formats.locale;
+  $('#date-patterns').textContent = l && l.shortDate ? `${l.shortDate} ${l.shortTime || ''}`.trim() : 'not known';
+}
+
+// The window again in the formats chosen: Browse's rows (the Modified column fitted to them), the
+// Downloads table, the status bar's speeds, the viewer's header and this page's examples. Texts
+// already said (a dialog that is open, a result in the footer) keep theirs.
+function applyFormats() {
+  fitDateColumn();
+  renderRows();
+  renderQueue();
+  renderTotalSpeed();
+  drawSpeedGraph();
+  if (viewer.open && viewer.list[viewer.index]) $('#viewer-info').textContent = viewerInfo(viewer.list[viewer.index]);
+  renderInterface();
+}
+
+// A date or size choice (Settings → Interface): applied at once, and sent.
+function chooseFormat(key, value) {
+  const f = FORMAT_SETS[key];
+  if (!f.values.includes(value) || value === f.get()) return;
+  f.set(value);
+  applyFormats();
+  askSaved(`setting:${key}`);
+  send({ type: 'setSetting', key, value, token: ++conn.token });
+}
+
+// The backend's word (init, a "setting" answer, "locale"): what it holds; the formats applied
+// again only when something changed. A word this page doesn't know is the default.
+function takeInterface(m) {
+  if (typeof m.browseLive === 'boolean') state.browseLive = m.browseLive;
+  let changed = false;
+  if (m.locale && typeof m.locale === 'object' && JSON.stringify(m.locale) !== JSON.stringify(formats.locale)) {
+    formats.locale = m.locale;
+    changed = formats.date === 'windows';
+  }
+  for (const [key, f] of Object.entries(FORMAT_SETS)) {
+    if (!(key in m)) continue;
+    const v = f.values.includes(m[key]) ? m[key] : f.values[0];
+    if (v !== f.get()) {
+      f.set(v);
+      changed = true;
+    }
+  }
+  if (changed) applyFormats();
+  else renderInterface();
+}
+
+$('#browse-live').addEventListener('change', (ev) => {
+  state.browseLive = ev.target.checked;
+  askSaved('setting:browseLive');
+  send({ type: 'setSetting', key: 'browseLive', value: state.browseLive, token: ++conn.token });
+});
+// Each format's radio group, as Appearance's: a click chooses; ← ↑ the one before, → ↓ the next
+// (around the ends), Home and End the first and the last, each choosing and taking the focus.
+for (const [key, f] of Object.entries(FORMAT_SETS)) {
+  const group = $(f.group);
+  group.addEventListener('click', (ev) => {
+    const b = ev.target.closest('button[data-format]');
+    if (b) chooseFormat(key, b.dataset.format);
+  });
+  group.addEventListener('keydown', (ev) => {
+    if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+    const n = f.values.length;
+    const at = f.values.indexOf(f.get());
+    const to = { ArrowLeft: at - 1, ArrowUp: at - 1, ArrowRight: at + 1, ArrowDown: at + 1, Home: 0, End: n - 1 }[ev.key];
+    if (to === undefined) return;
+    ev.preventDefault();
+    const value = f.values[(to + n) % n];
+    chooseFormat(key, value);
+    group.querySelector(`[data-format="${value}"]`).focus();
+  });
+}
 
 $('#refresh-lists').addEventListener('click', () => {
   send({ type: 'refreshLists', remote: state.remote });
@@ -7688,6 +7919,13 @@ const SETTINGS_FIND = [
     words: 'speed limit bandwidth throttle rate schedule times night day MiB/s slow' },
   { page: 'interface', id: 'appearance-panel', label: 'Appearance',
     words: 'theme dark light auto mode colour color look windows title bar night' },
+  { page: 'interface', id: 'folders-panel', label: 'List each folder from the server when I open it',
+    words: 'folders refresh reload force live listing list browse f5 fresh stale up to date entering open' },
+  { page: 'interface', id: 'dates-panel', label: 'Dates and times',
+    words: 'date time format formats iso regional region locale windows clock 12 24 hour am pm modified day month year' },
+  { page: 'interface', id: 'sizes-panel', label: 'Sizes and speeds',
+    words: 'size sizes filesize file format formats units bytes kib mib gib kb mb gb kilobytes megabytes decimal ' +
+      'binary 1000 1024 explorer speed speeds' },
   { page: 'updates', id: 'updates-panel', label: 'Check for updates once a day',
     words: 'updates version release new github automatic check now upgrade' },
   { page: '', id: 'open-config', label: 'Open grab.conf',
@@ -7713,6 +7951,7 @@ function showSettingsPage(id, focus = false) {
     tab.tabIndex = on ? 0 : -1;
     $(`#page-${p.id}`).hidden = !on;
   }
+  if (id === 'interface') renderInterface(); // its date examples are of now
   if (focus) $(`#tab-${id}`).focus();
 }
 
@@ -8011,6 +8250,8 @@ function onSetting(msg) {
   } else if (msg.key === 'nameReplace') {
     replaceChar.replace = msg.value ?? null;
     renderReplace();
+  } else if (msg.key === 'browseLive' || msg.key in FORMAT_SETS) {
+    takeInterface({ [msg.key]: msg.value });
   } else if (msg.key in conn.values) {
     conn.values[msg.key] = msg.value ?? null;
   }
@@ -8778,6 +9019,7 @@ if (webview) {
       case 'theme': setTheme(msg.mode, false); onSettingAnswer('theme', msg); break;
       case 'verify': case 'updateCheck': onSwitchAnswer(msg); break;
       case 'setting': onSetting(msg); break;
+      case 'locale': takeInterface({ locale: msg.locale }); break;
       case 'parallel': onParallelAnswer(msg); break;
       case 'schedule': onScheduleSaved(msg); break;
       case 'activity': onActivity(msg); break;
@@ -9542,6 +9784,14 @@ document.addEventListener('keydown', (ev) => {
     ev.key === 'BrowserBack' || ev.key === 'BrowserForward') {
     ev.preventDefault();
     navGo(ev.key === 'ArrowLeft' || ev.key === 'BrowserBack' ? -1 : 1);
+  } else if (ev.key === 'F5' && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && !ev.metaKey && !textField(ev.target) &&
+    !(ev.target instanceof Element && ev.target.closest('select'))) {
+    // Explorer's Refresh (SETTINGS.md 3.6): the open folder listed from the server again, as ⟳
+    // does while it shows; not in a field, a dialog or Settings. Never the page reloading (a debug
+    // build's F5), which would lose what the window shows.
+    ev.preventDefault();
+    const refresh = $('#browse-refresh');
+    if (!refresh.hidden && !refresh.disabled) refreshFolder();
   } else if ((ev.key === 'f' && ev.ctrlKey) || (ev.key === '/' && document.activeElement.tagName !== 'INPUT')) {
     ev.preventDefault();
     $('#query').focus();

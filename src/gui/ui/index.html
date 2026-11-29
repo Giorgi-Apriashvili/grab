@@ -61,7 +61,7 @@
                role="combobox" aria-autocomplete="list" aria-controls="suggest" aria-expanded="false">
         <div id="suggest" class="suggest" role="listbox" hidden></div>
       </div>
-      <button id="browse-refresh" type="button" class="subtle icon-btn" title="List this folder from the server again" aria-label="Refresh">
+      <button id="browse-refresh" type="button" class="subtle icon-btn" title="List this folder from the server again (F5)" aria-label="Refresh" aria-keyshortcuts="F5">
         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3"/></svg>
       </button>
     </div>
@@ -556,6 +556,54 @@
           </div>
           <div class="hint">Applies at once, the title bar too. Windows' own dialogs (choosing a folder or a file,
             questions) and the tray icon's menu keep Windows' look.</div>
+        </section>
+
+        <!-- Decision 6: gui.json browseLive, off by default; F5 lists the open folder from the server either way. -->
+        <section id="folders-panel" class="setting">
+          <div class="setting-row">
+            <span class="section-title">Folders</span>
+            <label class="switch">
+              <input id="browse-live" type="checkbox" role="switch" aria-describedby="browse-live-hint">
+              <span class="track" aria-hidden="true"></span>
+              <span>List each folder from the server when I open it</span>
+            </label>
+          </div>
+          <div class="hint" id="browse-live-hint">Off: a folder opens right away from the server's file list (fetched
+            again every 15 minutes), and ⟳ or F5 lists it from the server. On: every folder you open is listed from
+            the server: about 0.3 s each on a fast server, longer when grab has to log in first, and it takes one of
+            the server's connections; the Contents column then has no item counts. When the server can't be reached,
+            the folder opens from the file list and says so, and for the next minute folders open from the list
+            straight away rather than wait for the server, until ⟳ or F5 lists one from it again.</div>
+        </section>
+
+        <!-- Decision 7: gui.json dateFormat and sizeFormat, this window only: the grab command keeps ISO dates
+             and KiB, which scripts read. Each choice shows its example, written by the page's own formatter. -->
+        <section id="dates-panel" class="setting">
+          <div class="setting-row">
+            <span id="date-title" class="section-title">Dates and times</span>
+            <div class="segmented format-set" id="date-set" role="radiogroup" aria-labelledby="date-title">
+              <button type="button" data-format="iso" role="radio" aria-checked="true" tabindex="0">ISO <span class="example"></span></button>
+              <button type="button" data-format="windows" role="radio" aria-checked="false" tabindex="-1">Like Windows <span class="example"></span></button>
+            </div>
+          </div>
+          <div class="hint">ISO reads the same everywhere and sorts as text. Like Windows uses your own short date and
+            time from Windows' Region settings (<span id="date-patterns"></span>), and follows them when they change.
+            Either way, a column sorts by the time itself.</div>
+        </section>
+
+        <section id="sizes-panel" class="setting">
+          <div class="setting-row">
+            <span id="size-title" class="section-title">Sizes and speeds</span>
+            <div class="segmented format-set" id="size-set" role="radiogroup" aria-labelledby="size-title">
+              <button type="button" data-format="iec" role="radio" aria-checked="true" tabindex="0">KiB <span class="example"></span></button>
+              <button type="button" data-format="explorer" role="radio" aria-checked="false" tabindex="-1">KB like Explorer <span class="example"></span></button>
+              <button type="button" data-format="si" role="radio" aria-checked="false" tabindex="-1">kB decimal <span class="example"></span></button>
+            </div>
+          </div>
+          <div class="hint">KiB, MiB and GiB step by 1024, as grab has always written them. File Explorer writes KB,
+            MB and GB for the same steps; decimal kB, MB and GB step by 1000, as drive makers and many Linux tools
+            count. The speed limits, the speed schedule and the size filter still take MiB/s and MiB. This window
+            only: the grab command keeps ISO dates and KiB, which scripts read.</div>
         </section>
       </section>
 

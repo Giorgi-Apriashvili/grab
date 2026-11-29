@@ -261,12 +261,30 @@ GuiState gui_state_from(const json::Value* doc) {
         if (const auto n = number(r->find("minutes"))) a.minutes = *n;
         s.auto_retry = auto_retry::clamped(a);
     }
+    // Missing, or of another kind or a word this grab doesn't know: the default, as the theme.
+    if (const auto* on = doc->find("browseLive"); on != nullptr && on->kind == json::Value::Kind::boolean) {
+        s.browse_live = on->boolean;
+    }
+    if (const auto f = doc->string_of("dateFormat"); f && is_date_format(*f)) s.date_format = *f;
+    if (const auto f = doc->string_of("sizeFormat"); f && is_size_format(*f)) s.size_format = *f;
     return s;
 }
 
 } // namespace
 
 bool is_theme(std::string_view name) { return name == "auto" || name == "light" || name == "dark"; }
+
+bool is_date_format(std::string_view name) { return name == "iso" || name == "windows"; }
+
+bool is_size_format(std::string_view name) { return name == "iec" || name == "explorer" || name == "si"; }
+
+util::DateStyle date_style_of(std::string_view name) {
+    return name == "windows" ? util::DateStyle::windows : util::DateStyle::iso;
+}
+
+util::SizeStyle size_style_of(std::string_view name) {
+    return name == "explorer" ? util::SizeStyle::explorer : name == "si" ? util::SizeStyle::si : util::SizeStyle::iec;
+}
 
 bool theme_is_dark(std::string_view theme, bool windows_dark) {
     if (theme == "light") return false;
@@ -395,6 +413,14 @@ std::string gui_state_to_json(const GuiState& state) {
         r.set("times", Value::make_number(state.auto_retry.times));
         r.set("minutes", Value::make_number(state.auto_retry.minutes));
         root.set("autoRetry", std::move(r));
+    }
+    // Settings → Interface: not the defaults only, as the theme.
+    if (state.browse_live) root.set("browseLive", Value::make_bool(true));
+    if (state.date_format != "iso" && is_date_format(state.date_format)) {
+        root.set("dateFormat", Value::make_string(state.date_format));
+    }
+    if (state.size_format != "iec" && is_size_format(state.size_format)) {
+        root.set("sizeFormat", Value::make_string(state.size_format));
     }
     return json::stringify(root);
 }

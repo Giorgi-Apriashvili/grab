@@ -6,6 +6,7 @@
 #include "auto_retry.hpp"
 #include "json.hpp"
 #include "schedule.hpp"
+#include "util.hpp"
 
 #include <array>
 #include <cstddef>
@@ -128,11 +129,26 @@ struct GuiState {
     // only). gui.json's "autoRetry" {on, times, minutes}, written only when not the default (off, 3
     // times, 5 minutes); a value out of range is brought into it, one of another kind ignored.
     auto_retry::Settings auto_retry;
+    // Settings → Interface (SETTINGS.md 3.6), the window's only: list each folder from the server
+    // when Browse opens it (gui.json's "browseLive", off), and how dates and sizes are written
+    // ("dateFormat": is_date_format; "sizeFormat": is_size_format). Each is written only when not
+    // the default, as the theme: an older grab ignores them, and saving its settings drops them.
+    bool browse_live = false;
+    std::string date_format = "iso";
+    std::string size_format = "iec";
     bool operator==(const GuiState&) const = default;
 };
 
 // Settings → Appearance's choices: "auto", "light" or "dark".
 [[nodiscard]] bool is_theme(std::string_view name);
+// Settings → Interface's dates: "iso" (2026-11-30 14:05) or "windows" (the user's regional format).
+[[nodiscard]] bool is_date_format(std::string_view name);
+// Its sizes: "iec" (KiB, MiB: 1024), "explorer" (KB, MB like File Explorer: 1024) or "si" (kB,
+// MB: 1000).
+[[nodiscard]] bool is_size_format(std::string_view name);
+// The styles util's texts follow in the window for those names (anything else: grab's own).
+[[nodiscard]] util::DateStyle date_style_of(std::string_view name);
+[[nodiscard]] util::SizeStyle size_style_of(std::string_view name);
 // Whether the window is dark under `theme` while Windows' apps are dark (`windows_dark`, its
 // AppsUseLightTheme) or not: Light and Dark hold it, anything else is Auto and follows Windows.
 [[nodiscard]] bool theme_is_dark(std::string_view theme, bool windows_dark);

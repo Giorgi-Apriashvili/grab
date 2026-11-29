@@ -42,6 +42,9 @@ TEST_CASE("gui state round-trips through JSON and a file") {
     s.downloads.sort = SortOrder{"progress", "desc"};
     s.downloads.widths = {{"name", 320}, {"status", 200}};
     s.theme = "dark";
+    s.browse_live = true;
+    s.date_format = "windows";
+    s.size_format = "si";
 
     CHECK(parse_gui_state(gui_state_to_json(s)) == s);
     CHECK(parse_gui_state("{}").update_check); // on unless switched off
@@ -204,6 +207,68 @@ TEST_CASE("the window's Appearance: Light and Dark are kept, Auto is not written
     CHECK_FALSE(is_theme(""));
     CHECK_FALSE(is_theme("Auto"));
     CHECK_FALSE(is_theme("system"));
+}
+
+TEST_CASE("Settings → Interface: folders listed live and the formats are kept when not the default, anything else the default") {
+    // Off, ISO and KiB unless chosen; the defaults aren't written, so the gui.json an older grab
+    // saves (which drops the keys) says the same.
+    const GuiState none = parse_gui_state("{}");
+    CHECK_FALSE(none.browse_live);
+    CHECK(none.date_format == "iso");
+    CHECK(none.size_format == "iec");
+    CHECK(none == GuiState{});
+    const auto plain = gui_state_to_json(GuiState{});
+    for (const char* key : {"\"browseLive\"", "\"dateFormat\"", "\"sizeFormat\""}) {
+        CAPTURE(key);
+        CHECK(plain.find(key) == std::string::npos);
+    }
+    GuiState s;
+    s.browse_live = true;
+    s.date_format = "windows";
+    s.size_format = "explorer";
+    const auto text = gui_state_to_json(s);
+    CHECK(text.find(R"("browseLive":true)") != std::string::npos);
+    CHECK(text.find(R"("dateFormat":"windows")") != std::string::npos);
+    CHECK(text.find(R"("sizeFormat":"explorer")") != std::string::npos);
+    CHECK(parse_gui_state(text) == s);
+    s.size_format = "si";
+    CHECK(parse_gui_state(gui_state_to_json(s)).size_format == "si");
+    // Never set so, but never written either.
+    GuiState odd;
+    odd.date_format = "rfc";
+    odd.size_format = "bytes";
+    CHECK(gui_state_to_json(odd).find("Format") == std::string::npos);
+    // Missing, a later grab's word, the wrong case or kind: the default, each on its own.
+    for (const char* bad : {R"({"browseLive":"yes"})", R"({"browseLive":1})", R"({"browseLive":null})",
+                            R"({"dateFormat":"Windows"})", R"({"dateFormat":"locale"})", R"({"dateFormat":1})",
+                            R"({"sizeFormat":"kib"})", R"({"sizeFormat":"KB"})", R"({"sizeFormat":["si"]})"}) {
+        CAPTURE(bad);
+        const auto g = parse_gui_state(bad);
+        CHECK_FALSE(g.browse_live);
+        CHECK(g.date_format == "iso");
+        CHECK(g.size_format == "iec");
+    }
+    const auto mixed = parse_gui_state(R"({"browseLive":true,"dateFormat":"days","sizeFormat":"si"})");
+    CHECK(mixed.browse_live);
+    CHECK(mixed.date_format == "iso");
+    CHECK(mixed.size_format == "si");
+
+    CHECK(is_date_format("iso"));
+    CHECK(is_date_format("windows"));
+    CHECK_FALSE(is_date_format(""));
+    CHECK_FALSE(is_date_format("ISO"));
+    CHECK(is_size_format("iec"));
+    CHECK(is_size_format("explorer"));
+    CHECK(is_size_format("si"));
+    CHECK_FALSE(is_size_format("kB"));
+    // The styles the host's own texts take in the window (util::format_size, util::local_date).
+    CHECK(size_style_of("iec") == util::SizeStyle::iec);
+    CHECK(size_style_of("explorer") == util::SizeStyle::explorer);
+    CHECK(size_style_of("si") == util::SizeStyle::si);
+    CHECK(size_style_of("bytes") == util::SizeStyle::iec);
+    CHECK(date_style_of("windows") == util::DateStyle::windows);
+    CHECK(date_style_of("iso") == util::DateStyle::iso);
+    CHECK(date_style_of("") == util::DateStyle::iso);
 }
 
 TEST_CASE("the window is dark under Dark, light under Light, and as Windows' apps are under Auto") {

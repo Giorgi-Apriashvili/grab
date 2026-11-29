@@ -3769,6 +3769,438 @@ try {
     sent.length = 0;
   }
 
+  // ---- Settings → Interface: folders listed from the server, dates and sizes (SETTINGS.md 3.6, chunk 3) ----
+  // The formatters (sizes in KiB, KB like Explorer and decimal kB, as the host writes them; dates in
+  // ISO or a Windows pattern), every place the window shows a date, a size or a speed, what is typed
+  // staying MiB, the Modified column fitting a wide pattern, the Interface page's choices with their
+  // examples and the backend's answers, the folders' switch with `fresh` on every way into a folder,
+  // the footer when the server can't be reached, and F5.
+  {
+    settings.asked.clear();
+    const formatsWas = { date: formats.date, size: formats.size, locale: formats.locale };
+    const remotesWas = state.remotes;
+    const remoteWas = state.remote;
+    const b = state.browse;
+    const browseWas = { ...b };
+    const hitsWas = state.hits;
+    const navWas = state.nav;
+    const status = () => $('#settings-status').textContent;
+    const quiet = () => { clearTimeout(settings.savedTimer); settings.saved = null; renderStatus(); };
+    const press = (k, mods = {}, target = document.activeElement || document.body) => {
+      const ev = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...mods });
+      target.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+    const flat = (el) => el.textContent.replace(/\s+/g, ' ').trim();
+    const STYLES = ['iec', 'explorer', 'si'];
+
+    // Sizes: the host's own table (tests/test_util.cpp), in each style; a value that would read as
+    // a whole step of its unit is the next unit's 1.0.
+    const sizes = [[0, '0 B', '0 B', '0 B'], [999, '999 B', '999 B', '999 B'], [1000, '1000 B', '1000 B', '1.0 kB'],
+      [1023, '1023 B', '1023 B', '1.0 kB'], [1024, '1.0 KiB', '1.0 KB', '1.0 kB'], [1536, '1.5 KiB', '1.5 KB', '1.5 kB'],
+      [999949, '976.5 KiB', '976.5 KB', '999.9 kB'], [999999, '976.6 KiB', '976.6 KB', '1.0 MB'], [1048575, '1.0 MiB', '1.0 MB', '1.0 MB'],
+      [1572864, '1.5 MiB', '1.5 MB', '1.6 MB'], [1048523571, '999.9 MiB', '999.9 MB', '1.0 GB'],
+      [1073636966, '1023.9 MiB', '1023.9 MB', '1.1 GB'], [1073741823, '1.0 GiB', '1.0 GB', '1.1 GB'], [13367823676, '12.4 GiB', '12.4 GB', '13.4 GB']];
+    check('formats: sizes as the host writes them: KiB, KB like Explorer, decimal kB; one that rounds to a whole step is the next unit\'s',
+      sizes.map(([n]) => STYLES.map((st) => fmtSize(n, st))), sizes.map(([, ...want]) => want));
+    check('formats: KiB unless chosen; nothing for no size', [formats.size, fmtSize(1572864), fmtSize(null), fmtSize(undefined)], ['iec', '1.5 MiB', '', '']);
+    check('formats: a change\'s progress in the unit of its total, in each style',
+      STYLES.map((st) => [fmtSizeOf(1288490188, 3650722201, st), fmtSizeOf(10, 900, st), fmtSizeOf(500, 1000, st)]),
+      [['1.2 of 3.4 GiB', '10 of 900 B', '500 of 1000 B'], ['1.2 of 3.4 GB', '10 of 900 B', '500 of 1000 B'], ['1.3 of 3.7 GB', '10 of 900 B', '0.5 of 1.0 kB']]);
+
+    // Dates: Windows' patterns, turned into text by the page (its Intl can't see a custom format).
+    const mon = new Date(2026, 10, 30, 14, 5, 9); // a Monday afternoon
+    const tue = new Date(2006, 0, 3, 0, 7, 4);    // a Tuesday just after midnight
+    const es = { months: ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'] };
+    const gen = { months: Array.from({ length: 12 }, (_, i) => `M${i + 1}`), monthsGenitive: Array.from({ length: 12 }, (_, i) => `G${i + 1}`),
+      monthsShort: Array.from({ length: 12 }, (_, i) => `m${i + 1}`), days: Array.from({ length: 7 }, (_, i) => `D${i}`),
+      daysShort: Array.from({ length: 7 }, (_, i) => `d${i}`), am: 'vorm.', pm: 'nachm.' };
+    const patterns = [
+      ['d.M.yyyy', {}, '30.11.2026', '3.1.2006'],
+      ['dd/MM/yy', {}, '30/11/26', '03/01/06'],
+      ['M/d/yyyy h:mm tt', {}, '11/30/2026 2:05 PM', '1/3/2006 12:07 AM'],
+      ['yyyy-MM-dd', {}, '2026-11-30', '2006-01-03'],
+      ['HH:mm:ss', {}, '14:05:09', '00:07:04'],
+      ['H:mm', {}, '14:05', '0:07'],
+      ['hh:mm:ss t', {}, '02:05:09 P', '12:07:04 A'],
+      ['y yy yyyyy', {}, '26 26 2026', '6 06 2006'],
+      ['ddd, d MMM yyyy', {}, 'Mon, 30 Nov 2026', 'Tue, 3 Jan 2006'],
+      ['dddd MMMM', {}, 'Monday November', 'Tuesday January'],
+      ["dd 'de' MMMM 'de' yyyy", es, '30 de noviembre de 2026', '03 de enero de 2006'],
+      ["h 'o''clock' tt", {}, "2 o'clock PM", "12 o'clock AM"],
+      ["''yy''", {}, "'26'", "'06'"],
+      ["'unclosed d", {}, 'unclosed d', 'unclosed d'],
+      ['d MMMM yyyy', gen, '30 G11 2026', '3 G1 2006'],     // with the day's number: genitive
+      ['MMMM yyyy', gen, 'M11 2026', 'M1 2006'],            // without: the plain name
+      ["'d' MMMM, dddd", gen, 'd M11, D1', 'd M1, D2'],     // a quoted d isn't the day
+      ['ddd MMM tt', gen, 'd1 m11 nachm.', 'd2 m1 vorm.'],
+      ['gg yyyy.MM.dd.', {}, ' 2026.11.30.', ' 2006.01.03.'],    // an era: none known, none written
+      ['d M yyyy gg', { era: 'A.D.' }, '30 11 2026 A.D.', '3 1 2006 A.D.'], // Latin's short date
+      ["g 'g'", { era: '<&>' }, '<&> g', '<&> g'],
+      ['tt', { am: '', pm: '' }, '', ''],
+    ];
+    check('formats: Windows patterns: d dd ddd dddd, M MM MMM MMMM (genitive beside the day), y yy yyyy, h hh H HH, m mm, s ss, t tt, g gg, quoted text',
+      patterns.map(([p, names]) => [fmtPattern(mon, p, names), fmtPattern(tue, p, names)]), patterns.map(([, , a, z]) => [a, z]));
+    const t = mon.getTime() / 1000;
+    const deLoc = { shortDate: 'dd.MM.yyyy', shortTime: 'HH:mm', longTime: 'HH:mm:ss', ...gen };
+    formats.locale = null;
+    check('formats: dates in ISO by default; with seconds; like Windows without Windows\' patterns yet: ISO',
+      [formats.date, fmtDate(t), fmtDate(t, true), fmtDate(t, false, 'windows'), fmtDate(0), fmtDate(NaN, false, 'windows')],
+      ['iso', '2026-11-30 14:05', '2026-11-30 14:05:09', '2026-11-30 14:05', '', '']);
+    formats.locale = deLoc;
+    check('formats: like Windows: the short date and time, the long time for seconds',
+      [fmtDate(t, false, 'windows'), fmtDate(t, true, 'windows'), fmtDate(t), fmtDate(t, false, 'iso')],
+      ['30.11.2026 14:05', '30.11.2026 14:05:09', '2026-11-30 14:05', '2026-11-30 14:05']);
+
+    // Every place: Browse's rows and summary, the viewer's header, the Downloads table, the status
+    // bar, Properties, a delete's confirmation, the existing-file question, the upload dialog, a
+    // copy's progress, Space's question, the priority's tooltip.
+    state.remotes = [{ name: 'Main', host: 'h', user: 'u' }];
+    state.remote = 'Main';
+    Object.assign(b, { server: 'Main', path: '/srv', top: false, under: null, loading: false, error: '', crumbs: [], source: 'list', age: 60, unreached: false });
+    state.hits = [{ name: 'a.mkv', path: '/srv/a.mkv', size: 1572864, modified: t, remote: 'Main' },
+      { name: 'sub', path: '/srv/sub', dir: true, items: 3, modified: t, remote: 'Main' }];
+    state.resultNote = '1 folder, 1 file';
+    state.selected = new Set([0]);
+    state.cursor = 0;
+    const rowCells = () => {
+      const r = $('#rows .row[data-i="0"]');
+      return [r.querySelector('.size').textContent, r.querySelector('.modified').textContent, r.querySelector('.modified').title.split(' · ')[0]];
+    };
+    renderRows();
+    const isoRow = [rowCells(), $('#summary').textContent, viewerInfo(state.hits[0])];
+    formats.date = 'windows';
+    formats.size = 'si';
+    applyFormats();
+    check('formats: Browse\'s Size and Modified (its tooltip with seconds), the selection\'s size, the viewer\'s header: ISO and KiB, then the choices',
+      [isoRow, [rowCells(), $('#summary').textContent, viewerInfo(state.hits[0])]],
+      [[['1.5 MiB', '2026-11-30 14:05', '2026-11-30 14:05:09'], '1 folder, 1 file · 1 selected (1.5 MiB)', '1.5 MiB · 2026-11-30 14:05'],
+        [['1.6 MB', '30.11.2026 14:05', '30.11.2026 14:05:09'], '1 folder, 1 file · 1 selected (1.6 MB)', '1.6 MB · 30.11.2026 14:05']]);
+    const dlRun = file(701, { status: 'running', bytes: 1048576, total: 4 * 1048576, speed: 2 * 1048576 });
+    check('formats: the Downloads table: a row\'s size pair and speed, a speed, a folder file\'s priority tooltip',
+      [dlView(dlRun).size, dlView(dlRun).speed, fmtSpeed(12.3 * 1048576), fmtSpeed(512.4)],
+      ['1.0 MB / 4.2 MB', '2.1 MB/s', '12.9 MB/s', '512 B/s']);
+    state.limits.down.on = false;
+    state.limits.up.on = false;
+    state.queue = [dlRun];
+    renderQueue();
+    onSpeed({ type: 'speed', total: 12.3 * 1048576 });
+    const barSi = $('#total-speed').textContent;
+    speedHist.length = 0;
+    upHist.length = 0;
+    speedHist.push(1572864);
+    drawSpeedGraph();
+    const graphSi = $('#speed-graph').title;
+    state.queue = [dlRun, file(703, { dir: 'up', status: 'running', name: 'u.mkv', path: '/srv/u.mkv', into: '/srv', source: 'E:\\u.mkv', local: 'E:\\u.mkv', dest: '' })];
+    renderQueue();
+    onSpeed({ type: 'speed', total: 12.3 * 1048576, up: 3 * 1048576 });
+    const bothSi = $('#total-speed').textContent;
+    state.limits.up = { on: true, mibps: 4, source: 'own' };
+    renderTotalSpeed();
+    const limited = $('#total-speed').textContent;
+    state.limits.up = { on: false, mibps: 5 };
+    check('formats: the status bar\'s totals and the graph\'s peak follow; beside a limit, MiB/s (the limits\' unit)',
+      [barSi, graphSi, bothSi, limited], ['↓ 12.9 MB/s total · 1 running', 'Total speed over the last minute (peak 1.6 MB/s)',
+        '↓ 12.9 · ↑ 3.1 MB/s · 1 running · 1 uploading', '↓ 12.3 · ↑ 3.0 of 4 MiB/s · 1 running · 1 uploading']);
+    state.queue = [];
+    renderQueue();
+    onSpeed({ type: 'speed', total: 0, up: 0 });
+    const props = document.createElement('div');
+    props.innerHTML = propsHtml({ name: 'a.mkv', server: 'Main', path: '/srv/a.mkv',
+      data: { kind: 'file', size: 1572864, modified: t, accessed: t, free: 13367823676 } });
+    const propRows = Object.fromEntries([...props.querySelectorAll('tr')].map((r) => [r.querySelector('th').textContent, r.querySelector('td').textContent]));
+    props.innerHTML = propsHtml({ name: 'sub', server: 'Main', path: '/srv/sub', data: { kind: 'folder', modified: t },
+      size: { bytes: 13367823676, files: 3, folders: 1 } });
+    const folderSize = [...props.querySelectorAll('tr')].find((r) => r.querySelector('th').textContent === 'Size').querySelector('td').textContent;
+    check('formats: Properties: size, dates with seconds, free space, a folder\'s size',
+      [propRows.Size, propRows.Modified, propRows.Accessed, propRows['Free on Main'], folderSize],
+      ['1.6 MB (1,572,864 bytes)', '30.11.2026 14:05:09', '30.11.2026 14:05:09', '13.4 GB', '13.4 GB (13,367,823,676 bytes) · 3 files, 1 folder']);
+    props.innerHTML = deleteHtml({ server: 'Main', picks: [{ name: 'a.mkv', size: 1572864 }, { name: 'sub', dir: true }], pins: [],
+      counts: { files: 3, folders: 1, bytes: 13367823676 } });
+    check('formats: a delete\'s confirmation: each file\'s size and the folders\' total',
+      [[...props.querySelectorAll('.up-what .muted')].map((x) => x.textContent), props.querySelector('.fo-counts').textContent],
+      [['1.6 MB', ''], '3 files and 1 folder · 13.4 GB']);
+    existingDialog({ count: 1, files: [{ name: 'a.mkv', size: 1572864, modified: t, mineSize: 1048575, mineModified: t }] }, () => {});
+    const asked = [...$('#modal-body').querySelectorAll('table.existing td')].map((x) => x.textContent);
+    closeModal(false);
+    check('formats: the existing-file question: both copies\' sizes and dates', asked,
+      ['a.mkv', '1.0 MB · 30.11.2026 14:05', '1.6 MB · 30.11.2026 14:05']);
+    props.innerHTML = uploadHtml({ server: 'Main', dir: '/srv', items: [{ name: 'a.mkv', bytes: 1572864 }, { name: 'd', dir: true, files: 2, bytes: 13367823676 }],
+      count: 2, files: 3, bytes: 13369396540, phase: 'ready', free: 13367823676, short: true });
+    check('formats: the upload dialog: each item, the total, free space and the shortfall',
+      [[...props.querySelectorAll('.up-what .muted')].map((x) => x.textContent), flat(props.querySelector('.up-notes')),
+        flat(props.querySelector('.up-ok')), flat(props.querySelector('.up-warn'))],
+      [['1.6 MB', '2 files, 13.4 GB'], '3 files, 13.4 GB in all', '✓ You can write here · 13.4 GB free',
+        'Not enough space: 13.4 GB free, 13.4 GB needed. Upload anyway only if room will be made first.']);
+    const lastWas = lastDownload;
+    lastDownload = { dest: 'C:\\D', groups: [{ remote: 'Main', mode: 'file', items: ['/srv/a.mkv'] }], remember: true };
+    onSpaceShort({ type: 'spaceShort', drive: 'C:', need: 13367823676, free: 1572864, queued: 1048575 });
+    const spaceSaid = flat($('#modal-body').querySelector('p'));
+    closeModal(false);
+    lastDownload = lastWas;
+    check('formats: a copy\'s progress on the server, and Space\'s question',
+      [runningText({ op: 'copy', text: 'Copying holiday to Main:/srv', progress: { bytes: 1288490188, totalBytes: 3650722201 } }), spaceSaid],
+      ['Copying holiday to Main:/srv · 1.3 of 3.7 GB',
+        'This download needs about 13.4 GB, and downloads already queued there still need 1.0 MB. C: has 1.6 MB free.']);
+    // What is typed stays MiB: the size filter's words, a recent search's, the limits and the schedule.
+    const filtersWas = { ...state.filters };
+    Object.assign(state.filters, { min: 1073741824, max: null });
+    const filterSaid = filtersText();
+    Object.assign(state.filters, filtersWas);
+    check('formats: what is typed stays MiB: the size filter and a recent search\'s bounds, the limits, the limits beside the speeds',
+      [filterSaid, recentWhere({ server: 'Main', path: '/srv', min: 104857600, max: 1073741824 }), fmtMiBps(5),
+        $('#limit-value').getAttribute('aria-label'), sharedSpeeds([1572864], true).unit],
+      ['at least 1.0 GiB', 'Main › /srv · 100.0 MiB to 1.0 GiB', '5 MiB/s', 'Download speed limit in MiB/s', 'MiB/s']);
+    // The Modified column fits a wide pattern (names and AM/PM), ISO's 108 px otherwise; past the
+    // most it shortens with "…" (the tooltip has the whole).
+    const colWidth = () => Math.round($('#rows .row .modified').getBoundingClientRect().width);
+    const cut = () => { const m = $('#rows .row .modified'); return m.scrollWidth > m.clientWidth; };
+    formats.date = 'iso';
+    applyFormats();
+    const widths = [colWidth(), cut()];
+    formats.date = 'windows';
+    formats.locale = { ...deLoc, shortDate: 'ddd dd.MM.yyyy', shortTime: 'h:mm tt', days: EN_NAMES.days, daysShort: EN_NAMES.daysShort, am: 'AM', pm: 'PM' };
+    applyFormats();
+    widths.push(colWidth(), cut(), $('#rows .row .modified').textContent);
+    formats.locale = { ...deLoc, shortDate: 'dddd, d. MMMM yyyy', shortTime: 'HH:mm', months: EN_NAMES.months, monthsGenitive: EN_NAMES.months, days: EN_NAMES.days };
+    applyFormats();
+    widths.push(colWidth());
+    formats.date = 'iso';
+    applyFormats();
+    widths.push(colWidth(), cut());
+    check('formats: the Modified column: 108 px for ISO, as wide as a Windows pattern needs (to 220 px), back to 108',
+      [widths[0], widths[1], widths[2] > 108 && widths[2] < 220, widths[3], widths[4], widths[5], widths[6], widths[7]],
+      [108, false, true, false, 'Mon 30.11.2026 2:05 PM', 220, 108, false]);
+    formats.locale = deLoc;
+
+    // The page: Folders, Dates and times, Sizes and speeds after Appearance, each choice with its
+    // example; a click or a key chooses, applies at once and goes to the backend; "Saved" only with
+    // its answer.
+    formats.date = 'iso';
+    formats.size = 'iec';
+    applyFormats();
+    openSettings(false, 'interface');
+    check('interface: Appearance, Folders, Dates and times, Sizes and speeds on the Interface page',
+      [[...$('#page-interface').querySelectorAll(':scope > section.setting')].map((x) => x.id), $('#page-interface').hidden],
+      [['appearance-panel', 'folders-panel', 'dates-panel', 'sizes-panel'], false]);
+    const radios = (sel) => [...$(sel).querySelectorAll('button[data-format]')];
+    const look = (sel) => radios(sel).map((x) => `${x.dataset.format}:${x.getAttribute('aria-checked')}:${x.tabIndex}`);
+    check('interface: two radio groups named by their titles, ISO and KiB chosen',
+      [['#date-set', '#size-set'].map((sel) => [$(sel).getAttribute('role'), $(`#${$(sel).getAttribute('aria-labelledby')}`).textContent,
+        radios(sel).map((x) => x.getAttribute('role'))]), look('#date-set'), look('#size-set')],
+      [[['radiogroup', 'Dates and times', ['radio', 'radio']], ['radiogroup', 'Sizes and speeds', ['radio', 'radio', 'radio']]],
+        ['iso:true:0', 'windows:false:-1'], ['iec:true:0', 'explorer:false:-1', 'si:false:-1']]);
+    const now = Date.now() / 1000;
+    const dateExamples = radios('#date-set').map((x) => x.querySelector('.example').textContent);
+    const wantWindows = [fmtDate(now, false, 'windows'), fmtDate(now - 60, false, 'windows'), fmtDate(now + 60, false, 'windows')];
+    check('interface: the examples: now in ISO and like Windows; 1.5 MiB in each size; Windows\' patterns in the hint',
+      [/^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(dateExamples[0]), wantWindows.includes(dateExamples[1]), /^\d\d\.\d\d\.\d{4} \d\d:\d\d$/.test(dateExamples[1]),
+        radios('#size-set').map(flat), $('#date-patterns').textContent],
+      [true, true, true, ['KiB 1.5 MiB', 'KB like Explorer 1.5 MB', 'kB decimal 1.6 MB'], 'dd.MM.yyyy HH:mm']);
+    check('interface: the hints: what listing costs, F5, the fallback; MiB still typed; the grab command keeps ISO and KiB',
+      [['0.3 s', 'one of the server\'s connections', 'no item counts', 'F5', 'can\'t be reached', 'until ⟳ or F5 lists one from it again']
+        .map((w) => flat($('#browse-live-hint')).includes(w)),
+        ['still take MiB/s and MiB', 'grab command keeps ISO dates and KiB'].map((w) => flat($('#sizes-panel')).includes(w))],
+      [[true, true, true, true, true, true], [true, true]]);
+    quiet();
+    sent.length = 0;
+    renderRows();
+    radios('#date-set')[1].click();
+    const clicked = [sent.map((m) => JSON.stringify(m)), formats.date, look('#date-set'), $('#rows .row .modified').textContent, status()];
+    onSetting({ type: 'setting', key: 'dateFormat', value: 'windows', token: conn.token });
+    check('interface: Like Windows: applied at once, setSetting sent; "✓ Saved" only with the answer',
+      [clicked, status()], [[[JSON.stringify({ type: 'setSetting', key: 'dateFormat', value: 'windows', token: conn.token })], 'windows',
+        ['iso:false:-1', 'windows:true:0'], '30.11.2026 14:05', ''], '✓ Saved']);
+    quiet();
+    sent.length = 0;
+    radios('#date-set')[1].click();
+    check('interface: the chosen one again sends nothing', sent.length, 0);
+    radios('#size-set')[0].focus();
+    const keyed = [];
+    for (const k of ['ArrowRight', 'ArrowRight', 'ArrowRight', 'ArrowLeft', 'Home', 'End', 'ArrowDown', 'ArrowUp']) {
+      const taken = press(k);
+      keyed.push(`${k}:${taken}:${formats.size}:${document.activeElement.dataset.format}`);
+    }
+    check('interface: the sizes\' keys go around, Home and End to the ends; each chooses, applies and is sent',
+      [keyed, sent.filter((m) => m.key === 'sizeFormat').map((m) => m.value), $('#rows .row .size').textContent],
+      [['ArrowRight:true:explorer:explorer', 'ArrowRight:true:si:si', 'ArrowRight:true:iec:iec', 'ArrowLeft:true:si:si', 'Home:true:iec:iec',
+        'End:true:si:si', 'ArrowDown:true:iec:iec', 'ArrowUp:true:si:si'], ['explorer', 'si', 'iec', 'si', 'iec', 'si', 'iec', 'si'], '1.6 MB']);
+    check('interface: other keys, and arrows with Ctrl or Alt, are left alone',
+      [press('Enter'), press('a'), press('ArrowRight', { ctrlKey: true }), press('ArrowDown', { altKey: true }), formats.size], [false, false, false, false, 'si']);
+    onSetting({ type: 'setting', key: 'sizeFormat', value: 'explorer', token: conn.token, error: 'gui.json: Access is denied.' });
+    check('interface: a refusal says Not saved and why; the window shows what the backend holds',
+      [status(), formats.size, look('#size-set'), $('#rows .row .size').textContent],
+      ['Not saved: gui.json: Access is denied.', 'explorer', ['iec:false:-1', 'explorer:true:0', 'si:false:-1'], '1.5 MB']);
+    quiet();
+    document.activeElement.blur();
+    // The backend's word: init's, an answer's, Windows' patterns again ("locale"); a word this page
+    // doesn't know is the default.
+    sent.length = 0;
+    takeInterface({ dateFormat: 'rfc', sizeFormat: 7 });
+    const odd = [formats.date, formats.size];
+    takeInterface({ dateFormat: 'windows', sizeFormat: 'si', browseLive: false });
+    takeInterface({ locale: { ...deLoc, shortDate: 'yyyy/M/d', shortTime: 'H:mm' } });
+    check('interface: the backend\'s words, nothing sent back; Windows\' new patterns show at once',
+      [odd, formats.date, formats.size, $('#rows .row .modified').textContent, $('#date-patterns').textContent, sent.length],
+      [['iso', 'iec'], 'windows', 'si', '2026/11/30 14:05', 'yyyy/M/d H:mm', 0]);
+    // Like Windows chosen in Settings, which hides the list: back in Browse the Modified column fits
+    // en-US's dates, none cut.
+    formats.date = 'iso';
+    formats.locale = { shortDate: 'M/d/yyyy', shortTime: 'h:mm tt', longTime: 'h:mm:ss tt', ...EN_NAMES };
+    applyFormats();
+    sent.length = 0;
+    radios('#date-set')[1].click();
+    onSetting({ type: 'setting', key: 'dateFormat', value: 'windows', token: conn.token });
+    quiet();
+    closeSettings();
+    check('interface: Like Windows chosen in Settings: back in Browse the column fits the dates, none cut',
+      [$('#search-view').hidden, colWidth() > 108, [...$('#rows').querySelectorAll('.modified')].some((m) => m.scrollWidth > m.clientWidth),
+        $('#rows .row .modified').textContent], [false, true, false, '11/30/2026 2:05 PM']);
+    // A pattern's own text is text, in the cell and its tooltip.
+    formats.locale = { ...deLoc, shortDate: "'<b>\"&' d", longTime: "'<i>' H" };
+    applyFormats();
+    const odd2 = $('#rows .row .modified');
+    check('interface: a pattern\'s quoted <, & and " show as written, never markup',
+      [odd2.textContent, odd2.title.startsWith('<b>"& 30 <i> 14 · '), $('#rows').querySelectorAll('b, i').length],
+      ['<b>"& 30 14:05', true, 0]);
+    formats.locale = deLoc;
+    openSettings(false, 'interface');
+
+    // The least window (744 × 560 inside) with Windows' en-US patterns: the page fits its width, and
+    // each choice shows whole beside its title or under it.
+    {
+      const bodyWas = [document.body.style.width, document.body.style.height];
+      document.body.style.width = '744px';
+      document.body.style.height = '560px';
+      formats.locale = { shortDate: 'M/d/yyyy', shortTime: 'h:mm tt', longTime: 'h:mm:ss tt', ...EN_NAMES };
+      showSettingsPage('interface');
+      const page = $('#page-interface');
+      const right = page.getBoundingClientRect().right;
+      const fit = [page.scrollWidth <= page.clientWidth,
+        [...page.querySelectorAll('.setting, .format-set')].every((x) => x.getBoundingClientRect().right <= right + 0.5),
+        [...page.querySelectorAll('.format-set button')].map((x) => x.scrollWidth <= x.clientWidth)];
+      check('interface: at the least window every choice shows whole and the page fits its width', fit,
+        [true, true, [true, true, true, true, true]]);
+      document.body.style.width = bodyWas[0];
+      document.body.style.height = bodyWas[1];
+      formats.locale = deLoc;
+      renderInterface();
+    }
+
+    // Folders: the switch sends browseLive; with it on, every way into a folder asks for it listed
+    // from the server (fresh), Refresh and F5 still `live`; All servers' top is the page's own.
+    const browsed = () => sent.filter((m) => m.type === 'browse');
+    const last = () => {
+      const m = browsed().pop();
+      return m ? Object.keys(m).filter((k) => ['live', 'fresh', 'typed', 'pin'].includes(k) && m[k]).join(',') || 'plain' : 'none';
+    };
+    sent.length = 0;
+    $('#browse-live').click();
+    const switched = [sent.map((m) => [m.type, m.key, m.value]), state.browseLive, status()];
+    onSetting({ type: 'setting', key: 'browseLive', value: true, token: conn.token });
+    check('interface: the folders\' switch sends browseLive; "Saved" with the answer', [switched, status(), $('#browse-live').checked],
+      [[[['setSetting', 'browseLive', true]], true, ''], '✓ Saved', true]);
+    quiet();
+    closeSettings();
+    state.nav = { back: [], fwd: [], cur: null };
+    const ways = [];
+    sent.length = 0;
+    browseTo('Main', '/srv/tv', false);
+    ways.push(`click:${last()}`);
+    b.loading = false;
+    browseUp();
+    ways.push(`up:${last()}`);
+    b.loading = false;
+    navGo(-1);
+    ways.push(`back:${last()}`);
+    b.loading = false;
+    $('#address').value = 'Main:/srv/films';
+    goAddress();
+    ways.push(`typed:${last()}`);
+    b.typed = null;
+    b.loading = false;
+    openPin('Main', '/srv/tv');
+    ways.push(`pin:${last()}`);
+    b.typed = null;
+    b.loading = false;
+    sent.length = 0;
+    refreshFolder();
+    ways.push(`refresh:${last()}`);
+    b.loading = false;
+    sent.length = 0;
+    browseTo('', '', true);
+    ways.push(`all servers:${last()}`);
+    state.browseLive = false;
+    sent.length = 0;
+    browseTo('Main', '/srv/tv', false);
+    ways.push(`off:${last()}`);
+    check('interface: with the switch on every way into a folder asks for it fresh; Refresh lists it live; off as before',
+      ways, ['click:fresh', 'up:fresh', 'back:fresh', 'typed:typed,fresh', 'pin:pin,fresh', 'refresh:live', 'all servers:none', 'off:plain']);
+    // The server couldn't be reached: the folder from the file list (or an earlier listing), saying so.
+    state.flash = null;
+    b.loading = true;
+    onBrowseResult({ type: 'browseResult', id: b.id, remote: 'Main', path: '/srv/tv', top: false, items: [], source: 'list', age: 300, unreached: true });
+    const unreached = [$('#browse-status').textContent, ($('#browse-status .bad') || {}).textContent];
+    b.loading = true;
+    onBrowseResult({ type: 'browseResult', id: b.id, remote: 'Main', path: '/srv/tv', top: false, items: [], source: 'live', age: 0 });
+    check('interface: a folder the server couldn\'t list says where it came from and why; a fresh one as before',
+      [unreached, $('#browse-status').textContent], [['from the file list, 5 min old: Main can’t be reached', 'Main can’t be reached'], 'listed from the server']);
+
+    // F5: the open folder from the server again, as ⟳; never the page's reload; not in a field, a
+    // dialog or Settings; only F5 itself.
+    const f5 = (target, mods = {}, loading = false) => {
+      b.loading = loading; // each F5 sent opens the folder anew: ⟳ waits for its answer
+      renderBrowseBar();
+      sent.length = 0;
+      const taken = press('F5', mods, target);
+      return `${taken}:${last()}`;
+    };
+    const keysF5 = [f5($('#results')), f5(document.body), f5($('#dl-body')), f5($('#query')), f5($('#results'), { ctrlKey: true }),
+      f5($('#results'), { shiftKey: true }), f5($('#results'), {}, true)];
+    b.loading = false;
+    Object.assign(b, { server: '', top: true });
+    renderBrowseBar();
+    keysF5.push(f5($('#results')));
+    Object.assign(b, { server: 'Main', path: '/srv/tv', top: false });
+    renderBrowseBar();
+    openSettings(false, 'interface');
+    keysF5.push(f5($('#browse-live')));
+    closeSettings();
+    showModal({ title: 't', html: '<p>x</p>', ok: 'OK' });
+    keysF5.push(f5($('#modal-body')));
+    closeModal(false);
+    check('interface: F5 lists the open folder again (from the list, the page, Downloads); not in a field, while one opens, at All servers\' top, in Settings or a dialog; not Ctrl or Shift+F5',
+      keysF5, ['true:live', 'true:live', 'true:live', 'false:none', 'false:none', 'false:none', 'true:none', 'true:none', 'false:none', 'false:none']);
+    check('interface: ⟳ names its key', [$('#browse-refresh').title, $('#browse-refresh').getAttribute('aria-keyshortcuts')],
+      ['List this folder from the server again (F5)', 'F5']);
+
+    // Find, by the words people use.
+    const found = (text) => findSettings(text).map((x) => x.id);
+    check('interface: Find reaches the folders and the formats',
+      [found('force refresh')[0], found('F5')[0], found('date format')[0], found('am pm')[0], found('filesize')[0], found('kilobytes')[0], found('KB')[0]],
+      ['folders-panel', 'folders-panel', 'dates-panel', 'dates-panel', 'sizes-panel', 'sizes-panel', 'sizes-panel']);
+
+    formats.date = formatsWas.date;
+    formats.size = formatsWas.size;
+    formats.locale = formatsWas.locale;
+    state.browseLive = false;
+    applyFormats();
+    document.documentElement.style.removeProperty('--date-col');
+    Object.assign(b, browseWas);
+    state.hits = hitsWas;
+    state.nav = navWas;
+    state.remotes = remotesWas;
+    state.remote = remoteWas;
+    state.resultNote = '';
+    state.selected = new Set();
+    state.cursor = -1;
+    renderRows();
+    renderBrowseBar();
+    settings.asked.clear();
+    showSettingsPage('servers');
+    sent.length = 0;
+  }
+
   // ---- drops from Explorer (UPLOADS.md 5.10, chunk 4) ---------------------------------------------
   // Every drag is kept from navigating the window; over Browse the overlay says where a drop goes
   // (the folder row under the pointer, else the folder open), Browse's refusals and the places

@@ -25,6 +25,7 @@
 #include "quote.hpp"
 #include "rclone_encoding.hpp"
 #include "rclone_import.hpp"
+#include "regional.hpp"
 #include "remote.hpp"
 #include "schedule.hpp"
 #include "space.hpp"
@@ -243,6 +244,7 @@ App::App(Host host, std::filesystem::path config_path, std::filesystem::path sta
     timings_ = state_.timings;
     verify_downloads_ = state_.verify_downloads;
     auto_retry_.set(state_.auto_retry);
+    apply_formats();
     upload_existing_ = upload::parse_existing(state_.upload_existing).value_or(upload::Existing::ask);
     // The speed limits that hold now; the first tick() tells the page and drops a change that no
     // longer holds.
@@ -998,8 +1000,10 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
     } else if (type == "play") {
         play(*msg);
     } else if (type == "browse") {
+        // live: Refresh or F5; fresh: Settings → Interface lists each folder from the server.
+        const Listing listing = bool_of(*msg, "live") ? Listing::live : bool_of(*msg, "fresh") ? Listing::fresh : Listing::newest;
         run_browse(int_of(*msg, "id"), msg->string_of("remote").value_or(""), msg->string_of("path").value_or(""),
-                   bool_of(*msg, "top"), bool_of(*msg, "live"), false, bool_of(*msg, "typed"), bool_of(*msg, "pin"));
+                   bool_of(*msg, "top"), listing, false, bool_of(*msg, "typed"), bool_of(*msg, "pin"));
     } else if (type == "suggest") {
         suggest(msg->string_of("remote").value_or(""), msg->string_of("path").value_or(""));
     } else if (type == "refreshLists") {
@@ -1366,6 +1370,12 @@ void App::send_init() {
     init.set("verifyDownloads", Value::make_bool(state_.verify_downloads));
     init.set("uploadExisting", str(std::string(upload::name(upload_existing_.load()))));
     init.set("theme", str(state_.theme));
+    // Settings → Interface (SETTINGS.md 3.6): the folders' setting, the formats, and Windows' date
+    // patterns for "Like Windows" (again in "locale" when Windows says they changed).
+    init.set("browseLive", Value::make_bool(state_.browse_live));
+    init.set("dateFormat", str(state_.date_format));
+    init.set("sizeFormat", str(state_.size_format));
+    init.set("locale", regional::to_json(regional::user_patterns()));
     init.set("configPath", str(util::path_to_utf8(config_path_)));
     // Settings → Connection: what grab offers over SSH, from the very lists its logins set
     // (ssh.hpp), so the page can't say other than the code does (decision 3).
@@ -1724,6 +1734,7 @@ void App::start_refresh(const std::string& server, bool asked) {
         walk.reset();
         if (!fetched) act.failed();
         if (fetched) (void)file_list::save(file_list::path_for(lists_dir_, server), *fetched);
+        const bool answered = fetched.has_value();
         bool again = false; // Browse changed the server meanwhile (files_changed): fetched once more
         {
             std::lock_guard inner(lists_mutex_);
@@ -1742,6 +1753,10 @@ void App::start_refresh(const std::string& server, bool asked) {
                                    std::min(std::chrono::minutes(1 << std::min(slot.failures, 4)), std::chrono::minutes(15));
                 ++slot.failures;
             }
+        }
+        if (answered) { // the server answered: folders are listed from it again (unreachable_)
+            std::scoped_lock inner(browse_mutex_);
+            unreachable_.erase(server);
         }
         host_.defer([this, server, again] {
             on_list_refreshed(server);
@@ -1765,7 +1780,7 @@ void App::on_list_refreshed(const std::string& server) {
         browsed = last_browse_;
     }
     if (browsed.id != 0 && browsed.remote == server) {
-        run_browse(browsed.id, browsed.remote, browsed.path, browsed.top, false, true, browsed.typed, browsed.pin);
+        run_browse(browsed.id, browsed.remote, browsed.path, browsed.top, Listing::newest, true, browsed.typed, browsed.pin);
     }
 }
 
@@ -1891,7 +1906,7 @@ Value item_value(const browse::Item& it) {
 
 } // namespace
 
-void App::run_browse(int id, const std::string& remote, const std::string& path, bool top, bool live, bool update,
+void App::run_browse(int id, const std::string& remote, const std::string& path, bool top, Listing listing, bool update,
                      bool typed, bool pin) {
     if (browse_thread_.joinable()) {
         browse_thread_.request_stop();
@@ -1901,7 +1916,7 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
         std::lock_guard lock(browse_mutex_);
         last_browse_ = LastBrowse{.id = id, .remote = remote, .path = path, .top = top, .typed = typed, .pin = pin};
     }
-    browse_thread_ = std::jthread([this, id, remote, path, top, live, update, typed, pin](std::stop_token stop) {
+    browse_thread_ = std::jthread([this, id, remote, path, top, listing, update, typed, pin](std::stop_token stop) {
         const auto t0 = std::chrono::steady_clock::now();
         // A typed address or a pin: a file's path opens its folder, and a failure leaves the
         // window where it was.
@@ -1964,14 +1979,17 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
         std::string select; // a typed file's path: its folder opens with it picked
 
         // A folder's rows: this session's live listing or the list, whichever is newer, else
-        // listed live now.
+        // listed live now (Listing::newest); listed live now (live, fresh: see Listing).
         struct Rows {
             std::vector<browse::Item> items;
             std::string source;
             std::int64_t listed = 0;
             bool new_listing = false; // listed live just now, not kept yet
+            bool unreached = false;   // a fresh listing's stand-in: the server couldn't be reached
         };
         auto rows_of = [&](const std::string& at) -> std::expected<Rows, browse::ListError> {
+            const bool live = listing == Listing::live;
+            const bool fresh = listing == Listing::fresh;
             std::optional<LiveFolder> cached;
             std::optional<std::int64_t> changed; // an upload ended there: older listings aren't shown
             bool dropped = false;
@@ -1986,21 +2004,48 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
             auto from_list = !live && !list_older && view.index ? view.index->folder(at) : std::nullopt;
             // A live listing made after the list was fetched is newer; otherwise the list wins,
             // which also knows the sub-folders' item counts.
-            if (cached && (!from_list || cached->listed > view.list->fetched)) {
-                return Rows{.items = std::move(cached->items), .source = "live", .listed = cached->listed, .new_listing = false};
-            }
-            // The list's rows, unless it shows the folder empty: one the account can't read looks
-            // the same there, so it is listed live once (PINS.md, B6). Not while the server seems
-            // out of reach (its list's refresh failed, or such a listing did in the last minute):
-            // the folder then opens from the list at once rather than wait on a connect.
-            bool out_of_reach = list_failed;
-            if (from_list && from_list->empty() && !out_of_reach) {
+            const bool cached_newer = cached && (!from_list || cached->listed > view.list->fetched);
+            auto newest = [&]() -> std::optional<Rows> {
+                if (cached_newer) {
+                    return Rows{.items = std::move(cached->items), .source = "live", .listed = cached->listed,
+                                .new_listing = false, .unreached = false};
+                }
+                if (from_list) {
+                    return Rows{.items = std::move(*from_list), .source = "list", .listed = view.list->fetched,
+                                .new_listing = false, .unreached = false};
+                }
+                return std::nullopt;
+            };
+            // A listing on the server failed for want of a connection in the last minute.
+            auto away = [&] {
                 std::lock_guard lock(browse_mutex_);
                 const auto it = unreachable_.find(remote);
-                out_of_reach = it != unreachable_.end() && now - it->second < 60;
-            }
-            if (from_list && (!from_list->empty() || out_of_reach)) {
-                return Rows{.items = std::move(*from_list), .source = "list", .listed = view.list->fetched, .new_listing = false};
+                return it != unreachable_.end() && now - it->second < 60;
+            };
+            if (fresh) {
+                // Listed from the server, unless it just was (a double-click, Back then Forward).
+                // While the server seems out of reach, the newest rows there are open at once
+                // rather than wait on a connect.
+                if (cached && now - cached->listed < fresh_for) {
+                    return Rows{.items = std::move(cached->items), .source = "live", .listed = cached->listed,
+                                .new_listing = false, .unreached = false};
+                }
+                if (away()) {
+                    if (auto rows = newest()) {
+                        rows->unreached = true;
+                        return std::move(*rows);
+                    }
+                }
+            } else {
+                // The newer of the two; the list's rows, unless it shows the folder empty: one the
+                // account can't read looks the same there, so it is listed live once (PINS.md, B6).
+                // Not while the server seems out of reach (its list's refresh failed, or such a
+                // listing did in the last minute): the folder then opens from the list at once
+                // rather than wait on a connect.
+                const bool out_of_reach = list_failed || (from_list && from_list->empty() && away());
+                if (cached_newer || (from_list && (!from_list->empty() || out_of_reach))) {
+                    if (auto rows = newest()) return std::move(*rows);
+                }
             }
             proc::RunOptions run;
             run.stop = stop;
@@ -2021,26 +2066,32 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
             if (!got) {
                 act.failed();
                 // The list's empty folder stands when the listing couldn't say (no connection), and
-                // the server counts as out of reach for a minute.
-                if (from_list && browse::empty_stands(got.error())) {
+                // so do the rows a fresh listing would have replaced; the server counts as out of
+                // reach for a minute.
+                if (browse::empty_stands(got.error()) && (from_list || fresh)) {
                     if (!stop.stop_requested()) { // a stopped listing says nothing of the server
                         std::lock_guard lock(browse_mutex_);
                         unreachable_[remote] = unix_now();
                     }
-                    return Rows{.items = std::move(*from_list), .source = "list", .listed = view.list->fetched, .new_listing = false};
+                    if (auto rows = newest()) {
+                        rows->unreached = fresh;
+                        return std::move(*rows);
+                    }
                 }
                 return std::unexpected(got.error());
             }
-            if (from_list) {
+            {
+                // Any listing that worked (⟳ and F5's too) says the server is back.
                 std::lock_guard lock(browse_mutex_);
                 unreachable_.erase(remote);
             }
-            return Rows{.items = std::move(*got), .source = "live", .listed = now, .new_listing = true};
+            return Rows{.items = std::move(*got), .source = "live", .listed = now, .new_listing = true, .unreached = false};
         };
 
         std::vector<browse::Item> items;
         std::string source;
         std::int64_t listed = now;
+        bool unreached = false;
         if (roots_top) {
             if (view.index) {
                 items = view.index->top();
@@ -2101,6 +2152,7 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
             items = std::move(rows->items);
             source = std::move(rows->source);
             listed = rows->listed;
+            unreached = rows->unreached;
             set_crumbs();
         }
         const std::string at = roots_top ? std::string() : folder;
@@ -2115,6 +2167,8 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
         if (!select.empty()) v.set("select", str(select));
         v.set("source", str(source));
         v.set("age", num(static_cast<double>(now - listed)));
+        // Listed from the list (or an earlier listing) because the server couldn't be reached.
+        if (unreached) v.set("unreached", Value::make_bool(true));
         v.set("severalRoots", Value::make_bool(roots.size() > 1));
         // Uploads go into a folder: not the made-up top of several roots (UPLOADS.md 5.10).
         v.set("uploadable", Value::make_bool(!roots_top));
@@ -3276,6 +3330,18 @@ json::Value App::connection_json(const GrabDefaults& defaults) const {
     return v;
 }
 
+void App::apply_formats() const {
+    util::set_size_style(size_style_of(state_.size_format));
+    util::set_date_style(date_style_of(state_.date_format));
+}
+
+void App::locale_changed() {
+    Value v = Value::make_object();
+    v.set("type", str("locale"));
+    v.set("locale", regional::to_json(regional::user_patterns()));
+    post(v);
+}
+
 void App::set_setting(const Value& msg) {
     const std::string key = msg.string_of("key").value_or("");
     const int token = int_of(msg, "token");
@@ -3290,6 +3356,27 @@ void App::set_setting(const Value& msg) {
         if (!error.empty()) v.set("error", str(error));
         post(v);
     };
+    if (key == "browseLive") {
+        // Settings → Interface's folders (gui.json, the window's only): the page sends `fresh` with
+        // each folder it opens while this is on.
+        if (!blank && value->kind != Value::Kind::boolean) return answer(Value::make_bool(state_.browse_live), "on or off");
+        state_.browse_live = !blank && value->boolean;
+        const auto saved = save_state_said();
+        return answer(Value::make_bool(state_.browse_live), saved ? std::string() : saved.error());
+    }
+    if (key == "dateFormat" || key == "sizeFormat") {
+        // Settings → Interface's formats (gui.json): the page writes its own texts in them, and
+        // the host's texts in the window follow from now on (apply_formats).
+        const bool date = key == "dateFormat";
+        std::string& held = date ? state_.date_format : state_.size_format;
+        const std::string word = blank ? std::string(date ? "iso" : "iec")
+                                       : value->kind == Value::Kind::string ? value->str : std::string();
+        if (!(date ? is_date_format(word) : is_size_format(word))) return answer(str(held), "not a format grab knows");
+        held = word;
+        apply_formats();
+        const auto saved = save_state_said();
+        return answer(str(held), saved ? std::string() : saved.error());
+    }
     if (key == "autoRetry") {
         // gui.json (the window's only), applied at once: off ends every wait.
         auto_retry::Settings a = state_.auto_retry;

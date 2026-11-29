@@ -111,6 +111,9 @@ public:
     // gui.json saved as save_state does it, and how that went: for Settings' answer (post_setting).
     [[nodiscard]] std::expected<void, std::string> save_state_said() const;
     void post_import_banner();
+    // UI thread: Windows' regional format changed (WM_SETTINGCHANGE "intl"): the page gets the new
+    // date patterns ("locale"), for dates written like Windows (Settings → Interface).
+    void locale_changed();
     // UI thread, every second: follows the speed schedule, and queues again the transfers whose
     // auto-retry is due (auto_retry_tick).
     void tick();
@@ -406,15 +409,24 @@ private:
                                                                          std::optional<fetch::Listing>& seat,
                                                                          std::stop_token stop);
 
+    // How Browse gets a folder's rows: `newest`, from the file list or this session's live listing,
+    // whichever is newer (listed live when neither has it); `live`, listed from the server now
+    // (Refresh, F5), its failure shown; `fresh`, listed from the server as Settings → Interface's
+    // "List each folder from the server when I open it" asks (SETTINGS.md 3.6), unless it was in
+    // the last fresh_for seconds (a double-click, Back then Forward), with the newest rows standing
+    // in when the server can't be reached (the browse answer's `unreached`), at once while it
+    // couldn't in the last minute.
+    enum class Listing { newest, live, fresh };
+    static constexpr std::int64_t fresh_for = 5;
     // Browse mode: a folder of one server, from its file list when the list holds the folder's
     // contents, else listed live (kept for the session per server and folder). One request at a
-    // time on browse_thread_; a new one stops the last. `top`: the server's top; `live`: list it
-    // live now (Refresh); `update`: the same folder again after its list was refreshed; `typed`:
+    // time on browse_thread_; a new one stops the last. `top`: the server's top; `listing`: where
+    // its rows come from; `update`: the same folder again after its list was refreshed; `typed`:
     // `path` was typed in the address bar (a file's path opens its folder; an error leaves the
     // folder on screen as it was); `pin`: `path` is a pin's from Quick access, taken exactly as
     // saved, never through browse::address_path, and otherwise opened as a typed one (PINS.md 3.3).
     // The answer says which (`typed`, `pin`).
-    void run_browse(int id, const std::string& remote, const std::string& path, bool top, bool live, bool update,
+    void run_browse(int id, const std::string& remote, const std::string& path, bool top, Listing listing, bool update,
                     bool typed, bool pin);
     // Folder names for the address bar's suggestions, from the list and this session's live
     // listings; never from the server. Without a list it starts fetching one ("later": ask again).
@@ -647,9 +659,13 @@ private:
     [[nodiscard]] json::Value connection_json(const GrabDefaults& defaults) const;
     // "setSetting" {key, value, token} (SETTINGS.md 3.11): connectTimeout, ioTimeout, retries and
     // nameReplace into grab.conf [grab] (value null: Default, the line removed), autoRetry {on,
-    // times, minutes} into gui.json; answered "setting" {key, value, token, error?} with what holds
-    // then.
+    // times, minutes}, browseLive (true or false), dateFormat and sizeFormat (is_date_format,
+    // is_size_format) into gui.json (null: the default); answered "setting" {key, value, token,
+    // error?} with what holds then.
     void set_setting(const json::Value& msg);
+    // The host's own texts in the window (util::format_size, util::local_date: errors, notes,
+    // progress) follow Settings → Interface's formats, as state_ holds them.
+    void apply_formats() const;
     // The connection budget for a server, from grab.conf, its host and what grab (or the command)
     // learned, read from limits.json each time.
     [[nodiscard]] int connection_budget(const std::string& remote, const std::string& host,
@@ -920,9 +936,11 @@ private:
     LastBrowse last_browse_;  // the last request, again after a list refresh
     LastBrowse shown_browse_; // the folder the window shows: where a failed typed path leaves it
     std::map<std::pair<std::string, std::string>, LiveFolder> live_folders_; // (server, folder)
-    // When a server last couldn't list a folder the file list shows empty (Unix seconds): for a
-    // minute after that, such folders open from the list at once instead of waiting on another
-    // connect (PINS.md, B6).
+    // When a server last couldn't list a folder the file list shows empty, or one opened while
+    // Settings → Interface lists each folder (Listing::fresh), for want of a connection (Unix
+    // seconds): for a minute after that, or until a listing there works, such folders open from
+    // the list (or an earlier listing) at once instead of waiting on another connect (PINS.md, B6;
+    // SETTINGS.md 3.6).
     std::map<std::string, std::int64_t> unreachable_;
     // Folders uploads changed (server, folder): the end of the last upload there, and whether the
     // folders below it changed too (a folder upload's own). A listing older than that, the file

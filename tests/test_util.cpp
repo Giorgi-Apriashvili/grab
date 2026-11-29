@@ -4,14 +4,17 @@
 #include <doctest/doctest.h>
 
 #ifdef _WIN32
-#include <windows.h> // IWYU pragma: keep (SetEnvironmentVariableW)
+#include <windows.h> // IWYU pragma: keep (SetEnvironmentVariableW, GetDateFormatEx)
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
+#include <format>
 #include <functional>
 #include <optional>
 #include <stop_token>
@@ -125,6 +128,103 @@ TEST_CASE("a date in local time") {
     const auto date = util::local_date(1697346000);
     CAPTURE(date);
     CHECK((date == "2023-10-14" || date == "2023-10-15"));
+}
+
+namespace {
+
+// The process's size and date styles put back after a test: the others read grab's own.
+struct StylesKept {
+    util::SizeStyle size = util::size_style();
+    util::DateStyle date = util::date_style();
+    StylesKept() = default;
+    StylesKept(const StylesKept&) = delete;
+    StylesKept& operator=(const StylesKept&) = delete;
+    ~StylesKept() {
+        util::set_size_style(size);
+        util::set_date_style(date);
+    }
+};
+
+} // namespace
+
+TEST_CASE("sizes in KiB (grab's own), KB like File Explorer, or decimal kB; the window's style for the process") {
+    using util::SizeStyle;
+    const StylesKept kept;
+    // Never set: grab's own, which the grab command keeps.
+    CHECK(util::size_style() == SizeStyle::iec);
+    CHECK(util::format_size(1572864) == "1.5 MiB");
+    struct Case {
+        std::uint64_t bytes;
+        const char* iec;
+        const char* explorer;
+        const char* si;
+    };
+    for (const auto& c : std::array<Case, 14>{{
+             {.bytes = 0, .iec = "0 B", .explorer = "0 B", .si = "0 B"},
+             {.bytes = 999, .iec = "999 B", .explorer = "999 B", .si = "999 B"},
+             {.bytes = 1000, .iec = "1000 B", .explorer = "1000 B", .si = "1.0 kB"},
+             {.bytes = 1023, .iec = "1023 B", .explorer = "1023 B", .si = "1.0 kB"},
+             {.bytes = 1024, .iec = "1.0 KiB", .explorer = "1.0 KB", .si = "1.0 kB"},
+             {.bytes = 1536, .iec = "1.5 KiB", .explorer = "1.5 KB", .si = "1.5 kB"},
+             {.bytes = 999949, .iec = "976.5 KiB", .explorer = "976.5 KB", .si = "999.9 kB"},
+             {.bytes = 999999, .iec = "976.6 KiB", .explorer = "976.6 KB", .si = "1.0 MB"},       // 999.999 kB would read "1000.0 kB"
+             {.bytes = 1048575, .iec = "1.0 MiB", .explorer = "1.0 MB", .si = "1.0 MB"},          // not "1024.0 KiB"
+             {.bytes = 1572864, .iec = "1.5 MiB", .explorer = "1.5 MB", .si = "1.6 MB"},          // 1.5 MiB, Settings' example
+             {.bytes = 1048523571, .iec = "999.9 MiB", .explorer = "999.9 MB", .si = "1.0 GB"},  // 999.95 MiB
+             {.bytes = 1073636966, .iec = "1023.9 MiB", .explorer = "1023.9 MB", .si = "1.1 GB"},
+             {.bytes = 1073741823, .iec = "1.0 GiB", .explorer = "1.0 GB", .si = "1.1 GB"},       // 1 GiB less a byte
+             {.bytes = 13367823676ULL, .iec = "12.4 GiB", .explorer = "12.4 GB", .si = "13.4 GB"},
+         }}) {
+        CAPTURE(c.bytes);
+        CHECK(util::format_size(c.bytes, SizeStyle::iec) == c.iec);
+        CHECK(util::format_size(c.bytes, SizeStyle::explorer) == c.explorer);
+        CHECK(util::format_size(c.bytes, SizeStyle::si) == c.si);
+    }
+    // The largest unit holds whatever is past it.
+    CHECK(util::format_size(1ULL << 60, SizeStyle::iec) == "1024.0 PiB");
+    CHECK(util::format_size(2000000000000000000ULL, SizeStyle::si) == "2000.0 PB");
+    // The window sets the process's style: every host text it shows follows.
+    util::set_size_style(SizeStyle::si);
+    CHECK(util::size_style() == SizeStyle::si);
+    CHECK(util::format_size(1572864) == "1.6 MB");
+    util::set_size_style(SizeStyle::explorer);
+    CHECK(util::format_size(1572864) == "1.5 MB");
+}
+
+TEST_CASE("a day in ISO (grab's own) or in the user's short date from Windows' regional format") {
+    using util::DateStyle;
+    const StylesKept kept;
+    const std::int64_t t = 1697346000;
+    const auto t_t = static_cast<std::time_t>(t);
+    std::tm tm{};
+#ifdef _WIN32
+    REQUIRE(localtime_s(&tm, &t_t) == 0);
+#else
+    REQUIRE(localtime_r(&t_t, &tm) != nullptr);
+#endif
+    const auto iso = std::format("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+    CHECK(util::date_style() == DateStyle::iso);
+    CHECK(util::local_date(t) == iso);
+    CHECK(util::local_date(t, DateStyle::iso) == iso);
+#ifdef _WIN32
+    // What Windows writes for the same day with the user's short date, whatever it is here.
+    SYSTEMTIME st{};
+    st.wYear = static_cast<WORD>(tm.tm_year + 1900);
+    st.wMonth = static_cast<WORD>(tm.tm_mon + 1);
+    st.wDayOfWeek = static_cast<WORD>(tm.tm_wday);
+    st.wDay = static_cast<WORD>(tm.tm_mday);
+    std::array<wchar_t, 128> text{};
+    REQUIRE(GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &st, nullptr, text.data(),
+                            static_cast<int>(text.size()), nullptr) > 0);
+    const auto windows = util::to_utf8(text.data());
+    CAPTURE(windows);
+    CHECK(util::local_date(t, DateStyle::windows) == windows);
+    util::set_date_style(DateStyle::windows);
+    CHECK(util::local_date(t) == windows);
+#else
+    CHECK(util::local_date(t, DateStyle::windows) == iso); // Windows' format only
+#endif
+    CHECK(util::local_date(t, DateStyle::iso) == iso);
 }
 
 TEST_CASE("path round-trips through UTF-8") {
