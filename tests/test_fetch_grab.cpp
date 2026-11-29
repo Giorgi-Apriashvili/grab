@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -51,6 +52,8 @@ struct Fake {
     std::set<int> sftp_fails;          // the logins (from 1) that can't start SFTP
     int no_sftp_from = 0;              // from this login on, the server refuses SFTP (0: never)
     std::atomic<int> closed{0};        // logins up to this one the server has closed: their reads break
+    // An OPEN or STAT of a path it says yes to is done, then the connection breaks (FakeServer's).
+    std::function<bool(const std::string&)> break_at;
     // Every READ's length, when a session's server got it.
     std::vector<std::pair<std::chrono::steady_clock::time_point, std::uint32_t>> asks;
 
@@ -67,6 +70,7 @@ struct Fake {
                 std::lock_guard lock(f.mutex);
                 f.asks.emplace_back(std::chrono::steady_clock::now(), n);
             };
+            if (f.break_at) server.break_at = [&f](const std::string& path) { return f.break_at(path); };
             client.start();
         }
         ~Session() override {
@@ -311,8 +315,11 @@ TEST_CASE("grab engine: the size check on a reused connection the server closed 
         REQUIRE(fake.logins == 2);
         REQUIRE(pool->idle() == 2);
         fake.closed = 2;
-        const auto r = fetch::run(download(dir.path / "g.bin", pool, "/data/g.bin"), connections, {}, {});
+        auto d = download(dir.path / "g.bin", pool, "/data/g.bin");
+        d.retries = 0; // no tries again ([grab] retries, below)
+        const auto r = fetch::run(d, connections, {}, {});
         CHECK(r.outcome == fetch::Outcome::failed);
+        CHECK(r.connection);
         CHECK(r.error == "fake server: the server closed the connection");
         CHECK(fake.logins == 2);
         CHECK(pool->idle() == 0); // neither went back
@@ -320,10 +327,84 @@ TEST_CASE("grab engine: the size check on a reused connection the server closed 
     SUBCASE("a new login that breaks is the answer") {
         auto pool = fake.pool(2);
         fake.closed = 100;
-        const auto r = fetch::run(download(dir.path / "g.bin", pool, "/data/g.bin"), connections, {}, {});
+        auto d = download(dir.path / "g.bin", pool, "/data/g.bin");
+        d.retries = 0;
+        const auto r = fetch::run(d, connections, {}, {});
         CHECK(r.outcome == fetch::Outcome::failed);
         CHECK(r.error == "fake server: the server closed the connection");
+        CHECK(r.connection);
         CHECK(fake.logins == 1);
+    }
+}
+
+TEST_CASE("grab engine: [grab] retries: a connection that fails is tried again that many times, the waits growing; a refused login never") {
+    Fake fake;
+    const std::string content = test::pattern(3u << 10);
+    fake.files["/data/g.bin"] = content;
+    Dir dir("retries");
+    fetch::Connections connections;
+    connections.configure("Fake", 1);
+    auto pool = fake.pool(1);
+    auto d = download(dir.path / "g.bin", pool, "/data/g.bin");
+    const auto timed = [&] {
+        const auto from = std::chrono::steady_clock::now();
+        const auto r = fetch::run(d, connections, {}, {});
+        return std::pair{r, std::chrono::steady_clock::now() - from};
+    };
+
+    SUBCASE("the size check: 0 fails at the first failure, by its connection") {
+        fake.closed = 100;
+        d.retries = 0;
+        const auto [r, took] = timed();
+        CHECK(r.outcome == fetch::Outcome::failed);
+        CHECK(r.connection);
+        CHECK(fake.logins == 1);
+        CHECK(took < 1500ms);
+    }
+    SUBCASE("the size check: 1 tries once more 2 s later, then fails") {
+        fake.closed = 100;
+        d.retries = 1;
+        const auto [r, took] = timed();
+        CHECK(r.outcome == fetch::Outcome::failed);
+        CHECK(r.error == "fake server: the server closed the connection");
+        CHECK(r.connection);
+        CHECK(fake.logins == 2);
+        CHECK(took >= 2s);
+    }
+    SUBCASE("the size check: a try again that gets through fetches the file") {
+        fake.closed = 1;
+        d.retries = 1;
+        const auto [r, took] = timed();
+        REQUIRE_MESSAGE(r.outcome == fetch::Outcome::done, r.error);
+        CHECK(util::read_file(dir.path / "g.bin") == content);
+        CHECK(fake.logins == 2);
+    }
+    SUBCASE("a range whose connection breaks: 0 fails the download") {
+        std::atomic<int> seen{0};
+        fake.break_at = [&](const std::string&) { return ++seen == 2; }; // the size check's STAT, then the range's OPEN
+        d.retries = 0;
+        const auto [r, took] = timed();
+        CHECK(r.outcome == fetch::Outcome::failed);
+        CHECK(r.connection);
+    }
+    SUBCASE("a range whose connection breaks: 1 goes on over a new login") {
+        std::atomic<int> seen{0};
+        fake.break_at = [&](const std::string&) { return ++seen == 2; };
+        d.retries = 1;
+        const auto [r, took] = timed();
+        REQUIRE_MESSAGE(r.outcome == fetch::Outcome::done, r.error);
+        CHECK(util::read_file(dir.path / "g.bin") == content);
+        CHECK(fake.logins == 2);
+        CHECK(took >= 2s);
+    }
+    SUBCASE("a refused login (a wrong password) is never tried again, and isn't the connection's") {
+        fake.fatal_login = true;
+        d.retries = 3;
+        const auto [r, took] = timed();
+        CHECK(r.outcome == fetch::Outcome::failed);
+        CHECK_FALSE(r.connection);
+        CHECK(fake.logins == 1);
+        CHECK(took < 1500ms);
     }
 }
 

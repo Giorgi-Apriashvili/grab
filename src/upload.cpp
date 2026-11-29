@@ -490,49 +490,62 @@ std::string joined(std::string_view dir, std::string_view name) {
 struct Trouble {
     budget::Failure kind = budget::Failure::other;
     std::string why;
+    bool connection = false; // the connection's: a login that didn't get through, a link that broke (Result::connection)
 };
 
 std::unexpected<Trouble> trouble(budget::Failure kind, std::string why) {
-    return std::unexpected(Trouble{.kind = kind, .why = std::move(why)});
+    return std::unexpected(Trouble{.kind = kind, .why = std::move(why), .connection = false});
 }
 
 // Runs `step(client)` on a connection of the server's pool. Its seat first, as a download's size
 // check takes it: a server that refuses connections is asked again 1, 2, 4, 8, then 15 s apart up
-// to fetch::refused_give_up. A reused session the server closed while it sat idle is dropped and,
-// with `again` (a step whose first request changes nothing), the step tried once more on another.
+// to fetch::refused_give_up, and a login that failed otherwise (the network, a timeout, a proxy:
+// the step never ran) u.retries times with the growing waits (transfer::backoff, SETTINGS.md 3.4).
+// A reused session the server closed while it sat idle is dropped and, with `again` (a step whose
+// first request changes nothing), the step tried once more on another.
 template <class T, class Step>
 std::expected<T, Trouble> on_connection(const Upload& u, fetch::Connections& connections, const std::stop_token& stop,
                                         bool again, Step&& step) {
     const auto from = Clock::now();
+    int tries = 0; // logins failed in a row, not refused
     for (int attempt = 0;; ++attempt) {
         if (!connections.acquire(u.server, u.id, stop, false)) return trouble(budget::Failure::other, "stopped");
         std::expected<T, Trouble> r = trouble(budget::Failure::other, "stopped");
+        bool login_failed = false;
         for (bool retried = false;;) {
             std::optional<ssh::Pool::Lease> lease;
             try {
                 lease = u.pool->acquire(stop);
                 if (lease) r = step((*lease)->sftp());
             } catch (const ssh::Error& e) {
-                r = trouble(e.kind, e.what());
+                r = std::unexpected(Trouble{.kind = e.kind, .why = e.what(), .connection = e.kind != budget::Failure::fatal});
+                login_failed = !lease;
             } catch (const sftp::Unavailable& e) { // the server refuses SFTP: the same on every login
                 if (lease) lease->broken();
                 r = trouble(budget::Failure::fatal, e.what());
             } catch (const sftp::Broken& e) {
                 if (lease) lease->broken();
                 if (again && lease && lease->reused() && !std::exchange(retried, true) && !stop.stop_requested()) continue;
-                r = trouble(budget::Failure::other, e.what());
+                r = std::unexpected(Trouble{.kind = budget::Failure::other, .why = e.what(), .connection = true});
             }
             break;
         }
         const bool refused = !r && !stop.stop_requested() && r.error().kind == budget::Failure::refused;
         if (refused) connections.refused(u.server);
         connections.release(u.server, u.id);
-        if (r || !refused || stop.stop_requested() || Clock::now() - from >= fetch::refused_give_up) return r;
+        if (r || stop.stop_requested()) return r;
+        auto pause = std::min(std::chrono::seconds(1 << std::min(attempt, 4)), std::chrono::seconds(15));
+        if (refused) {
+            if (Clock::now() - from >= fetch::refused_give_up) return r;
+        } else if (login_failed && r.error().kind == budget::Failure::other && ++tries <= u.retries) {
+            pause = transfer::backoff(tries);
+        } else {
+            return r;
+        }
         std::mutex wait_m;
         std::condition_variable_any wait_cv;
         std::unique_lock wait_lock(wait_m);
-        wait_cv.wait_for(wait_lock, stop, std::min(std::chrono::seconds(1 << std::min(attempt, 4)), std::chrono::seconds(15)),
-                         [] { return false; });
+        wait_cv.wait_for(wait_lock, stop, pause, [] { return false; });
     }
 }
 
@@ -662,9 +675,10 @@ namespace {
 
 // What the streams came to.
 struct Sent {
-    std::string error;    // a failure that ends the upload
-    bool changed = false; // the local file got shorter while it was read
-    bool gone = false;    // the temp file is no longer on the server
+    std::string error;       // a failure that ends the upload
+    bool connection = false; // `error` is the connection's (Result::connection)
+    bool changed = false;    // the local file got shorter while it was read
+    bool gone = false;       // the temp file is no longer on the server
 };
 
 // The upload's fixed parts while its ranges are sent.
@@ -764,6 +778,7 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
         std::string local_error;    // the local file couldn't be read
         std::optional<budget::Failure> failure;
         std::string error;
+        bool connection = false;    // the error was its connection's: a login that didn't get through, a link that broke
     };
     // Range `i` acknowledged up to the file offset `to`. False: stop sending, the range is done
     // (a split may have shortened it meanwhile).
@@ -821,6 +836,7 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
         } catch (const ssh::Error& e) {
             a.failure = e.kind;
             a.error = e.what();
+            a.connection = e.kind != budget::Failure::fatal;
             return;
         }
         if (!lease) return; // stopped
@@ -1007,6 +1023,7 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
             lease->broken();
             a.failure = budget::Failure::other;
             a.error = e.what();
+            a.connection = true;
         }
     };
 
@@ -1115,7 +1132,10 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
                 const auto now = Clock::now();
                 if (!refused_since) refused_since = now;
                 if (now - *refused_since >= fetch::refused_give_up) {
-                    if (out.error.empty()) out.error = "the server keeps refusing connections: " + a.error;
+                    if (out.error.empty()) {
+                        out.error = "the server keeps refusing connections: " + a.error;
+                        out.connection = true;
+                    }
                     inner.request_stop();
                     return;
                 }
@@ -1123,8 +1143,11 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
                 not_before[i] = now + std::chrono::seconds(1);
                 continue;
             }
-            if (++tries[i] > fetch::max_retries) {
-                if (out.error.empty()) out.error = a.error.empty() ? "the server stopped taking the upload" : a.error;
+            if (++tries[i] > u.retries) {
+                if (out.error.empty()) {
+                    out.error = a.error.empty() ? "the server stopped taking the upload" : a.error;
+                    out.connection = a.connection;
+                }
                 inner.request_stop();
                 return;
             }
@@ -1203,10 +1226,11 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
 
 Result run(const Upload& u, fetch::Connections& connections, const std::function<void(const fetch::Progress&)>& on_progress,
            std::stop_token stop) {
-    auto failed = [](std::string why, std::string note = {}) {
+    auto failed = [](std::string why, std::string note = {}, bool connection = false) {
         Result r;
         r.error = std::move(why);
         r.note = std::move(note);
+        r.connection = connection;
         return r;
     };
     if (!u.pool) return failed("no connection to the server was set up for this upload");
@@ -1280,7 +1304,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
             return s;
         });
         if (stop.stop_requested()) return stopped();
-        if (!start) return failed(start.error().why, note);
+        if (!start) return failed(start.error().why, note, start.error().connection);
         const Caps caps = start->caps;
 
         // A file there: the choice decides, before anything is sent.
@@ -1371,7 +1395,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
                 if (made && !recorded) r.temp = joined(dir, rec.temp);
                 return r;
             }
-            if (!made) return failed(made.error().why, note);
+            if (!made) return failed(made.error().why, note, made.error().connection);
         }
         const Job job{.u = u,
                       .connections = connections,
@@ -1384,7 +1408,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
                       .record_file = record_file};
         // What a stopped or failed upload leaves on the server for the caller, without a record.
         const std::string left = recorded ? std::string() : job.temp;
-        auto ended = [&](Outcome outcome, std::string error) {
+        auto ended = [&](Outcome outcome, std::string error, bool connection = false) {
             Result r;
             r.outcome = outcome;
             r.error = std::move(error);
@@ -1392,6 +1416,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
             r.size = file.size();
             r.mtime_ns = file.mtime_ns();
             r.temp = left;
+            r.connection = connection;
             return r;
         };
 
@@ -1412,7 +1437,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
                 return a->size.value_or(0);
             });
             if (stop.stop_requested()) return ended(Outcome::stopped, {});
-            if (!size) return ended(Outcome::failed, size.error().why);
+            if (!size) return ended(Outcome::failed, size.error().why, size.error().connection);
             changed = file.changed();
             wrong_size = *size != file.size();
         }
@@ -1442,7 +1467,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
             file = std::move(*reopened);
             continue;
         }
-        if (!sent.error.empty()) return ended(Outcome::failed, sent.error);
+        if (!sent.error.empty()) return ended(Outcome::failed, sent.error, sent.connection);
         if (!rec.state.complete()) return ended(Outcome::failed, "the upload ended incomplete");
 
         // In place: the file's time first, then its name by the rules (UPLOADS.md 5.3), the name
@@ -1494,7 +1519,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
             return Placed{.outcome = p->outcome, .placed = p->placed, .clash = p->clash, .note = p->note};
         });
         if (stop.stop_requested() && !placed) return ended(Outcome::stopped, {});
-        if (!placed) return ended(Outcome::failed, placed.error().why);
+        if (!placed) return ended(Outcome::failed, placed.error().why, placed.error().connection);
         result.outcome = placed->outcome;
         result.placed = placed->placed;
         result.clash = placed->clash;

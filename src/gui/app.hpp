@@ -1,5 +1,6 @@
 #pragma once
 
+#include "auto_retry.hpp"
 #include "browse.hpp"
 #include "cli.hpp"
 #include "existing.hpp"
@@ -108,7 +109,8 @@ public:
     // gui.json saved as save_state does it, and how that went: for Settings' answer (post_setting).
     [[nodiscard]] std::expected<void, std::string> save_state_said() const;
     void post_import_banner();
-    // UI thread, every second: follows the speed schedule.
+    // UI thread, every second: follows the speed schedule, and queues again the transfers whose
+    // auto-retry is due (auto_retry_tick).
     void tick();
     // UI thread, every 250 ms, and at once after the user's actions: what changed in the queue
     // goes to the page (DOWNLOADS-UI.md 6.2). The downloads whole ("queue") when they came, went or
@@ -356,6 +358,13 @@ private:
         std::optional<bool> expanded;
         // Restored with failed files: they are queued again when it runs, as a restart did.
         bool retry_failed = false;
+        // Its last run failed by its connection to the server (fetch::Result::connection; a
+        // folder's listing, or some of its files): auto-retry may try it again (auto_retry.hpp).
+        // Set by the run, read when it ends.
+        bool connection_failed = false;
+        // Its last run failed, but not by its connection, and moved some files: the server
+        // answered (auto_retry::End::reached). Set by a folder's run, read when it ends.
+        bool reached = false;
         bool fake = false; // debug builds: GRAB_TEST_FAKE_FOLDER's folder, whose files advance by themselves
     };
 
@@ -601,6 +610,21 @@ private:
     // A failed or cancelled row queued again (Retry): a file goes on from its partial download
     // when one is left. Caller holds mutex_.
     void requeue(Item& item);
+    // Auto-retry (Settings → Connection; auto_retry.hpp), UI thread under mutex_ unless said: what
+    // the schedule knows checked against the rows (one the user retried, paused, cancelled or
+    // removed is forgotten), and those due queued again: a file whole, a folder only its files
+    // that failed by their connection. Takes mutex_.
+    void auto_retry_tick();
+    // "stopRetry" {id}: the row stays Failed and isn't tried again by itself. Takes mutex_.
+    void stop_auto_retry(int id);
+    // Settings → Connection's values: [grab]'s connect_timeout, io_timeout and retries (in seconds
+    // and tries; null: not set) and their built-in values, and the auto-retry settings. Takes
+    // mutex_ (post_servers' thread calls it too).
+    [[nodiscard]] json::Value connection_json(const GrabDefaults& defaults) const;
+    // "setSetting" {key, value, token} (SETTINGS.md 3.11): connectTimeout, ioTimeout and retries
+    // into grab.conf [grab] (value null: Default, the line removed), autoRetry {on, times, minutes}
+    // into gui.json; answered "setting" {key, value, token, error?} with what holds then.
+    void set_setting(const json::Value& msg);
     // The connection budget for a server, from grab.conf, its host and what grab (or the command)
     // learned, read from limits.json each time.
     [[nodiscard]] int connection_budget(const std::string& remote, const std::string& host,
@@ -906,11 +930,13 @@ private:
     std::atomic<bool> settings_busy_{false};
     std::jthread settings_thread_;
 
-    // Guards items_, next_id_, next_gen_, parallel_, learned_, defaults_, leftovers_, copy_undo_.
+    // Guards items_, next_id_, next_gen_, parallel_, learned_, defaults_, leftovers_, copy_undo_,
+    // auto_retry_.
     // Worker threads read parallel_ here rather than state_, which belongs to the UI thread.
     mutable std::mutex mutex_;
     std::condition_variable_any wake_;
     std::vector<std::shared_ptr<Item>> items_;
+    auto_retry::Schedule auto_retry_; // the failed transfers that wait to be tried again by themselves
     int next_id_ = 1;
     int next_gen_ = 1;
     int parallel_ = 4;

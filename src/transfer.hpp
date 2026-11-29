@@ -13,7 +13,7 @@
 
 namespace grab::transfer {
 
-// The pause before a range's next try after `attempt` failures in a row (fetch::max_retries).
+// The pause before a range's next try after `attempt` failures in a row (fetch::Download::retries).
 [[nodiscard]] inline std::chrono::seconds backoff(int attempt) {
     constexpr std::array<int, 6> steps{2, 4, 8, 16, 30, 30};
     return std::chrono::seconds(steps[static_cast<std::size_t>(std::clamp(attempt - 1, 0, 5))]);

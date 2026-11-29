@@ -379,6 +379,7 @@ sched::BigEnd fetch_big(const Job& job, Tree& tree, std::mutex& m, const fs::pat
     d.flow_part = b.flow_part;
     d.on_command = job.on_command;
     d.pool = job.pool;
+    d.retries = job.retries;
     std::error_code ec;
     fs::create_directories(d.target.parent_path(), ec);
     const auto result = fetch::run(d, *job.connections, b.on_progress, b.stop);
@@ -396,6 +397,7 @@ sched::BigEnd fetch_big(const Job& job, Tree& tree, std::mutex& m, const fs::pat
     case fetch::Outcome::exists: // appeared since the question: Retry asks
         end.kind = sched::BigEnd::Kind::failed;
         end.error = result.error;
+        end.connection = result.connection;
         break;
     case fetch::Outcome::stopped:
         end.kind = sched::BigEnd::Kind::stopped;
@@ -543,6 +545,7 @@ bool retry_file(Tree& tree, std::size_t index) {
     auto& f = tree.files[index];
     f.status = State::queued;
     f.error.clear();
+    f.connection = false;
     ++tree.requeued;
     return true;
 }
@@ -623,9 +626,23 @@ void retry_files(Tree& tree, bool all_unfinished) {
         if (f.status == State::failed || (all_unfinished && f.status != State::done && f.status != State::skipped)) {
             f.status = State::queued;
             f.error.clear();
+            f.connection = false;
         }
     }
     ++tree.requeued;
+}
+
+std::size_t retry_connection_files(Tree& tree) {
+    std::size_t n = 0;
+    for (auto& f : tree.files) {
+        if (f.status != State::failed || !f.connection) continue;
+        f.status = State::queued;
+        f.error.clear();
+        f.connection = false;
+        ++n;
+    }
+    ++tree.requeued;
+    return n;
 }
 
 Outcome outcome(const Tree& tree) {
@@ -633,6 +650,7 @@ Outcome outcome(const Tree& tree) {
     for (const auto& f : tree.files) {
         if (f.status == State::failed) {
             if (o.failed++ == 0) o.first_error = f.path + ": " + f.error;
+            if (f.connection) ++o.by_connection;
         } else if (f.status == State::paused || f.status == State::queued) {
             ++o.waiting;
         }
@@ -709,7 +727,7 @@ void take_listing(const Job& job, Tree& tree, std::mutex& m, std::vector<FolderF
 
 } // namespace
 
-std::expected<void, std::string> list(const Job& job, Tree& tree, std::mutex& m, std::stop_token stop) {
+std::expected<void, std::string> list(const Job& job, Tree& tree, std::mutex& m, std::stop_token stop, bool* by_connection) {
     {
         std::lock_guard lock(m);
         if (tree.listed) return {};
@@ -721,7 +739,7 @@ std::expected<void, std::string> list(const Job& job, Tree& tree, std::mutex& m,
     if (stop.stop_requested()) return {};
     if (job.on_command) job.on_command({"sftp", "walk", job.remote_path});
     auto walked = ssh::walk(*job.pool, job.remote_path, ssh::WalkOptions{.connections = std::max(1, seat.connections())},
-                            stop);
+                            stop, by_connection);
     if (stop.stop_requested()) return {};
     if (!walked) return util::fail("cannot list the folder: " + walked.error());
     std::vector<FolderFile> listing;

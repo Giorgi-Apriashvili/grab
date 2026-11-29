@@ -191,12 +191,13 @@
       </div>
       <div id="settings-tabs" class="settings-tabs" role="tablist" aria-orientation="vertical" aria-label="Categories">
         <button type="button" role="tab" id="tab-servers" data-page="servers" aria-controls="page-servers" aria-selected="true" tabindex="0">Servers</button>
+        <button type="button" role="tab" id="tab-connection" data-page="connection" aria-controls="page-connection" aria-selected="false" tabindex="-1">Connection</button>
         <button type="button" role="tab" id="tab-transfers" data-page="transfers" aria-controls="page-transfers" aria-selected="false" tabindex="-1">Transfers</button>
         <button type="button" role="tab" id="tab-interface" data-page="interface" aria-controls="page-interface" aria-selected="false" tabindex="-1">Interface</button>
         <button type="button" role="tab" id="tab-updates" data-page="updates" aria-controls="page-updates" aria-selected="false" tabindex="-1">Updates</button>
       </div>
       <div class="settings-nav-foot">
-        <button id="open-config" type="button" class="subtle" title="Connection settings (bind, connect_timeout, io_timeout) and the other advanced settings">Open grab.conf</button>
+        <button id="open-config" type="button" class="subtle" title="The settings file itself: how searches go (find, skip_hidden) and the other advanced settings">Open grab.conf</button>
       </div>
     </nav>
 
@@ -299,6 +300,26 @@
               <div class="hint">How many connections downloads may open to this server at once. More is faster on
                 servers that limit each connection; too many get refused. Automatic learns from refusals.</div>
               <div class="field-error" data-for="connections"></div></div>
+
+            <!-- SETTINGS.md 3.3: this server's own; blank is Settings → Connection's value (grab.conf [grab]),
+                 else grab's own. Written into its section as "45s" ("off" for 0), blank removes the line. -->
+            <span class="grid-label form-group-title" id="conn-group-title">Connection</span>
+            <div class="hint form-group-hint">This server's own. Blank: as in Settings → Connection.</div>
+
+            <label for="f-bind">Connect from</label>
+            <div><input id="f-bind" type="text" spellcheck="false" placeholder="any address">
+              <div class="hint">The address on this PC its connections leave from, such as a VPN's (blank: any).</div>
+              <div class="field-error" data-for="bind"></div></div>
+
+            <label for="f-connect-timeout">Connecting</label>
+            <div><span class="form-text">Give up after</span> <input id="f-connect-timeout" type="text" inputmode="numeric" class="num">
+              <span class="hint inline-hint" id="f-connect-hint">seconds</span>
+              <div class="field-error" data-for="connectTimeout"></div></div>
+
+            <label for="f-io-timeout">No data</label>
+            <div><span class="form-text">Give up if nothing comes for</span> <input id="f-io-timeout" type="text" inputmode="numeric" class="num">
+              <span class="hint inline-hint" id="f-io-hint">seconds</span>
+              <div class="field-error" data-for="ioTimeout"></div></div>
           </div>
           <div class="form-actions">
             <span class="muted small">Saving first checks the server's host key.</span>
@@ -307,6 +328,102 @@
             <button id="form-save" type="submit" class="primary">Save</button>
           </div>
         </form>
+      </section>
+
+      <section id="page-connection" class="settings-page" role="tabpanel" aria-labelledby="page-connection-title" hidden>
+        <h2 id="page-connection-title" class="page-title">Connection</h2>
+        <p class="page-lead muted">Defaults for every server. A server's own values (Servers › Edit) win, and the grab
+          command's --contimeout and --timeout win over both.</p>
+
+        <!-- SETTINGS.md 3.4: grab.conf [grab] connect_timeout, io_timeout and retries, which the grab command
+             reads too. A number is saved on Enter or when its box is left; Default removes the line. -->
+        <section id="connect-panel" class="setting">
+          <div class="setting-row">
+            <label for="conn-connect" class="section-title">Give up connecting after</label>
+            <span class="num-set" id="conn-connect-set">
+              <input id="conn-connect" type="text" inputmode="numeric" class="num" aria-describedby="conn-connect-why">
+              <span class="unit">seconds</span>
+              <button type="button" class="link num-default" data-key="connectTimeout" hidden>Default</button>
+            </span>
+          </div>
+          <div class="num-why bad" id="conn-connect-why" role="alert" hidden></div>
+          <div class="hint">The time to reach a server and finish the SSH handshake; 0 = no limit, as long as
+            Windows keeps trying. Through a proxy it is at least 2 minutes, because Tor and other proxies are
+            slow to connect. <span id="conn-connect-default"></span></div>
+        </section>
+
+        <section id="io-panel" class="setting">
+          <div class="setting-row">
+            <label for="conn-io" class="section-title">Give up if nothing comes for</label>
+            <span class="num-set" id="conn-io-set">
+              <input id="conn-io" type="text" inputmode="numeric" class="num" aria-describedby="conn-io-why">
+              <span class="unit">seconds</span>
+              <button type="button" class="link num-default" data-key="ioTimeout" hidden>Default</button>
+            </span>
+          </div>
+          <div class="num-why bad" id="conn-io-why" role="alert" hidden></div>
+          <div class="hint">If a server sends nothing for this long (no data received), grab closes that
+            connection; a download or upload then tries again (below) and goes on from where it was. A short
+            time can cut a slow server off; a long one holds a dead connection that long. A search, or verifying a
+            file, keeps its link alive while the server works instead. <span id="conn-io-default"></span></div>
+        </section>
+
+        <section id="retries-panel" class="setting">
+          <div class="setting-row">
+            <label for="conn-retries" class="section-title">Tries again before failing</label>
+            <span class="num-set" id="conn-retries-set">
+              <input id="conn-retries" type="text" inputmode="numeric" class="num" aria-describedby="conn-retries-why">
+              <span class="unit">times</span>
+              <button type="button" class="link num-default" data-key="retries" hidden>Default</button>
+            </span>
+          </div>
+          <div class="num-why bad" id="conn-retries-why" role="alert" hidden></div>
+          <div class="hint"><span id="conn-waits"></span> <span id="conn-retries-default"></span></div>
+          <div class="hint">A refused login (a wrong password, a changed host key) is never tried again: servers may
+            ban an address after a few failed logins. A busy server (too many connections) is asked again for up to
+            5 minutes.</div>
+        </section>
+
+        <!-- Decision 2 (the user's choice): failed transfers tried again by themselves, off by default.
+             gui.json autoRetry: the window's own, since only the window has a queue (SETTINGS.md 7). -->
+        <section id="auto-retry-panel" class="setting">
+          <div class="setting-row">
+            <label class="switch">
+              <input id="retry-on" type="checkbox" role="switch">
+              <span class="track" aria-hidden="true"></span>
+              <span>Try failed transfers again by themselves</span>
+            </label>
+          </div>
+          <div class="setting-row retry-numbers">
+            <span class="num-set" id="retry-times-set">
+              <input id="retry-times" type="text" inputmode="numeric" class="num" aria-label="How many times" aria-describedby="retry-why">
+              <span class="unit">times,</span>
+            </span>
+            <span class="num-set" id="retry-minutes-set">
+              <input id="retry-minutes" type="text" inputmode="numeric" class="num" aria-label="Minutes apart" aria-describedby="retry-why">
+              <span class="unit">minutes apart</span>
+            </span>
+          </div>
+          <div class="num-why bad" id="retry-why" role="alert" hidden></div>
+          <div class="hint">Only a download or upload that failed by its connection (the network, a timeout, a
+            proxy), never a refused login, a host key problem, a refused permission, a full disk or a file that is
+            gone. One at a time on each server: the others wait for its outcome, so a server that is down isn't
+            asked again and again. 1 to 10 times, 1 to 60 minutes apart. This window only, and not after grab
+            starts again; the grab command ends with its failures.</div>
+        </section>
+
+        <!-- Decision 3: read only, from the lists grab's logins set (the host's init), nothing to weaken. -->
+        <section id="security-panel" class="setting">
+          <div class="setting-row">
+            <span class="section-title">Security (SSH)</span>
+            <span class="muted">read only</span>
+          </div>
+          <div class="hint">grab connects over SSH (not SSL/TLS) and offers only current methods, best first. Test in
+            Servers shows what each server agreed to.</div>
+          <dl class="ssh-list" id="ssh-list"></dl>
+          <div class="hint">Never offered: SHA-1, DSA, CBC ciphers, old Diffie-Hellman groups. Compression isn't
+            built in.</div>
+        </section>
       </section>
 
       <section id="page-transfers" class="settings-page" role="tabpanel" aria-labelledby="page-transfers-title" hidden>

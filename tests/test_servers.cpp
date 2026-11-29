@@ -186,6 +186,18 @@ TEST_CASE("append_section and set_value") {
           "[grab]\ndefault_remote = new\n# default_remote = old\n");
 }
 
+TEST_CASE("remove_value takes out every line of the key in that section only, comments and the rest kept (Default)") {
+    const std::string text = "[grab]\n# io_timeout = 30s\nio_timeout = 45s\nretries = 2\n\n[Main]\nio_timeout = 10s\n"
+                             "[grab]\nio_timeout = 1m\n";
+    CHECK(servers::remove_value(text, "grab", "io_timeout") ==
+          "[grab]\n# io_timeout = 30s\nretries = 2\n\n[Main]\nio_timeout = 10s\n[grab]\n");
+    CHECK(servers::remove_value(text, "Main", "io_timeout").find("[Main]\n[grab]") != std::string::npos);
+    // Nothing to remove: the text as it is, also without the section.
+    CHECK(servers::remove_value(text, "grab", "connect_timeout") == text);
+    CHECK(servers::remove_value(text, "Box", "io_timeout") == text);
+    CHECK(servers::remove_value("", "grab", "retries").empty());
+}
+
 TEST_CASE("set_value refuses line breaks and control characters, which would start lines of their own (G28)") {
     const std::string text = "[box]\nhost = h\n";
     for (const std::string_view bad : {std::string_view("h\nauth = agent"), std::string_view("h\rx"),

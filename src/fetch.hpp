@@ -11,6 +11,7 @@
 // something else (the user's files, or files of a folder being downloaded), a download uses
 // "<name>.2.grabpart" and so on.
 
+#include "config.hpp"
 #include "conn_budget.hpp"
 #include "rate.hpp"
 
@@ -68,7 +69,6 @@ inline constexpr std::uint64_t hand_over_max = std::uint64_t{2} << 20;
 // How long downloads keep Play's depth after its stream stopped being urgent (Connections::urgent):
 // a player reads in bursts, each of which would find the downloads' queues full again.
 inline constexpr std::chrono::seconds urgent_hold{2};
-inline constexpr int max_retries = 6; // per range, before the download fails
 // A server that refuses every connection this long, with no data meanwhile, fails the download:
 // it is full with something else's connections (review G9).
 inline constexpr std::chrono::minutes refused_give_up{5};
@@ -291,6 +291,10 @@ struct Result {
     bool present = false; // done because the target already held the file (up_to_date); nothing fetched
     std::uint64_t size = 0; // the server's file, once looked at
     std::string modtime = {};
+    // Failed by its connection to the server (the network, a timeout, a proxy, a server that broke
+    // it off or kept refusing it), never by the login, the host key, the file or the disk: a later
+    // try may get through (the window's auto-retry, auto_retry.hpp).
+    bool connection = false;
 };
 
 struct Download {
@@ -336,6 +340,10 @@ struct Download {
     // The server's pool of grab's own SSH connections, which the size check and the byte ranges go
     // through. Needed: without one the download fails.
     std::shared_ptr<ssh::Pool> pool;
+    // How many times in a row the size check or a range is tried again after its connection failed
+    // ([grab] retries), the waits between growing (transfer::backoff); data coming starts a range's
+    // count again. 0: the first such failure fails the download.
+    int retries = default_retries;
 };
 
 // Fetches `d.source` into `d.target`, continuing a partial download. A target that is already

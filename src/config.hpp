@@ -72,6 +72,23 @@ struct OldBind {
 };
 [[nodiscard]] std::optional<OldBind> old_bind(const RemoteSettings& settings);
 
+// [grab] retries (SETTINGS.md 3.4): how many times in a row a download's or upload's piece, and
+// its first look at the server, is tried again after its connection failed, before the transfer
+// fails; the waits between grow (transfer::backoff), and any progress starts the count again. 0:
+// it fails at the first error. A refused login is never tried again, whatever this says.
+inline constexpr int default_retries = 6;
+inline constexpr int max_retries = 30;
+
+// [grab]'s defaults for every server (SETTINGS.md 3.4): its connect_timeout and io_timeout, read
+// as a server's are, where a server's own section sets none (engine::connect_settings: the
+// command's flag, the server's key, these, then grab's own), and retries. nullopt: not set.
+struct GrabDefaults {
+    std::optional<std::chrono::milliseconds> connect_timeout; // 0: off
+    std::optional<std::chrono::milliseconds> io_timeout;
+    std::optional<int> retries; // 0 to max_retries
+    bool operator==(const GrabDefaults&) const = default;
+};
+
 struct GrabConfig {
     // [grab] rclone and ssh, the programs grab 0.20 and before ran: blank when not set; read only
     // for a notice that they are ignored now.
@@ -80,6 +97,7 @@ struct GrabConfig {
     std::string ssh;
     std::optional<std::string> editor; // [grab] editor, used by `grab config`
     std::optional<std::string> default_remote;
+    GrabDefaults defaults; // [grab] connect_timeout, io_timeout and retries
     std::vector<RemoteSettings> remotes;
     // Keys of [grab] and the server sections that grab doesn't read ("[Main]", "connect_timout"),
     // in file order: ignored, never an error, and named once in a notice (notices.hpp, N7).

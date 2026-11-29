@@ -303,6 +303,19 @@ std::expected<std::string, std::string> set_value(std::string_view text, std::st
     return join_lines(l);
 }
 
+std::string remove_value(std::string_view text, std::string_view section, std::string_view key) {
+    Lines l = split_lines(text);
+    std::vector<std::size_t> lines_of_key;
+    for (auto block = find_section(l.lines, section); block; block = find_section(l.lines, section, block->second)) {
+        for (std::size_t i = block->first + 1; i < block->second; ++i) {
+            if (key_of(l.lines[i]) == key) lines_of_key.push_back(i);
+        }
+    }
+    if (lines_of_key.empty()) return std::string(text);
+    for (auto i = lines_of_key.size(); i-- > 0;) l.lines.erase(l.lines.begin() + static_cast<std::ptrdiff_t>(lines_of_key[i]));
+    return join_lines(l);
+}
+
 std::string replace_lead_in(std::string_view text, std::string_view section, std::string_view comment) {
     Lines l = split_lines(text);
     auto range = find_section(l.lines, section);

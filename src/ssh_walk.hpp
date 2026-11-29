@@ -67,9 +67,11 @@ struct WalkOptions {
 // under the link's name, unless it leads into the tree itself or to a folder walked already (no
 // loops, nothing twice). A folder below the root that can't be read is noted in `unreadable`
 // rather than ending the walk (review G55); the root's own failure is the error, as is a login
-// that fails for good. Empty with no error when `stop` was requested.
+// that fails for good. Empty with no error when `stop` was requested. `by_connection`, when
+// given, says whether it failed only by its connections (logins that didn't get through, links
+// that kept breaking; none refused for good): a later walk may get through.
 [[nodiscard]] std::expected<Walk, std::string> walk(Pool& pool, std::string_view root, const WalkOptions& options,
-                                                    std::stop_token stop);
+                                                    std::stop_token stop, bool* by_connection = nullptr);
 
 // The same for several roots at once (a search's or a file list's), on the same connections:
 // a root that can't be read is a note in `unreadable`, and only every root failing is an error.

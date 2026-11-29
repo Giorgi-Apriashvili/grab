@@ -1,3 +1,4 @@
+#include "auto_retry.hpp"
 #include "gui_state.hpp"
 #include "json.hpp"
 #include "util.hpp"
@@ -154,6 +155,22 @@ TEST_CASE("gui state: the two speed limits, with grab 0.23's gui.json and for it
     CHECK(dropped.limit_on);
     CHECK(dropped.limit_mibps == 12);
     CHECK_FALSE(dropped.upload_limit_on);
+}
+
+TEST_CASE("auto-retry's settings: kept when not the default, brought into range, anything else the default") {
+    CHECK(parse_gui_state("{}").auto_retry == auto_retry::Settings{});
+    CHECK_FALSE(GuiState{}.auto_retry.on); // off by default
+    CHECK(gui_state_to_json(GuiState{}).find("\"autoRetry\"") == std::string::npos); // the default isn't written
+    GuiState s;
+    s.auto_retry = auto_retry::Settings{.on = true, .times = 4, .minutes = 2};
+    const auto text = gui_state_to_json(s);
+    CHECK(text.find(R"("autoRetry":{"on":true,"times":4,"minutes":2})") != std::string::npos);
+    CHECK(parse_gui_state(text).auto_retry == s.auto_retry);
+    // Out of range: into it (never under a minute apart); of another kind: ignored.
+    CHECK(parse_gui_state(R"({"autoRetry":{"on":true,"times":99,"minutes":0}})").auto_retry ==
+          auto_retry::Settings{.on = true, .times = auto_retry::max_times, .minutes = auto_retry::min_minutes});
+    CHECK(parse_gui_state(R"({"autoRetry":{"on":"yes","times":"3"}})").auto_retry == auto_retry::Settings{});
+    CHECK(parse_gui_state(R"({"autoRetry":true})").auto_retry == auto_retry::Settings{});
 }
 
 TEST_CASE("the window's Appearance: Light and Dark are kept, Auto is not written, anything else is Auto") {

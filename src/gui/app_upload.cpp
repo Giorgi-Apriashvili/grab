@@ -399,6 +399,7 @@ void App::run_upload_file(const std::shared_ptr<Item>& item, const std::stop_tok
     };
     u.pool = pools_.get(item->remote, *target, connections_.budget(item->remote));
     u.records_dir = records_dir_;
+    u.retries = engine::retries(*ctx);
     const auto r = upload::run(u, connections_, [&](const fetch::Progress& p) {
         {
             std::lock_guard lock(mutex_);
@@ -436,7 +437,13 @@ void App::run_upload_file(const std::shared_ptr<Item>& item, const std::stop_tok
                    1, taken);
         return;
     }
-    case upload::Outcome::failed: return set(Status::failed, r.error, r.note);
+    case upload::Outcome::failed: {
+        {
+            std::lock_guard lock(mutex_);
+            item->connection_failed = r.connection;
+        }
+        return set(Status::failed, r.error, r.note);
+    }
     case upload::Outcome::stopped: {
         StopReason reason{};
         {
@@ -498,6 +505,7 @@ void App::run_upload_folder(const std::shared_ptr<Item>& item, const std::stop_t
     {
         std::lock_guard lock(mutex_);
         job = upload_job(*item);
+        job.retries = engine::retries(*ctx);
         item->note.clear();
         // Failed files kept from before a restart are tried again, as a download's are.
         if (std::exchange(item->retry_failed, false)) {
@@ -562,9 +570,11 @@ void App::run_upload_folder(const std::shared_ptr<Item>& item, const std::stop_t
             item->touched = true;
         }
     }
+    std::ptrdiff_t done_before = 0; // files done before this run: whether it moved any
     {
         std::lock_guard lock(mutex_);
         item->phase = Phase::none; // sending: the first file's start shows it
+        done_before = std::ranges::count(item->tree.files, folder::State::done, &folder::File::status);
     }
     if (seen_ok) upload::run(job, item->tree, mutex_, item_stop);
 
@@ -618,6 +628,8 @@ void App::run_upload_folder(const std::shared_ptr<Item>& item, const std::stop_t
     } else if (const auto o = folder::outcome(item->tree); o.failed > 0) {
         item->status = Status::failed;
         item->error = folder::failed_text(o, checked_note);
+        item->connection_failed = o.by_connection > 0;
+        item->reached = std::ranges::count(item->tree.files, folder::State::done, &folder::File::status) > done_before;
     } else {
         item->status = o.waiting > 0 ? Status::paused : Status::done;
         // Files already there that Skip left as they are, then what verify found.

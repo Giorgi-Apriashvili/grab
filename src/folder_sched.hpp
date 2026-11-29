@@ -8,7 +8,7 @@
 // (test_folder_grab.cpp) hold it.
 //
 // A job is a folder::Job or an upload::FolderJob: what this needs of it has the same name in both
-// (connections, server, id, weight, files_at_once, on_event, on_small_start, pool).
+// (connections, server, id, weight, files_at_once, on_event, on_small_start, pool, retries).
 
 #include "conn_budget.hpp"
 #include "fetch.hpp"
@@ -17,6 +17,7 @@
 #include "sftp.hpp"
 #include "ssh.hpp"
 #include "ssh_pool.hpp"
+#include "transfer.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -117,6 +118,7 @@ struct BigEnd {
     enum class Kind { done, failed, stopped, skipped };
     Kind kind = Kind::failed;
     std::string error;    // failed; skipped: why it was kept as it was, when not the user's choice
+    bool connection = false; // failed by its connection (File::connection)
     bool moved = false;   // done: by this transfer (not found there already)
     std::uint64_t size = 0; // done: the file as moved, which verification proves against
     std::string modtime;
@@ -141,19 +143,23 @@ void run_small(const Job& job, Tree& tree, std::mutex& m, int workers, const std
         std::lock_guard lock(m);
         return next_queued(tree, false).has_value();
     };
-    auto fail_queued = [&](const std::string& why) {
+    // `connection`: they failed by their connection (File::connection), not for good.
+    auto fail_queued = [&](const std::string& why, bool connection) {
         {
             std::lock_guard lock(m);
             for (auto& f : tree.files) {
                 if (f.big || f.status != State::queued) continue;
                 f.status = State::failed;
                 f.error = why;
+                f.connection = connection;
             }
         }
         notify(job, Event::changed);
     };
     auto worker = [&](std::uint32_t k) {
-        int failures = 0; // in a row, nothing landing
+        int failures = 0; // in a row, nothing landing; a full server's refusals aren't counted
+        int refusals = 0; // in a row
+        std::optional<std::chrono::steady_clock::time_point> refused_since; // the first of them
         // The connection it holds (Tree::small_connections); its claim on one (Tree::small_claim)
         // holds the big files back. A worker whose turn a new limit cut keeps counting while it
         // logs in again, so the folder's count of its small files' connections doesn't dip for
@@ -223,11 +229,22 @@ void run_small(const Job& job, Tree& tree, std::mutex& m, int workers, const std
                 if (!why.empty() && kind == budget::Failure::refused) job.connections->refused(job.server);
                 job.connections->release(job.server, job.id);
                 if (why.empty()) return; // stopped
-                if (kind == budget::Failure::fatal || ++failures > fetch::max_retries) return fail_queued(why);
-                // A full server is asked again 1, 2, 4, 8, then 15 s apart (as fetch does, G9).
-                pause_for(std::min(std::chrono::seconds(1 << std::min(failures - 1, 4)), std::chrono::seconds(15)), stop);
+                if (kind == budget::Failure::fatal) return fail_queued(why, false);
+                if (kind == budget::Failure::refused) {
+                    // A full server is asked again 1, 2, 4, 8, then 15 s apart up to
+                    // fetch::refused_give_up (as fetch and upload do, G9); it isn't one of the tries.
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!refused_since) refused_since = now;
+                    if (now - *refused_since >= fetch::refused_give_up) return fail_queued(why, true);
+                    pause_for(std::min(std::chrono::seconds(1 << std::min(refusals++, 4)), std::chrono::seconds(15)), stop);
+                    continue;
+                }
+                if (++failures > job.retries) return fail_queued(why, true);
+                pause_for(transfer::backoff(failures), stop); // 2, 4, 8, 16, 30, 30 s (SETTINGS.md 3.4)
                 continue;
             }
+            refused_since.reset(); // the server takes this folder's connections
+            refusals = 0;
             if (!std::exchange(kept, false)) member(+1);
             SmallRun run;
             try {
@@ -237,7 +254,7 @@ void run_small(const Job& job, Tree& tree, std::mutex& m, int workers, const std
                 member(-1);
                 lease.reset();
                 job.connections->release(job.server, job.id);
-                return fail_queued(e.what());
+                return fail_queued(e.what(), false);
             } catch (const sftp::Broken& e) {
                 run.broken = e.what(); // SFTP didn't start on it
             }
@@ -259,8 +276,8 @@ void run_small(const Job& job, Tree& tree, std::mutex& m, int workers, const std
             }
             if (run.landed > 0) failures = 0;
             if (run.cut) continue; // not a failure: its files go on over a new login
-            if (run.broken && run.landed == 0 && ++failures > fetch::max_retries) return fail_queued(*run.broken);
-            if (run.broken) pause_for(std::chrono::seconds(2), stop);
+            if (run.broken && run.landed == 0 && ++failures > job.retries) return fail_queued(*run.broken, true);
+            if (run.broken) pause_for(transfer::backoff(std::max(failures, 1)), stop);
         }
     };
     if (job.on_small_start) job.on_small_start();
@@ -304,6 +321,7 @@ void run_big(const Job& job, Tree& tree, std::mutex& m, Members& members, const 
                 f.status = State::running;
                 f.waiting = true; // until a stream reads
                 f.error.clear();
+                f.connection = false;
                 f.stop = file_stop;
                 f.stop_reason = StopReason::none;
             }
@@ -379,6 +397,7 @@ void run_big(const Job& job, Tree& tree, std::mutex& m, Members& members, const 
                 case BigEnd::Kind::failed:
                     f.status = State::failed;
                     f.error = end.error;
+                    f.connection = end.connection;
                     break;
                 case BigEnd::Kind::skipped: // the choice kept what was there
                     f.status = State::skipped;

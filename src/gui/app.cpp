@@ -100,6 +100,11 @@ constexpr auto files_close_wait = std::chrono::seconds(5);
 
 Value str(std::string s) { return Value::make_string(std::move(s)); }
 Value num(double n) { return Value::make_number(n); }
+// A time in seconds for the page (1.5 for 1500 ms); null when not set.
+Value seconds_json(const std::optional<std::chrono::milliseconds>& t) {
+    if (!t) return Value{};
+    return num(static_cast<double>(t->count()) / 1000);
+}
 
 const char* status_name(int s) {
     constexpr const char* names[] = {"queued", "running", "paused", "done", "failed", "cancelled", "skipped"}; // Status order
@@ -244,6 +249,7 @@ App::App(Host host, std::filesystem::path config_path, std::filesystem::path sta
     }
     timings_ = state_.timings;
     verify_downloads_ = state_.verify_downloads;
+    auto_retry_.set(state_.auto_retry);
     upload_existing_ = upload::parse_existing(state_.upload_existing).value_or(upload::Existing::ask);
     // The speed limits that hold now; the first tick() tells the page and drops a change that no
     // longer holds.
@@ -1139,6 +1145,10 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
         set_parallel(int_of(*msg, "value", state_.parallel));
     } else if (type == "retryItem") {
         retry_item(int_of(*msg, "id"));
+    } else if (type == "stopRetry") {
+        stop_auto_retry(int_of(*msg, "id"));
+    } else if (type == "setSetting") {
+        set_setting(*msg);
     } else if (type == "clearFinished") {
         clear_finished();
     } else if (type == "openFolder") {
@@ -1364,6 +1374,23 @@ void App::send_init() {
     init.set("uploadExisting", str(std::string(upload::name(upload_existing_.load()))));
     init.set("theme", str(state_.theme));
     init.set("configPath", str(util::path_to_utf8(config_path_)));
+    // Settings → Connection: what grab offers over SSH, from the very lists its logins set
+    // (ssh.hpp), so the page can't say other than the code does (decision 3).
+    {
+        Value ssh = Value::make_object();
+        auto list = [](std::string_view csv) {
+            Value out = Value::make_array();
+            for (const auto& name : util::split(csv, ',')) out.push(str(name));
+            return out;
+        };
+        ssh.set("kex", list(ssh::kex_algorithms));
+        ssh.set("ciphers", list(ssh::cipher_algorithms));
+        ssh.set("macs", list(ssh::mac_algorithms));
+        Value keys = Value::make_array();
+        for (const auto k : ssh::scan_algorithms) keys.push(str(std::string(k)));
+        ssh.set("hostKeys", std::move(keys));
+        init.set("ssh", std::move(ssh));
+    }
     init.set("recent", load_recent(recent_path_));
 
     Value remotes = Value::make_array();
@@ -1372,6 +1399,7 @@ void App::send_init() {
     std::error_code ec;
     auto cfg = std::filesystem::exists(config_path_, ec) ? load_grab_config(config_path_)
                                                           : std::expected<GrabConfig, std::string>(GrabConfig{});
+    init.set("connection", connection_json(cfg ? cfg->defaults : GrabDefaults{}));
     if (!cfg) {
         init.set("configError", str(cfg.error()));
     } else {
@@ -2331,6 +2359,10 @@ void App::post_servers(const server_ops::Env& env) const {
         // reason, or a bind left in an old key.
         v.set("guard", str(s.unusable));
         v.set("connectionKeys", str(s.connection_keys)); // grab.conf's bind and times, when set
+        // Each of them for the form's Connection group: the times in seconds; null when not set.
+        v.set("bind", str(s.bind.value_or("")));
+        v.set("connectTimeout", seconds_json(s.connect_timeout));
+        v.set("ioTimeout", seconds_json(s.io_timeout));
         // Whether its password (passphrase, stored key) is saved for this login; null for ssh-agent
         // or a store that can't be read. Never the value.
         v.set("secretSaved", s.secret_saved ? Value::make_bool(*s.secret_saved) : Value{});
@@ -2361,6 +2393,8 @@ void App::post_servers(const server_ops::Env& env) const {
     msg.set("type", str("servers"));
     msg.set("configPath", str(util::path_to_utf8(env.grab_conf)));
     msg.set("items", std::move(items));
+    // [grab]'s defaults as grab.conf has them now: a hand edit shows when Settings opens.
+    msg.set("connection", connection_json(env.cfg.defaults));
     post(msg);
 }
 
@@ -2443,16 +2477,43 @@ void App::save_server(const Value& msg) {
     if (!editing) {
         if (auto why = servers::validate_name(s.name)) return invalid("name", *why);
     }
-    // The checks grab.conf's details get everywhere (G5, G28), the proxy's password's length
-    // included.
-    if (auto problem = server_ops::check_server(WithProxyPassword(s, proxy_secret->value()).get())) {
-        return invalid(problem->field.c_str(), problem->why);
-    }
     if (!s.proxy) return invalid("connect", "choose how grab connects to it: Directly, SOCKS5 proxy or HTTP proxy");
     if (s.max_depth < 1 || s.max_depth > 64) return invalid("depth", "a number from 1 to 64");
     if (const int conns = int_of(msg, "connections"); conns != 0) { // 0 or missing: automatic
         if (conns < 1 || conns > 64) return invalid("connections", "a number from 1 to 64, or blank for automatic");
         s.max_connections = conns;
+    }
+    // The Connection group (SETTINGS.md 3.3), always given by the form: blank (null) leaves the
+    // line out, so [grab]'s value applies, else grab's own. Seconds, whole.
+    if (msg.find("bind") != nullptr) {
+        servers::NewServer::ConnectKeys keys;
+        if (const auto bind = msg.string_of("bind"); bind && !util::trim(*bind).empty()) keys.bind = std::string(util::trim(*bind));
+        // The field's seconds (whole or to the millisecond, as grab.conf may hold them), null for
+        // blank; nullopt when the form's field has none of those (said under it).
+        auto seconds = [&](const char* field) -> std::optional<std::optional<std::chrono::milliseconds>> {
+            const int least = std::string_view(field) == "ioTimeout" ? 1 : 0;
+            const Value* v = msg.find(field);
+            if (v == nullptr || v->kind == Value::Kind::null) return std::optional<std::chrono::milliseconds>{};
+            if (v->kind != Value::Kind::number || !(v->number >= least && v->number <= 86400)) {
+                invalid(field, least == 0 ? "a number of seconds from 0 (no limit) to 86400 (24 hours), or blank"
+                                          : "a number of seconds from 1 to 86400 (24 hours), or blank");
+                return std::nullopt;
+            }
+            return std::optional(std::chrono::milliseconds(std::llround(v->number * 1000)));
+        };
+        const auto connect = seconds("connectTimeout");
+        if (!connect) return;
+        const auto io = seconds("ioTimeout");
+        if (!io) return;
+        keys.connect_timeout = *connect;
+        keys.io_timeout = *io;
+        s.connect = keys;
+        // A time the section holds in another form that means the same ("1m30s") stays as written.
+    }
+    // The checks grab.conf's details get everywhere (G5, G28), the proxy's password's length and
+    // the Connection group's address included: after it is read, so a bad one is said under its field.
+    if (auto problem = server_ops::check_server(WithProxyPassword(s, proxy_secret->value()).get())) {
+        return invalid(problem->field.c_str(), problem->why);
     }
 
     settings_task([this, editing, s, secret, proxy_secret, invalid](std::stop_token stop) {
@@ -2582,6 +2643,16 @@ void App::test_server(const std::string& name, std::stop_token stop) {
         v.set("checksums", str(result->checksums));
         // The proxy the login went through (never its password): "the SOCKS5 proxy 127.0.0.1:9050".
         v.set("through", str(proxy::said(result->proxy)));
+        // What the server agreed to (decision 3): its key exchange, host key, cipher and MAC
+        // ("" where the cipher carries its own integrity).
+        if (!result->agreed.kex.empty()) {
+            Value agreed = Value::make_object();
+            agreed.set("kex", str(result->agreed.kex));
+            agreed.set("hostKey", str(result->agreed.host_key));
+            agreed.set("cipher", str(result->agreed.cipher));
+            agreed.set("mac", str(result->agreed.mac));
+            v.set("agreed", std::move(agreed));
+        }
     }
     post(v);
 }
@@ -3059,6 +3130,159 @@ void App::requeue(Item& item) {
     item.eta.reset();
 }
 
+void App::auto_retry_tick() {
+    std::vector<int> due;
+    bool waiting = false;
+    {
+        std::lock_guard lock(mutex_);
+        if (!auto_retry_.any()) return;
+        // The rows as they are now: one the user retried, paused, cancelled or removed is no
+        // longer the schedule's. A try that ended (done, failed) is worker_loop's to count, which
+        // it does under this lock once the run is over: left alone here.
+        for (const int id : auto_retry_.ids()) {
+            const auto it = std::ranges::find(items_, id, [](const auto& i) { return i->id; });
+            const bool waits = auto_retry_.waiting(id).has_value();
+            if (it == items_.end() || (waits ? (*it)->status != Status::failed
+                                             : (*it)->status == Status::paused || (*it)->status == Status::cancelled)) {
+                auto_retry_.forget(id);
+            }
+        }
+        due = auto_retry_.due(auto_retry::Clock::now());
+        for (const int id : due) {
+            const auto it = std::ranges::find(items_, id, [](const auto& i) { return i->id; });
+            if (it == items_.end()) continue;
+            Item& item = **it;
+            // A listed folder: only its files that failed by their connection; the others keep
+            // their errors (a file gone, a permission refused) and wait for Retry.
+            if (item.mode == Mode::folder && item.tree.listed) {
+                folder::retry_connection_files(item.tree);
+                item.status = Status::queued;
+                item.error.clear();
+                item.note.clear();
+                item.waiting.clear();
+                item.speed = 0;
+                item.eta.reset();
+                item.touched = true;
+            } else {
+                requeue(item);
+            }
+        }
+        waiting = auto_retry_.any();
+    }
+    // Its row's "trying again in N min" follows the clock (flush sends only rows that changed).
+    if (waiting || !due.empty()) dirty_ = true;
+    if (due.empty()) return;
+    wake_.notify_all();
+    request_save();
+}
+
+void App::stop_auto_retry(int id) {
+    {
+        std::lock_guard lock(mutex_);
+        if (!auto_retry_.waiting(id)) return;
+        auto_retry_.forget(id);
+    }
+    dirty_ = true;
+    flush();
+}
+
+json::Value App::connection_json(const GrabDefaults& defaults) const {
+    Value v = Value::make_object();
+    v.set("connectTimeout", seconds_json(defaults.connect_timeout));
+    v.set("ioTimeout", seconds_json(defaults.io_timeout));
+    v.set("retries", defaults.retries ? num(*defaults.retries) : Value{});
+    // grab's own, which a blank one means, and the proxy's least time to connect.
+    Value builtin = Value::make_object();
+    builtin.set("connectTimeout", num(static_cast<double>(ssh::Target{}.connect_timeout.count()) / 1000));
+    builtin.set("ioTimeout", num(static_cast<double>(ssh::Target{}.timeout.count()) / 1000));
+    builtin.set("retries", num(default_retries));
+    builtin.set("maxRetries", num(max_retries));
+    builtin.set("proxyConnect", num(static_cast<double>(engine::proxy_connect_timeout.count()) / 1000));
+    v.set("builtin", std::move(builtin));
+    Value retry = Value::make_object();
+    auto_retry::Settings a;
+    {
+        std::lock_guard lock(mutex_); // post_servers' thread too
+        a = auto_retry_.settings();
+    }
+    retry.set("on", Value::make_bool(a.on));
+    retry.set("times", num(a.times));
+    retry.set("minutes", num(a.minutes));
+    v.set("autoRetry", std::move(retry));
+    return v;
+}
+
+void App::set_setting(const Value& msg) {
+    const std::string key = msg.string_of("key").value_or("");
+    const int token = int_of(msg, "token");
+    const Value* value = msg.find("value");
+    const bool blank = value == nullptr || value->kind == Value::Kind::null;
+    auto answer = [&](Value held, const std::string& error) {
+        Value v = Value::make_object();
+        v.set("type", str("setting"));
+        v.set("key", str(key));
+        v.set("value", std::move(held));
+        v.set("token", num(token));
+        if (!error.empty()) v.set("error", str(error));
+        post(v);
+    };
+    if (key == "autoRetry") {
+        // gui.json (the window's only), applied at once: off ends every wait.
+        auto_retry::Settings a = state_.auto_retry;
+        if (!blank && value->kind == Value::Kind::object) {
+            if (const Value* on = value->find("on"); on != nullptr && on->kind == Value::Kind::boolean) a.on = on->boolean;
+            a.times = int_of(*value, "times", a.times);
+            a.minutes = int_of(*value, "minutes", a.minutes);
+        } else if (blank) {
+            a = auto_retry::Settings{};
+        }
+        state_.auto_retry = auto_retry::clamped(a);
+        {
+            std::lock_guard lock(mutex_);
+            auto_retry_.set(state_.auto_retry);
+        }
+        dirty_ = true;
+        const auto saved = save_state_said();
+        Value held = Value::make_object();
+        held.set("on", Value::make_bool(state_.auto_retry.on));
+        held.set("times", num(state_.auto_retry.times));
+        held.set("minutes", num(state_.auto_retry.minutes));
+        return answer(std::move(held), saved ? std::string() : saved.error());
+    }
+    // grab.conf [grab]: whole seconds (0 is off for the time to connect) and tries, checked here
+    // and again by the load (set_grab_default).
+    const char* conf = key == "connectTimeout" ? "connect_timeout" : key == "ioTimeout" ? "io_timeout"
+                       : key == "retries"      ? "retries"
+                                               : nullptr;
+    if (conf == nullptr) return;
+    std::optional<std::string> written;
+    if (!blank) {
+        const double n = value->kind == Value::Kind::number ? value->number : -1;
+        const bool whole = n == std::floor(n);
+        if (key == "retries") {
+            if (!whole || n < 0 || n > max_retries) return answer(Value{}, std::format("a whole number from 0 to {}", max_retries));
+            written = std::to_string(static_cast<int>(n));
+        } else {
+            const int least = key == "ioTimeout" ? 1 : 0;
+            if (!whole || n < least || n > 86400) {
+                return answer(Value{}, std::format("a whole number of seconds from {} to 86400 (24 hours)", least));
+            }
+            written = n == 0 ? std::string("off") : std::format("{}s", static_cast<int>(n));
+        }
+    }
+    auto set = server_ops::set_grab_default(config_path_, conf, written);
+    if (!set) {
+        // What grab.conf holds, so the page shows it again.
+        auto cfg = load_grab_config(config_path_);
+        const Value now = connection_json(cfg ? cfg->defaults : GrabDefaults{});
+        const Value* held = now.find(key);
+        return answer(held != nullptr ? *held : Value{}, set.error());
+    }
+    const Value now = connection_json(*set);
+    const Value* held = now.find(key);
+    answer(held != nullptr ? *held : Value{}, {});
+}
+
 void App::file_action(const Value& msg) {
     const int id = int_of(msg, "id", -1);
     const int gen = int_of(msg, "gen", -1);
@@ -3302,6 +3526,7 @@ void App::set_schedule(const Value& rules) {
 void App::tick() {
     update_limit();
     release_viewer_seats();
+    auto_retry_tick();
 }
 
 schedule::Applied App::current_limit(schedule::Dir dir, const schedule::Now& now) const {
@@ -3539,6 +3764,8 @@ void App::worker_loop(std::stop_token stop) {
             item->stop = std::stop_source{};
             item->stop_reason = StopReason::none;
             item->error.clear();
+            item->connection_failed = false;
+            item->reached = false;
             item->check = verify::Mark::none;
             // A folder is listed first (once), then checked again on every run before its files.
             if (item->mode == Mode::folder) item->phase = item->tree.listed ? Phase::checking : Phase::listing;
@@ -3553,13 +3780,27 @@ void App::worker_loop(std::stop_token stop) {
         Status status{};
         std::string name;
         std::string error;
+        bool again = false; // waits to be tried again by itself
         {
             std::lock_guard lock(mutex_);
             status = item->status;
             name = item->name;
             error = item->error;
+            // Auto-retry (auto_retry.hpp): a failure by its connection waits for another try; the
+            // end of a try decides for the others waiting on its server.
+            using auto_retry::End;
+            // A folder whose files that failed by their connection came, failing only by older ones
+            // (a permission, a file gone), reached its server: as done for the others there.
+            const End end = status == Status::done     ? End::done
+                            : status == Status::failed ? (item->connection_failed ? End::connection
+                                                          : item->reached         ? End::reached
+                                                                                  : End::other)
+                                                       : End::stopped;
+            again = auto_retry_.ended(item->id, item->remote, end, auto_retry::Clock::now());
         }
-        if ((status == Status::done || status == Status::failed) && host_.on_finished) {
+        if (again) dirty_ = true;
+        // A failure that waits to be tried again by itself isn't the end of it: its row says so.
+        if ((status == Status::done || (status == Status::failed && !again)) && host_.on_finished) {
             host_.on_finished(name, status == Status::done, error, is_up(*item));
         }
     }
@@ -3711,6 +3952,7 @@ void App::run_file(const std::shared_ptr<Item>& item, const std::stop_token& ite
     auto target = engine::ssh_target(*ctx);
     if (!target) return set(Status::failed, target.error());
     d.pool = pools_.get(item->remote, *target, connections_.budget(item->remote));
+    d.retries = engine::retries(*ctx);
     auto fetch_once = [&] {
         return fetch::run(d, connections_, [&](const fetch::Progress& p) {
             {
@@ -3763,7 +4005,13 @@ void App::run_file(const std::shared_ptr<Item>& item, const std::stop_token& ite
         item->waiting = "A different file of that name is already there. Resume to choose: replace it, keep both, or skip.";
         return;
     }
-    if (result.outcome == fetch::Outcome::failed) return set(Status::failed, result.error, result.note);
+    if (result.outcome == fetch::Outcome::failed) {
+        {
+            std::lock_guard lock(mutex_);
+            item->connection_failed = result.connection;
+        }
+        return set(Status::failed, result.error, result.note);
+    }
     if (result.outcome == fetch::Outcome::done) {
         // Settings → Downloads: check the copy against the server's checksum.
         bool check = false;
@@ -3999,6 +4247,7 @@ void App::run_folder(const std::shared_ptr<Item>& item, const std::stop_token& i
     auto target = engine::ssh_target(*ctx);
     if (!target) return fail(target.error());
     job.pool = pools_.get(item->remote, *target, connections_.budget(item->remote));
+    job.retries = engine::retries(*ctx);
     {
         // Failed files kept from before a restart are tried again, as a restart did up to 0.21.
         std::lock_guard lock(mutex_);
@@ -4008,7 +4257,14 @@ void App::run_folder(const std::shared_ptr<Item>& item, const std::stop_token& i
         }
     }
 
-    if (auto listed = folder::list(job, item->tree, mutex_, item_stop); !listed) return fail(listed.error());
+    bool by_connection = false;
+    if (auto listed = folder::list(job, item->tree, mutex_, item_stop, &by_connection); !listed) {
+        {
+            std::lock_guard lock(mutex_);
+            item->connection_failed = by_connection;
+        }
+        return fail(listed.error());
+    }
     bool named = false;
     {
         std::lock_guard lock(mutex_);
@@ -4084,9 +4340,11 @@ void App::run_folder(const std::shared_ptr<Item>& item, const std::stop_token& i
             return;
         }
     }
+    std::ptrdiff_t done_before = 0; // files done before this run: whether it moved any
     {
         std::lock_guard lock(mutex_);
         item->phase = Phase::none; // fetching: the first file's start shows it
+        done_before = std::ranges::count(item->tree.files, folder::State::done, &folder::File::status);
     }
     folder::run(job, item->tree, mutex_, item_stop);
 
@@ -4126,6 +4384,8 @@ void App::run_folder(const std::shared_ptr<Item>& item, const std::stop_token& i
         } else if (const auto o = folder::outcome(item->tree); o.failed > 0) {
             item->status = Status::failed;
             item->error = folder::failed_text(o, checked_note); // a failed row shows only this
+            item->connection_failed = o.by_connection > 0;
+            item->reached = std::ranges::count(item->tree.files, folder::State::done, &folder::File::status) > done_before;
         } else {
             // Files paused one by one keep the folder paused until they are resumed or skipped.
             item->status = o.waiting > 0 ? Status::paused : Status::done;
@@ -4169,6 +4429,16 @@ json::Value App::queue_item(const Item& i, int position) const {
     if (i.mode == Mode::file && i.status == Status::done && !i.finished && !is_up(i)) v.set("kept", Value::make_bool(true));
     if (!i.waiting.empty()) v.set("waiting", str(i.waiting)); // why it waits paused: a message row
     v.set("connections", num(i.connections));
+    // Failed, waiting to be tried again by itself (auto_retry.hpp): in how many minutes (rounded
+    // up, so the row changes once a minute), and which try of how many.
+    if (const auto w = i.status == Status::failed ? auto_retry_.waiting(i.id) : std::nullopt) {
+        const auto left = std::chrono::ceil<std::chrono::minutes>(w->at - auto_retry::Clock::now());
+        Value retry = Value::make_object();
+        retry.set("minutes", num(static_cast<double>(std::max<std::int64_t>(1, left.count()))));
+        retry.set("next", num(w->next));
+        retry.set("of", num(w->of));
+        v.set("retry", std::move(retry));
+    }
     // Listing, checking or verifying, while running (DOWNLOADS-UI.md 5.3), and the ✓ or ⚠ after a check.
     const char* phase = i.status == Status::running ? phase_name(static_cast<int>(i.phase)) : nullptr;
     if (phase != nullptr) v.set("phase", str(phase));

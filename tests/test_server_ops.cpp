@@ -436,6 +436,82 @@ TEST_CASE("a server's connection limit is written only once set, and blank means
     CHECK_FALSE(server_ops::load_env(s.conf).has_value());
 }
 
+TEST_CASE("the form's Connection group: a server's own bind and times written, blank removes them, one that means the same kept") {
+    using std::chrono::milliseconds;
+    Scratch s;
+    s.write("grab.conf", grab_conf);
+    REQUIRE(passwords::save(s.store(), {{"box", {{"password", fake("fake-pw")}}}}));
+    auto wanted = server(Auth::password);
+    wanted.search_roots = {"/home/movies"};
+    // `grab server edit` doesn't ask: the section's lines are left as they are.
+    REQUIRE(server_ops::update_server(s.env(), wanted, std::nullopt, std::nullopt).has_value());
+    CHECK(s.read("grab.conf").find("connect_timeout") == std::string::npos);
+
+    wanted.connect = NewServer::ConnectKeys{.bind = "10.0.0.2", .connect_timeout = milliseconds(0), .io_timeout = milliseconds(45'000)};
+    auto done = server_ops::update_server(s.env(), wanted, std::nullopt, std::nullopt);
+    REQUIRE_MESSAGE(done.has_value(), done.error_or(""));
+    auto text = s.read("grab.conf");
+    CHECK(text.find("max_depth = 4\nbind = 10.0.0.2\nconnect_timeout = off\nio_timeout = 45s\n") != std::string::npos);
+    const auto listed = server_ops::list_servers(s.env());
+    CHECK(listed[0].bind == "10.0.0.2");
+    CHECK(listed[0].connect_timeout == milliseconds(0));
+    CHECK(listed[0].io_timeout == milliseconds(45'000));
+    CHECK(listed[0].connection_keys == "bind 10.0.0.2, connect_timeout off, io_timeout 45s");
+
+    // A time written by hand in another form that means the same stays as written.
+    s.write("grab.conf", text.replace(text.find("io_timeout = 45s"), 16, "io_timeout = 0m45s"));
+    REQUIRE(server_ops::update_server(s.env(), wanted, std::nullopt, std::nullopt).has_value());
+    CHECK(s.read("grab.conf").find("io_timeout = 0m45s\n") != std::string::npos);
+
+    // Blank: the lines go, so [grab]'s values apply, else grab's own.
+    wanted.connect = NewServer::ConnectKeys{};
+    REQUIRE(server_ops::update_server(s.env(), wanted, std::nullopt, std::nullopt).has_value());
+    text = s.read("grab.conf");
+    for (const char* key : {"bind", "connect_timeout", "io_timeout"}) CHECK_MESSAGE(text.find(key) == std::string::npos, key);
+    CHECK(text.find("[agent]\nhost = h.example.com\n") != std::string::npos); // the other section untouched
+
+    // Checked as grab.conf's load checks them.
+    auto bad = wanted;
+    bad.connect = NewServer::ConnectKeys{.bind = "-oProxyCommand=x", .connect_timeout = {}, .io_timeout = {}};
+    CHECK(server_ops::check_server(bad).value_or(server_ops::Problem{}).field == "bind");
+    bad.connect = NewServer::ConnectKeys{.bind = {}, .connect_timeout = {}, .io_timeout = milliseconds(0)};
+    CHECK(server_ops::check_server(bad).value_or(server_ops::Problem{}).field == "ioTimeout");
+    bad.connect = NewServer::ConnectKeys{.bind = {}, .connect_timeout = milliseconds(90'000'000), .io_timeout = {}};
+    CHECK(server_ops::check_server(bad).value_or(server_ops::Problem{}).field == "connectTimeout");
+}
+
+TEST_CASE("Settings → Connection writes [grab]'s defaults, checked by the load; Default removes the line") {
+    using std::chrono::milliseconds;
+    Scratch s;
+    s.write("grab.conf", grab_conf);
+    auto set = server_ops::set_grab_default(s.conf, "io_timeout", "45s");
+    REQUIRE_MESSAGE(set.has_value(), set.error_or(""));
+    CHECK(set->io_timeout == milliseconds(45'000));
+    REQUIRE(server_ops::set_grab_default(s.conf, "connect_timeout", "off").has_value());
+    set = server_ops::set_grab_default(s.conf, "retries", "2");
+    REQUIRE(set.has_value());
+    CHECK(*set == GrabDefaults{.connect_timeout = milliseconds(0), .io_timeout = milliseconds(45'000), .retries = 2});
+    auto text = s.read("grab.conf");
+    CHECK(text.starts_with("[grab]\ndefault_remote = box\nconnect_timeout = off\nio_timeout = 45s\nretries = 2\n"));
+    CHECK(s.env().cfg.defaults == *set);
+    // A value grab can't read is never written: the load's words.
+    const auto refused = server_ops::set_grab_default(s.conf, "io_timeout", "0s");
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().starts_with("[grab] io_timeout: not a time grab can read"));
+    CHECK_FALSE(server_ops::set_grab_default(s.conf, "retries", "31").has_value());
+    CHECK_FALSE(server_ops::set_grab_default(s.conf, "default_remote", "x").has_value()); // not the window's to set here
+    CHECK(s.read("grab.conf") == text);
+    // Default: the line goes.
+    set = server_ops::set_grab_default(s.conf, "io_timeout", std::nullopt);
+    REQUIRE(set.has_value());
+    CHECK_FALSE(set->io_timeout);
+    CHECK(s.read("grab.conf").find("io_timeout") == std::string::npos);
+    // No grab.conf yet: it is made, with the value.
+    std::filesystem::remove(s.conf);
+    REQUIRE(server_ops::set_grab_default(s.conf, "retries", "0").has_value());
+    CHECK(s.env().cfg.defaults.retries == 0);
+}
+
 TEST_CASE("a change starts from grab.conf as it is now, not as it was loaded (G175)") {
     Scratch s;
     s.write("grab.conf", grab_conf);
@@ -1237,6 +1313,16 @@ TEST_CASE("a test's lines as the command prints them: one grab line, or why the 
     t.checksums = "verify can't run: no md5sum";
     CHECK(server_ops::test_lines(t) == std::vector<std::string>{"grab: OK, home folder listed, searches with find (GNU "
                                                                 "find), verify can't run: no md5sum"});
+    // What the server agreed to (decision 3); a MAC only beside a cipher without its own.
+    t.agreed = ssh::Agreed{.kex = "curve25519-sha256", .host_key = "ssh-ed25519", .cipher = "aes256-ctr", .mac = "hmac-sha2-256"};
+    CHECK(server_ops::test_lines(t).front().ends_with(", agreed: curve25519-sha256 ssh-ed25519 aes256-ctr hmac-sha2-256"));
+    t.agreed.cipher = "chacha20-poly1305@openssh.com";
+    t.agreed.mac.clear();
+    CHECK(server_ops::test_lines(t).front().ends_with(", agreed: curve25519-sha256 ssh-ed25519 chacha20-poly1305@openssh.com"));
+    CHECK(ssh::aead_cipher("chacha20-poly1305@openssh.com"));
+    CHECK(ssh::aead_cipher("aes128-gcm@openssh.com"));
+    CHECK_FALSE(ssh::aead_cipher("aes256-ctr"));
+    t.agreed = {};
     t.grab_ok = false;
     t.grab_error = "Box: host key not trusted: use Trust";
     CHECK(server_ops::test_lines(t) == std::vector<std::string>{"grab: FAILED: Box: host key not trusted: use Trust"});

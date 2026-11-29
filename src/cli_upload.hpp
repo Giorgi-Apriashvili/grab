@@ -11,6 +11,7 @@
 
 #include "cli.hpp"
 #include "cli_console.hpp"
+#include "config.hpp"
 #include "engine.hpp"
 #include "fetch.hpp"
 #include "rate.hpp"
@@ -74,6 +75,7 @@ struct UploadSetup {
     upload::Existing setting = upload::Existing::ask; // the window's: a file already on the server
     bool verify = false;                  // each upload against the server's checksum afterwards
     int files_at_once = 4;                // a folder's files at once: the window's "At once"
+    int retries = default_retries;        // [grab] retries (upload::Upload::retries)
     rate::RateLimiter* limiter = nullptr; // the upload speed limit
     LiveLine* line = nullptr;             // where it says what it does
     // Whether there is a console to ask on, and its answer to a prompt (nullopt: input ended).

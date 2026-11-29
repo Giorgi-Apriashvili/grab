@@ -4462,6 +4462,7 @@ const SLOT_ICONS = {
   cancel: slotSvg('<path d="M4 4l8 8M12 4l-8 8"/>', true),
   show: slotSvg('<path d="M1.8 4.2c0-.7.5-1.2 1.2-1.2h3l1.4 1.4H13c.7 0 1.2.5 1.2 1.2v6.2c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2z"/>', true),
   skip: slotSvg('<path d="M3 3v10l7-5z"/><path d="M11 3h2v10h-2z"/>'),
+  stopretry: slotSvg('<rect x="4" y="4" width="8" height="8" rx="1"/>'),
 };
 
 // The fixed formats (5.1): sizes with 1 decimal, a whole percent rounded down (99.6 shows 99%),
@@ -4806,6 +4807,8 @@ function syncWatches() {
 // tooltip. Plain information (already there, the verify summary) goes in the Status tooltip.
 function dlMessages(q) {
   const out = [];
+  // Waiting to be tried again by itself (Settings → Connection), above its error.
+  if (q.status === 'failed' && q.retry) out.push('retry');
   if (q.status === 'failed' && q.error) out.push('error');
   // Why it waits paused: the question about different files already there, or the free space.
   if (q.status === 'paused' && q.waiting) out.push('note');
@@ -5037,11 +5040,20 @@ function sizeOf(bytes, total, full) {
   return { size: partial ? fmtSizePair(bytes, total) : fmtSize(total), sizeTip: '' };
 }
 
+// A failed row waiting to be tried again by itself: "Failed · trying again in 4 min (2 of 3)".
+function retryText(r) {
+  return `Failed · trying again in ${r.minutes} min (${r.next} of ${r.of})`;
+}
+
 // The two action slots (5.4): [act, label, tooltip] or null, which keeps its place. A finished
-// upload's Show opens Browse where it went.
+// upload's Show opens Browse where it went. A failed one waiting to be tried again by itself:
+// Retry now and Stop (Cancel stays in its menu and on Delete).
 function dlSlots(q) {
   const up = isUp(q);
   const cancel = ['cancel', 'Cancel', up ? 'Cancel the upload' : 'Cancel the download'];
+  if (q.status === 'failed' && q.retry) {
+    return [['retry', 'Retry now', 'Try it again now'], ['stopretry', 'Stop', 'Stop trying it again by itself']];
+  }
   switch (q.status) {
     case 'queued': case 'running': return [['pause', 'Pause'], cancel];
     case 'paused': return [['resume', 'Resume'], cancel];
@@ -5199,6 +5211,7 @@ function fileView(q, st, i) {
 function msgView(q, r) {
   switch (r.what) {
     case 'error': return { msg: q.error, cls: 'm-error' };
+    case 'retry': return { msg: retryText(q.retry), cls: 'm-note' };
     case 'note': return { msg: q.waiting, cls: 'm-note' };
     case 'unreadable': return { msg: q.unreadable, cls: 'm-warn' };
     default: { // the list of a folder's files on its way
@@ -6198,7 +6211,7 @@ function dlAct(r, act) {
   } else if (act === 'resume') {
     resumeItem(q);
   } else {
-    const type = { pause: 'pauseItem', retry: 'retryItem', cancel: 'cancelItem', show: 'openFolder' }[act];
+    const type = { pause: 'pauseItem', retry: 'retryItem', cancel: 'cancelItem', show: 'openFolder', stopretry: 'stopRetry' }[act];
     if (type) send({ type, id: q.id });
   }
 }
@@ -7243,6 +7256,8 @@ function onInit(msg) {
   if (typeof msg.verifyDownloads === 'boolean') $('#verify-on').checked = msg.verifyDownloads;
   if (msg.uploadExisting) setUploadExisting(msg.uploadExisting, false);
   setTheme(msg.theme, false);
+  if (msg.ssh) conn.ssh = msg.ssh;
+  takeConnection(msg.connection);
   renderRemotes();
   renderSortHead();
   // Sent again after a server change: browse goes on where it is, if that server still exists.
@@ -7629,10 +7644,10 @@ const settings = {
 };
 
 // The categories, in their order: each a tab (#tab-<id>) and a page (#page-<id>). One is listed
-// once its settings are here (SETTINGS.md 4): Connection, Language, Logging and About come with
-// theirs.
+// once its settings are here (SETTINGS.md 4): Language, Logging and About come with theirs.
 const SETTINGS_PAGES = [
   { id: 'servers', name: 'Servers' },
+  { id: 'connection', name: 'Connection' },
   { id: 'transfers', name: 'Transfers' },
   { id: 'interface', name: 'Interface' },
   { id: 'updates', name: 'Updates' },
@@ -7645,8 +7660,19 @@ const SETTINGS_PAGES = [
 const SETTINGS_FIND = [
   { page: 'servers', id: 'server-list', label: 'Servers',
     words: 'server host address user login password passphrase key file ssh agent sftp port proxy socks http route test trust ' +
-      'fingerprint default remove delete edit search folders depth connections' },
+      'fingerprint default remove delete edit search folders depth connections bind agreed methods' },
   { page: 'servers', id: 'add-server', label: 'Add a server', words: 'new server add host' },
+  { page: 'connection', id: 'connect-panel', label: 'Give up connecting after',
+    words: 'timeout connect_timeout contimeout time limit seconds slow proxy tor handshake reach unreachable' },
+  { page: 'connection', id: 'io-panel', label: 'Give up if nothing comes for',
+    words: 'timeout io_timeout no data received idle stall stalled hang hangs seconds dead silent' },
+  { page: 'connection', id: 'retries-panel', label: 'Tries again before failing',
+    words: 'retries retry reconnect reconnection attempts maximum number delay wait waits backoff login logins' },
+  { page: 'connection', id: 'auto-retry-panel', label: 'Try failed transfers again by themselves',
+    words: 'auto retry automatic reconnect later again failed minutes apart times resume' },
+  { page: 'connection', id: 'security-panel', label: 'Security (SSH)',
+    words: 'ssl tls ssh cipher ciphers encryption kex key exchange mac integrity algorithms methods host keys security ' +
+      'curve25519 mlkem aes chacha20 sha2' },
   { page: 'transfers', id: 'parallel-panel', label: 'Files at once',
     words: 'at once parallel simultaneous concurrent transfers downloads uploads queue' },
   { page: 'transfers', id: 'downloads-panel', label: 'Verify downloads and uploads',
@@ -7660,7 +7686,7 @@ const SETTINGS_FIND = [
   { page: 'updates', id: 'updates-panel', label: 'Check for updates once a day',
     words: 'updates version release new github automatic check now upgrade' },
   { page: '', id: 'open-config', label: 'Open grab.conf',
-    words: 'advanced config configuration file text edit bind connect_timeout io_timeout timeout find method skip_hidden' },
+    words: 'advanced config configuration file text edit find method skip_hidden max_depth search_roots' },
 ];
 const FIND_MAX = 10;
 const FOUND_MS = 2000;    // the outline on the setting a match opened
@@ -7831,6 +7857,222 @@ function onSettingAnswer(key, msg) {
   }, msg.error ? NOT_SAVED_MS : SAVED_MS);
 }
 
+// ---- settings: connection (SETTINGS.md 3.4, chunk 2a) --------------------------------------
+// grab.conf [grab]'s connect_timeout, io_timeout and retries, the defaults of every server (null:
+// not set, grab's own applies), and the auto-retry settings (gui.json); the host sends them in
+// init, with every "servers" (a hand edit shows when Settings opens) and in each "setting" answer.
+const conn = {
+  values: { connectTimeout: null, ioTimeout: null, retries: null },
+  builtin: { connectTimeout: 30, ioTimeout: 30, retries: 6, maxRetries: 30, proxyConnect: 120 },
+  autoRetry: { on: false, times: 3, minutes: 5 },
+  ssh: null, // the lists grab's logins offer: { kex, ciphers, macs, hostKeys }
+  token: 0,
+};
+// The waits between a transfer's tries (transfer::backoff, transfer.hpp): the 6th and later 30 s.
+const RETRY_WAITS = [2, 4, 8, 16, 30, 30];
+
+// Each number box: the setting it shows (`key`: a value of conn.values, or one of the auto-retry
+// numbers), its range and the words said when what is typed isn't in it.
+const CONN_NUMS = [
+  { key: 'connectTimeout', box: 'conn-connect', least: 0, most: 86400,
+    why: 'Type a whole number of seconds from 0 (no limit) to 86400 (24 hours).' },
+  { key: 'ioTimeout', box: 'conn-io', least: 1, most: 86400,
+    why: 'Type a whole number of seconds from 1 to 86400 (24 hours).' },
+  { key: 'retries', box: 'conn-retries', least: 0, most: 30, why: 'Type a whole number of tries from 0 to 30.' },
+  { key: 'times', box: 'retry-times', least: 1, most: 10, auto: true, why: 'Type how many times, from 1 to 10.' },
+  { key: 'minutes', box: 'retry-minutes', least: 1, most: 60, auto: true, why: 'Type the minutes apart, from 1 to 60.' },
+];
+for (const n of CONN_NUMS) Object.assign(n, { edited: false, typed: 0, whyTimer: 0 });
+const connNum = (box) => CONN_NUMS.find((n) => n.box === box);
+const whyOf = (n) => $(n.auto ? '#retry-why' : `#${n.box}-why`);
+
+// What a number box holds now: the value grab keeps (null: not set, the box is blank with the
+// default as its placeholder).
+function heldOf(n) {
+  return n.auto ? conn.autoRetry[n.key] : conn.values[n.key];
+}
+// The default a blank box stands for.
+function defaultOf(n) {
+  return n.auto ? null : conn.builtin[n.key];
+}
+
+// The box's text: { value } (null: blank, Default) or { why }.
+function numValue(n, text) {
+  const t = text.trim();
+  if (!t) return n.auto ? { why: n.why } : { value: null };
+  if (!/^\d+$/.test(t)) return { why: n.why };
+  const v = Number(t);
+  if (v < n.least || v > n.most) return { why: n.why };
+  return { value: v };
+}
+
+function showNumWhy(n, why, ms = 0) {
+  clearTimeout(n.whyTimer);
+  n.whyTimer = 0;
+  const el = whyOf(n);
+  el.textContent = why || '';
+  el.hidden = !why;
+  const box = $(`#${n.box}`);
+  box.classList.toggle('bad', !!why);
+  box.setAttribute('aria-invalid', String(!!why));
+  if (why && ms) n.whyTimer = setTimeout(() => showNumWhy(n, ''), ms);
+}
+
+// Typed and not saved yet: the dashed amber look, until Enter or leaving the box saves it.
+function showNumPending(n) {
+  const v = numValue(n, $(`#${n.box}`).value);
+  $(`#${n.box}-set`).classList.toggle('pending', n.edited && v.why === undefined && v.value !== heldOf(n));
+}
+
+function onNumTyped(n) {
+  n.edited = true;
+  clearTimeout(n.typed);
+  n.typed = 0;
+  const v = numValue(n, $(`#${n.box}`).value);
+  if (!v.why) showNumWhy(n, '');
+  else if (!whyOf(n).hidden) showNumWhy(n, v.why);
+  else n.typed = setTimeout(() => { n.typed = 0; showNumWhy(n, v.why); }, LIMIT_NOTE_MS);
+  showNumPending(n);
+  if (n.key === 'retries') renderWaits();
+}
+
+// Enter (`enter`) or leaving the box: a value other than the one held is saved (blank: Default);
+// one that can't be is said, and the held one goes back in the box.
+function commitNum(n, enter) {
+  clearTimeout(n.typed);
+  n.typed = 0;
+  const v = numValue(n, $(`#${n.box}`).value);
+  if (enter || n.edited) {
+    if (v.why) showNumWhy(n, v.why, LIMIT_WHY_MS);
+    else if (v.value !== heldOf(n)) sendNum(n, v.value);
+  }
+  n.edited = false;
+  renderConnection();
+}
+
+function cancelNum(n) {
+  clearTimeout(n.typed);
+  n.typed = 0;
+  n.edited = false;
+  showNumWhy(n, '');
+  renderConnection();
+}
+
+// setSetting {key, value, token}; the head says "Saved" with the backend's answer ("setting").
+function sendNum(n, value) {
+  if (n.auto) {
+    conn.autoRetry = { ...conn.autoRetry, [n.key]: value };
+    sendAutoRetry();
+    return;
+  }
+  conn.values[n.key] = value;
+  askSaved(`setting:${n.key}`);
+  send({ type: 'setSetting', key: n.key, value, token: ++conn.token });
+}
+
+function sendAutoRetry() {
+  askSaved('setting:autoRetry');
+  send({ type: 'setSetting', key: 'autoRetry', value: { ...conn.autoRetry }, token: ++conn.token });
+}
+
+// [grab]'s values and the auto-retry settings from the backend (init, servers).
+function takeConnection(c) {
+  if (!c) return;
+  conn.values = { connectTimeout: c.connectTimeout ?? null, ioTimeout: c.ioTimeout ?? null, retries: c.retries ?? null };
+  if (c.builtin) conn.builtin = { ...conn.builtin, ...c.builtin };
+  if (c.autoRetry) conn.autoRetry = { ...c.autoRetry };
+  renderConnection();
+}
+
+// The backend's answer to setSetting: what grab holds now ("Not saved: why" when it refused).
+function onSetting(msg) {
+  if (msg.key === 'autoRetry') {
+    if (msg.value) conn.autoRetry = { ...msg.value };
+  } else if (msg.key in conn.values) {
+    conn.values[msg.key] = msg.value ?? null;
+  }
+  renderConnection();
+  onSettingAnswer(`setting:${msg.key}`, msg);
+}
+
+// "Waits 2, 4, 8, 16, 30 and 30 s between tries (about 1.5 min)" for the tries in the box (as
+// typed, else held, else the default).
+function waitsText(tries) {
+  if (tries === 0) return 'A download or upload fails at the first error.';
+  const waits = Array.from({ length: tries }, (_, i) => RETRY_WAITS[Math.min(i, RETRY_WAITS.length - 1)]);
+  const total = waits.reduce((a, b) => a + b, 0);
+  const about = total < 90 ? `${total} s` : `${(Math.round(total / 6) / 10).toLocaleString('en-US')} min`;
+  const list = tries === 1 ? '2 s before the one try again'
+    : tries <= RETRY_WAITS.length ? `${waits.slice(0, -1).join(', ')} and ${waits[waits.length - 1]} s between tries`
+      : `${RETRY_WAITS.slice(0, 4).join(', ')}, then 30 s between tries`;
+  return `Waits ${list} (${tries === 1 ? '' : 'about '}${about} in all); any progress starts the count again.`;
+}
+function renderWaits() {
+  const n = connNum('conn-retries');
+  const typed = numValue(n, $('#conn-retries').value);
+  const tries = typed.why === undefined && typed.value !== null ? typed.value : heldOf(n) ?? conn.builtin.retries;
+  $('#conn-waits').textContent = waitsText(tries);
+}
+
+const SSH_ROWS = [['kex', 'Key exchange'], ['ciphers', 'Ciphers'], ['macs', 'Integrity (MAC)'], ['hostKeys', 'Host keys']];
+function renderConnection() {
+  for (const n of CONN_NUMS) {
+    const box = $(`#${n.box}`);
+    if (!n.edited) {
+      const held = heldOf(n);
+      box.value = held === null || held === undefined ? '' : String(held);
+    }
+    const d = defaultOf(n);
+    box.placeholder = d === null ? '' : String(d);
+    if (!n.auto) {
+      $(`#${n.box}-set .num-default`).hidden = heldOf(n) === null;
+      const word = n.key === 'retries' ? `Default: ${d} tries.` : `Default: ${d} s.`;
+      $(`#${n.box}-default`).textContent = word;
+    }
+    showNumPending(n);
+  }
+  $('#retry-on').checked = !!conn.autoRetry.on;
+  $('#auto-retry-panel').classList.toggle('off', !conn.autoRetry.on);
+  renderWaits();
+  const ssh = conn.ssh;
+  $('#ssh-list').innerHTML = !ssh ? '' : SSH_ROWS.map(([k, label]) => {
+    const names = (ssh[k] || []).map(esc).join(', ');
+    return `<dt>${label}</dt><dd>${k === 'hostKeys' ? `the types you trusted with Trust, of: ${names}` : names}</dd>`;
+  }).join('');
+}
+
+for (const n of CONN_NUMS) {
+  const box = $(`#${n.box}`);
+  box.addEventListener('input', () => onNumTyped(n));
+  box.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      commitNum(n, true);
+    } else if (ev.key === 'Escape' && (n.edited || !whyOf(n).hidden)) {
+      // A change not saved goes back; Esc again leaves Settings, as everywhere in it.
+      ev.preventDefault();
+      ev.stopPropagation();
+      cancelNum(n);
+    }
+  });
+  box.addEventListener('blur', () => commitNum(n, false));
+}
+// Default: the [grab] line removed (null), grab's own value applies again.
+$('#page-connection').addEventListener('click', (ev) => {
+  const b = ev.target.closest('.num-default');
+  if (!b) return;
+  const n = CONN_NUMS.find((x) => x.key === b.dataset.key);
+  n.edited = false;
+  showNumWhy(n, '');
+  sendNum(n, null);
+  renderConnection();
+});
+$('#retry-on').addEventListener('change', (ev) => {
+  conn.autoRetry = { ...conn.autoRetry, on: ev.target.checked };
+  renderConnection();
+  sendAutoRetry();
+});
+
 // ---- settings: servers -------------------------------------------------------------------
 
 const AUTH_TEXT = { password: 'password', key: 'key file', agent: 'ssh-agent', stored_key: 'key in grab\'s store' };
@@ -7935,10 +8177,17 @@ function testLine(t, route = '') {
   // As `grab server test` says it: grab's login listed the home folder.
   if (t.ok) {
     const how = ' · home folder listed' + (t.grabSearch ? ` · searches ${esc(t.grabSearch)}` : '') +
-      (t.checksums ? ` · ${esc(t.checksums)}` : '');
+      (t.checksums ? ` · ${esc(t.checksums)}` : '') + agreedText(t.agreed);
     return `<span class="good">✓ Connection OK${via}</span><span class="muted">${how}</span>`;
   }
   return `<span><span class="bad">✗ Connection${via} failed:</span> <span class="detail">${esc(t.grabError || 'failed')}</span></span>`;
+}
+
+// What a server agreed to at Test (decision 3): " · agreed: curve25519-sha256 · ssh-ed25519 ·
+// chacha20-poly1305@openssh.com" (a MAC only beside a cipher without its own integrity).
+function agreedText(a) {
+  if (!a || !a.kex) return '';
+  return ` · agreed: ${[a.kex, a.hostKey, a.cipher, a.mac].filter(Boolean).map(esc).join(' · ')}`;
 }
 
 // The proxy a server goes through, never its password, and where a kept one comes from:
@@ -8141,6 +8390,11 @@ function openForm(name) {
   $('#f-conns').value = s && s.maxConnections ? s.maxConnections : '';
   $('#f-conns').placeholder = s ? String(s.autoConnections) : '';
   $('#conns-hint').textContent = s ? `blank = automatic (now ${s.autoConnections})` : 'blank = automatic';
+  // Its own connection keys (SETTINGS.md 3.3); blank is Settings → Connection's value.
+  $('#f-bind').value = s && s.bind ? s.bind : '';
+  $('#f-connect-timeout').value = s && s.connectTimeout !== null && s.connectTimeout !== undefined ? String(s.connectTimeout) : '';
+  $('#f-io-timeout').value = s && s.ioTimeout !== null && s.ioTimeout !== undefined ? String(s.ioTimeout) : '';
+  renderFormConnection();
   setAuth(known ? s.auth : 'password');
   const offer = settings.form.proxyOffer;
   const via = !!offer && offer.kind !== 'none';
@@ -8167,6 +8421,26 @@ function closeForm() {
 function intOf(id) {
   const v = $(id).value.trim();
   return /^\d{1,6}$/.test(v) ? Number(v) : 0;
+}
+
+// The form's Connection group: what a blank box means, from Settings → Connection.
+function renderFormConnection() {
+  const c = conn.values.connectTimeout ?? conn.builtin.connectTimeout;
+  const io = conn.values.ioTimeout ?? conn.builtin.ioTimeout;
+  const p = conn.builtin.proxyConnect;
+  $('#f-connect-timeout').placeholder = String(c);
+  $('#f-io-timeout').placeholder = String(io);
+  $('#f-connect-hint').textContent = `seconds; blank: as in Connection (${c === 0 ? 'no limit' : `${c} s`}` +
+    `${c !== 0 && c < p ? `, ${p} s through a proxy` : ''}); 0: no limit`;
+  $('#f-io-hint').textContent = `seconds; blank: as in Connection (${io} s)`;
+}
+
+// A seconds box of the form: null blank, the number, or -1 for what isn't one (the backend's
+// field error says so).
+function secondsOf(id) {
+  const v = $(id).value.trim();
+  if (!v) return null;
+  return /^\d{1,5}(\.\d{1,3})?$/.test(v) ? Number(v) : -1;
 }
 
 function submitForm() {
@@ -8198,6 +8472,10 @@ function submitForm() {
     proxyUser: via ? $('#f-proxy-user').value.trim() : '',
     // Blank keeps the saved one while the proxy and its user stay the same.
     proxySecret: via && !$('#f-proxy-secret').disabled ? $('#f-proxy-secret').value : '',
+    // The Connection group: blank (null) removes the server's own line.
+    bind: $('#f-bind').value.trim(),
+    connectTimeout: secondsOf('#f-connect-timeout'),
+    ioTimeout: secondsOf('#f-io-timeout'),
   };
   send(msg);
   $('#f-secret').value = ''; // the backend holds it until the host key is trusted
@@ -8298,7 +8576,8 @@ function onServerError(msg) {
     const input = { name: '#f-name', host: '#f-host', port: '#f-port', user: '#f-user', keyFile: '#f-key',
       secret: '#f-secret', depth: '#f-depth', connections: '#f-conns', connect: '#f-proxy button',
       proxy: '#f-proxy-host', proxyPort: '#f-proxy-port', proxyUser: '#f-proxy-user',
-      proxySecret: '#f-proxy-secret' }[msg.field];
+      proxySecret: '#f-proxy-secret', bind: '#f-bind', connectTimeout: '#f-connect-timeout',
+      ioTimeout: '#f-io-timeout' }[msg.field];
     if (input) $(input).focus();
   } else if (settings.open) {
     showSettingsBanner(msg.message);
@@ -8360,6 +8639,7 @@ if (webview) {
       case 'pins': onPins(msg); break;
       case 'theme': setTheme(msg.mode, false); onSettingAnswer('theme', msg); break;
       case 'verify': case 'updateCheck': onSwitchAnswer(msg); break;
+      case 'setting': onSetting(msg); break;
       case 'parallel': onParallelAnswer(msg); break;
       case 'schedule': onScheduleSaved(msg); break;
       case 'activity': onActivity(msg); break;
@@ -8388,6 +8668,7 @@ if (webview) {
       case 'played': flash(`Playing ${msg.name} in ${msg.program}`); break;
       case 'servers':
         settings.servers = msg.items;
+        takeConnection(msg.connection);
         renderServers();
         break;
       case 'settingsBusy':

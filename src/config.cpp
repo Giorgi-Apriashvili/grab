@@ -39,6 +39,14 @@ rclone_config =
 editor =
 # Remote section to use when -r/--remote is not given. Optional when only one remote exists.
 default_remote = hetzner
+# Defaults for every server whose own section doesn't set them (grab's Settings, Connection): the
+# time to reach a server (blank = 30s; off = as long as TCP tries; through a proxy at least 2m),
+# the longest wait for it after that (blank = 30s; 1s to 24h), and how many times in a row a
+# download or upload tries again after its connection fails, before it fails (blank = 6; 0 to 30;
+# the waits between grow: 2, 4, 8, 16, 30, 30s). A run's --contimeout and --timeout win.
+# connect_timeout = 30s
+# io_timeout = 30s
+# retries = 6
 
 # One section per server. The section name is what you pass to -r/--remote.
 [hetzner]
@@ -75,9 +83,10 @@ max_connections =
 # Skip dot-directories such as .cache and .config while searching.
 skip_hidden = true
 # How every connection to this server is made: the local address to connect from (blank =
-# any), the time to reach the server (blank = 30s, 2m through a proxy; off = as long as TCP
-# tries, though a proxy's answer still gets io_timeout) and the longest wait for it after that
-# (blank = 30s; 1s to 24h). A run's --bind, --contimeout and --timeout win over them.
+# any), the time to reach the server (blank = [grab]'s, else 30s, 2m through a proxy; off = as
+# long as TCP tries, though a proxy's answer still gets io_timeout) and the longest wait for it
+# after that (blank = [grab]'s, else 30s; 1s to 24h). A run's --bind, --contimeout and --timeout
+# win over them.
 # bind = 192.0.2.10
 # connect_timeout = 30s
 # io_timeout = 30s
@@ -134,8 +143,10 @@ namespace {
 
 // The keys grab reads in [grab] and in a server's section (server_conf::keys and its rclone.<key>
 // lines aside); any other is named in a notice (N7), never an error.
-constexpr std::array grab_keys{std::string_view("rclone"), std::string_view("rclone_config"), std::string_view("ssh"),
-                               std::string_view("editor"), std::string_view("default_remote")};
+constexpr std::array grab_keys{std::string_view("rclone"),          std::string_view("rclone_config"),
+                               std::string_view("ssh"),             std::string_view("editor"),
+                               std::string_view("default_remote"),  std::string_view("connect_timeout"),
+                               std::string_view("io_timeout"),      std::string_view("retries")};
 constexpr std::array server_keys{
     std::string_view("rclone_remote"),   std::string_view("search_roots"), std::string_view("find"),
     std::string_view("max_depth"),       std::string_view("max_connections"), std::string_view("skip_hidden"),
@@ -160,6 +171,27 @@ std::expected<std::optional<std::chrono::milliseconds>, std::string> time_value(
     }
     if (t && *t >= min_io_timeout && *t <= max_io_timeout) return t;
     return util::failf("[{}] {}: not a time grab can read (such as 30s or 1m30s; 1s to 24h)", s.name, key);
+}
+
+// [grab]'s defaults for every server: the time keys as a server's are read, and retries.
+std::expected<GrabDefaults, std::string> grab_defaults(const ini::Section& g) {
+    GrabDefaults out;
+    auto connect = time_value(g, "connect_timeout", true);
+    if (!connect) return util::fail(connect.error());
+    out.connect_timeout = *connect;
+    auto io = time_value(g, "io_timeout", false);
+    if (!io) return util::fail(io.error());
+    out.io_timeout = *io;
+    if (const auto v = nonblank(g, "retries")) {
+        int n = -1;
+        const auto [ptr, ec] = std::from_chars(v->data(), v->data() + v->size(), n);
+        if (ec != std::errc{} || ptr != v->data() + v->size() || n < 0 || n > max_retries) {
+            return util::failf("[{}] retries: not a number of tries grab can take (0 to {}), got '{}'", g.name,
+                               max_retries, *v);
+        }
+        out.retries = n;
+    }
+    return out;
 }
 
 } // namespace
@@ -337,6 +369,9 @@ std::expected<GrabConfig, std::string> parse_grab_config(const ini::Document& do
         cfg.ssh = nonblank(*g, "ssh").value_or("");
         if (auto v = nonblank(*g, "editor")) cfg.editor = *v;
         if (auto v = nonblank(*g, "default_remote")) cfg.default_remote = *v;
+        auto defaults = grab_defaults(*g);
+        if (!defaults) return util::fail(defaults.error());
+        cfg.defaults = *defaults;
     }
 
     for (const auto& s : doc.sections) {
@@ -575,8 +610,8 @@ std::string remote_section(const RcloneRemote& remote, const std::vector<std::st
     s += std::format("max_depth = {}\n", max_depth);
     s += "skip_hidden = true\n";
     s += "# The local address to connect from, the time to reach the server (off = as long as TCP\n";
-    s += "# tries) and the longest wait for it after that (1s to 24h). Blank = any, 30s (2m through\n";
-    s += "# a proxy) and 30s.\n";
+    s += "# tries) and the longest wait for it after that (1s to 24h). Blank = any, then [grab]'s,\n";
+    s += "# else 30s (2m through a proxy) and 30s.\n";
     s += "# bind = 192.0.2.10\n";
     s += "# connect_timeout = 30s\n";
     s += "# io_timeout = 30s\n";
@@ -613,6 +648,14 @@ std::string generate_grab_config(const ini::Document* rclone, std::string_view r
     out += "# Remote used when -r/--remote is not given.\n";
     out += std::format("default_remote = {}\n",
                        usable.empty() ? std::string{} : section_name_for(usable.front().name));
+    out += "# Defaults for every server whose own section doesn't set them (grab's Settings, Connection):\n"
+           "# the time to reach a server (off = as long as TCP tries; through a proxy at least 2m), the\n"
+           "# longest wait for it after that (1s to 24h), and how many times in a row a download or\n"
+           "# upload tries again after its connection fails (0 to 30; the waits grow: 2, 4, 8, 16, 30,\n"
+           "# 30s). Blank = 30s, 30s and 6. A run's --contimeout and --timeout win.\n"
+           "# connect_timeout = 30s\n"
+           "# io_timeout = 30s\n"
+           "# retries = 6\n";
     for (const auto& r : usable) {
         out += '\n';
         out += remote_section(r);

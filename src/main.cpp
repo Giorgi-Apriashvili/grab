@@ -14,7 +14,6 @@
 #include "match.hpp"
 #include "notices.hpp"
 #include "process.hpp"
-#include "proxy.hpp"
 #include "quote.hpp"
 #include "rclone_import.hpp"
 #include "remote.hpp"
@@ -256,11 +255,9 @@ std::expected<engine::GrabSide, std::string> grab_side(const engine::Context& ct
         if (!saved) std::println(stderr, "grab: {}", saved.error());
     }, old_limits);
     if (opts.verbose) {
-        // The route once per command: a download after it shares the pool.
-        if (target->proxy.kind != proxy::Kind::none) {
-            std::println(stderr, "grab: {} through grab's own SSH client{}", ctx.settings.name,
-                         engine::route_text(*target));
-        }
+        // The route and the times once per command: a download after it shares the pool.
+        std::println(stderr, "grab: {} through grab's own SSH client{}: {}", ctx.settings.name, engine::route_text(*target),
+                     engine::times_text(*target, engine::retries(ctx)));
         side.on_lookup = [&ctx, said = std::move(said)](const ssh::Lookup& way) {
             std::println(stderr, "grab: {} {}", said, engine::lookup_text(ctx, way));
         };
@@ -340,7 +337,7 @@ std::expected<engine::Context, int> configure(const Options& opts) {
     }
     // A bind left in an old key is refused before anything connects or any folder is made
     // (RCLONE-REPLACEMENT.md, phase 9 step 7).
-    if (auto reach = engine::connect_settings(ctx->settings, opts.connect); !reach) {
+    if (auto reach = engine::connect_settings(ctx->settings, opts.connect, ctx->config.defaults); !reach) {
         error(reach.error());
         return std::unexpected(exit_config);
     }

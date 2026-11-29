@@ -44,6 +44,7 @@ struct FakePool {
     std::atomic<std::size_t> slice_from_now{0};    // > 0: every session's `slice` from its next use on
     std::map<int, int> breaks;                     // login -> the read on which its stream breaks
     std::optional<budget::Failure> login_fails;    // every login fails so
+    std::atomic<int> drop_logins{0};               // the next this many logins fail as a network's would (other)
     std::atomic<int> closed{0};                    // logins up to this one the server has closed
     // > 0: no session answers a READ until this many logins happened (a Play stream's connections
     // all find work as they log in, however late their threads run on a busy machine); 20 s at most.
@@ -198,6 +199,7 @@ struct FakePool {
         return std::make_shared<ssh::Pool>([this]() -> std::unique_ptr<ssh::Session> {
             const int login = ++logins;
             if (login_fails) throw ssh::Error(*login_fails, "Fake refused the login: the key was refused");
+            if (drop_logins-- > 0) throw ssh::Error(budget::Failure::other, "Fake didn't answer within 5 s");
             return std::make_unique<Session>(*this, login);
         }, o);
     }

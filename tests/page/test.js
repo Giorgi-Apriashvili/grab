@@ -6,7 +6,8 @@
 // grip and the head's free space; uploads in the window and drops from Explorer, UPLOADS.md chunks 3
 // and 4; Settings → Appearance; Browse's changes on a server; Quick access's pinned folders and the
 // address field's error, PINS.md chunk 2; Settings' categories and Find a setting, SETTINGS.md chunk
-// 1), run in headless Edge by run_page_test.ps1.
+// 1; Settings → Connection, the server form's Connection group and auto-retry's rows, chunk 2a), run
+// in headless Edge by run_page_test.ps1.
 const out = [];
 window.pageTestOut = out; // read by run_page_test.ps1 when test.js never finishes, to name where it stopped
 let failed = 0;
@@ -2964,14 +2965,14 @@ try {
     check('settings: the head says Settings; the categories are a vertical tab list, in the plan\'s order',
       [$('.settings-head .title').textContent, $('#settings-tabs').getAttribute('role'), $('#settings-tabs').getAttribute('aria-orientation'),
         tabs().map((t) => [t.textContent, t.getAttribute('role'), t.getAttribute('aria-controls')])],
-      ['Settings', 'tablist', 'vertical', [['Servers', 'tab', 'page-servers'], ['Transfers', 'tab', 'page-transfers'],
-        ['Interface', 'tab', 'page-interface'], ['Updates', 'tab', 'page-updates']]]);
+      ['Settings', 'tablist', 'vertical', [['Servers', 'tab', 'page-servers'], ['Connection', 'tab', 'page-connection'],
+        ['Transfers', 'tab', 'page-transfers'], ['Interface', 'tab', 'page-interface'], ['Updates', 'tab', 'page-updates']]]);
     check('settings: each page a tab panel named by its heading',
       SETTINGS_PAGES.map((p) => {
         const el = $(`#page-${p.id}`);
         return [el.getAttribute('role'), $(`#${el.getAttribute('aria-labelledby')}`).firstChild.textContent];
       }),
-      [['tabpanel', 'Servers'], ['tabpanel', 'Transfers'], ['tabpanel', 'Interface'], ['tabpanel', 'Updates']]);
+      [['tabpanel', 'Servers'], ['tabpanel', 'Connection'], ['tabpanel', 'Transfers'], ['tabpanel', 'Interface'], ['tabpanel', 'Updates']]);
     const where = (sel) => $(sel).closest('.settings-page').id;
     check('settings: each of today\'s settings on its category\'s page',
       ['#server-list', '#server-form', '#add-server', '#parallel-panel', '#downloads-panel', '#uploads-panel', '#schedule-panel',
@@ -3002,9 +3003,9 @@ try {
       keyed.push(`${k}:${prevented}:${page()}:${at()}`);
     }
     check('settings: ↑ ↓ in the list around the ends, Home and End; the page and the focus follow', keyed, [
-      'ArrowDown:true:transfers|page-transfers:tab-transfers', 'ArrowDown:true:interface|page-interface:tab-interface',
-      'ArrowDown:true:updates|page-updates:tab-updates', 'ArrowDown:true:servers|page-servers:tab-servers',
-      'ArrowUp:true:updates|page-updates:tab-updates', 'Home:true:servers|page-servers:tab-servers',
+      'ArrowDown:true:connection|page-connection:tab-connection', 'ArrowDown:true:transfers|page-transfers:tab-transfers',
+      'ArrowDown:true:interface|page-interface:tab-interface', 'ArrowDown:true:updates|page-updates:tab-updates',
+      'ArrowUp:true:interface|page-interface:tab-interface', 'Home:true:servers|page-servers:tab-servers',
       'End:true:updates|page-updates:tab-updates', 'ArrowDown:true:servers|page-servers:tab-servers']);
     check('settings: ... the shown one is the Tab stop; other keys and Alt+↓ are left alone', [stops(), press('a'), press('ArrowDown', { altKey: true }), page()],
       [['servers'], false, false, 'servers|page-servers']);
@@ -3047,7 +3048,7 @@ try {
       [true, false, 'Servers › Add a server', true, 'f-name']);
     $('#f-name').value = 'kept-name';
     press('Tab', { ctrlKey: true });
-    check('settings: another category leaves the form as it is', [page(), $('#page-servers').hidden, !!settings.form], ['transfers|page-transfers', true, true]);
+    check('settings: another category leaves the form as it is', [page(), $('#page-servers').hidden, !!settings.form], ['connection|page-connection', true, true]);
     $('#tab-servers').click();
     check('settings: ... and coming back shows it unchanged', [page(), $('#server-form').hidden, $('#f-name').value, $('#page-servers-title').innerText],
       ['servers|page-servers', false, 'kept-name', 'Servers › Add a server']);
@@ -3126,7 +3127,8 @@ try {
     const timeout = lines();
     type('at once');
     check('settings: hints and keywords match too, in any case; every word typed has to', [md5, timeout, lines()],
-      [['Transfers › Verify downloads and uploads'], ['Advanced › Open grab.conf'],
+      [['Transfers › Verify downloads and uploads'],
+        ['Connection › Give up connecting after', 'Connection › Give up if nothing comes for', 'Connection › Try failed transfers again by themselves'],
         ['Transfers › Files at once', 'Transfers › Verify downloads and uploads', 'Interface › Appearance']]);
     type('xyzzy');
     check('settings: no match says so', [lines(), $('#find-none').textContent, $('#find-pop').hidden, $('#find-setting').getAttribute('aria-expanded')],
@@ -3382,7 +3384,8 @@ try {
     check('settings: one category shaded: the chosen one, or the one under the pointer while the chosen keeps its bar (none in a gap); ' +
       'the page stays',
       [before, over, overChosen, overGap, shades()],
-      [['', 'sel', '', ''], [['', '', 'hover', ''], true, 'transfers|page-transfers'], ['', 'sel', '', ''], ['', '', '', ''], ['', 'sel', '', '']]);
+      [['', '', 'sel', '', ''], [['', '', '', 'hover', ''], true, 'transfers|page-transfers'], ['', '', 'sel', '', ''], ['', '', '', '', ''],
+        ['', '', 'sel', '', '']]);
     // The pointer resting on a category, the keys move the choice: the shade goes with it.
     $('#tab-updates').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
     tab.focus();
@@ -3391,7 +3394,7 @@ try {
     $('#tab-servers').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
     press('Tab', { ctrlKey: true });
     check('settings: a key after the pointer: only the chosen category shaded (↓, Ctrl+Tab)', [keyedShade, [page(), shades()]],
-      [['interface|page-interface', ['', '', 'sel', '']], ['updates|page-updates', ['', '', '', 'sel']]]);
+      [['interface|page-interface', ['', '', '', 'sel', '']], ['updates|page-updates', ['', '', '', '', 'sel']]]);
     $('#settings-tabs').dispatchEvent(new PointerEvent('pointerleave'));
     closeSettings();
     clearTimeout(settings.foundTimer);
@@ -3401,6 +3404,208 @@ try {
     settings.asked.clear();
     renderServers();
     renderLimitHint();
+    sent.length = 0;
+  }
+
+  // ---- Settings → Connection (SETTINGS.md 3.3, 3.4, chunk 2a) -----------------------------------
+  // [grab]'s connect_timeout, io_timeout and retries as numbers saved on Enter or leaving the box
+  // (the pending look, why, Esc, the backend's answer before "Saved", Default), the waits between
+  // tries, auto-retry's switch and numbers, the read-only SSH lists, Test's agreed methods, the
+  // server form's Connection group, the queue rows waiting to be tried again, and Find.
+  {
+    settings.asked.clear();
+    const serversWas = settings.servers;
+    const connWas = JSON.parse(JSON.stringify({ values: conn.values, builtin: conn.builtin, autoRetry: conn.autoRetry, ssh: conn.ssh }));
+    const status = () => $('#settings-status').textContent;
+    const quiet = () => { clearTimeout(settings.savedTimer); settings.saved = null; renderStatus(); };
+    const press = (k, mods = {}, target = document.activeElement || document.body) => {
+      const ev = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...mods });
+      target.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+    const typeIn = (sel, text) => {
+      const box = $(sel);
+      box.focus();
+      box.value = text;
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const ssh = { kex: ['mlkem768x25519-sha256', 'curve25519-sha256'], ciphers: ['chacha20-poly1305@openssh.com', 'aes256-ctr'],
+      macs: ['hmac-sha2-256'], hostKeys: ['ssh-ed25519', 'rsa-sha2-512'] };
+    onInit({ type: 'init', version: '0.0.0', remotes: state.remotes, remote: state.remote, destinations: {}, theme: state.theme, ssh,
+      connection: { connectTimeout: null, ioTimeout: 45, retries: null,
+        builtin: { connectTimeout: 30, ioTimeout: 30, retries: 6, maxRetries: 30, proxyConnect: 120 },
+        autoRetry: { on: false, times: 3, minutes: 5 } } });
+    openSettings(false, 'connection');
+    const tabs = [...$('#settings-tabs').querySelectorAll('[role=tab]')].map((t) => t.dataset.page);
+    check('connection: a category of its own, after Servers, its page a tab panel named Connection',
+      [tabs.slice(0, 3), $('#page-connection').hidden, $('#page-connection').getAttribute('role'), $('#page-connection-title').textContent,
+        ['#connect-panel', '#io-panel', '#retries-panel', '#auto-retry-panel', '#security-panel'].map((s) => $(s).closest('.settings-page').id)],
+      [['servers', 'connection', 'transfers'], false, 'tabpanel', 'Connection',
+        ['page-connection', 'page-connection', 'page-connection', 'page-connection', 'page-connection']]);
+    const defaults = () => [...$('#page-connection').querySelectorAll('.num-default')].map((b) => [b.dataset.key, b.hidden]);
+    check('connection: [grab]\'s values in their boxes, the default as the placeholder of one not set; Default only beside one set',
+      [$('#conn-connect').value, $('#conn-connect').placeholder, $('#conn-io').value, $('#conn-retries').value, $('#conn-retries').placeholder,
+        defaults(), $('#conn-connect-default').textContent, $('#conn-retries-default').textContent],
+      ['', '30', '45', '', '6', [['connectTimeout', true], ['ioTimeout', false], ['retries', true]], 'Default: 30 s.', 'Default: 6 tries.']);
+    check('connection: the waits between tries, as transfer::backoff has them, for the tries set',
+      [$('#conn-waits').textContent, waitsText(0), waitsText(1), waitsText(2), waitsText(30)],
+      ['Waits 2, 4, 8, 16, 30 and 30 s between tries (about 1.5 min in all); any progress starts the count again.',
+        'A download or upload fails at the first error.', 'Waits 2 s before the one try again (2 s in all); any progress starts the count again.',
+        'Waits 2 and 4 s between tries (about 6 s in all); any progress starts the count again.',
+        'Waits 2, 4, 8, 16, then 30 s between tries (about 13.5 min in all); any progress starts the count again.']);
+
+    // A number: typing only edits (pending), Enter saves; "Saved" only with the backend's answer.
+    quiet();
+    sent.length = 0;
+    typeIn('#conn-io', '60');
+    const typed = [$('#conn-io-set').classList.contains('pending'), sent.length];
+    const enter = press('Enter');
+    const asked = sent.map((m) => JSON.stringify(m));
+    const before = status();
+    onSetting({ type: 'setting', key: 'ioTimeout', value: 60, token: conn.token });
+    check('connection: typing edits only, with the pending look; Enter sends setSetting; "✓ Saved" only with the answer',
+      [typed, enter, asked, before, status(), $('#conn-io-set').classList.contains('pending'), $('#conn-io').value, conn.values.ioTimeout],
+      [[true, 0], true, [JSON.stringify({ type: 'setSetting', key: 'ioTimeout', value: 60, token: conn.token })], '', '✓ Saved', false, '60', 60]);
+    quiet();
+    typeIn('#conn-retries', '3');
+    check('connection: the waits follow the tries typed', $('#conn-waits').textContent,
+      'Waits 2, 4 and 8 s between tries (about 14 s in all); any progress starts the count again.');
+    sent.length = 0;
+    $('#conn-retries').blur();
+    check('connection: leaving the box saves too', sent.map((m) => [m.type, m.key, m.value]), [['setSetting', 'retries', 3]]);
+    onSetting({ type: 'setting', key: 'retries', value: null, token: conn.token, error: '[grab] retries: the file is locked' });
+    check('connection: a refusal says Not saved and why; the box shows what grab holds', [status(), $('#conn-retries').value, $('#conn-waits').textContent.slice(0, 22)],
+      ['Not saved: [grab] retries: the file is locked', '', 'Waits 2, 4, 8, 16, 30 ']);
+    quiet();
+
+    // A value it can't take: why, and nothing sent; Esc puts the saved one back and stays in Settings.
+    sent.length = 0;
+    typeIn('#conn-io', '0');
+    press('Enter');
+    check('connection: a value out of range says why under the box, and sends nothing',
+      [$('#conn-io-why').hidden, $('#conn-io-why').textContent, sent.length, $('#conn-io').value],
+      [false, 'Type a whole number of seconds from 1 to 86400 (24 hours).', 0, '60']);
+    typeIn('#conn-connect', 'abc');
+    await new Promise((r) => setTimeout(r, LIMIT_NOTE_MS + 100));
+    const shownWhy = [$('#conn-connect-why').hidden, $('#conn-connect').getAttribute('aria-invalid')];
+    const escaped = press('Escape');
+    check('connection: while typing, why comes after a moment; Esc puts the saved value back and leaves Settings open',
+      [shownWhy, escaped, $('#conn-connect').value, $('#conn-connect-why').hidden, settings.open, sent.length],
+      [[false, 'true'], true, '', true, true, 0]);
+    $('#conn-connect').blur();
+    // Default: the line removed (null).
+    sent.length = 0;
+    $('#io-panel .num-default').click();
+    onSetting({ type: 'setting', key: 'ioTimeout', value: null, token: conn.token });
+    check('connection: Default sends null; the box is blank with the default, Default gone',
+      [sent.map((m) => [m.type, m.key, m.value]), $('#conn-io').value, $('#conn-io').placeholder, $('#io-panel .num-default').hidden, status()],
+      [[['setSetting', 'ioTimeout', null]], '', '30', true, '✓ Saved']);
+    quiet();
+
+    // Auto-retry: off by default; the switch and its numbers go together to gui.json.
+    sent.length = 0;
+    const offAtFirst = [$('#retry-on').checked, $('#auto-retry-panel').classList.contains('off'), $('#retry-times').value, $('#retry-minutes').value];
+    $('#retry-on').click();
+    const switched = sent.map((m) => JSON.stringify(m));
+    onSetting({ type: 'setting', key: 'autoRetry', value: { on: true, times: 3, minutes: 5 }, token: conn.token });
+    sent.length = 0;
+    typeIn('#retry-minutes', '1');
+    press('Enter');
+    const minutes = sent.map((m) => JSON.stringify(m.value));
+    typeIn('#retry-times', '0');
+    press('Enter');
+    const timesWhy = [$('#retry-why').hidden, $('#retry-why').textContent, sent.length];
+    press('Escape');
+    check('connection: auto-retry off at first; the switch sends autoRetry with its numbers; a number too; 0 times says why',
+      [offAtFirst, switched, $('#retry-on').checked, minutes, timesWhy, $('#retry-times').value],
+      [[false, true, '3', '5'], [JSON.stringify({ type: 'setSetting', key: 'autoRetry', value: { on: true, times: 3, minutes: 5 }, token: conn.token - 1 })],
+        true, [JSON.stringify({ on: true, times: 3, minutes: 1 })], [false, 'Type how many times, from 1 to 10.', 1], '3']);
+    $('#retry-times').blur();
+    quiet();
+
+    // Security (SSH): read only, from init's lists.
+    check('connection: the SSH lists as grab offers them, nothing to change',
+      [[...$('#ssh-list').querySelectorAll('dt')].map((d) => d.textContent), $('#ssh-list dd').textContent,
+        $('#ssh-list').querySelectorAll('dd')[3].textContent, $('#security-panel').querySelectorAll('input, select, button').length],
+      [['Key exchange', 'Ciphers', 'Integrity (MAC)', 'Host keys'], 'mlkem768x25519-sha256, curve25519-sha256',
+        'the types you trusted with Trust, of: ssh-ed25519, rsa-sha2-512', 0]);
+    // Test: what the server agreed to; no MAC beside a cipher with its own.
+    const ok = { ok: true, grabOk: true, grabSearch: 'with find (GNU find)', checksums: 'checksums: md5sum', through: '',
+      agreed: { kex: 'curve25519-sha256', hostKey: 'ssh-ed25519', cipher: 'chacha20-poly1305@openssh.com', mac: '' } };
+    const line = (t) => { const d = document.createElement('div'); d.innerHTML = testLine(t); return d.textContent; };
+    check('connection: Test says what the server agreed to', [line(ok),
+      line({ ...ok, agreed: { kex: 'ecdh-sha2-nistp256', hostKey: 'rsa-sha2-512', cipher: 'aes256-ctr', mac: 'hmac-sha2-256-etm@openssh.com' } })
+        .endsWith('agreed: ecdh-sha2-nistp256 · rsa-sha2-512 · aes256-ctr · hmac-sha2-256-etm@openssh.com'),
+      line({ ...ok, agreed: undefined }).includes('agreed')],
+    ['✓ Connection OK · home folder listed · searches with find (GNU find) · checksums: md5sum · agreed: curve25519-sha256 · ssh-ed25519 · ' +
+      'chacha20-poly1305@openssh.com', true, false]);
+
+    // The server form's Connection group: its own values, blank as in Connection.
+    settings.servers = [{ name: 'Main', isDefault: true, roots: [], depth: 4, maxConnections: null, autoConnections: 2, error: '',
+      host: 'main.example', user: 'u', port: 22, auth: 'agent', keyFile: '', search: 'probe', pinned: true, guard: '',
+      connectionKeys: 'bind 10.0.0.2, io_timeout 1m', bind: '10.0.0.2', connectTimeout: null, ioTimeout: 60,
+      secretSaved: null, route: '', routeFrom: '', proxyOffer: { kind: 'none', host: '', port: 0, user: '', said: '', from: '', passwordSaved: false },
+      proxyWhy: '' }];
+    conn.values.connectTimeout = 20;
+    openForm('Main');
+    const shownForm = [$('#f-bind').value, $('#f-connect-timeout').value, $('#f-connect-timeout').placeholder, $('#f-io-timeout').value,
+      $('#f-connect-hint').textContent, $('#conn-group-title').closest('form').id];
+    $('#f-connect-timeout').value = '15';
+    $('#f-io-timeout').value = '';
+    $('#f-bind').value = ' 10.0.0.3 ';
+    sent.length = 0;
+    submitForm();
+    const saved = sent.find((m) => m.type === 'serverSave');
+    check('connection: the form shows the server\'s own bind and times, blank as in Connection; Save sends them, blank as null',
+      [shownForm, saved && [saved.bind, saved.connectTimeout, saved.ioTimeout]],
+      [['10.0.0.2', '', '20', '60', 'seconds; blank: as in Connection (20 s, 120 s through a proxy); 0: no limit', 'server-form'],
+        ['10.0.0.3', 15, null]]);
+    onServerError({ type: 'serverError', field: 'ioTimeout', message: 'a whole number of seconds from 1 to 86400 (24 hours), or blank' });
+    check('connection: a refused time is said under its field, which takes the focus',
+      [document.querySelector('.field-error[data-for="ioTimeout"]').textContent, document.activeElement.id],
+      ['a whole number of seconds from 1 to 86400 (24 hours), or blank', 'f-io-timeout']);
+    $('#f-io-timeout').value = 'soon';
+    sent.length = 0;
+    submitForm();
+    check('connection: what isn\'t a number goes as -1, for the backend\'s words', sent.find((m) => m.type === 'serverSave').ioTimeout, -1);
+    clearFieldErrors();
+    closeForm();
+    settings.busy = false;
+    setStatus('');
+
+    // Find: the timeouts, tries and SSH by the words people use.
+    const found = (text) => findSettings(text).map((s) => s.id);
+    check('connection: Find reaches the timeouts, the tries, auto-retry and the SSH line',
+      [found('timeout').slice(0, 2), found('no data received')[0], found('reconnect')[0], found('ssl')[0], found('retry later')[0]],
+      [['connect-panel', 'io-panel'], 'io-panel', 'retries-panel', 'security-panel', 'auto-retry-panel']);
+    closeSettings();
+
+    // The queue: a row failed by its connection, waiting to be tried again by itself.
+    const qWas = state.queue;
+    state.queue = [file(71, { status: 'failed', error: 'can\'t reach main.example:22: timed out', retry: { minutes: 4, next: 2, of: 3 } }),
+      file(72, { status: 'failed', error: 'Main refused the login' })];
+    renderQueue();
+    const waitingRow = dl.byId.get(71);
+    check('connection: a row waiting for its next try says so above its error, with Retry now and Stop; one that isn\'t, Retry and Cancel',
+      [dlMessages(waitingRow), msgView(waitingRow, { what: 'retry' }).msg, dlSlots(waitingRow).map((s) => s && s[1]),
+        dlSlots(dl.byId.get(72)).map((s) => s && s[1])],
+      [['retry', 'error'], 'Failed · trying again in 4 min (2 of 3)', ['Retry now', 'Stop'], ['Retry', 'Cancel']]);
+    sent.length = 0;
+    dlAct({ kind: 'dl', id: 71, key: 'd71' }, 'stopretry');
+    dlAct({ kind: 'dl', id: 71, key: 'd71' }, 'retry');
+    check('connection: Stop sends stopRetry, Retry now retryItem', sent.map((m) => [m.type, m.id]), [['stopRetry', 71], ['retryItem', 71]]);
+    state.queue = qWas;
+    renderQueue();
+
+    conn.values = connWas.values;
+    conn.builtin = connWas.builtin;
+    conn.autoRetry = connWas.autoRetry;
+    conn.ssh = connWas.ssh;
+    renderConnection();
+    settings.servers = serversWas;
+    settings.asked.clear();
+    renderServers();
+    showSettingsPage('servers');
     sent.length = 0;
   }
 

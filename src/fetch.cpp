@@ -622,6 +622,7 @@ Look look_sftp(const Download& d, const std::stop_token& stop) {
         } catch (const sftp::Unavailable& e) {
             // The server refuses SFTP: the same on every login.
             if (lease) lease->broken();
+            look.failure = budget::Failure::fatal;
             look.error = e.what();
         } catch (const sftp::Broken& e) {
             if (lease) lease->broken();
@@ -639,6 +640,16 @@ Look look_sftp(const Download& d, const std::stop_token& stop) {
 Result run(const Download& d, Connections& connections, const std::function<void(const Progress&)>& on_progress,
            std::stop_token stop) {
     auto failed = [](std::string why) { return Result{Outcome::failed, std::move(why), {}}; };
+    // Failed by its connection (Result::connection).
+    auto lost = [](std::string why) {
+        return Result{.outcome = Outcome::failed,
+                      .error = std::move(why),
+                      .note = {},
+                      .present = false,
+                      .size = 0,
+                      .modtime = {},
+                      .connection = true};
+    };
     const Source& src = d.source;
     if (!d.pool) return failed("no connection to the server was set up for this download");
     // Past what Windows takes here, the partial download's record could never be written (G19).
@@ -649,9 +660,13 @@ Result run(const Download& d, Connections& connections, const std::function<void
 
     // The size check is a connection like the others: taken from the pool, and when the server
     // is full, asked again 1, 2, 4, 8, then 15 s apart rather than failing the file (review G193).
-    // Not staggered: the server's ssh::Pool paces its own logins.
+    // A connection that failed otherwise (the network, a timeout, a proxy) is tried again as a
+    // range is, d.retries times with the growing waits (SETTINGS.md 3.4); a login, a host key, the
+    // file or SFTP refused for good never is. Not staggered: the server's ssh::Pool paces its own
+    // logins.
     std::optional<RemoteStat> remote;
     const auto stat_from = Clock::now();
+    int failed_looks = 0; // connections that failed in a row
     for (int attempt = 0;; ++attempt) {
         if (!connections.acquire(d.server, d.id, stop, false)) return Result{Outcome::stopped, {}, {}};
         Look look = look_sftp(d, stop);
@@ -663,12 +678,18 @@ Result run(const Download& d, Connections& connections, const std::function<void
             remote = std::move(look.stat);
             break;
         }
-        if (!refused || Clock::now() - stat_from >= refused_give_up) return failed(look.error);
+        if (look.failure == budget::Failure::fatal) return failed(look.error);
+        auto pause = std::min(std::chrono::seconds(1 << std::min(attempt, 4)), std::chrono::seconds(15));
+        if (refused) {
+            if (Clock::now() - stat_from >= refused_give_up) return lost(look.error);
+        } else {
+            if (++failed_looks > d.retries) return lost(look.error);
+            pause = transfer::backoff(failed_looks);
+        }
         std::mutex wait_m;
         std::condition_variable_any wait_cv;
         std::unique_lock wait_lock(wait_m);
-        wait_cv.wait_for(wait_lock, stop, std::min(std::chrono::seconds(1 << std::min(attempt, 4)), std::chrono::seconds(15)),
-                         [] { return false; });
+        wait_cv.wait_for(wait_lock, stop, pause, [] { return false; });
     }
     if (remote->is_dir) return failed("this is a folder on the server; download it as a folder");
 
@@ -752,6 +773,7 @@ Result run(const Download& d, Connections& connections, const std::function<void
     int refused_streak = 0;
     Clock::time_point hold_until{};
     std::string error;
+    bool error_connection = false; // `error` is the connection's (Result::connection)
     std::stop_source inner; // ends all streams: a stop from outside, or a fatal error
     std::stop_callback forward(stop, [&] { inner.request_stop(); });
     const std::stop_token token = inner.get_token();
@@ -808,6 +830,7 @@ Result run(const Download& d, Connections& connections, const std::function<void
         bool cut = false;          // a limit switched on or lowered below what it had on its way
         std::optional<budget::Failure> failure; // it ended in an error: refused, fatal or other
         std::string error;
+        bool connection = false; // the error was its connection's: a login that didn't get through, a link that broke
     };
     // Bytes of range `i` that arrived, written where they belong. False: stop, as the range is
     // done (a split may have shortened it meanwhile) or the write failed (`a.write_failed`).
@@ -876,6 +899,7 @@ Result run(const Download& d, Connections& connections, const std::function<void
         } catch (const ssh::Error& e) {
             a.failure = e.kind;
             a.error = e.what();
+            a.connection = e.kind != budget::Failure::fatal;
             return;
         }
         if (!lease) return; // stopped
@@ -1044,6 +1068,7 @@ Result run(const Download& d, Connections& connections, const std::function<void
             if (!a.write_failed) {
                 a.failure = budget::Failure::other;
                 a.error = e.what();
+                a.connection = true;
             }
         }
     };
@@ -1144,6 +1169,7 @@ Result run(const Download& d, Connections& connections, const std::function<void
             if (token.stop_requested()) return;
             if (a.write_failed) {
                 error = "cannot write " + util::path_to_utf8(part) + " (disk full?)";
+                error_connection = false;
                 inner.request_stop();
                 return;
             }
@@ -1152,6 +1178,7 @@ Result run(const Download& d, Connections& connections, const std::function<void
             if (a.yielded || a.gave_way || a.cut) continue;
             if (a.failure == budget::Failure::fatal) {
                 error = a.error;
+                error_connection = false;
                 inner.request_stop();
                 return;
             }
@@ -1161,6 +1188,7 @@ Result run(const Download& d, Connections& connections, const std::function<void
                 if (!refused_since) refused_since = now;
                 if (now - *refused_since >= refused_give_up) {
                     error = "the server keeps refusing connections: " + a.error;
+                    error_connection = true;
                     inner.request_stop();
                     return;
                 }
@@ -1168,8 +1196,9 @@ Result run(const Download& d, Connections& connections, const std::function<void
                 not_before[i] = now + std::chrono::seconds(1); // also while others' data keeps coming
                 continue;
             }
-            if (++tries[i] > max_retries) {
+            if (++tries[i] > d.retries) {
                 error = a.error.empty() ? "the server sent less data than expected; was the file changed?" : a.error;
+                error_connection = a.connection;
                 inner.request_stop();
                 return;
             }
@@ -1251,7 +1280,15 @@ Result run(const Download& d, Connections& connections, const std::function<void
     checkpoint();
 
     if (stop.stop_requested()) return Result{Outcome::stopped, {}, result.note};
-    if (!error.empty()) return Result{Outcome::failed, error, result.note};
+    if (!error.empty()) {
+        return Result{.outcome = Outcome::failed,
+                      .error = error,
+                      .note = result.note,
+                      .present = false,
+                      .size = 0,
+                      .modtime = {},
+                      .connection = error_connection};
+    }
     if (!state.complete()) return Result{Outcome::failed, "the download ended incomplete", result.note};
 
     if (auto t = util::parse_rfc3339(state.modtime)) file.set_mtime(*t);

@@ -48,6 +48,7 @@ add_executable(grab_tests
     test_space.cpp
     test_preview.cpp
     test_activity.cpp
+    test_auto_retry.cpp
     test_local_name.cpp
     test_rclone_encoding.cpp
     test_rclone_env.cpp

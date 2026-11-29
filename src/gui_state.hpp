@@ -3,6 +3,7 @@
 // What grab-gui remembers between runs (%APPDATA%\grab\gui.json, see state_dir). Pure data +
 // JSON, so it lives in grab_core and is unit-tested.
 
+#include "auto_retry.hpp"
 #include "json.hpp"
 #include "schedule.hpp"
 
@@ -123,6 +124,10 @@ struct GuiState {
     // "theme", written only when not Auto: an older grab ignores it and follows Windows, and
     // saving its settings drops it (Auto again).
     std::string theme = "auto";
+    // Settings → Connection: try failed transfers again by themselves (auto_retry.hpp; the window's
+    // only). gui.json's "autoRetry" {on, times, minutes}, written only when not the default (off, 3
+    // times, 5 minutes); a value out of range is brought into it, one of another kind ignored.
+    auto_retry::Settings auto_retry;
     bool operator==(const GuiState&) const = default;
 };
 

@@ -344,6 +344,7 @@ sched::BigEnd send_big(const FolderJob& job, Tree& tree, std::mutex& m, const Ow
     u.pool = job.pool;
     u.records_dir = job.records_dir;
     u.reserved = own;
+    u.retries = job.retries;
     const Result r = run(u, *job.connections, b.on_progress, b.stop);
 
     sched::BigEnd end;
@@ -363,6 +364,7 @@ sched::BigEnd send_big(const FolderJob& job, Tree& tree, std::mutex& m, const Ow
     case Outcome::failed:
         end.kind = sched::BigEnd::Kind::failed;
         end.error = r.error;
+        end.connection = r.connection;
         break;
     case Outcome::exists: // a file appeared at its name meanwhile, and the choice is to ask
         end.kind = sched::BigEnd::Kind::failed;

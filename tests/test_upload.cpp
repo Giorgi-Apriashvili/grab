@@ -525,6 +525,101 @@ TEST_CASE("upload: a partial upload starts over when the local file changed or i
     }
 }
 
+TEST_CASE("upload: [grab] retries: a login that fails is tried again that many times, the waits growing; a refused login never") {
+    Server srv;
+    Dir dir("retries");
+    const std::string content = test::pattern(3u << 10);
+    const fs::path local = local_file(dir, content);
+    fetch::Connections connections;
+    connections.configure("Fake", 1);
+    auto pool = srv.fake.pool(1);
+    auto u = upload_of(local, pool, dir);
+    const auto timed = [&] {
+        const auto from = std::chrono::steady_clock::now();
+        const auto r = upload::run(u, connections, {}, {});
+        return std::pair{r, std::chrono::steady_clock::now() - from};
+    };
+
+    SUBCASE("0 fails at the first failed login, by its connection") {
+        srv.fake.drop_logins = 1000;
+        u.retries = 0;
+        const auto [r, took] = timed();
+        CHECK(r.outcome == upload::Outcome::failed);
+        CHECK(r.connection);
+        CHECK(r.error == "Fake didn't answer within 5 s");
+        CHECK(srv.fake.logins == 1);
+        CHECK(took < 1500ms);
+        CHECK_FALSE(srv.file("/up/f.bin"));
+    }
+    SUBCASE("1 logs in again 2 s later and sends the file") {
+        srv.fake.drop_logins = 1;
+        u.retries = 1;
+        const auto [r, took] = timed();
+        REQUIRE_MESSAGE(r.outcome == upload::Outcome::done, r.error);
+        CHECK(srv.file("/up/f.bin") == content);
+        CHECK(srv.fake.logins == 2);
+        CHECK(took >= 2s);
+    }
+    SUBCASE("1 that fails again fails by its connection") {
+        srv.fake.drop_logins = 1000;
+        u.retries = 1;
+        const auto [r, took] = timed();
+        CHECK(r.outcome == upload::Outcome::failed);
+        CHECK(r.connection);
+        CHECK(srv.fake.logins == 2);
+        CHECK(took >= 2s);
+    }
+    SUBCASE("a refused login (a key refused) is tried once, and isn't the connection's") {
+        srv.fake.login_fails = budget::Failure::fatal;
+        u.retries = 3;
+        const auto [r, took] = timed();
+        CHECK(r.outcome == upload::Outcome::failed);
+        CHECK_FALSE(r.connection);
+        CHECK(srv.fake.logins == 1);
+        CHECK(took < 1500ms);
+    }
+}
+
+TEST_CASE("upload: [grab] retries: a range whose connection breaks is sent again over a new login while tries are left") {
+    Server srv;
+    Dir dir("retries-range");
+    const std::string content = test::pattern(4u << 20);
+    const fs::path local = local_file(dir, content);
+    fetch::Connections connections;
+    connections.configure("Fake", 1);
+    // The start's STAT of the temp, then the range's OPEN (which makes it): that connection breaks.
+    std::atomic<int> temp_asks{0};
+    srv.fake.break_at = [&](const std::string& path) {
+        if (!upload::is_temp_name(path.substr(path.rfind('/') + 1))) return false;
+        const int n = ++temp_asks;
+        return n == 2;
+    };
+    auto pool = srv.fake.pool(1);
+    auto u = upload_of(local, pool, dir);
+    const auto timed = [&] {
+        const auto from = std::chrono::steady_clock::now();
+        const auto r = upload::run(u, connections, {}, {});
+        return std::pair{r, std::chrono::steady_clock::now() - from};
+    };
+
+    SUBCASE("0 fails the upload, by its connection") {
+        u.retries = 0;
+        const auto [r, took] = timed();
+        CHECK(r.outcome == upload::Outcome::failed);
+        CHECK(r.connection);
+        CHECK(srv.fake.logins == 1);
+        CHECK(took < 1500ms);
+    }
+    SUBCASE("1 goes on over a new login 2 s later") {
+        u.retries = 1;
+        const auto [r, took] = timed();
+        REQUIRE_MESSAGE(r.outcome == upload::Outcome::done, r.error);
+        CHECK(srv.file("/up/f.bin") == content);
+        CHECK(srv.fake.logins == 2);
+        CHECK(took >= 2s);
+    }
+}
+
 TEST_CASE("upload: a file that changes while it is sent starts over once, then fails, its temp removed") {
     for (const int changes : {1, 2}) {
         CAPTURE(changes);

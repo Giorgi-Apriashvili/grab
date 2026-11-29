@@ -81,19 +81,34 @@ load_context(const std::filesystem::path& config_path, const std::optional<std::
 // server rather than connect from another address (a VPN or a firewall rule may count on it), so
 // every connection refuses it, Trust's and Test's too. The old keys' --contimeout and --timeout
 // aren't read (a notice says what to write instead).
+// [grab]'s connect_timeout and io_timeout (`defaults`, SETTINGS.md 3.4) come after the server's
+// own: the order is the command's flag, the server's key, [grab]'s key, then grab's own 30 s.
 struct ConnectSettings {
     std::optional<std::string> bind;
     std::string bind_from;
-    std::optional<std::chrono::milliseconds> connect_timeout; // 0: off
-    std::optional<std::chrono::milliseconds> io_timeout;
+    std::optional<std::chrono::milliseconds> connect_timeout; // 0: off; the command's or the server's own
+    std::optional<std::chrono::milliseconds> io_timeout;      // the command's, the server's or [grab]'s
+    // [grab]'s connect_timeout, which connect_time takes when neither the command nor the server
+    // says one (0: off).
+    std::optional<std::chrono::milliseconds> default_connect_timeout;
 };
 [[nodiscard]] std::expected<ConnectSettings, std::string> connect_settings(const RemoteSettings& settings,
-                                                                           const ConnectOptions& given = {});
+                                                                           const ConnectOptions& given = {},
+                                                                           const GrabDefaults& defaults = {});
 
 // The time to connect through a proxy when neither grab.conf's connect_timeout nor the command's
 // --contimeout says one (PROXIES.md 2, "Time"): Tor's own SocksTimeout, as a first Tor circuit can
 // take a minute; it covers reaching the proxy, its handshake and its own connection to the server.
 inline constexpr std::chrono::milliseconds proxy_connect_timeout{120'000};
+
+// The time a connection of `reach` gets to connect (`proxied`: through a proxy): the command's or
+// the server's own, as it is; else [grab]'s, through a proxy at least proxy_connect_timeout (0
+// stays off: no limit); else proxy_connect_timeout through a proxy. nullopt: grab's own 30 s.
+[[nodiscard]] std::optional<std::chrono::milliseconds> connect_time(const ConnectSettings& reach, bool proxied);
+
+// The tries again of a download or upload of the context's configuration ([grab] retries, else
+// default_retries), read when the transfer starts.
+[[nodiscard]] int retries(const Context& ctx);
 
 // How grab's own SSH client logs in to the context's server: its grab.conf section, with the
 // secrets grab's store keeps for exactly that login and its proxy (ssh::target_for, guard::route),
@@ -105,6 +120,9 @@ inline constexpr std::chrono::milliseconds proxy_connect_timeout{120'000};
 // The route of `target` for -v, after "Box through grab's own SSH client": "" directly, else
 // ", through the SOCKS5 proxy alice@127.0.0.1:9050 (2 min to connect)", never the password.
 [[nodiscard]] std::string route_text(const ssh::Target& target);
+// The times `target` connects with and the tries again of a transfer (`retries`), for -v: "30 s to
+// connect, 30 s for each answer, 6 tries again" ("no time limit to connect" for off).
+[[nodiscard]] std::string times_text(const ssh::Target& target, int retries);
 
 // A search, list or Browse through grab's own SSH client: find over an exec channel where the
 // server's check says it works, else the SFTP walk (RCLONE-REPLACEMENT.md, phase 4).

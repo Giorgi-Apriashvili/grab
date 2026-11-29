@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include "config.hpp"
+#include "conn_budget.hpp"
 #include "engine.hpp"
 #include "fake_sftp.hpp"
 #include "fetch.hpp"
@@ -11,6 +12,7 @@
 #include "rate.hpp"
 #include "rclone_encoding.hpp"
 #include "sftp.hpp"
+#include "ssh.hpp"
 #include "ssh_pool.hpp"
 #include "ssh_walk.hpp"
 #include "util.hpp"
@@ -57,6 +59,7 @@ struct Tree {
     std::size_t readdir_batch = 3;          // names per READDIR answer
     std::atomic<int> sftp_fails{0};         // the next this many logins can't start SFTP
     std::atomic<bool> no_sftp_server{false}; // the server refuses SFTP on every login
+    std::atomic<int> refuse_logins{0};       // the next this many logins are turned away (a full server)
     std::chrono::milliseconds delay{0};     // every session's pause before each read, as a network's
     std::size_t slice = 0;                  // every session's most bytes per read (0: all there are)
     std::chrono::milliseconds login_delay{0}; // each login takes this long
@@ -128,9 +131,10 @@ struct Tree {
     std::shared_ptr<ssh::Pool> pool(int limit) {
         auto o = ssh::Pools::download_options(limit);
         o.idle_timer = false;
-        return std::make_shared<ssh::Pool>([this] {
+        return std::make_shared<ssh::Pool>([this]() -> std::unique_ptr<ssh::Session> {
             ++logins;
             if (login_delay.count() > 0) std::this_thread::sleep_for(login_delay);
+            if (refuse_logins-- > 0) throw ssh::Error(budget::Failure::refused, "SSH handshake with Fake failed");
             return std::make_unique<Session>(*this);
         }, o);
     }
@@ -634,6 +638,100 @@ TEST_CASE("grab engine folders: a server without SFTP fails the small files at o
         CHECK_MESSAGE(f.error.find("doesn't offer SFTP") != std::string::npos, f.path, ": ", f.error);
     }
     CHECK(t.logins <= 4);
+}
+
+TEST_CASE("grab engine folders: [grab] retries: small files whose connections fail fail by their connection; only those are queued again") {
+    Tree t;
+    t.dir("/data");
+    for (int i = 0; i < 6; ++i) t.file(std::format("/data/s{:02}.txt", i), test::pattern(1000 + i));
+    Run r(t.pool(2), "retries-small");
+    { auto listed = folder::list(r.job, r.tree, r.m, {}); REQUIRE_MESSAGE(listed, listed.error_or("")); }
+    t.sftp_fails = 1000; // every new login's SFTP fails to start: the connection's
+    r.job.pool = t.pool(2);
+    r.job.retries = 0;
+    const auto started = std::chrono::steady_clock::now();
+    folder::run(r.job, r.tree, r.m, {});
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(2)); // 0: no pause, no try again
+    for (const auto& f : r.tree.files) {
+        CHECK_MESSAGE(f.status == folder::State::failed, f.path);
+        CHECK_MESSAGE(f.connection, f.path);
+    }
+    // One failed for another reason (a file gone) stays failed when the others are queued again.
+    r.tree.files[0].connection = false;
+    r.tree.files[0].error = "no such file";
+    const auto before = folder::outcome(r.tree);
+    CHECK(before.failed == 6);
+    CHECK(before.by_connection == 5);
+    CHECK(folder::retry_connection_files(r.tree) == 5);
+    CHECK(r.tree.files[0].status == folder::State::failed);
+    CHECK(r.tree.files[0].error == "no such file");
+    for (std::size_t i = 1; i < r.tree.files.size(); ++i) {
+        CHECK(r.tree.files[i].status == folder::State::queued);
+        CHECK_FALSE(r.tree.files[i].connection);
+    }
+    // They come once the connections work again; Retry by hand clears the mark too.
+    t.sftp_fails = 0;
+    r.job.pool = t.pool(2);
+    folder::run(r.job, r.tree, r.m, {});
+    CHECK(folder::outcome(r.tree).failed == 1);
+    CHECK(folder::retry_file(r.tree, 0));
+    CHECK_FALSE(r.tree.files[0].connection);
+}
+
+TEST_CASE("grab engine folders: a full server's refused logins aren't [grab] retries: small files wait for it with retries 0") {
+    Tree t;
+    t.dir("/data");
+    for (int i = 0; i < 6; ++i) t.file(std::format("/data/s{:02}.txt", i), test::pattern(1000 + i));
+    Run r(t.pool(2), "refused-small");
+    { auto listed = folder::list(r.job, r.tree, r.m, {}); REQUIRE_MESSAGE(listed, listed.error_or("")); }
+    t.refuse_logins = 2; // the first two logins: the server is full
+    r.job.pool = t.pool(2);
+    r.job.retries = 0;
+    folder::run(r.job, r.tree, r.m, {});
+    for (const auto& f : r.tree.files) CHECK_MESSAGE(f.status == folder::State::done, f.path);
+    CHECK(t.refuse_logins <= 0); // both were turned away
+}
+
+TEST_CASE("grab engine folders: small files' broken connections wait 2, 4, 8 s between tries") {
+    Tree t;
+    t.dir("/data");
+    t.file("/data/s.txt", test::pattern(1000));
+    Run r(t.pool(1), "backoff-small", 1); // one worker
+    { auto listed = folder::list(r.job, r.tree, r.m, {}); REQUIRE_MESSAGE(listed, listed.error_or("")); }
+    t.sftp_fails = 2; // SFTP fails to start on the next two logins
+    r.job.pool = t.pool(1);
+    r.job.retries = 2;
+    const auto started = std::chrono::steady_clock::now();
+    folder::run(r.job, r.tree, r.m, {});
+    const auto took = std::chrono::steady_clock::now() - started;
+    CHECK(r.tree.files[0].status == folder::State::done);
+    CHECK(took >= std::chrono::milliseconds(5800)); // 2 s, then 4 s
+    CHECK(took < std::chrono::seconds(12));
+}
+
+TEST_CASE("ssh walk: a walk that fails only by its connections says so; one refused for good doesn't") {
+    Tree t;
+    t.dir("/data");
+    t.dir("/data/a");
+    t.sftp_fails = 1000;
+    bool by_connection = false;
+    const ssh::WalkOptions two{.connections = 2,
+                               .folders = false,
+                               .max_depth = 0,
+                               .skip_hidden = false,
+                               .max_entries = sftp::max_listing,
+                               .max_bytes = sftp::max_listing_bytes,
+                               .in_flight = 32,
+                               .progress = {},
+                               .retry_refused = std::nullopt};
+    auto w = ssh::walk(*t.pool(2), "/data", two, {}, &by_connection);
+    REQUIRE_FALSE(w);
+    CHECK(by_connection);
+    t.sftp_fails = 0;
+    t.no_sftp_server = true;
+    w = ssh::walk(*t.pool(2), "/data", two, {}, &by_connection);
+    REQUIRE_FALSE(w);
+    CHECK_FALSE(by_connection);
 }
 
 TEST_CASE("ssh walk: no entry without a name to save it under (G15); odd names in grab's form") {

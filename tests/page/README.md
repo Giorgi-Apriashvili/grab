@@ -19,7 +19,10 @@ window), Settings → Appearance (its radio group's keys and ARIA, setTheme, the
 Settings' categories (the vertical tab list, its keys and ARIA, Ctrl+Tab, Ctrl+F, Esc's steps, Alt+←, Ctrl+,,
 the category kept, the links into it, the server form as Servers' sub-page, Find a setting's
 matches, keys and pointer, each moved setting's message and "Saved" only with the backend's
-answer, the least window and the split),
+answer, the least window and the split), Settings → Connection ([grab]'s times and tries as numbers
+saved on Enter with the backend's answer, Default, the waits between tries, auto-retry's switch and
+numbers, the read-only SSH lists, Test's agreed methods, the server form's Connection group, and the
+rows waiting to be tried again with Retry now and Stop),
 Browse's changes on a server, Quick access's pinned folders (the button and its list per server and
 under All servers, its keys and ARIA, Pin and Unpin in every menu, Ctrl+D and Alt+1-9, Undo,
 Rename, Unpin all and its question, reordering by keys and by a drag kept apart from Explorer's drops, the pins in the address

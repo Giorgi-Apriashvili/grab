@@ -1,6 +1,7 @@
 #include "gui_state.hpp"
 
 #include "activity.hpp"
+#include "auto_retry.hpp"
 #include "config.hpp"
 #include "json.hpp"
 #include "upload_existing.hpp"
@@ -252,6 +253,13 @@ GuiState gui_state_from(const json::Value* doc) {
     s.latest_page = doc->string_of("latestPage").value_or("");
     // Missing, or a word this grab doesn't know (a later grab's): Auto.
     if (const auto theme = doc->string_of("theme"); theme && is_theme(*theme)) s.theme = *theme;
+    if (const auto* r = doc->find("autoRetry"); r != nullptr && r->kind == json::Value::Kind::object) {
+        auto_retry::Settings a;
+        if (const auto* on = r->find("on"); on != nullptr && on->kind == json::Value::Kind::boolean) a.on = on->boolean;
+        if (const auto n = number(r->find("times"))) a.times = *n;
+        if (const auto n = number(r->find("minutes"))) a.minutes = *n;
+        s.auto_retry = auto_retry::clamped(a);
+    }
     return s;
 }
 
@@ -379,6 +387,14 @@ std::string gui_state_to_json(const GuiState& state) {
     }
     // Not Auto only: a gui.json without it is Auto, as an older grab leaves it.
     if (state.theme != "auto" && is_theme(state.theme)) root.set("theme", Value::make_string(state.theme));
+    // Not the default only, as the theme.
+    if (state.auto_retry != auto_retry::Settings{}) {
+        Value r = Value::make_object();
+        r.set("on", Value::make_bool(state.auto_retry.on));
+        r.set("times", Value::make_number(state.auto_retry.times));
+        r.set("minutes", Value::make_number(state.auto_retry.minutes));
+        root.set("autoRetry", std::move(r));
+    }
     return json::stringify(root);
 }
 

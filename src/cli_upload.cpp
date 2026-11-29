@@ -482,6 +482,7 @@ int send_file(UploadSetup& s, const upload::Check& check, std::size_t k, upload:
     u.pool = s.pool;
     u.records_dir = s.records_dir;
     u.reserved = others(run, p.target);
+    u.retries = s.retries;
     // Its speed is what the server acknowledged.
     std::atomic<std::uint64_t> sent{0};
     u.on_sent = [&sent](std::uint64_t n) { sent += n; };
@@ -643,6 +644,7 @@ int send_tree(UploadSetup& s, upload::Tree& tree, const Bundle& b, upload::Exist
     job.on_command = s.trace;
     job.pool = s.pool;
     job.records_dir = s.records_dir;
+    job.retries = s.retries;
     // Its speed and time left count what the server acknowledged (FolderLine).
     std::atomic<std::uint64_t> sent{0};
     job.on_sent = [&sent](std::uint64_t n) { sent += n; };
@@ -1130,6 +1132,7 @@ int upload_with_grab(const engine::Context& ctx, const Options& opts) {
     s.setting = upload::parse_existing(gui.upload_existing).value_or(upload::Existing::ask);
     s.verify = verify;
     s.files_at_once = std::clamp(gui.parallel, min_parallel, max_parallel);
+    s.retries = engine::retries(ctx);
     s.limiter = &limiter;
     s.line = &line;
     s.console = util::stdin_is_tty();
@@ -1143,7 +1146,8 @@ int upload_with_grab(const engine::Context& ctx, const Options& opts) {
     if (opts.verbose) {
         s.trace = [&line](const std::vector<std::string>& argv) { line.message("+ " + quote::display_cmdline(argv)); };
         std::println(stderr, "grab: up to {} connections to {}", budget, server);
-        std::println(stderr, "grab: {} through grab's own SSH client{}", server, engine::route_text(*target));
+        std::println(stderr, "grab: {} through grab's own SSH client{}: {}", server, engine::route_text(*target),
+                     engine::times_text(*target, s.retries));
     }
     const int code = run_upload(opts, *locals, s);
     // A clean run raises a learned limit by one, so a drop that wasn't the server's real limit

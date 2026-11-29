@@ -1089,6 +1089,23 @@ std::expected<ExecResult, ExecError> run_command(CommandChannel& channel, std::s
     return result;
 }
 
+bool aead_cipher(std::string_view cipher) {
+    return cipher.starts_with("chacha20-poly1305") || cipher.find("-gcm") != std::string_view::npos;
+}
+
+Agreed Connection::agreed() const {
+    auto method = [this](int which) {
+        const char* m = libssh2_session_methods(session_, which);
+        return std::string(m ? m : "");
+    };
+    Agreed out{.kex = method(LIBSSH2_METHOD_KEX),
+               .host_key = method(LIBSSH2_METHOD_HOSTKEY),
+               .cipher = method(LIBSSH2_METHOD_CRYPT_SC),
+               .mac = {}};
+    if (!aead_cipher(out.cipher)) out.mac = method(LIBSSH2_METHOD_MAC_SC);
+    return out;
+}
+
 std::string Connection::algorithms() const {
     auto method = [this](int which) {
         const char* m = libssh2_session_methods(session_, which);

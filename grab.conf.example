@@ -19,6 +19,14 @@ rclone_config =
 editor =
 # Remote section to use when -r/--remote is not given. Optional when only one remote exists.
 default_remote = hetzner
+# Defaults for every server whose own section doesn't set them (grab's Settings, Connection): the
+# time to reach a server (blank = 30s; off = as long as TCP tries; through a proxy at least 2m),
+# the longest wait for it after that (blank = 30s; 1s to 24h), and how many times in a row a
+# download or upload tries again after its connection fails, before it fails (blank = 6; 0 to 30;
+# the waits between grow: 2, 4, 8, 16, 30, 30s). A run's --contimeout and --timeout win.
+# connect_timeout = 30s
+# io_timeout = 30s
+# retries = 6
 
 # One section per server. The section name is what you pass to -r/--remote.
 [hetzner]
@@ -55,9 +63,10 @@ max_connections =
 # Skip dot-directories such as .cache and .config while searching.
 skip_hidden = true
 # How every connection to this server is made: the local address to connect from (blank =
-# any), the time to reach the server (blank = 30s, 2m through a proxy; off = as long as TCP
-# tries, though a proxy's answer still gets io_timeout) and the longest wait for it after that
-# (blank = 30s; 1s to 24h). A run's --bind, --contimeout and --timeout win over them.
+# any), the time to reach the server (blank = [grab]'s, else 30s, 2m through a proxy; off = as
+# long as TCP tries, though a proxy's answer still gets io_timeout) and the longest wait for it
+# after that (blank = [grab]'s, else 30s; 1s to 24h). A run's --bind, --contimeout and --timeout
+# win over them.
 # bind = 192.0.2.10
 # connect_timeout = 30s
 # io_timeout = 30s

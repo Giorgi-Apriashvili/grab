@@ -1164,6 +1164,32 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
 .rule .next-day.off { visibility: hidden; } /* keeps its place, so the rows line up */
 .rule .icon-btn { width: 26px; height: 26px; }
 .setting .hint { margin-top: 8px; max-width: 720px; }
+/* Settings → Connection (SETTINGS.md 3.4): a number saved on Enter or when its box is left, as the
+   speed limits' boxes: typed and not saved yet, a dashed amber box; a value it can't take, why
+   under it; "Default" beside a value grab.conf sets. */
+.page-lead { margin: -4px 0 10px; font-size: 12px; max-width: 720px; }
+.num-set { display: inline-flex; align-items: center; gap: 6px; }
+.num-set input.num { width: 64px; height: 26px; padding: 0 6px; text-align: right; font-variant-numeric: tabular-nums; }
+.num-set input.num::placeholder { color: var(--muted); }
+.num-set.pending input.num {
+  border-style: dashed;
+  border-color: var(--warn);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 22%, transparent);
+}
+.num-set input.num.bad { border-color: var(--danger); }
+.num-set .unit { color: var(--muted); font-size: 12px; }
+.num-set .num-default { height: auto; padding: 0 2px; border: 0; background: none; color: var(--accent); font-size: 12px; cursor: pointer; }
+.num-set .num-default[hidden] { display: none; }
+.num-why { margin-top: 6px; font-size: 12px; }
+.num-why[hidden] { display: none; }
+.retry-numbers { margin-top: 8px; padding-left: 46px; gap: 6px 10px; }
+#auto-retry-panel.off .retry-numbers { opacity: 0.55; }
+.ssh-list { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 8px 0 0; font-size: 12px; }
+.ssh-list dt { color: var(--muted); }
+.ssh-list dd { margin: 0; overflow-wrap: anywhere; user-select: text; }
+.form-group-title { padding-top: 10px; color: var(--text); font-weight: 600; }
+.form-group-hint { padding-top: 10px; margin-top: 0; }
+.form-text { color: var(--muted); font-size: 12px; margin-right: 6px; }
 #uploads-panel select { height: 26px; font-size: 12px; }
 .server {
   padding: 10px 12px;

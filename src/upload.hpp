@@ -17,6 +17,7 @@
 // appeared meanwhile gets the upload's existing-file choice (upload_existing.hpp). Replace uses
 // posix-rename@openssh.com where the server offers it (one step), else REMOVE then RENAME.
 
+#include "config.hpp"
 #include "fetch.hpp"
 #include "rate.hpp"
 #include "sftp.hpp"
@@ -238,6 +239,9 @@ struct Upload {
     std::filesystem::path records_dir;
     // Names a Keep-both copy must not take (PlaceRequest::reserved).
     std::function<bool(std::string_view)> reserved;
+    // As fetch::Download's: how many times in a row a login or a range is tried again after its
+    // connection failed ([grab] retries).
+    int retries = default_retries;
 };
 
 struct Result {
@@ -251,6 +255,8 @@ struct Result {
     // A temp file left on the server without a record (a small file stopped or failed, or one that
     // couldn't be removed), grab's form: the caller removes it (remove_temp) or notes it.
     std::string temp = {};
+    // Failed by its connection to the server, as fetch::Result's: a later try may get through.
+    bool connection = false;
 };
 
 // Uploads `u.local` to `u.remote_path` on `u.pool`'s server, going on from a partial upload's

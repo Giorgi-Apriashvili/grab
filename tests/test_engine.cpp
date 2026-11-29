@@ -151,6 +151,64 @@ TEST_CASE("connection settings: grab.conf's keys, then the command's; the old ke
     CHECK(cleared->bind_from.empty());
 }
 
+TEST_CASE("[grab]'s connection defaults: the command's flag, the server's key, [grab]'s, then grab's own") {
+    using std::chrono::milliseconds;
+    RemoteSettings s;
+    s.name = "Main";
+    const GrabDefaults all{.connect_timeout = milliseconds(45'000), .io_timeout = milliseconds(20'000), .retries = 2};
+    const auto with_all = engine::connect_settings(s, {}, all);
+    REQUIRE(with_all);
+    CHECK(with_all->io_timeout == milliseconds(20'000));
+    CHECK_FALSE(with_all->connect_timeout); // not the server's own
+    CHECK(with_all->default_connect_timeout == milliseconds(45'000));
+    CHECK(engine::connect_time(*with_all, false) == milliseconds(45'000));
+    // The server's own win over [grab]'s; the command's over both.
+    s.connect_timeout = milliseconds(10'000);
+    s.io_timeout = milliseconds(5'000);
+    const auto own = engine::connect_settings(s, {}, all);
+    CHECK(engine::connect_time(*own, false) == milliseconds(10'000));
+    CHECK(own->io_timeout == milliseconds(5'000));
+    const ConnectOptions given{.bind = std::nullopt, .connect_timeout = milliseconds(3'000), .io_timeout = milliseconds(7'000)};
+    const auto flags = engine::connect_settings(s, given, all);
+    CHECK(engine::connect_time(*flags, false) == milliseconds(3'000));
+    CHECK(flags->io_timeout == milliseconds(7'000));
+    // Nothing set anywhere: grab's own (ssh::Target's 30 s).
+    const auto none = engine::connect_settings(RemoteSettings{}, {}, {});
+    CHECK_FALSE(engine::connect_time(*none, false));
+    CHECK_FALSE(none->io_timeout);
+}
+
+TEST_CASE("[grab]'s time to connect through a proxy: at least 2 minutes; off stays off; the server's own as it is") {
+    using std::chrono::milliseconds;
+    RemoteSettings s;
+    s.name = "Box";
+    auto time = [&](const GrabDefaults& all) { return engine::connect_time(engine::connect_settings(s, {}, all).value(), true); };
+    CHECK(time({}) == engine::proxy_connect_timeout);
+    CHECK(time({.connect_timeout = milliseconds(30'000), .io_timeout = {}, .retries = {}}) == engine::proxy_connect_timeout);
+    CHECK(time({.connect_timeout = milliseconds(300'000), .io_timeout = {}, .retries = {}}) == milliseconds(300'000));
+    CHECK(time({.connect_timeout = milliseconds(0), .io_timeout = {}, .retries = {}}) == milliseconds(0)); // no limit
+    s.connect_timeout = milliseconds(10'000); // the server's own: as written, through a proxy too
+    CHECK(time({.connect_timeout = milliseconds(300'000), .io_timeout = {}, .retries = {}}) == milliseconds(10'000));
+}
+
+TEST_CASE("a server's target takes [grab]'s defaults from its configuration, and its retries") {
+    using std::chrono::milliseconds;
+    auto ctx = grab_context("Main", connection("main.example", "me", server_conf::Auth::agent));
+    CHECK(engine::retries(ctx) == default_retries);
+    ctx.config.defaults = GrabDefaults{.connect_timeout = milliseconds(12'000), .io_timeout = milliseconds(90'000), .retries = 0};
+    const auto target = engine::ssh_target(ctx);
+    REQUIRE_MESSAGE(target, target.error_or(""));
+    CHECK(target->connect_timeout == milliseconds(12'000));
+    CHECK(target->timeout == milliseconds(90'000));
+    CHECK(engine::retries(ctx) == 0);
+    CHECK(engine::times_text(*target, 0) == "12 s to connect, 90 s for each answer, 0 tries again");
+    ctx.settings.io_timeout = milliseconds(60'000); // the server's own wins
+    CHECK(engine::ssh_target(ctx).value().timeout == milliseconds(60'000));
+    ctx.config.defaults.connect_timeout = milliseconds(0);
+    CHECK(engine::times_text(engine::ssh_target(ctx).value(), 1) == "no time limit to connect, 1 min for each answer, 1 try again");
+    std::filesystem::remove(grab_known_hosts_path());
+}
+
 TEST_CASE("a bind left in an old key with no `bind` key: refused before anything connects, never dropped (phase 9)") {
     RemoteSettings s;
     s.name = "Main";

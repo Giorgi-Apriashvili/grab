@@ -8,6 +8,7 @@
 #include "proxy.hpp"
 #include "server_conf.hpp"
 
+#include <chrono>
 #include <expected>
 #include <optional>
 #include <span>
@@ -35,6 +36,16 @@ struct NewServer {
     // in proxy->password (memory only): empty keeps the one saved for the same proxy and user, if
     // any, and drops one saved for another.
     std::optional<proxy::Proxy> proxy;
+    // Its own connection keys (SETTINGS.md 3.3, the window's Connection group): nullopt keeps the
+    // section's as they are (an edit from a form that doesn't ask: `grab server`); given, each one
+    // unset has its line removed, so [grab]'s value applies, else grab's own.
+    struct ConnectKeys {
+        std::optional<std::string> bind;
+        std::optional<std::chrono::milliseconds> connect_timeout; // 0: off
+        std::optional<std::chrono::milliseconds> io_timeout;
+        bool operator==(const ConnectKeys&) const = default;
+    };
+    std::optional<ConnectKeys> connect;
 };
 
 // nullopt when usable as both a grab.conf section and an rclone remote name, else why not.
@@ -84,6 +95,10 @@ struct Fingerprint {
 [[nodiscard]] std::expected<std::string, std::string> set_value(std::string_view text, std::string_view section,
                                                                 std::string_view key, std::string_view value,
                                                                 std::span<const std::string_view> after = {});
+// Removes every `key` line of [section], in every block of that name (SETTINGS.md 3.2: a setting's
+// Default); comments, the other keys and the other sections stay as they are. Text without one is
+// returned unchanged.
+[[nodiscard]] std::string remove_value(std::string_view text, std::string_view section, std::string_view key);
 // Replaces grab's generated comment line right above [section] ("# server [section]: ...", or
 // 0.19's "# rclone remote [...]: ...") with `comment`; text without that line is returned unchanged.
 [[nodiscard]] std::string replace_lead_in(std::string_view text, std::string_view section,

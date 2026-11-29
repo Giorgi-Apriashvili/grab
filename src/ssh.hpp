@@ -70,6 +70,20 @@ struct Target {
     bool operator==(const Target&) const = default;
 };
 
+// What a login agreed with its server (libssh2_session_methods), as Test shows it: the key exchange,
+// the host key's algorithm, the cipher (the server's way to grab, which libssh2 picks from the same
+// list as the other way) and its integrity, the MAC: empty where the cipher carries its own
+// (chacha20-poly1305, AES-GCM: aead_cipher), as libssh2 then uses no MAC whatever it names.
+struct Agreed {
+    std::string kex;
+    std::string host_key;
+    std::string cipher;
+    std::string mac;
+    bool operator==(const Agreed&) const = default;
+};
+// Whether `cipher` authenticates its own packets, so that no MAC is used beside it.
+[[nodiscard]] bool aead_cipher(std::string_view cipher);
+
 // Why a connection failed, in the terms conn_budget uses: refused (the server turned it away
 // before the login: MaxStartups, a full Storage Box; try again later), fatal (trying again can't
 // help: unknown or changed host key, login refused), other (network, timeouts).
@@ -165,6 +179,8 @@ public:
 
     // What was agreed, for -v: "curve25519-sha256 ssh-ed25519 chacha20-poly1305@openssh.com".
     [[nodiscard]] std::string algorithms() const;
+    // The same one by one, for Test (SETTINGS.md 3.3).
+    [[nodiscard]] Agreed agreed() const;
     // Bytes received on the socket so far (SSH framing included).
     [[nodiscard]] std::uint64_t received() const { return received_.load(std::memory_order_relaxed); }
     // How long the connect, key exchange and login took.

@@ -167,7 +167,8 @@ std::string old_bind_text(std::string_view server, const OldBind& old) {
 
 std::vector<guard::Reason> grab_blockers(const Context& ctx) { return guard::reasons(ctx.guard); }
 
-std::expected<ConnectSettings, std::string> connect_settings(const RemoteSettings& settings, const ConnectOptions& given) {
+std::expected<ConnectSettings, std::string> connect_settings(const RemoteSettings& settings, const ConnectOptions& given,
+                                                             const GrabDefaults& defaults) {
     ConnectSettings out;
     if (settings.bind) {
         out.bind = settings.bind;
@@ -177,7 +178,8 @@ std::expected<ConnectSettings, std::string> connect_settings(const RemoteSetting
         return util::fail(old_bind_text(settings.name, *old));
     }
     out.connect_timeout = settings.connect_timeout;
-    out.io_timeout = settings.io_timeout;
+    out.io_timeout = settings.io_timeout ? settings.io_timeout : defaults.io_timeout;
+    out.default_connect_timeout = defaults.connect_timeout;
     // The command's, which win (parse_args checked them).
     if (given.bind && given.bind->empty()) {
         out.bind.reset();
@@ -191,13 +193,26 @@ std::expected<ConnectSettings, std::string> connect_settings(const RemoteSetting
     return out;
 }
 
+std::optional<std::chrono::milliseconds> connect_time(const ConnectSettings& reach, bool proxied) {
+    if (reach.connect_timeout) return reach.connect_timeout;
+    if (const auto all = reach.default_connect_timeout) {
+        // Off stays off; any other time is at least the proxy's (PROXIES.md 2, "Time").
+        if (proxied && all->count() > 0) return std::max(*all, proxy_connect_timeout);
+        return all;
+    }
+    if (proxied) return proxy_connect_timeout;
+    return std::nullopt;
+}
+
+int retries(const Context& ctx) { return ctx.config.defaults.retries.value_or(default_retries); }
+
 std::expected<ssh::Target, std::string> ssh_target(const Context& ctx, const ConnectOptions& given) {
     // A route, another server, a certificate...: grab would connect anyway, past them. First, as
     // Trust is refused for such a server too (phase 9 step 6); then a bind it can't take.
     if (const auto blocked = grab_blockers(ctx); !blocked.empty()) {
         return util::fail(guard::text(ctx.settings.name, blocked));
     }
-    auto reach = connect_settings(ctx.settings, given);
+    auto reach = connect_settings(ctx.settings, given, ctx.config.defaults);
     if (!reach) return util::fail(reach.error());
     if (auto pinned = check_pinned(ctx); !pinned) return util::fail(pinned.error());
     auto store = server_secrets(ctx);
@@ -210,8 +225,7 @@ std::expected<ssh::Target, std::string> ssh_target(const Context& ctx, const Con
         target->bind = *reach->bind;
         target->bind_from = reach->bind_from;
     }
-    if (reach->connect_timeout) target->connect_timeout = *reach->connect_timeout;
-    else if (target->proxy.kind != proxy::Kind::none) target->connect_timeout = proxy_connect_timeout;
+    if (const auto time = connect_time(*reach, target->proxy.kind != proxy::Kind::none)) target->connect_timeout = *time;
     // io_timeout and --timeout are 1 s to 24 h (grab.conf's load, parse_args): never off, so
     // a stalled READ can't wait for ever (sftp::Client::pump doesn't look at the stop token).
     if (reach->io_timeout) target->timeout = *reach->io_timeout;
@@ -223,6 +237,13 @@ std::string route_text(const ssh::Target& target) {
     const auto limit = target.connect_timeout;
     const std::string time = limit.count() > 0 ? proxy::say_time(limit) + " to connect" : "no time limit to connect";
     return std::format(", through {} ({})", proxy::said(target.proxy), time);
+}
+
+std::string times_text(const ssh::Target& target, int retries) {
+    const auto limit = target.connect_timeout;
+    const std::string connect = limit.count() > 0 ? proxy::say_time(limit) + " to connect" : "no time limit to connect";
+    return std::format("{}, {} for each answer, {} {} again", connect, proxy::say_time(target.timeout), retries,
+                       retries == 1 ? "try" : "tries");
 }
 
 namespace {

@@ -463,6 +463,9 @@ std::vector<ServerInfo> list_servers(const Env& env) {
         if (s.connect_timeout) keys.push_back("connect_timeout " + time_text(*s.connect_timeout));
         if (s.io_timeout) keys.push_back("io_timeout " + time_text(*s.io_timeout));
         info.connection_keys = util::join(keys, ", ");
+        info.bind = s.bind;
+        info.connect_timeout = s.connect_timeout;
+        info.io_timeout = s.io_timeout;
         auto c = connection_in(env.grab_text, s.name);
         if (!c) {
             info.error = c.error();
@@ -499,7 +502,7 @@ std::vector<ServerInfo> list_servers(const Env& env) {
             info.proxy_from = resolved.proxy_from;
             if (!info.guard.empty()) {
                 info.unusable = guard::text(s.name, info.guard);
-            } else if (auto reach = engine::connect_settings(s); !reach) {
+            } else if (auto reach = engine::connect_settings(s, {}, env.cfg.defaults); !reach) {
                 info.unusable = reach.error();
             }
         }
@@ -581,21 +584,41 @@ std::vector<guard::Reason> guard_of(const Env& env, std::string_view name, Purpo
 
 } // namespace
 
+namespace {
+
+// The settings a host-key fetch of server `name` connects with: its section's (none yet: blank),
+// with the form's own connection keys in their place when it gives them.
+RemoteSettings fetch_settings(const Env& env, std::string_view name, const servers::NewServer* wanted) {
+    RemoteSettings settings;
+    settings.name = std::string(name);
+    if (const auto* s = find_server(env.cfg, name)) settings = *s;
+    if (wanted != nullptr && wanted->connect) {
+        settings.bind = wanted->connect->bind;
+        settings.connect_timeout = wanted->connect->connect_timeout;
+        settings.io_timeout = wanted->connect->io_timeout;
+    }
+    return settings;
+}
+
+} // namespace
+
 std::expected<ssh::Reach, std::string> reach_for(const Env& env, std::string_view name, Purpose purpose) {
     // Not even its host key is fetched (phase 9 step 6).
     if (const auto blocked = guard_of(env, name, purpose); !blocked.empty()) {
         return util::fail(guard::text(name, blocked));
     }
     const auto* s = find_server(env.cfg, name);
-    if (s == nullptr) return ssh::Reach{};
-    auto reach = engine::connect_settings(*s);
+    auto reach = engine::connect_settings(fetch_settings(env, name, nullptr), {}, env.cfg.defaults);
     if (!reach) return util::fail(reach.error());
     ssh::Reach out;
+    if (s == nullptr) {
+        out.connect_timeout = engine::connect_time(*reach, false);
+        return out;
+    }
     if (reach->bind) {
         out.bind = *reach->bind;
         out.bind_from = reach->bind_from;
     }
-    out.connect_timeout = reach->connect_timeout;
 
     // Its proxy as its connections take it (guard::route), or as an Edit leaves it; never around
     // a `proxy` line grab can't read.
@@ -622,25 +645,35 @@ std::expected<ssh::Reach, std::string> reach_for(const Env& env, std::string_vie
         guard::add_unreadable_store(unreadable);
         return util::fail(guard::text(name, guard::reasons(unreadable)));
     }
-    if (!out.connect_timeout && out.proxy.kind != proxy::Kind::none) out.connect_timeout = engine::proxy_connect_timeout;
+    out.connect_timeout = engine::connect_time(*reach, out.proxy.kind != proxy::Kind::none);
     return out;
 }
 
 std::expected<ssh::Reach, std::string> reach_for_save(const Env& env, const servers::NewServer& wanted) {
-    if (!wanted.proxy) return reach_for(env, wanted.name, Purpose::edit);
+    if (!wanted.proxy && !wanted.connect) return reach_for(env, wanted.name, Purpose::edit);
+    if (!wanted.proxy) {
+        // The section's route, with the form's bind and time.
+        auto out = reach_for(env, wanted.name, Purpose::edit);
+        if (!out) return out;
+        auto reach = engine::connect_settings(fetch_settings(env, wanted.name, &wanted), {}, env.cfg.defaults);
+        if (!reach) return util::fail(reach.error());
+        out->bind = reach->bind.value_or("");
+        out->bind_from = reach->bind ? reach->bind_from : std::string("--bind");
+        out->connect_timeout = engine::connect_time(*reach, out->proxy.kind != proxy::Kind::none);
+        return out;
+    }
     if (const auto blocked = guard_of(env, wanted.name, Purpose::edit, true); !blocked.empty()) {
         return util::fail(guard::text(wanted.name, blocked));
     }
     ssh::Reach out;
     out.proxy = *wanted.proxy;
-    if (const auto* s = find_server(env.cfg, wanted.name)) {
-        auto reach = engine::connect_settings(*s);
-        if (!reach) return util::fail(reach.error());
-        if (reach->bind) {
-            out.bind = *reach->bind;
-            out.bind_from = reach->bind_from;
-        }
-        out.connect_timeout = reach->connect_timeout;
+    auto reach = engine::connect_settings(fetch_settings(env, wanted.name, &wanted), {}, env.cfg.defaults);
+    if (!reach) return util::fail(reach.error());
+    if (reach->bind) {
+        out.bind = *reach->bind;
+        out.bind_from = reach->bind_from;
+    }
+    if (find_server(env.cfg, wanted.name) != nullptr) {
         // The password as the save keeps it (proxy_after): typed, else the one saved for that
         // very proxy and user. A store that can't be read is set aside by the save, with it.
         if (const auto store = passwords::load(env.passwords)) {
@@ -649,7 +682,7 @@ std::expected<ssh::Reach, std::string> reach_for_save(const Env& env, const serv
     }
     // A new server's name may still have what a removed one left in the store: Add never uses it.
     if (out.proxy.user.empty()) out.proxy.password.clear(); // sent only with a user
-    if (!out.connect_timeout && out.proxy.kind != proxy::Kind::none) out.connect_timeout = engine::proxy_connect_timeout;
+    out.connect_timeout = engine::connect_time(*reach, out.proxy.kind != proxy::Kind::none);
     return out;
 }
 
@@ -753,8 +786,61 @@ std::optional<Problem> check_server(const servers::NewServer& s) {
     for (const auto& root : s.search_roots) {
         if (auto why = server_conf::check_search_root(root)) return Problem{.field = "roots", .why = std::move(*why)};
     }
+    if (s.connect) {
+        // As grab.conf's load takes them (parse_grab_config), so a save never makes it unreadable.
+        if (const auto& bind = s.connect->bind) {
+            if (bind->starts_with('-')) return Problem{.field = "bind", .why = "the address can't start with -"};
+            if (auto why = server_conf::check_host(*bind)) return Problem{.field = "bind", .why = std::move(*why)};
+        }
+        if (const auto t = s.connect->connect_timeout; t && (t->count() < 0 || *t > max_io_timeout)) {
+            return Problem{.field = "connectTimeout", .why = "a whole number of seconds from 0 (no limit) to 86400 (24 hours)"};
+        }
+        if (const auto t = s.connect->io_timeout; t && (*t < min_io_timeout || *t > max_io_timeout)) {
+            return Problem{.field = "ioTimeout", .why = "a whole number of seconds from 1 to 86400 (24 hours)"};
+        }
+    }
     return std::nullopt;
 }
+
+namespace {
+
+// The form's connection keys (`keys`) into [name] of `text`, after `max_connections` and the keys
+// before them; one unset removes its line. A time grab.conf holds in another form ("1m30s") that
+// means the same is left as written (`current`: the section's settings, if any).
+std::expected<std::string, std::string> set_connect_keys(std::string text, std::string_view name,
+                                                         const servers::NewServer::ConnectKeys& keys,
+                                                         const RemoteSettings* current) {
+    static constexpr std::array<std::string_view, 7> order{"max_depth", "max_connections", "skip_hidden", "find",
+                                                          "search_roots", "bind", "connect_timeout"};
+    auto set = [&](std::string_view key, const std::optional<std::string>& value, std::size_t after) {
+        if (!value) {
+            text = servers::remove_value(text, name, key);
+            return std::expected<void, std::string>{};
+        }
+        auto next = servers::set_value(text, name, key, *value, std::span(order).first(after));
+        if (!next) return std::expected<void, std::string>(std::unexpect, next.error());
+        text = std::move(*next);
+        return std::expected<void, std::string>{};
+    };
+    auto time = [&](const std::optional<std::chrono::milliseconds>& wanted,
+                    const std::optional<std::chrono::milliseconds>& now) -> std::optional<std::optional<std::string>> {
+        if (wanted && now && *wanted == *now) return std::nullopt; // as it is
+        return wanted ? std::optional(time_text(*wanted)) : std::optional<std::string>();
+    };
+    const bool same_bind = current != nullptr && current->bind == keys.bind;
+    if (!same_bind) {
+        if (auto r = set("bind", keys.bind, 5); !r) return util::fail(r.error());
+    }
+    if (const auto v = time(keys.connect_timeout, current ? current->connect_timeout : std::nullopt)) {
+        if (auto r = set("connect_timeout", *v, 6); !r) return util::fail(r.error());
+    }
+    if (const auto v = time(keys.io_timeout, current ? current->io_timeout : std::nullopt)) {
+        if (auto r = set("io_timeout", *v, 7); !r) return util::fail(r.error());
+    }
+    return text;
+}
+
+} // namespace
 
 // ---- changes -------------------------------------------------------------------------------
 
@@ -814,6 +900,7 @@ std::expected<std::string, std::string> add_server(const Env& loaded, const serv
                                                remote_section(remote, s.search_roots, s.max_depth, server_conf::lines(c)));
     std::expected<std::string, std::string> set = text;
     if (s.max_connections) set = servers::set_value(text, s.name, "max_connections", std::to_string(*s.max_connections));
+    if (set && s.connect) set = set_connect_keys(*set, s.name, *s.connect, nullptr);
     if (set && (!env.cfg.default_remote || env.cfg.remotes.empty())) {
         set = servers::set_value(*set, "grab", "default_remote", s.name);
     }
@@ -1014,6 +1101,7 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
         text = servers::set_value(*text, wanted.name, "max_connections",
                                   wanted.max_connections ? std::to_string(*wanted.max_connections) : "");
     }
+    if (text && wanted.connect) text = set_connect_keys(*text, wanted.name, *wanted.connect, settings);
     if (!text) return undo(text.error());
     const RcloneRemote remote = server_conf::to_remote(settings->rclone_remote, next, env.known_hosts);
     // The lookup as the next run resolves it, the guard's included (the store as just saved).
@@ -1107,6 +1195,35 @@ std::expected<void, std::string> set_default(const Env& loaded, std::string_view
     auto text = servers::set_value(env.grab_text, "grab", "default_remote", name);
     if (!text) return util::fail(text.error());
     return write_grab_conf(env, *text);
+}
+
+std::expected<GrabDefaults, std::string> set_grab_default(const std::filesystem::path& grab_conf, std::string_view key,
+                                                         const std::optional<std::string>& value) {
+    // The keys before it in [grab], which a new line follows.
+    static constexpr std::array<std::string_view, 5> order{"rclone_config", "editor", "default_remote", "connect_timeout",
+                                                          "io_timeout"};
+    const std::size_t after = key == "connect_timeout" ? 3 : key == "io_timeout" ? 4 : key == "retries" ? 5 : 0;
+    if (after == 0) return util::failf("[grab] {} isn't a setting the window changes", key);
+    Env loaded;
+    loaded.grab_conf = grab_conf;
+    auto locked = lock_current(loaded);
+    if (!locked) return util::fail(locked.error());
+    const Env& env = locked->env;
+    std::string text;
+    if (value) {
+        auto set = servers::set_value(env.grab_text, "grab", key, *value, std::span(order).first(after));
+        if (!set) return util::fail(set.error());
+        text = std::move(*set);
+    } else {
+        text = servers::remove_value(env.grab_text, "grab", key);
+    }
+    // Read back as every grab will read it: a value it can't take is never written.
+    auto doc = ini::parse(text);
+    if (!doc) return util::fail(doc.error());
+    auto cfg = parse_grab_config(*doc);
+    if (!cfg) return util::fail(cfg.error());
+    if (auto written = write_grab_conf(env, text); !written) return util::fail(written.error());
+    return cfg->defaults;
 }
 
 std::expected<void, std::string> describe_servers(const Env& loaded) {
@@ -1305,6 +1422,8 @@ void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path
     try {
         auto lease = pool.acquire(stop, ssh::interactive_retry);
         if (!lease) return;
+        // What it agreed to (decision 3), for the window's line.
+        if (const auto* c = (*lease)->connection()) result.agreed = c->agreed();
         // Its login folder listed (phase 7 step 8).
         if (auto listed = sftp::list((*lease)->sftp(), "."); !listed) {
             return failed("its home folder can't be listed: " + sftp::describe(listed.error()));
@@ -1373,7 +1492,7 @@ std::expected<TestResult, std::string> test_connection(const Env& env, std::stri
         result.unusable = guard::text(name, blocked);
         return result;
     }
-    if (auto reach = engine::connect_settings(ctx.settings); !reach) {
+    if (auto reach = engine::connect_settings(ctx.settings, {}, ctx.config.defaults); !reach) {
         result.unusable = reach.error();
         return result;
     }
@@ -1396,6 +1515,10 @@ std::vector<std::string> test_lines(const TestResult& t) {
     std::string how = "grab: OK, home folder listed";
     if (!t.grab_search.empty()) how += ", searches " + t.grab_search;
     if (!t.checksums.empty()) how += ", " + t.checksums;
+    // What the server agreed to (decision 3), as the window's Test says it.
+    if (const auto& a = t.agreed; !a.kex.empty()) {
+        how += std::format(", agreed: {} {} {}{}", a.kex, a.host_key, a.cipher, a.mac.empty() ? std::string() : " " + a.mac);
+    }
     return {how};
 }
 

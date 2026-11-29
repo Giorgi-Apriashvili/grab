@@ -11,6 +11,7 @@
 // The caller owns the folder's state (Tree) and the mutex guarding it, so it can show the
 // files and act on single ones (pause, resume, skip) while the download runs.
 
+#include "config.hpp"
 #include "engine.hpp"
 #include "existing.hpp"
 #include "fetch.hpp"
@@ -72,6 +73,10 @@ struct File {
     // connection the folder's other files or another download hold; never once all its bytes are
     // in. The window shows it waiting or queued, as it isn't downloading. Not saved.
     bool waiting = false;
+    // Failed by its connection to the server (fetch::Result::connection), never by the login, the
+    // file or the disk: the window's auto-retry queues it again (retry_connection_files). Not
+    // saved: a restored folder's failed files wait for Retry.
+    bool connection = false;
 };
 [[nodiscard]] File make_file(std::string path, std::uint64_t size, std::string modtime);
 // A file of a folder's files (sorted by path) whose name an earlier file or any folder of the
@@ -162,10 +167,14 @@ std::optional<Discard> skip_file(Tree& tree, const std::filesystem::path& dir, c
 // Failed files are queued again; with `all_unfinished` (after a cancel) every file not done or
 // skipped.
 void retry_files(Tree& tree, bool all_unfinished);
+// Only the failed files whose connection failed (File::connection) queued again, their errors gone
+// (the window's auto-retry, auto_retry.hpp); the others stay failed. How many.
+std::size_t retry_connection_files(Tree& tree);
 
 // How the files ended after run(), under the caller's mutex.
 struct Outcome {
     std::size_t failed = 0;
+    std::size_t by_connection = 0; // of those failed, by their connection (File::connection)
     std::size_t waiting = 0; // queued or paused
     std::string first_error; // "<path>: <error>"
 };
@@ -231,11 +240,16 @@ struct Job {
     // The server's pool of grab's own SSH connections, which the folder is walked and fetched
     // through. Needed, and so is `connections`.
     std::shared_ptr<ssh::Pool> pool;
+    // How many times in a row a file's connection is tried again after it failed ([grab] retries,
+    // fetch::Download::retries): its big files' ranges, and its small files' workers.
+    int retries = default_retries;
 };
 
 // Lists the folder into the tree, unless it is listed already. A stop returns early with the
-// tree still unlisted.
-[[nodiscard]] std::expected<void, std::string> list(const Job& job, Tree& tree, std::mutex& m, std::stop_token stop);
+// tree still unlisted. `by_connection`, when given, says whether a failure was only the
+// connections' (ssh::walk's): a later try may get through.
+[[nodiscard]] std::expected<void, std::string> list(const Job& job, Tree& tree, std::mutex& m, std::stop_token stop,
+                                                    bool* by_connection = nullptr);
 // Marks queued files already complete on disk (fetch::up_to_date) as done; big ones with a
 // partial download get its progress.
 void mark_existing(const Job& job, Tree& tree, std::mutex& m);

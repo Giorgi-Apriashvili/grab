@@ -16,6 +16,7 @@
 // and act on single ones while the upload runs: pause, resume, retry and priority as folder_job.hpp
 // has them, skip through skip_file here (a big file's partial upload is on the server).
 
+#include "config.hpp"
 #include "engine.hpp"
 #include "fetch.hpp"
 #include "folder_job.hpp"
@@ -109,6 +110,8 @@ struct FolderJob {
     std::shared_ptr<ssh::Pool> pool;
     // Where the records of partial big files are kept (upload::Upload::records_dir); empty: none.
     std::filesystem::path records_dir;
+    // As folder::Job's: how many times in a row a file's connection is tried again ([grab] retries).
+    int retries = default_retries;
 };
 
 // The local folder into the tree, unless it is listed already: its files and folders

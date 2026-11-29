@@ -14,6 +14,7 @@
 #include "servers.hpp"
 #include "ssh.hpp"
 
+#include <chrono>
 #include <expected>
 #include <filesystem>
 #include <optional>
@@ -72,9 +73,13 @@ struct ServerInfo {
     // Why grab doesn't connect to it at all, as Test says it: guard::text of `guard`, else a bind
     // left in an old key (engine::connect_settings); empty for a server grab uses.
     std::string unusable;
-    // The connection keys its section sets, as grab.conf has them (no window field sets them):
-    // "bind 10.0.0.2, connect_timeout 10s, io_timeout 1m"; empty when none is.
+    // The connection keys its section sets, as grab.conf has them: "bind 10.0.0.2,
+    // connect_timeout 10s, io_timeout 1m"; empty when none is. And each of them, for the window's
+    // Connection group (unset: not in the section).
     std::string connection_keys;
+    std::optional<std::string> bind;
+    std::optional<std::chrono::milliseconds> connect_timeout; // 0: off
+    std::optional<std::chrono::milliseconds> io_timeout;
     // The proxy it is reached through (guard::route; never its password) and where that comes
     // from: its `proxy` line, or one grab's store keeps for its login in rclone's form (a kept one
     // grab won't use is in `guard`). From the line alone when the store can't be read.
@@ -103,10 +108,10 @@ struct HostKeys {
 [[nodiscard]] std::expected<HostKeys, std::string> scan_host_keys(const std::string& host, int port,
                                                                   std::stop_token stop = {}, const ssh::Reach& reach = {});
 // How server `name`'s host-key fetch (Trust, Add, Edit) connects: its bind and connect_timeout as
-// every connection takes them (engine::connect_settings, which refuses a bind left in an old key),
-// and its proxy with the proxy's password (guard::route; through a proxy
-// engine::proxy_connect_timeout when no connect_timeout is written); none for a server grab.conf
-// doesn't have yet (Add's form gives its own). Refused, before anything connects, for a server the
+// every connection takes them (engine::connect_settings with [grab]'s defaults, which refuses a
+// bind left in an old key; engine::connect_time), and its proxy with the proxy's password
+// (guard::route); [grab]'s connect time alone for a server grab.conf doesn't have yet (Add's form
+// gives its own). Refused, before anything connects, for a server the
 // guard keeps grab off (guard::text says why and how to clear it; phase 9 step 6): a key pinned
 // for a server grab won't use gains nothing, and the fetch would connect past its route; also
 // for a `proxy` line grab can't read. A new server has only the environment's guard settings (an
@@ -123,7 +128,8 @@ enum class Purpose { trust, edit };
 // The host-key fetch of an Add or an Edit that gives the proxy (`wanted.proxy`; unset:
 // reach_for's Purpose::edit): through that proxy (none: directly), with its password as typed,
 // else, for a server grab.conf has, the one saved for that very proxy and user (update_server
-// keeps it), and engine::proxy_connect_timeout when no connect_timeout is written. The guard as
+// keeps it), and the connect time as engine::connect_time gives it. The form's own connection keys
+// (`wanted.connect`) take the section's place for the bind and the time. The guard as
 // Purpose::edit has it, but neither the proxies grab's store keeps for the server nor a `proxy`
 // line grab can't read: the save replaces them with `wanted.proxy`. A new server has only the
 // environment's guard settings.
@@ -153,7 +159,7 @@ enum class Purpose { trust, edit };
 // ':' (rclone's user:password form), as `grab server` asks.
 struct Problem {
     // "host", "port", "user", "keyFile", "proxy" (the proxy's host, or the proxy as a whole),
-    // "proxyPort", "proxyUser", "proxySecret", "roots"
+    // "proxyPort", "proxyUser", "proxySecret", "roots", "bind", "connectTimeout", "ioTimeout"
     std::string field;
     std::string why;
 };
@@ -247,6 +253,14 @@ struct ProxyOffer {
 
 [[nodiscard]] std::expected<void, std::string> set_default(const Env& env, std::string_view name);
 
+// Settings → Connection (SETTINGS.md 3.4): [grab]'s `key` (connect_timeout, io_timeout or retries)
+// set to `value` as grab.conf takes it ("45s", "off", "3"), or its line removed (nullopt: Default),
+// under the settings lock and only when grab.conf reads back with it (parse_grab_config's checks,
+// which name the key). grab.conf is made when it isn't there yet. [grab]'s defaults as they are then.
+[[nodiscard]] std::expected<GrabDefaults, std::string> set_grab_default(const std::filesystem::path& grab_conf,
+                                                                        std::string_view key,
+                                                                        const std::optional<std::string>& value);
+
 struct TestResult {
     // grab's own client, which downloads, searches, lists, previews, plays and verifies: its login
     // and home folder listed (grab_ok), or why not (grab_error).
@@ -260,6 +274,8 @@ struct TestResult {
     // The proxy the login went through (never its password; kind none: directly or nothing
     // dialled), for the window's test line.
     proxy::Proxy proxy;
+    // What the login agreed with the server (decision 3): key exchange, host key, cipher, MAC.
+    ssh::Agreed agreed;
     [[nodiscard]] bool ok() const { return grab_ok.value_or(false); }
 };
 
@@ -303,7 +319,8 @@ struct TestResult {
                                                                      std::stop_token stop = {});
 
 // A test's result as `grab server add | edit | test` print it, one line:
-//   grab: OK, home folder listed, searches with find (GNU find), checksums: md5sum
+//   grab: OK, home folder listed, searches with find (GNU find), checksums: md5sum, agreed:
+//     curve25519-sha256 ssh-ed25519 chacha20-poly1305@openssh.com
 //   grab: FAILED: <why>
 //   not usable: [Box] connects through an ssh command (rclone.ssh in grab's store), which grab can't, ...
 [[nodiscard]] std::vector<std::string> test_lines(const TestResult& t);

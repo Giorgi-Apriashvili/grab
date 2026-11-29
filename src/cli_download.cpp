@@ -9,7 +9,6 @@
 #include "local_name.hpp"
 #include "process.hpp"
 #include "progress_line.hpp"
-#include "proxy.hpp"
 #include "quote.hpp"
 #include "rate.hpp"
 #include "remote.hpp"
@@ -105,6 +104,7 @@ int fetch_file(const Session& s, const std::string& path, int id, std::filesyste
     d.limiter = &s.limiter;
     d.on_command = s.trace;
     d.pool = s.pool;
+    d.retries = engine::retries(s.ctx);
     const auto start = Clock::now();
     auto choice = [&] {
         if (const auto it = s.answered->find(path); it != s.answered->end()) return it->second;
@@ -239,6 +239,7 @@ int fetch_folder(const Session& s, const std::string& path, int id, const std::f
     job.files_at_once = [&s] { return s.files_at_once; }; // the window's "At once"
     job.on_command = s.trace;
     job.pool = s.pool;
+    job.retries = engine::retries(s.ctx);
     // Its speed and time left count the bytes as they come (FolderLine).
     std::atomic<std::uint64_t> received{0};
     job.on_received = [&received](std::uint64_t n) { received += n; };
@@ -519,12 +520,13 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
         tally.failed = paths;
         return tally;
     }
-    // The route once per command: a search or file list before this said it on the pool it made
-    // (main.cpp's grab_side), when it goes through a proxy.
-    const bool said = target->proxy.kind != proxy::Kind::none && pools.has(server, *target);
+    // The route and the times once per command: a search or file list before this said them on
+    // the pool it made (main.cpp's grab_side).
+    const bool said = pools.has(server, *target);
     s.pool = pools.get(server, *target, budget);
     if (opts.verbose && !said) {
-        std::println(stderr, "grab: {} through grab's own SSH client{}", server, engine::route_text(*target));
+        std::println(stderr, "grab: {} through grab's own SSH client{}: {}", server, engine::route_text(*target),
+                     engine::times_text(*target, engine::retries(ctx)));
     }
     const std::size_t total = paths.size();
     const auto targets = existing::pick_targets(dest, paths, opts.mode == Mode::folder);

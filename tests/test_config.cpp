@@ -554,6 +554,46 @@ TEST_CASE("bind, connect_timeout and io_timeout: read, checked, blank when absen
     CHECK(error_of("[Main]\nbind = 10.0.0.2 -x\n").starts_with("[Main] bind: "));
 }
 
+TEST_CASE("[grab] connect_timeout, io_timeout and retries: the defaults of every server, checked as a server's are") {
+    using std::chrono::milliseconds;
+    const auto cfg = parse_ok("[grab]\ndefault_remote = a\nconnect_timeout = 1m\nio_timeout = 45s\nretries = 0\n[a]\nhost = h\n");
+    CHECK(cfg.defaults.connect_timeout == milliseconds(60'000));
+    CHECK(cfg.defaults.io_timeout == milliseconds(45'000));
+    CHECK(cfg.defaults.retries == 0); // fails at the first error
+    REQUIRE(cfg.remotes.size() == 1);
+    CHECK_FALSE(cfg.remotes[0].io_timeout); // the server's own stays unset: [grab]'s applies (engine)
+    CHECK(cfg.unknown_keys.empty()); // N7 doesn't name them
+    // Blank or absent: not set, grab's own (30 s, 30 s, 6) then; off is a time to connect too.
+    CHECK(parse_ok("[grab]\nconnect_timeout =\nio_timeout =\nretries =\n").defaults == GrabDefaults{});
+    CHECK(parse_ok("[a]\nhost = h\n").defaults == GrabDefaults{});
+    CHECK(parse_ok("[grab]\nconnect_timeout = off\nretries = 30\n").defaults ==
+          GrabDefaults{.connect_timeout = milliseconds(0), .io_timeout = std::nullopt, .retries = 30});
+    CHECK(default_retries == 6);
+    CHECK(max_retries == 30);
+
+    auto error_of = [](std::string_view text) {
+        const auto doc = ini::parse(text);
+        REQUIRE(doc.has_value());
+        const auto parsed = parse_grab_config(*doc);
+        REQUIRE_FALSE(parsed.has_value());
+        return parsed.error();
+    };
+    CHECK(error_of("[grab]\nio_timeout = abc\n") == "[grab] io_timeout: not a time grab can read (such as 30s or 1m30s; 1s to 24h)");
+    CHECK(error_of("[grab]\nio_timeout = off\n").starts_with("[grab] io_timeout: ")); // never off
+    CHECK(error_of("[grab]\nconnect_timeout = soon\n") ==
+          "[grab] connect_timeout: not a time grab can read (such as 30s, 1m30s or off)");
+    for (const char* bad : {"-1", "31", "6 times", "x", "2.5"}) {
+        CAPTURE(bad);
+        CHECK(error_of(std::format("[grab]\nretries = {}\n", bad)) ==
+              std::format("[grab] retries: not a number of tries grab can take (0 to 30), got '{}'", bad));
+    }
+    // The template and grab --init's [grab] block say them, commented out: they parse as not set.
+    for (const std::string_view text : {example_config, std::string_view(generate_grab_config(nullptr, "x"))}) {
+        CHECK(text.find("\n# connect_timeout = 30s\n# io_timeout = 30s\n# retries = 6\n") != std::string_view::npos);
+        CHECK(parse_ok(text).defaults == GrabDefaults{});
+    }
+}
+
 TEST_CASE("keys grab doesn't read are collected for a notice, never an error (N7)") {
     const auto cfg = parse_ok("[grab]\nrclone =\nsh = ssh\n[Main]\nhost = h\nconnect_timout = 10s\nrclone.skip_links = true\n"
                               "auth = agent\nuser = u\nbind = 10.0.0.2\n");

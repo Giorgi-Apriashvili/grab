@@ -103,13 +103,21 @@ public:
         }
         if (stop_.stop_requested()) return Walk{};
         if (error_) return std::unexpected(std::move(*error_));
-        if (!pending_.empty()) return std::unexpected("the listing couldn't finish: " + last_failure_);
+        if (!pending_.empty()) {
+            // Every worker gave up on its connections (logins that didn't get through, links that
+            // kept breaking), none refused for good.
+            by_connection_ = true;
+            return std::unexpected("the listing couldn't finish: " + last_failure_);
+        }
         std::ranges::sort(result_.unreadable);
         if (several_ && failed_roots_ == roots_.size())
             return std::unexpected("cannot list " + util::join(result_.unreadable, "; "));
         std::ranges::sort(result_.entries, {}, &Walked::path);
         return std::move(result_);
     }
+
+    // run() failed only by its connections: a later walk may get through.
+    [[nodiscard]] bool by_connection() const { return by_connection_; }
 
 private:
     [[nodiscard]] std::string root_path(std::size_t root) const {
@@ -157,6 +165,7 @@ private:
     std::optional<std::string> error_;
     std::string last_failure_;                          // why the last worker gave up, if the folders outlast them all
     std::size_t failed_roots_ = 0;
+    bool by_connection_ = false;
     std::vector<std::optional<std::string>> root_real_; // each root's REALPATH, once known
     std::vector<std::set<std::string>> outside_;        // per root: REALPATHs of linked folders walked already
 };
@@ -405,9 +414,12 @@ void Walker::finish(Reading& r) {
 } // namespace
 
 std::expected<Walk, std::string> walk(Pool& pool, std::string_view root, const WalkOptions& options,
-                                      std::stop_token stop) {
+                                      std::stop_token stop, bool* by_connection) {
     const std::string one(root);
-    return Walker(pool, std::span(&one, 1), options, false, std::move(stop)).run();
+    Walker walker(pool, std::span(&one, 1), options, false, std::move(stop));
+    auto walked = walker.run();
+    if (by_connection != nullptr) *by_connection = !walked && walker.by_connection();
+    return walked;
 }
 
 std::expected<Walk, std::string> walk_roots(Pool& pool, std::span<const std::string> roots, const WalkOptions& options,
