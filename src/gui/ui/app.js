@@ -7679,6 +7679,11 @@ const SETTINGS_FIND = [
     words: 'checksum md5 md5sum integrity hash corrupt check' },
   { page: 'transfers', id: 'uploads-panel', label: 'When a file is already on the server',
     words: 'uploads existing overwrite replace skip keep both ask conflict duplicate same name' },
+  { page: 'transfers', id: 'names-panel', label: 'Names Windows can\'t use',
+    words: 'invalid illegal forbidden reserved characters replace replacement character underscore colon question ' +
+      'asterisk quotes slash backslash pipe file names filenames sanitize look-alike fullwidth name_replace' },
+  { page: 'transfers', id: 'space-panel', label: 'Disk space',
+    words: 'preallocate preallocation allocate reserve sparse free space room full disk drive zeros' },
   { page: 'transfers', id: 'schedule-panel', label: 'Speed schedule',
     words: 'speed limit bandwidth throttle rate schedule times night day MiB/s slow' },
   { page: 'interface', id: 'appearance-panel', label: 'Appearance',
@@ -7872,15 +7877,19 @@ const conn = {
 const RETRY_WAITS = [2, 4, 8, 16, 30, 30];
 
 // Each number box: the setting it shows (`key`: a value of conn.values, or one of the auto-retry
-// numbers), its range and the words said when what is typed isn't in it.
+// numbers), its range, the words said when what is typed isn't in it, and its unit for 1 and for
+// any other number ("1 minute apart", "5 minutes apart").
 const CONN_NUMS = [
-  { key: 'connectTimeout', box: 'conn-connect', least: 0, most: 86400,
+  { key: 'connectTimeout', box: 'conn-connect', least: 0, most: 86400, unit: ['second', 'seconds'],
     why: 'Type a whole number of seconds from 0 (no limit) to 86400 (24 hours).' },
-  { key: 'ioTimeout', box: 'conn-io', least: 1, most: 86400,
+  { key: 'ioTimeout', box: 'conn-io', least: 1, most: 86400, unit: ['second', 'seconds'],
     why: 'Type a whole number of seconds from 1 to 86400 (24 hours).' },
-  { key: 'retries', box: 'conn-retries', least: 0, most: 30, why: 'Type a whole number of tries from 0 to 30.' },
-  { key: 'times', box: 'retry-times', least: 1, most: 10, auto: true, why: 'Type how many times, from 1 to 10.' },
-  { key: 'minutes', box: 'retry-minutes', least: 1, most: 60, auto: true, why: 'Type the minutes apart, from 1 to 60.' },
+  { key: 'retries', box: 'conn-retries', least: 0, most: 30, unit: ['time', 'times'],
+    why: 'Type a whole number of tries from 0 to 30.' },
+  { key: 'times', box: 'retry-times', least: 1, most: 10, auto: true, unit: ['time,', 'times,'],
+    why: 'Type how many times, from 1 to 10.' },
+  { key: 'minutes', box: 'retry-minutes', least: 1, most: 60, auto: true, unit: ['minute apart', 'minutes apart'],
+    why: 'Type the minutes apart, from 1 to 60.' },
 ];
 for (const n of CONN_NUMS) Object.assign(n, { edited: false, typed: 0, whyTimer: 0 });
 const connNum = (box) => CONN_NUMS.find((n) => n.box === box);
@@ -7924,6 +7933,14 @@ function showNumPending(n) {
   $(`#${n.box}-set`).classList.toggle('pending', n.edited && v.why === undefined && v.value !== heldOf(n));
 }
 
+// The unit after the box, for the number it shows: as typed when that is one, else the value held,
+// else the default its placeholder shows ("1 minute apart", "0 seconds", "6 times").
+function renderUnit(n) {
+  const typed = numValue(n, $(`#${n.box}`).value);
+  const shown = typed.why === undefined && typed.value !== null ? typed.value : heldOf(n) ?? defaultOf(n);
+  $(`#${n.box}-set .unit`).textContent = n.unit[shown === 1 ? 0 : 1];
+}
+
 function onNumTyped(n) {
   n.edited = true;
   clearTimeout(n.typed);
@@ -7933,6 +7950,7 @@ function onNumTyped(n) {
   else if (!whyOf(n).hidden) showNumWhy(n, v.why);
   else n.typed = setTimeout(() => { n.typed = 0; showNumWhy(n, v.why); }, LIMIT_NOTE_MS);
   showNumPending(n);
+  renderUnit(n);
   if (n.key === 'retries') renderWaits();
 }
 
@@ -7982,12 +8000,17 @@ function takeConnection(c) {
   if (c.builtin) conn.builtin = { ...conn.builtin, ...c.builtin };
   if (c.autoRetry) conn.autoRetry = { ...c.autoRetry };
   renderConnection();
+  replaceChar.replace = c.nameReplace ?? null; // Transfers', the other [grab] setting
+  renderReplace();
 }
 
 // The backend's answer to setSetting: what grab holds now ("Not saved: why" when it refused).
 function onSetting(msg) {
   if (msg.key === 'autoRetry') {
     if (msg.value) conn.autoRetry = { ...msg.value };
+  } else if (msg.key === 'nameReplace') {
+    replaceChar.replace = msg.value ?? null;
+    renderReplace();
   } else if (msg.key in conn.values) {
     conn.values[msg.key] = msg.value ?? null;
   }
@@ -8030,6 +8053,7 @@ function renderConnection() {
       $(`#${n.box}-default`).textContent = word;
     }
     showNumPending(n);
+    renderUnit(n);
   }
   $('#retry-on').checked = !!conn.autoRetry.on;
   $('#auto-retry-panel').classList.toggle('off', !conn.autoRetry.on);
@@ -8072,6 +8096,120 @@ $('#retry-on').addEventListener('change', (ev) => {
   renderConnection();
   sendAutoRetry();
 });
+
+// ---- settings: transfers' names (SETTINGS.md 3.5, decision 4, chunk 2b) ------------------------
+// grab.conf [grab] name_replace: the character downloads put in place of those Windows can't have
+// in a name (null: grab's look-alikes, the default). The host sends it with Connection's values
+// (nameReplace) in init and every "servers", and in each "setting" answer. The box is saved as the
+// numbers are: Enter or leaving it, Esc puts the saved one back, Default clears it.
+const replaceChar = { replace: null, edited: false, typed: 0, whyTimer: 0 };
+// The nine characters Windows reserves in a name (local_name.cpp's reserved).
+const REPLACE_RESERVED = '\\/:*?"<>|';
+// Characters that show nothing: bidi controls, the soft hyphen, zero-width ones and word joiners,
+// line and paragraph separators, the BOM (local_name.cpp's is_bidi and invisible).
+const invisibleChar = (cp) => cp === 0xad || cp === 0x34f || cp === 0x61c || cp === 0x115f || cp === 0x1160 ||
+  cp === 0x17b4 || cp === 0x17b5 || (cp >= 0x180b && cp <= 0x180e) || (cp >= 0x200b && cp <= 0x200f) ||
+  (cp >= 0x2028 && cp <= 0x202e) || (cp >= 0x2060 && cp <= 0x206f) || cp === 0x3164 ||
+  (cp >= 0xfe00 && cp <= 0xfe0f) || cp === 0xfeff || cp === 0xffa0 || (cp >= 0xfff9 && cp <= 0xfffb) ||
+  (cp >= 0xe0000 && cp <= 0xe007f) || (cp >= 0xe0100 && cp <= 0xe01ef) ||
+  // combining marks: one alone merges into the letter before it (a:b with U+0301 would be "áb")
+  (cp >= 0x300 && cp <= 0x36f) || (cp >= 0x1ab0 && cp <= 0x1aff) || (cp >= 0x1dc0 && cp <= 0x1dff) ||
+  (cp >= 0x20d0 && cp <= 0x20ff) || (cp >= 0xfe20 && cp <= 0xfe2f);
+
+// What the box holds: { value } (null: blank, the look-alikes) or { why }, as local::replace_problem
+// says it (the host checks again).
+function replaceValue(text) {
+  if (text === '') return { value: null };
+  const chars = [...text];
+  if (chars.length !== 1) return { why: 'Type one character, or nothing for the look-alikes.' };
+  const cp = text.codePointAt(0);
+  if (REPLACE_RESERVED.includes(text)) return { why: 'Windows can\'t use that character in a name either.' };
+  if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return { why: 'A control character can\'t be seen in a name.' };
+  if (text === '.') return { why: 'A period would change a file\'s type (a:exe would become a.exe).' };
+  if (invisibleChar(cp)) return { why: 'That character can\'t be seen in a name.' };
+  return { value: text };
+}
+
+function showReplaceWhy(why, ms = 0) {
+  clearTimeout(replaceChar.whyTimer);
+  replaceChar.whyTimer = 0;
+  const el = $('#name-replace-why');
+  el.textContent = why || '';
+  el.hidden = !why;
+  const box = $('#name-replace');
+  box.classList.toggle('bad', !!why);
+  box.setAttribute('aria-invalid', String(!!why));
+  if (why && ms) replaceChar.whyTimer = setTimeout(() => showReplaceWhy(''), ms);
+}
+
+// The box (as held unless being typed in), Default beside a character set, the pending look, and
+// what a:b becomes with the character typed or held.
+function renderReplace() {
+  const box = $('#name-replace');
+  if (!replaceChar.edited) box.value = replaceChar.replace ?? '';
+  $('#name-replace-default').hidden = replaceChar.replace === null;
+  const v = replaceValue(box.value);
+  $('#name-replace-set').classList.toggle('pending', replaceChar.edited && v.why === undefined && v.value !== replaceChar.replace);
+  const c = v.why === undefined ? v.value : replaceChar.replace;
+  $('#name-replace-example').textContent = c === null ? 'a:b → a：b (the look-alikes)' : `a:b → a${c}b`;
+}
+
+function onReplaceTyped() {
+  replaceChar.edited = true;
+  clearTimeout(replaceChar.typed);
+  replaceChar.typed = 0;
+  const v = replaceValue($('#name-replace').value);
+  if (!v.why) showReplaceWhy('');
+  else if (!$('#name-replace-why').hidden) showReplaceWhy(v.why);
+  else replaceChar.typed = setTimeout(() => { replaceChar.typed = 0; showReplaceWhy(v.why); }, LIMIT_NOTE_MS);
+  renderReplace();
+}
+
+function sendReplace(value) {
+  replaceChar.replace = value;
+  askSaved('setting:nameReplace');
+  send({ type: 'setSetting', key: 'nameReplace', value, token: ++conn.token });
+}
+
+// Enter (`enter`) or leaving the box: a character other than the one held is saved (blank:
+// Default); one that can't be is said, and the held one goes back in the box.
+function commitReplace(enter) {
+  clearTimeout(replaceChar.typed);
+  replaceChar.typed = 0;
+  const v = replaceValue($('#name-replace').value);
+  if (enter || replaceChar.edited) {
+    if (v.why) showReplaceWhy(v.why, LIMIT_WHY_MS);
+    else if (v.value !== replaceChar.replace) sendReplace(v.value);
+  }
+  replaceChar.edited = false;
+  renderReplace();
+}
+
+$('#name-replace').addEventListener('input', onReplaceTyped);
+$('#name-replace').addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    commitReplace(true);
+  } else if (ev.key === 'Escape' && (replaceChar.edited || !$('#name-replace-why').hidden)) {
+    // A change not saved goes back; Esc again leaves Settings, as everywhere in it.
+    ev.preventDefault();
+    ev.stopPropagation();
+    clearTimeout(replaceChar.typed);
+    replaceChar.typed = 0;
+    replaceChar.edited = false;
+    showReplaceWhy('');
+    renderReplace();
+  }
+});
+$('#name-replace').addEventListener('blur', () => commitReplace(false));
+// Default: the [grab] line removed (null), the look-alikes again.
+$('#name-replace-default').addEventListener('click', () => {
+  replaceChar.edited = false;
+  showReplaceWhy('');
+  sendReplace(null);
+  renderReplace();
+});
+renderReplace();
 
 // ---- settings: servers -------------------------------------------------------------------
 

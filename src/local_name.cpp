@@ -103,7 +103,77 @@ std::string without_bidi(std::string_view s) {
 
 char32_t upper(char32_t c) { return c >= U'a' && c <= U'z' ? c - 32 : c; }
 
+// The nine characters Windows reserves in a name.
+bool reserved(char32_t r) {
+    return r == U'\\' || r == U'/' || r == U':' || r == U'*' || r == U'?' || r == U'"' || r == U'<' || r == U'>' ||
+           r == U'|';
+}
+
+// Characters a name can hold that show nothing: the soft hyphen, the combining grapheme joiner,
+// the Hangul fillers, Khmer's inherent vowels, the Mongolian variation selectors and vowel
+// separator, zero-width ones and word joiners, line and paragraph separators, invisible
+// operators, variation selectors, the BOM, interlinear annotation marks, tag characters.
+bool invisible(char32_t r) {
+    return r == 0x00AD || r == 0x034F || r == 0x115F || r == 0x1160 || r == 0x17B4 || r == 0x17B5 ||
+           (r >= 0x180B && r <= 0x180E) || (r >= 0x200B && r <= 0x200F) || (r >= 0x2028 && r <= 0x202E) ||
+           (r >= 0x2060 && r <= 0x206F) || r == 0x3164 || (r >= 0xFE00 && r <= 0xFE0F) || r == 0xFEFF ||
+           r == 0xFFA0 || (r >= 0xFFF9 && r <= 0xFFFB) || (r >= 0xE0000 && r <= 0xE007F) ||
+           (r >= 0xE0100 && r <= 0xE01EF);
+}
+
+// Combining marks: one alone merges into the letter before it (a:b with U+0301 would be "áb").
+bool combining(char32_t r) {
+    return (r >= 0x0300 && r <= 0x036F) || (r >= 0x1AB0 && r <= 0x1AFF) || (r >= 0x1DC0 && r <= 0x1DFF) ||
+           (r >= 0x20D0 && r <= 0x20FF) || (r >= 0xFE20 && r <= 0xFE2F);
+}
+
+// grab's look-alikes: rclone's mapping (FromStandardName), the name read in grab's form: a byte
+// that isn't UTF-8 may come as ‛XX (rclone_enc::grab_path) or raw, and lands the same either way.
+std::string looks_alike(std::string_view remote_name) {
+    return rclone_enc::encode(rclone_enc::decode(without_bidi(remote_name), rclone_enc::grab_path),
+                              rclone_enc::windows);
+}
+
+// The server's own name with `m`'s character for each of the nine and each control character; the
+// rest as the look-alikes make it.
+std::string replaced(std::string_view remote_name, const Mapping& m) {
+    const std::string_view with = m.replace;
+    const std::string raw = rclone_enc::decode(without_bidi(remote_name), rclone_enc::grab_path);
+    if (raw == ".") return "．";
+    if (raw == "..") return "．．";
+    std::string out;
+    out.reserve(raw.size());
+    for (const auto& p : pieces(raw)) {
+        if (p.bad >= 0) out += std::format("‛{:02X}", p.bad);
+        else if (p.rune < 0x20 || reserved(p.rune)) out += with;
+        else append_utf8(out, p.rune);
+    }
+    // Windows drops a last space or period: the look-alikes' ␠ and ． (the replacement too, when
+    // it is a space and ends the name).
+    if (out.ends_with(' ')) {
+        out.pop_back();
+        out += "␠";
+    } else if (out.ends_with('.')) {
+        out.pop_back();
+        out += "．";
+    }
+    return out;
+}
+
 } // namespace
+
+std::string replace_problem(std::string_view c) {
+    if (c.empty()) return {};
+    const auto ps = pieces(c);
+    if (ps.size() != 1) return "one character only";
+    if (ps.front().bad >= 0) return "not a character grab can read";
+    const char32_t r = ps.front().rune;
+    if (reserved(r)) return "Windows can't use that character in a name either";
+    if (r < 0x20 || (r >= 0x7F && r <= 0x9F)) return "a control character can't be seen in a name";
+    if (r == U'.') return "a period would change a file's type (a:exe would become a.exe)";
+    if (is_bidi(r) || invisible(r) || combining(r)) return "that character can't be seen in a name";
+    return {};
+}
 
 bool is_device(std::string_view local_name) {
     // The part before the first period, trailing spaces aside, as Windows compares it.
@@ -135,11 +205,8 @@ bool is_short_name(std::string_view local_name) {
     return std::ranges::all_of(base.substr(tilde + 1), [](char c) { return c >= '0' && c <= '9'; });
 }
 
-std::string name(std::string_view remote_name) {
-    // rclone's mapping (FromStandardName), the name read in grab's form: a byte that isn't UTF-8
-    // may come as ‛XX (rclone_enc::grab_path) or raw, and lands the same either way.
-    std::string out = rclone_enc::encode(rclone_enc::decode(without_bidi(remote_name), rclone_enc::grab_path),
-                                         rclone_enc::windows);
+std::string name(std::string_view remote_name, const Mapping& m) {
+    std::string out = m.replace.empty() ? looks_alike(remote_name) : replaced(remote_name, m);
     if (out.empty()) return "_"; // nothing but bidi controls
     if (is_device(out) || is_short_name(out)) out.insert(std::min(out.find('.'), out.size()), "_");
     return out;
@@ -173,11 +240,11 @@ std::filesystem::path::string_type key(const std::filesystem::path& p) {
     return s;
 }
 
-std::filesystem::path relative(std::string_view remote_rel) {
+std::filesystem::path relative(std::string_view remote_rel, const Mapping& m) {
     std::filesystem::path out;
     while (!remote_rel.empty()) {
         const auto slash = remote_rel.find('/');
-        if (const auto part = remote_rel.substr(0, slash); !part.empty()) out /= util::path_from_utf8(name(part));
+        if (const auto part = remote_rel.substr(0, slash); !part.empty()) out /= util::path_from_utf8(name(part, m));
         if (slash == std::string_view::npos) break;
         remote_rel.remove_prefix(slash + 1);
     }

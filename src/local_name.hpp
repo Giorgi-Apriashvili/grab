@@ -11,12 +11,33 @@
 //   - names shaped like 8.3 short names get "_": on a volume that makes short names, "REPORT~1.DOC"
 //     is also the name of an existing "Report for the board.docx" (review G167);
 //   - bidi controls are dropped: "invoice<U+202E>fdp.exe" shows as "invoiceexe.pdf" (review G51).
+// Or, when the user chose one (SETTINGS.md decision 4, [grab] name_replace), one character in
+// place of each character Windows can't have in a name (Mapping).
 
 #include <filesystem>
 #include <string>
 #include <string_view>
 
 namespace grab::local {
+
+// How name() makes what Windows can't take: grab's look-alikes (the default), or one character
+// the user chose ([grab] name_replace, Settings → Transfers) in place of each of the nine
+// characters Windows reserves (\ / : * ? " < > |) and each control character (U+0000-U+001F).
+// Everything else keeps the look-alikes' rules: ． or ␠ for a last period or space, ． and ．．
+// for "." and "..", ‛ and the hex of a byte that isn't UTF-8, "_" after a device or 8.3-shaped
+// name, bidi controls dropped. A download keeps the mapping it was added with (its partial file
+// is found by its name), so a change applies to downloads added after it.
+struct Mapping {
+    std::string replace; // one character (UTF-8), as replace_problem allows; empty: the look-alikes
+    bool operator==(const Mapping&) const = default;
+};
+
+// Why `c` can't take the place of the characters Windows can't use; "" when it can (an empty `c`
+// is the look-alikes). It must be one character that Windows can have in a name and that shows:
+// not one of the nine, a control character (C0, DEL, C1), a period (a:exe would become a.exe, a
+// program), a bidi control or another invisible one (soft hyphen, zero-width ones, the BOM). A
+// space is allowed: one that would end a name becomes ␠, as a server's last space does.
+[[nodiscard]] std::string replace_problem(std::string_view c);
 
 // One name (no '/'), safe on Windows:
 //   \ : * ? " < > |  ->  ＼ ： ＊ ？ ＂ ＜ ＞ ｜ (fullwidth); control characters -> ␀..␟;
@@ -25,7 +46,12 @@ namespace grab::local {
 //   Windows ones with ‛ before them (‛ itself: ‛‛); bytes that aren't UTF-8 -> ‛ and their hex;
 //   a device name (CON, PRN, AUX, NUL, COM0-9, LPT0-9, before any extension) or one shaped like
 //   an 8.3 short name -> "_" after it: CON_, nul_.txt, REPORT~1_.DOC; bidi controls dropped.
-[[nodiscard]] std::string name(std::string_view remote_name);
+// With a replacement character (`m`), the server's own name (grab's form read back) with that
+// character for each of the nine and each control character: a:b -> a_b, tab<TAB>x -> tab_x; the
+// rest as above, without rclone's ‛ before look-alikes already in the name (they don't stand for
+// anything then): a：b stays a：b. Two names can then meet (a:b and a?b): a folder's files are
+// told apart by settle_names, a command's picks by pick_targets.
+[[nodiscard]] std::string name(std::string_view remote_name, const Mapping& m = {});
 
 // Whether a name (as name() makes it) is a Windows device name.
 [[nodiscard]] bool is_device(std::string_view local_name);
@@ -40,7 +66,7 @@ namespace grab::local {
 
 // A relative remote path (a/b/c) as a local one, each part through name(); empty parts dropped.
 // Every part is a plain name (no separator, drive, "." or ".."), so `dest / relative(x)` stays
-// below dest for any x.
-[[nodiscard]] std::filesystem::path relative(std::string_view remote_rel);
+// below dest for any x, with either mapping.
+[[nodiscard]] std::filesystem::path relative(std::string_view remote_rel, const Mapping& m = {});
 
 } // namespace grab::local

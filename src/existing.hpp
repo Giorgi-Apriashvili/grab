@@ -6,6 +6,7 @@
 // (fetch::up_to_date) is no question: it is simply not fetched again.
 
 #include "fetch.hpp"
+#include "local_name.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -37,13 +38,14 @@ enum class Choice { ask, replace, keep_both, skip };
 [[nodiscard]] std::optional<std::filesystem::path> kept_copy(const std::filesystem::path& target, std::uint64_t size,
                                                              std::optional<std::int64_t> modtime_ns);
 
-// Where each of a command's picks (server paths) lands in `dest`: DEST\<its name>. A pick whose
-// name an earlier pick already takes (the same name in two server folders, or one differing only
-// in case) gets the next number, as Keep both names a second copy: "name (2).ext", or for
-// `folders` "name (2)" (review G103). Numbered by pick order, so the same picks land the same way
-// again.
+// Where each of a command's picks (server paths) lands in `dest`: DEST\<its name> by `mapping`
+// ([grab] name_replace). A pick whose name an earlier pick already takes (the same name in two
+// server folders, one differing only in case, or a:b and a?b with '_') gets the next number, as
+// Keep both names a second copy: "name (2).ext", or for `folders` "name (2)" (review G103).
+// Numbered by pick order, so the same picks land the same way again.
 [[nodiscard]] std::vector<std::filesystem::path> pick_targets(const std::filesystem::path& dest,
-                                                              const std::vector<std::string>& paths, bool folders);
+                                                              const std::vector<std::string>& paths, bool folders,
+                                                              const local::Mapping& mapping = {});
 
 // The file already there, for the question.
 struct Local {

@@ -1,5 +1,6 @@
 #include "existing.hpp"
 #include "folder_job.hpp"
+#include "local_name.hpp"
 #include "util.hpp"
 
 #include <doctest/doctest.h>
@@ -159,4 +160,55 @@ TEST_CASE("picks of the same name land under numbered names, in pick order (G103
     CHECK(existing::pick_targets(dest, {"/tv/A/Season 1", "/tv/B/Season 1"}, true) ==
           std::vector<fs::path>{dest / "Season 1", dest / "Season 1 (2)"});
     CHECK(existing::pick_targets(dest, {"/x/v1.2", "/y/v1.2"}, true) == std::vector<fs::path>{dest / "v1.2", dest / "v1.2 (2)"});
+}
+
+TEST_CASE("with a replacement character, picks that become one name are numbered (SETTINGS.md decision 4)") {
+    const fs::path dest = "E:\\x";
+    const local::Mapping under{.replace = "_"};
+    CHECK(existing::pick_targets(dest, {"/r/a:b.txt", "/r/a?b.txt", "/r/a_b.txt", "/r/c|d.txt"}, false, under) ==
+          std::vector<fs::path>{dest / "a_b.txt", dest / "a_b (2).txt", dest / "a_b (3).txt", dest / "c_d.txt"});
+    CHECK(existing::pick_targets(dest, {"/tv/S:1", "/tv/S?1"}, true, under) == std::vector<fs::path>{dest / "S_1", dest / "S_1 (2)"});
+    // The look-alikes keep them apart.
+    CHECK(existing::pick_targets(dest, {"/r/a:b.txt", "/r/a?b.txt"}, false) ==
+          std::vector<fs::path>{dest / util::path_from_utf8("a：b.txt"), dest / util::path_from_utf8("a？b.txt")});
+}
+
+TEST_CASE("a folder's files are looked for on disk under the names its download took") {
+    // A folder begun under '_' finds its files there, whatever the setting says later; under the
+    // look-alikes the same files aren't its own (grab doesn't look for them under other names).
+    const auto dest = fs::temp_directory_path() / "grab-test-mapped-folder";
+    fs::remove_all(dest);
+    const std::string when = "2024-01-01T00:00:00Z";
+    const std::int64_t server = *util::parse_rfc3339_seconds(when);
+    folder::Job job;
+    job.remote_path = "/srv/Q: A?";
+    job.dest = dest;
+    job.mapping = local::Mapping{.replace = "_"};
+    const auto dir = folder::job_dir(job);
+    CHECK(dir == dest / "Q_ A_");
+    make(dir / "e_1.mkv", 10, server); // the server's file, downloaded before
+    make(dir / "e_2.mkv", 5, server); // differs from the server's
+    auto tree_of = [&] {
+        folder::Tree t;
+        t.files.push_back(folder::make_file("e:1.mkv", 10, when));
+        t.files.push_back(folder::make_file("e?2.mkv", 20, when));
+        t.listed = true;
+        return t;
+    };
+    std::mutex m;
+    auto t = tree_of();
+    folder::mark_existing(job, t, m);
+    CHECK(t.files[0].status == folder::State::done);
+    auto found = folder::conflicts(job, t, m);
+    REQUIRE(found.size() == 1);
+    CHECK(found[0].local == dir / "e_2.mkv");
+    folder::apply(Choice::keep_both, found, dir, t, job.mapping);
+    CHECK(folder::target_of(dir, t.files[1], job.mapping) == dir / "e_2 (2).mkv");
+
+    job.mapping = {};
+    t = tree_of();
+    folder::mark_existing(job, t, m);
+    CHECK(t.files[0].status == folder::State::queued); // its folder is another one now
+    CHECK(folder::conflicts(job, t, m).empty());
+    fs::remove_all(dest);
 }

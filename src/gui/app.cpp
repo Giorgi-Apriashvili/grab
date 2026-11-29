@@ -7,6 +7,7 @@
 #include "engine.hpp"
 #include "file_list.hpp"
 #include "folder.hpp"
+#include "folder_job.hpp"
 #include "guard.hpp"
 #include "gui_state.hpp"
 #include "ini.hpp"
@@ -19,6 +20,7 @@
 #include "preview.hpp"
 #include "process.hpp"
 #include "proxy.hpp"
+#include "queue_row.hpp"
 #include "queue_view.hpp"
 #include "quote.hpp"
 #include "rclone_encoding.hpp"
@@ -51,12 +53,15 @@
 #include <cstddef>
 #include <cstring>
 #include <expected>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <set>
 #include <span>
+#include <string>
+#include <tuple>
 #include <utility>
 
 #ifndef GRAB_VERSION
@@ -68,18 +73,6 @@ using Microsoft::WRL::ComPtr;
 namespace grab::gui {
 
 namespace {
-
-// Where a file download lands: dest and the server's name as a safe Windows one (local_name.hpp),
-// from the server path (the page's "name" is only shown).
-std::filesystem::path file_target(const std::filesystem::path& dest, const std::string& remote_path) {
-    return queue_row::local_of(queue_row::Row{.direction = queue_row::Direction::down,
-                                              .folder = false,
-                                              .server = {},
-                                              .path = remote_path,
-                                              .dest = dest,
-                                              .local_name = {},
-                                              .source = {}});
-}
 
 std::optional<std::int64_t> seconds_to_ns(std::optional<std::int64_t> seconds) {
     if (!seconds) return std::nullopt;
@@ -2683,10 +2676,14 @@ void App::enqueue(const Value& msg) {
         post(v);
         return;
     }
+    // The names these downloads take on this PC, as [grab] name_replace says now (each keeps them
+    // while it is in the list, Item::mapping), or a row's in the list they join; numbered when
+    // another row lands on the name. The question, the space count and the rows go by these.
+    const auto placed = placements_for(*groups, dest_path);
     // A different file already there for some of it: nothing is queued until the user chose.
     if (!answer) {
         std::size_t count = 0;
-        const auto found = conflicts_for(*groups, dest_path, 5, count);
+        const auto found = conflicts_for(*groups, dest_path, placed, 5, count);
         if (count > 0) {
             Value v = Value::make_object();
             v.set("type", str("existing"));
@@ -2700,7 +2697,7 @@ void App::enqueue(const Value& msg) {
     // Free space: what this selection still needs on the drive, with what the downloads already
     // queued there still need (partial files fill in as data arrives).
     if (!force) {
-        const auto need = needed_for(*groups, dest_path);
+        const auto need = needed_for(*groups, dest_path, placed);
         const auto drive = space::drive_of(dest_path);
         std::vector<std::pair<std::filesystem::path, std::uint64_t>> pending;
         {
@@ -2734,7 +2731,7 @@ void App::enqueue(const Value& msg) {
     std::set<std::pair<std::string, std::string>> covered;
     if (answer) {
         std::size_t count = 0;
-        [[maybe_unused]] const auto none_shown = conflicts_for(*groups, dest_path, 0, count, &covered);
+        [[maybe_unused]] const auto none_shown = conflicts_for(*groups, dest_path, placed, 0, count, &covered);
     }
     {
         std::lock_guard lock(mutex_);
@@ -2748,6 +2745,8 @@ void App::enqueue(const Value& msg) {
             for (const auto& it : items->items) {
                 auto path = it.string_of("path");
                 if (!path || !has_name(*path)) continue; // "/": it would land in the Save-to folder itself (G15)
+                const auto at = placed.find({remote, *path, mode_of(group) == Mode::folder});
+                if (at == placed.end()) continue;
                 auto item = std::make_shared<Item>();
                 item->id = next_id_++;
                 item->remote = remote;
@@ -2760,6 +2759,8 @@ void App::enqueue(const Value& msg) {
                 if (const Value* size = it.find("size"); size && size->kind == Value::Kind::number) {
                     item->total = static_cast<std::uint64_t>(size->number);
                 }
+                item->mapping = at->second.mapping;
+                item->local_name = at->second.local_name;
                 // Already in the queue for the same place (the page lets a failed row's file through,
                 // and spells a folder its own way): no second row sharing its partial download; a
                 // failed one starts again from it, with this answer (review G134).
@@ -2782,7 +2783,55 @@ void App::enqueue(const Value& msg) {
     flush();
 }
 
-App::Needed App::needed_for(const Value& groups, const std::filesystem::path& dest) {
+App::Placements App::placements_for(const Value& groups, const std::filesystem::path& dest) {
+    const local::Mapping now = current_mapping();
+    Placements placed;
+    std::scoped_lock lock(mutex_);
+    std::vector<queue_row::Row> live;
+    for (const auto& o : items_) {
+        if (!is_up(*o) && o->status != Status::done && o->status != Status::cancelled) live.push_back(row_of(*o));
+    }
+    for (const auto& group : groups.items) {
+        const std::string remote = group.string_of("remote").value_or("");
+        const Value* items = group.find("items");
+        if (remote.empty() || items == nullptr || items->kind != Value::Kind::array) continue;
+        const bool folder = mode_of(group) == Mode::folder;
+        for (const auto& it : items->items) {
+            const auto path = it.string_of("path");
+            if (!path || !has_name(*path) || placed.contains({remote, *path, folder})) continue;
+            auto row = queue_row::Row{.direction = queue_row::Direction::down,
+                                      .folder = folder,
+                                      .server = remote,
+                                      .path = *path,
+                                      .dest = dest,
+                                      .local_name = {},
+                                      .source = {},
+                                      .mapping = now};
+            const auto p = queue_row::place(row, live);
+            row.mapping = p.mapping;
+            row.local_name = p.local_name;
+            if (!p.twin) live.push_back(std::move(row)); // the next picks see its name taken
+            placed.emplace(std::tuple{remote, *path, folder}, p);
+        }
+    }
+    return placed;
+}
+
+std::optional<queue_row::Row> App::placed_row(const Placements& placed, const std::string& remote,
+                                              const std::string& path, bool folder, const std::filesystem::path& dest) {
+    const auto at = placed.find({remote, path, folder});
+    if (at == placed.end()) return std::nullopt;
+    return queue_row::Row{.direction = queue_row::Direction::down,
+                          .folder = folder,
+                          .server = remote,
+                          .path = path,
+                          .dest = dest,
+                          .local_name = at->second.local_name,
+                          .source = {},
+                          .mapping = at->second.mapping};
+}
+
+App::Needed App::needed_for(const Value& groups, const std::filesystem::path& dest, const Placements& placed) {
     Needed need;
     for (const auto& group : groups.items) {
         const std::string remote = group.string_of("remote").value_or("");
@@ -2793,13 +2842,16 @@ App::Needed App::needed_for(const Value& groups, const std::filesystem::path& de
         for (const auto& it : items->items) {
             const auto path = it.string_of("path");
             if (!path) continue;
+            const auto row = placed_row(placed, remote, *path, folders, dest);
+            if (!row) continue; // not queued
             if (!folders) {
                 const Value* size = it.find("size");
                 if (size == nullptr || size->kind != Value::Kind::number) {
                     need.partial = true;
                     continue;
                 }
-                need.bytes += space::still_needed(file_target(dest, *path), *path, static_cast<std::uint64_t>(size->number));
+                need.bytes += space::still_needed(queue_row::local_of(*row), *path,
+                                                  static_cast<std::uint64_t>(size->number));
                 continue;
             }
             if (!view) {
@@ -2813,7 +2865,7 @@ App::Needed App::needed_for(const Value& groups, const std::filesystem::path& de
             const auto below = view->index->below(*path);
             if (!below.complete) need.partial = true;
             // Files already there count only when the folder was downloaded before.
-            const auto folder_dir = folder::local_dir(dest, *path);
+            const auto folder_dir = queue_row::local_of(*row);
             std::error_code ec;
             const bool started = std::filesystem::exists(folder_dir, ec);
             for (const auto* e : below.files) {
@@ -2825,7 +2877,7 @@ App::Needed App::needed_for(const Value& groups, const std::filesystem::path& de
                 std::string_view rel = e->path;
                 rel.remove_prefix(std::min(rel.size(), path->size()));
                 while (rel.starts_with('/')) rel.remove_prefix(1);
-                need.bytes += space::still_needed(folder_dir / local::relative(rel), e->path, size);
+                need.bytes += space::still_needed(folder_dir / local::relative(rel, row->mapping), e->path, size);
             }
         }
     }
@@ -2851,7 +2903,8 @@ void App::pause_items(int id) {
     flush();
 }
 
-std::vector<App::Asked> App::conflicts_for(const Value& groups, const std::filesystem::path& dest, std::size_t shown,
+std::vector<App::Asked> App::conflicts_for(const Value& groups, const std::filesystem::path& dest,
+                                           const Placements& placed, std::size_t shown,
                                            std::size_t& count, std::set<std::pair<std::string, std::string>>* covered) {
     std::vector<Asked> found;
     count = 0;
@@ -2872,11 +2925,13 @@ std::vector<App::Asked> App::conflicts_for(const Value& groups, const std::files
         for (const auto& it : items->items) {
             const auto path = it.string_of("path");
             if (!path) continue;
+            const auto row = placed_row(placed, remote, *path, folders, dest);
+            if (!row) continue; // not queued
             if (!folders) {
                 const Value* size = it.find("size");
                 if (size == nullptr || size->kind != Value::Kind::number) continue;
                 const Value* modified = it.find("modified");
-                const auto target = file_target(dest, *path);
+                const auto target = queue_row::local_of(*row);
                 const auto before = count;
                 add(target, util::path_to_utf8(target.filename()), static_cast<std::uint64_t>(size->number),
                     modified != nullptr && modified->kind == Value::Kind::number
@@ -2887,7 +2942,7 @@ std::vector<App::Asked> App::conflicts_for(const Value& groups, const std::files
             }
             // A folder's files, when it was downloaded here before and the list holds them; a
             // deeper one asks once it is listed.
-            const auto folder_dir = folder::local_dir(dest, *path);
+            const auto folder_dir = queue_row::local_of(*row);
             std::error_code ec;
             if (!std::filesystem::is_directory(folder_dir, ec)) continue;
             if (!view) {
@@ -2902,7 +2957,7 @@ std::vector<App::Asked> App::conflicts_for(const Value& groups, const std::files
                 std::string_view rel = e->path;
                 rel.remove_prefix(std::min(rel.size(), path->size()));
                 while (rel.starts_with('/')) rel.remove_prefix(1);
-                add(folder_dir / local::relative(rel), folder_name + "/" + std::string(rel), e->size.value_or(0),
+                add(folder_dir / local::relative(rel, row->mapping), folder_name + "/" + std::string(rel), e->size.value_or(0),
                     e->modified);
             }
             // Only a folder the list holds completely had all of its differing files counted.
@@ -3017,6 +3072,11 @@ Value App::asked_json(const std::vector<Asked>& asked, std::size_t count, const 
 
 std::filesystem::path App::item_target(const Item& item) { return queue_row::local_of(row_of(item)); }
 
+// A folder download's directory: DEST\<its name by its mapping>, or its numbered name.
+std::filesystem::path App::item_dir(const Item& item) {
+    return item.local_name.empty() ? folder::local_dir(item.dest, item.path, item.mapping) : item.dest / item.local_name;
+}
+
 queue_row::Row App::row_of(const Item& item) {
     return queue_row::Row{.direction = item.direction,
                           .folder = item.mode == Mode::folder,
@@ -3024,7 +3084,8 @@ queue_row::Row App::row_of(const Item& item) {
                           .path = item.path,
                           .dest = item.dest,
                           .local_name = item.local_name,
-                          .source = item.source};
+                          .source = item.source,
+                          .mapping = item.mapping};
 }
 
 void App::resume_items(int id) {
@@ -3191,6 +3252,9 @@ json::Value App::connection_json(const GrabDefaults& defaults) const {
     v.set("connectTimeout", seconds_json(defaults.connect_timeout));
     v.set("ioTimeout", seconds_json(defaults.io_timeout));
     v.set("retries", defaults.retries ? num(*defaults.retries) : Value{});
+    // Transfers' replacement character, the other [grab] setting the page changes; null: the
+    // look-alikes.
+    v.set("nameReplace", defaults.name_replace.empty() ? Value{} : str(defaults.name_replace));
     // grab's own, which a blank one means, and the proxy's least time to connect.
     Value builtin = Value::make_object();
     builtin.set("connectTimeout", num(static_cast<double>(ssh::Target{}.connect_timeout.count()) / 1000));
@@ -3249,14 +3313,28 @@ void App::set_setting(const Value& msg) {
         held.set("minutes", num(state_.auto_retry.minutes));
         return answer(std::move(held), saved ? std::string() : saved.error());
     }
-    // grab.conf [grab]: whole seconds (0 is off for the time to connect) and tries, checked here
-    // and again by the load (set_grab_default).
-    const char* conf = key == "connectTimeout" ? "connect_timeout" : key == "ioTimeout" ? "io_timeout"
+    // grab.conf [grab]: whole seconds (0 is off for the time to connect), tries and the names'
+    // replacement character, checked here and again by the load (set_grab_default).
+    const char* conf = key == "connectTimeout" ? "connect_timeout"
+                       : key == "ioTimeout"    ? "io_timeout"
                        : key == "retries"      ? "retries"
+                       : key == "nameReplace"  ? "name_replace"
                                                : nullptr;
     if (conf == nullptr) return;
     std::optional<std::string> written;
-    if (!blank) {
+    // What grab.conf holds, so the page shows it again after a refusal.
+    auto held_now = [&] {
+        auto cfg = load_grab_config(config_path_);
+        const Value now = connection_json(cfg ? cfg->defaults : GrabDefaults{});
+        const Value* held = now.find(key);
+        return held != nullptr ? *held : Value{};
+    };
+    if (!blank && key == "nameReplace") {
+        // One character (local::replace_problem); "" is Default, as null is. A space goes in quotes.
+        if (value->kind != Value::Kind::string) return answer(held_now(), "one character only");
+        if (const auto why = local::replace_problem(value->str); !why.empty()) return answer(held_now(), why);
+        if (!value->str.empty()) written = name_replace_value(value->str);
+    } else if (!blank) {
         const double n = value->kind == Value::Kind::number ? value->number : -1;
         const bool whole = n == std::floor(n);
         if (key == "retries") {
@@ -3271,13 +3349,7 @@ void App::set_setting(const Value& msg) {
         }
     }
     auto set = server_ops::set_grab_default(config_path_, conf, written);
-    if (!set) {
-        // What grab.conf holds, so the page shows it again.
-        auto cfg = load_grab_config(config_path_);
-        const Value now = connection_json(cfg ? cfg->defaults : GrabDefaults{});
-        const Value* held = now.find(key);
-        return answer(held != nullptr ? *held : Value{}, set.error());
-    }
+    if (!set) return answer(held_now(), set.error());
     const Value now = connection_json(*set);
     const Value* held = now.find(key);
     answer(held != nullptr ? *held : Value{}, {});
@@ -3304,7 +3376,7 @@ void App::file_action(const Value& msg) {
         // A skipped file's partial work: an upload's on its server, a download's here.
         const bool up = queue_row::undo_of(row_of(item)) == queue_row::Act::discard_server;
         const auto job = up ? upload_job(item) : upload::FolderJob{};
-        if (!up) dir = folder::local_dir(item.dest, item.path);
+        if (!up) dir = item_dir(item);
         bool changed = false;
         for (const auto k : queue_view::indices_of(msg.find("ranges"), item.tree.files.size())) {
             if (act == "pause") {
@@ -3319,7 +3391,9 @@ void App::file_action(const Value& msg) {
                 changed = skipped || changed;
             } else {
                 bool skipped = false;
-                if (auto d = folder::skip_file(item.tree, dir, item.path, k, &skipped)) discard.push_back(std::move(*d));
+                if (auto d = folder::skip_file(item.tree, dir, item.path, k, &skipped, item.mapping)) {
+                    discard.push_back(std::move(*d));
+                }
                 changed = skipped || changed;
             }
         }
@@ -3403,8 +3477,7 @@ void App::open_finished(int id, int gen, std::optional<std::size_t> index, bool 
         if (index) {
             // A file of a folder download, of the generation the page shows.
             if (item.mode == Mode::folder && item.gen == gen && item.names) {
-                done = queue_view::finished_file(folder::local_dir(item.dest, item.path), *item.names, item.tree.files,
-                                                 *index);
+                done = queue_view::finished_file(item_dir(item), *item.names, item.tree.files, *index);
             }
         } else if (item.mode == Mode::file && item.status == Status::done) {
             done = item.finished;
@@ -3461,7 +3534,7 @@ void App::open_dir(int id) {
         for (const auto& item : items_) {
             if (item->id == id && item->mode == Mode::folder && item->status == Status::done &&
                 queue_row::allows(item->direction, queue_row::Act::open_folder)) {
-                dir = folder::local_dir(item->dest, item->path);
+                dir = item_dir(*item);
             }
         }
     }
@@ -4160,7 +4233,7 @@ bool App::meter(Item& item, speed::Clock::time_point now) {
 }
 
 void App::new_names(Item& item) {
-    auto names = std::make_shared<const queue_view::Names>(queue_view::names_of(item.tree.files));
+    auto names = std::make_shared<const queue_view::Names>(queue_view::names_of(item.tree.files, item.mapping));
     std::lock_guard lock(mutex_);
     item.names = std::move(names);
     item.gen = next_gen_++;
@@ -4170,7 +4243,7 @@ void App::new_names(Item& item) {
 
 void App::discard_folder_partials(const Item& item) const {
     if (!queue_row::allows(item.direction, queue_row::Act::discard_local)) return; // an upload's are on its server
-    folder::discard_partials(item.path, folder::local_dir(item.dest, item.path), item.tree, rclone_remote_of(item.remote));
+    folder::discard_partials(item.path, item_dir(item), item.tree, rclone_remote_of(item.remote), item.mapping);
 }
 
 std::shared_ptr<App::Item> App::twin_of(const Item& item) const {
@@ -4190,6 +4263,11 @@ int App::files_in_use(const Item* except) const {
         used += i->mode == Mode::folder ? std::max(1, i->tree.files_at_once) : 1;
     }
     return used;
+}
+
+local::Mapping App::current_mapping() const {
+    auto cfg = load_grab_config(config_path_);
+    return cfg ? local::Mapping{.replace = cfg->defaults.name_replace} : local::Mapping{};
 }
 
 std::string App::rclone_remote_of(const std::string& server) const {
@@ -4248,6 +4326,8 @@ void App::run_folder(const std::shared_ptr<Item>& item, const std::stop_token& i
     if (!target) return fail(target.error());
     job.pool = pools_.get(item->remote, *target, connections_.budget(item->remote));
     job.retries = engine::retries(*ctx);
+    job.mapping = item->mapping; // the names it started with, whatever Settings says now
+    job.local_name = item->local_name; // numbered when another row had its name (queue_row::place)
     {
         // Failed files kept from before a restart are tried again, as a restart did up to 0.21.
         std::lock_guard lock(mutex_);
@@ -4286,7 +4366,7 @@ void App::run_folder(const std::shared_ptr<Item>& item, const std::stop_token& i
             choice = item->existing;
         }
         if (!found.empty() && choice == existing::Choice::ask) {
-            const std::string folder_name = util::path_to_utf8(folder::local_dir(item->dest, item->path).filename());
+            const std::string folder_name = util::path_to_utf8(item_dir(*item).filename());
             std::vector<Asked> asked;
             for (const auto& c : found) {
                 if (asked.size() == 5) break;
@@ -4310,7 +4390,7 @@ void App::run_folder(const std::shared_ptr<Item>& item, const std::stop_token& i
         if (!found.empty()) {
             {
                 std::lock_guard lock(mutex_);
-                folder::apply(choice, found, folder::local_dir(item->dest, item->path), item->tree);
+                folder::apply(choice, found, item_dir(*item), item->tree, item->mapping);
                 refresh_folder(*item);
                 item->touched = true;
             }
@@ -4520,6 +4600,8 @@ std::shared_ptr<App::Item> App::restored_download(const SavedDownload& saved) {
     item->space_ok = saved.space_ok;
     item->existing = existing::parse(saved.existing).value_or(existing::Choice::ask);
     item->local_name = util::path_from_utf8(saved.local_name);
+    // The names it started with, whatever Settings says now: its partial files are found by them.
+    item->mapping = local::Mapping{.replace = saved.name_replace};
     item->expanded = saved.expanded;
     // Saved for an update's restart while running or queued: it goes on by itself.
     item->status = saved.resume ? Status::queued : Status::paused;
@@ -4530,7 +4612,7 @@ std::shared_ptr<App::Item> App::restored_download(const SavedDownload& saved) {
             item->total = p->second;
         }
     } else if (!saved.files.empty()) {
-        const auto dir = folder::local_dir(item->dest, item->path);
+        const auto dir = item_dir(*item);
         for (const auto& f : saved.files) {
             auto c = folder::make_file(f.path, f.size, f.modtime);
             c.status = f.state == "done"      ? folder::State::done
@@ -4552,7 +4634,8 @@ std::shared_ptr<App::Item> App::restored_download(const SavedDownload& saved) {
             }
             if (c.status == folder::State::done) c.bytes = c.size;
             else if (c.big) {
-                if (auto p = fetch::saved_progress(folder::target_of(dir, c), folder::child_remote_path(item->path, c.path),
+                if (auto p = fetch::saved_progress(folder::target_of(dir, c, item->mapping),
+                                                   folder::child_remote_path(item->path, c.path),
                                                    {}, rclone_remote_of(item->remote))) {
                     c.bytes = p->first;
                 }
@@ -4561,7 +4644,7 @@ std::shared_ptr<App::Item> App::restored_download(const SavedDownload& saved) {
         }
         item->tree.listed = true;
         refresh_folder(*item);
-        item->names = std::make_shared<const queue_view::Names>(queue_view::names_of(item->tree.files));
+        item->names = std::make_shared<const queue_view::Names>(queue_view::names_of(item->tree.files, item->mapping));
         item->gen = next_gen_++;
     }
     return item;
@@ -4782,6 +4865,7 @@ void App::save_queue() const {
             if (i->existing != existing::Choice::ask) d.existing = std::string(existing::name(i->existing));
             d.local_name = util::path_to_utf8(i->local_name);
             d.expanded = i->expanded;
+            d.name_replace = i->mapping.replace;
             files.push_back(copy_files(i->tree.files, i->names));
             unfinished.push_back(std::move(d));
         }

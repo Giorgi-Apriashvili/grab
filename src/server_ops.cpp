@@ -1200,9 +1200,13 @@ std::expected<void, std::string> set_default(const Env& loaded, std::string_view
 std::expected<GrabDefaults, std::string> set_grab_default(const std::filesystem::path& grab_conf, std::string_view key,
                                                          const std::optional<std::string>& value) {
     // The keys before it in [grab], which a new line follows.
-    static constexpr std::array<std::string_view, 5> order{"rclone_config", "editor", "default_remote", "connect_timeout",
-                                                          "io_timeout"};
-    const std::size_t after = key == "connect_timeout" ? 3 : key == "io_timeout" ? 4 : key == "retries" ? 5 : 0;
+    static constexpr std::array<std::string_view, 6> order{"rclone_config",   "editor",     "default_remote",
+                                                          "connect_timeout", "io_timeout", "retries"};
+    const std::size_t after = key == "connect_timeout" ? 3
+                              : key == "io_timeout"    ? 4
+                              : key == "retries"       ? 5
+                              : key == "name_replace"  ? 6
+                                                       : 0;
     if (after == 0) return util::failf("[grab] {} isn't a setting the window changes", key);
     Env loaded;
     loaded.grab_conf = grab_conf;

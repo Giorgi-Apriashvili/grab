@@ -490,7 +490,8 @@ TEST_CASE("Settings → Connection writes [grab]'s defaults, checked by the load
     REQUIRE(server_ops::set_grab_default(s.conf, "connect_timeout", "off").has_value());
     set = server_ops::set_grab_default(s.conf, "retries", "2");
     REQUIRE(set.has_value());
-    CHECK(*set == GrabDefaults{.connect_timeout = milliseconds(0), .io_timeout = milliseconds(45'000), .retries = 2});
+    CHECK(*set ==
+          GrabDefaults{.connect_timeout = milliseconds(0), .io_timeout = milliseconds(45'000), .retries = 2, .name_replace = {}});
     auto text = s.read("grab.conf");
     CHECK(text.starts_with("[grab]\ndefault_remote = box\nconnect_timeout = off\nio_timeout = 45s\nretries = 2\n"));
     CHECK(s.env().cfg.defaults == *set);
@@ -510,6 +511,34 @@ TEST_CASE("Settings → Connection writes [grab]'s defaults, checked by the load
     std::filesystem::remove(s.conf);
     REQUIRE(server_ops::set_grab_default(s.conf, "retries", "0").has_value());
     CHECK(s.env().cfg.defaults.retries == 0);
+}
+
+TEST_CASE("Settings → Transfers writes [grab] name_replace after the connection keys; a space in quotes") {
+    Scratch s;
+    s.write("grab.conf", grab_conf);
+    REQUIRE(server_ops::set_grab_default(s.conf, "retries", "2").has_value());
+    auto set = server_ops::set_grab_default(s.conf, "name_replace", "_");
+    REQUIRE_MESSAGE(set.has_value(), set.error_or(""));
+    CHECK(set->name_replace == "_");
+    CHECK(set->retries == 2); // the others as they were
+    CHECK(s.read("grab.conf").starts_with("[grab]\ndefault_remote = box\nretries = 2\nname_replace = _\n"));
+    CHECK(s.env().cfg.defaults.name_replace == "_");
+    // A space as grab.conf holds it (name_replace_value), read back the same.
+    set = server_ops::set_grab_default(s.conf, "name_replace", name_replace_value(" "));
+    REQUIRE(set.has_value());
+    CHECK(set->name_replace == " ");
+    CHECK(s.read("grab.conf").find("\nname_replace = \" \"\n") != std::string::npos);
+    // One the load refuses is never written: its words.
+    const auto text = s.read("grab.conf");
+    const auto refused = server_ops::set_grab_default(s.conf, "name_replace", "?");
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == "[grab] name_replace: Windows can't use that character in a name either, got '?'");
+    CHECK(s.read("grab.conf") == text);
+    // Default: the line goes, the look-alikes again.
+    set = server_ops::set_grab_default(s.conf, "name_replace", std::nullopt);
+    REQUIRE(set.has_value());
+    CHECK(set->name_replace.empty());
+    CHECK(s.read("grab.conf").find("name_replace") == std::string::npos);
 }
 
 TEST_CASE("a change starts from grab.conf as it is now, not as it was loaded (G175)") {

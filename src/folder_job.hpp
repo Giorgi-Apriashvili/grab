@@ -16,6 +16,7 @@
 #include "existing.hpp"
 #include "fetch.hpp"
 #include "folder.hpp"
+#include "local_name.hpp"
 #include "rate.hpp"
 #include "verify.hpp"
 
@@ -80,9 +81,20 @@ struct File {
 };
 [[nodiscard]] File make_file(std::string path, std::uint64_t size, std::string modtime);
 // A file of a folder's files (sorted by path) whose name an earlier file or any folder of the
-// listing has on Windows ("README" and "readme", folders "Docs" and "docs"; review G25) gets a
-// numbered one, as Keep both names them: "readme (2)".
-void settle_names(std::vector<File>& files);
+// listing has on Windows ("README" and "readme", folders "Docs" and "docs"; review G25), under the
+// download's `mapping` (a:b and a?b are both a_b with '_'), gets a numbered one, as Keep both
+// names them: "readme (2)", "a_b (2)".
+void settle_names(std::vector<File>& files, const local::Mapping& mapping = {});
+// A folder's file saved under another name than the server's: `saved` is its path in the folder
+// on this PC, the characters Windows can't use replaced by `mapping` (or the look-alikes), or
+// `numbered` (File::local, settle_names).
+struct Renamed {
+    std::string path; // the server's, relative to the folder
+    std::filesystem::path saved;
+    bool numbered = false;
+};
+// Those of `files`, in their order (what grab -n lists for a folder).
+[[nodiscard]] std::vector<Renamed> renamed(const std::vector<File>& files, const local::Mapping& mapping = {});
 // Which files take fetch::run (File::big): every file from small_limit up.
 void set_big(std::vector<File>& files);
 
@@ -156,14 +168,15 @@ struct Discard {
     std::string remote_path;
     fetch::Reserved reserved;
 };
-// Where the folder's files land (dir: its local directory), which no partial download may take.
-// Under the caller's mutex.
-[[nodiscard]] fetch::Reserved reserved_names(const std::filesystem::path& dir, const Tree& tree);
+// Where the folder's files land (dir: its local directory; `mapping`: the download's,
+// Job::mapping), which no partial download may take. Under the caller's mutex.
+[[nodiscard]] fetch::Reserved reserved_names(const std::filesystem::path& dir, const Tree& tree,
+                                             const local::Mapping& mapping = {});
 // `remote_path`: the folder's. Returns the partial download to delete after unlocking, if any,
 // without its `reserved`: a batch of skips builds those once, outside the lock
-// (queue_view::reserved_names). `skipped`: whether it changed anything.
+// (queue_view::reserved_names). `skipped`: whether it changed anything. `mapping`: the download's.
 std::optional<Discard> skip_file(Tree& tree, const std::filesystem::path& dir, const std::string& remote_path,
-                                 std::size_t index, bool* skipped = nullptr);
+                                 std::size_t index, bool* skipped = nullptr, const local::Mapping& mapping = {});
 // Failed files are queued again; with `all_unfinished` (after a cancel) every file not done or
 // skipped.
 void retry_files(Tree& tree, bool all_unfinished);
@@ -188,11 +201,13 @@ struct Outcome {
 [[nodiscard]] std::string unreadable_text(const std::vector<std::string>& unreadable);
 
 // Where a file of the folder goes (dir: the folder's local directory): its server name made
-// safe, or its Keep-both name.
-[[nodiscard]] std::filesystem::path target_of(const std::filesystem::path& dir, const File& f);
+// safe by the download's `mapping` (Job::mapping), or its Keep-both name.
+[[nodiscard]] std::filesystem::path target_of(const std::filesystem::path& dir, const File& f,
+                                              const local::Mapping& mapping = {});
 
-// The folder's own local directory: DEST\<folder name> (local::relative of its name).
-[[nodiscard]] std::filesystem::path local_dir(const std::filesystem::path& dest, const std::string& remote_path);
+// The folder's own local directory: DEST\<folder name> (local::relative of its name, by `mapping`).
+[[nodiscard]] std::filesystem::path local_dir(const std::filesystem::path& dest, const std::string& remote_path,
+                                              const local::Mapping& mapping = {});
 [[nodiscard]] std::string child_remote_path(const std::string& folder, const std::string& rel);
 struct Job;
 // A job's local directory: local_dir, or DEST\<job.local_name> when it has one.
@@ -201,7 +216,7 @@ struct Job;
 // Deletes what a cancelled folder (`remote_path`) leaves behind: its big files' partial
 // downloads, grab's by their records. Finished files stay; a small file is only written whole.
 void discard_partials(const std::string& remote_path, const std::filesystem::path& dir, const Tree& tree,
-                      std::string_view rclone_remote = {});
+                      std::string_view rclone_remote = {}, const local::Mapping& mapping = {});
 
 enum class Event {
     progress,   // bytes moved; frequent, so throttle what it triggers
@@ -243,6 +258,9 @@ struct Job {
     // How many times in a row a file's connection is tried again after it failed ([grab] retries,
     // fetch::Download::retries): its big files' ranges, and its small files' workers.
     int retries = default_retries;
+    // How its files and its own folder are named on this PC: the mapping the download was added
+    // with ([grab] name_replace then), kept while it lasts, so its partial files keep their names.
+    local::Mapping mapping;
 };
 
 // Lists the folder into the tree, unless it is listed already. A stop returns early with the
@@ -264,8 +282,9 @@ struct Conflict {
 // After mark_existing: the queued files that would replace a different file.
 [[nodiscard]] std::vector<Conflict> conflicts(const Job& job, Tree& tree, std::mutex& m);
 // The answer, under the caller's mutex: Skip leaves those files out, Keep both gives each a
-// second-copy name, Replace changes nothing.
-void apply(existing::Choice choice, const std::vector<Conflict>& found, const std::filesystem::path& dir, Tree& tree);
+// second-copy name, Replace changes nothing. `mapping`: the download's (Job::mapping).
+void apply(existing::Choice choice, const std::vector<Conflict>& found, const std::filesystem::path& dir, Tree& tree,
+           const local::Mapping& mapping = {});
 // Fetches the queued files until none is left or `stop`. Files still running at a stop are
 // queued again, ready for the next run.
 void run(const Job& job, Tree& tree, std::mutex& m, std::stop_token stop);

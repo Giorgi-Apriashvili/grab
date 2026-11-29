@@ -2,6 +2,7 @@
 
 #include "cli_console.hpp"
 #include "conn_budget.hpp"
+#include "engine.hpp"
 #include "existing.hpp"
 #include "fetch.hpp"
 #include "folder_job.hpp"
@@ -30,7 +31,9 @@
 #include <print>
 #include <stop_token>
 #include <system_error>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace grab {
 
@@ -61,6 +64,8 @@ struct Session {
     bool several = false; // more than one pick: the question offers "the same for the rest"
     // Files and folders through grab's own SSH client, which verifies them too.
     std::shared_ptr<ssh::Pool> pool = nullptr;
+    // How its downloads name their files on this PC ([grab] name_replace, read as it starts).
+    local::Mapping mapping = {};
 };
 
 // What a verification of download `id` needs from the session.
@@ -240,6 +245,7 @@ int fetch_folder(const Session& s, const std::string& path, int id, const std::f
     job.on_command = s.trace;
     job.pool = s.pool;
     job.retries = engine::retries(s.ctx);
+    job.mapping = s.mapping;
     // Its speed and time left count the bytes as they come (FolderLine).
     std::atomic<std::uint64_t> received{0};
     job.on_received = [&received](std::uint64_t n) { received += n; };
@@ -283,7 +289,7 @@ int fetch_folder(const Session& s, const std::string& path, int id, const std::f
         for (const auto& f : tree.files) {
             if (f.local.empty()) continue;
             s.line.message(std::format("grab: {} is saved as \"{}\": another file of the folder has its name on Windows",
-                                       f.path, util::path_to_utf8(f.local.filename())));
+                                       f.path, util::path_to_utf8(f.local)));
         }
     }
     show_totals(); // after the notes: message() erases the line
@@ -307,7 +313,7 @@ int fetch_folder(const Session& s, const std::string& path, int id, const std::f
             if (answer->for_all) *s.for_rest = answer->choice;
         }
         std::lock_guard lock(m);
-        folder::apply(job.existing, found, folder::job_dir(job), tree);
+        folder::apply(job.existing, found, folder::job_dir(job), tree, job.mapping);
     }
     std::uint64_t before = 0;    // on disk already: finished files, partial big ones
     std::size_t already = 0;     // files that were complete
@@ -382,6 +388,9 @@ void describe(const Session& s, const std::string& path, std::optional<std::uint
               const std::string& position, int budget, const std::filesystem::path& target) {
     const auto local = util::path_to_utf8(target);
     std::string what;
+    // A folder's files saved under other names than the server's: the characters Windows can't use
+    // replaced ([grab] name_replace, or the look-alikes), or numbered (another file has the name).
+    std::vector<std::string> renamed;
     if (s.opts.mode == Mode::file) {
         if (size) {
             what = std::format(" ({}{})", util::format_size(*size),
@@ -396,7 +405,8 @@ void describe(const Session& s, const std::string& path, std::optional<std::uint
         job.server = s.ctx.settings.name;
         job.remote_path = path;
         job.dest = s.dest;
-        if (target != folder::local_dir(s.dest, path)) job.local_name = target.filename();
+        job.mapping = s.mapping;
+        if (target != folder::local_dir(s.dest, path, s.mapping)) job.local_name = target.filename();
         job.on_command = s.trace;
         job.id = id;
         job.pool = s.pool;
@@ -414,10 +424,15 @@ void describe(const Session& s, const std::string& path, std::optional<std::uint
                 what += std::format("; {} differ{} from yours: asked first", n, n == 1 ? "s" : "");
             }
             what += ")";
+            for (const auto& r : folder::renamed(tree.files, job.mapping)) {
+                renamed.push_back(std::format("grab:   {} is saved as \"{}\"{}", r.path, util::path_to_utf8(r.saved),
+                                              r.numbered ? ": another file of the folder has its name on Windows" : ""));
+            }
         }
     }
     std::println(stderr, "grab: would fetch {}{} {}{}  ->  {}  (up to {} connections)", mode_noun(s.opts.mode), position,
                  remote_spec(s.ctx.settings.rclone_remote, path), what, local, budget);
+    for (const auto& line : renamed) std::println(stderr, "{}", line);
 }
 
 } // namespace
@@ -506,6 +521,7 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
     s.answered = &answered;
     s.for_rest = &for_rest;
     s.several = paths.size() > 1;
+    s.mapping = engine::mapping(ctx);
     if (opts.verbose) {
         s.trace = [&line](const std::vector<std::string>& argv) { line.message("+ " + quote::display_cmdline(argv)); };
         std::println(stderr, "grab: up to {} connections to {}", budget, server);
@@ -529,7 +545,7 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
                      engine::times_text(*target, engine::retries(ctx)));
     }
     const std::size_t total = paths.size();
-    const auto targets = existing::pick_targets(dest, paths, opts.mode == Mode::folder);
+    const auto targets = existing::pick_targets(dest, paths, opts.mode == Mode::folder, s.mapping);
     // A picked file's size and time (nanoseconds), when the pick list had them.
     auto known = [&](const std::string& path) -> std::optional<std::pair<std::uint64_t, std::optional<std::int64_t>>> {
         const auto size = sizes.find(path);
@@ -587,8 +603,8 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
         const int id = static_cast<int>(i) + 1;
         const std::string position = total > 1 ? std::format(" {}/{}", i + 1, total) : "";
         // Another pick has its name: a numbered one instead (pick_targets).
-        const bool renamed = targets[i] != (opts.mode == Mode::folder ? folder::local_dir(dest, path)
-                                                                      : dest / local::relative(remote_basename(path)));
+        const bool renamed = targets[i] != (opts.mode == Mode::folder ? folder::local_dir(dest, path, s.mapping)
+                                                                      : dest / local::relative(remote_basename(path), s.mapping));
         if (opts.dry_run) {
             const auto it = sizes.find(path);
             describe(s, path, it == sizes.end() ? std::nullopt : std::optional(it->second), id, position, budget,

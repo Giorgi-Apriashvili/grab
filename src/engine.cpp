@@ -3,6 +3,7 @@
 #include "conn_budget.hpp"
 #include "gui_state.hpp"
 #include "listing.hpp"
+#include "local_name.hpp"
 #include "match.hpp"
 #include "passwords.hpp"
 #include "proxy.hpp"
@@ -205,6 +206,8 @@ std::optional<std::chrono::milliseconds> connect_time(const ConnectSettings& rea
 }
 
 int retries(const Context& ctx) { return ctx.config.defaults.retries.value_or(default_retries); }
+
+local::Mapping mapping(const Context& ctx) { return local::Mapping{.replace = ctx.config.defaults.name_replace}; }
 
 std::expected<ssh::Target, std::string> ssh_target(const Context& ctx, const ConnectOptions& given) {
     // A route, another server, a certificate...: grab would connect anyway, past them. First, as

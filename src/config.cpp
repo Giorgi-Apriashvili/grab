@@ -1,6 +1,7 @@
 #include "config.hpp"
 
 #include "conn_budget.hpp"
+#include "local_name.hpp"
 #include "server_conf.hpp"
 #include "ssh_target.hpp"
 #include "util.hpp"
@@ -47,6 +48,14 @@ default_remote = hetzner
 # connect_timeout = 30s
 # io_timeout = 30s
 # retries = 6
+# The character a download puts in place of each one Windows can't have in a name (\ / : * ? " <
+# > | and control characters), in the window and the grab command (grab's Settings, Transfers).
+# Blank = grab's look-alikes (a fullwidth colon for :, and so on), which keep names readable and
+# as earlier downloads saved them. A change applies to downloads added after it; files saved
+# under the other names download again, and names can meet: a:b and a?b are both a_b, so the
+# second is saved as a_b (2). One character Windows can use in a name, not a period; a space in
+# quotes: " ".
+# name_replace = _
 
 # One section per server. The section name is what you pass to -r/--remote.
 [hetzner]
@@ -146,7 +155,8 @@ namespace {
 constexpr std::array grab_keys{std::string_view("rclone"),          std::string_view("rclone_config"),
                                std::string_view("ssh"),             std::string_view("editor"),
                                std::string_view("default_remote"),  std::string_view("connect_timeout"),
-                               std::string_view("io_timeout"),      std::string_view("retries")};
+                               std::string_view("io_timeout"),      std::string_view("retries"),
+                               std::string_view("name_replace")};
 constexpr std::array server_keys{
     std::string_view("rclone_remote"),   std::string_view("search_roots"), std::string_view("find"),
     std::string_view("max_depth"),       std::string_view("max_connections"), std::string_view("skip_hidden"),
@@ -191,10 +201,22 @@ std::expected<GrabDefaults, std::string> grab_defaults(const ini::Section& g) {
         }
         out.retries = n;
     }
+    // One character, in quotes or not (a space only in quotes: the line is read trimmed).
+    if (const auto v = nonblank(g, "name_replace")) {
+        const std::string_view c = v->size() >= 2 && v->front() == '"' && v->back() == '"'
+                                       ? std::string_view(*v).substr(1, v->size() - 2)
+                                       : std::string_view(*v);
+        if (const auto why = local::replace_problem(c); !why.empty()) {
+            return util::failf("[{}] name_replace: {}, got '{}'", g.name, why, *v);
+        }
+        out.name_replace = std::string(c);
+    }
     return out;
 }
 
 } // namespace
+
+std::string name_replace_value(std::string_view c) { return c == " " ? "\" \"" : std::string(c); }
 
 std::string normalize_root(std::string_view root) {
     auto r = util::trim(root);
@@ -655,7 +677,14 @@ std::string generate_grab_config(const ini::Document* rclone, std::string_view r
            "# 30s). Blank = 30s, 30s and 6. A run's --contimeout and --timeout win.\n"
            "# connect_timeout = 30s\n"
            "# io_timeout = 30s\n"
-           "# retries = 6\n";
+           "# retries = 6\n"
+           "# The character downloads put in place of each one Windows can't have in a name (\\ / : * ?\n"
+           "# \" < > | and control characters), in the window and the command (Settings, Transfers).\n"
+           "# Blank = grab's look-alikes (a fullwidth colon for :, and so on). A change applies to\n"
+           "# downloads added after it; files saved under the other names download again, and names\n"
+           "# can meet (a:b and a?b as a_b: the second gets \"a_b (2)\"). Not a period; a space in\n"
+           "# quotes: \" \".\n"
+           "# name_replace = _\n";
     for (const auto& r : usable) {
         out += '\n';
         out += remote_section(r);

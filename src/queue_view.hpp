@@ -11,6 +11,7 @@
 #include "folder.hpp"
 #include "folder_job.hpp"
 #include "json.hpp"
+#include "local_name.hpp"
 #include "open_file.hpp"
 
 #include <array>
@@ -34,10 +35,11 @@ struct Names {
     std::vector<std::uint64_t> size; // as listed; a done file's bytes are its size as fetched
     std::unordered_map<std::size_t, std::filesystem::path> local; // File::local, where grab gave one
     // The local path the page shows ('\'-separated), where it isn't the server's path: a name
-    // Windows can't take (local::relative), or the one grab gave it.
+    // Windows can't take (local::relative, by `mapping`), or the one grab gave it.
     std::unordered_map<std::size_t, std::string> shown;
+    local::Mapping mapping; // the download's (folder::Job::mapping); an upload's: the look-alikes
 };
-[[nodiscard]] Names names_of(const std::vector<folder::File>& files);
+[[nodiscard]] Names names_of(const std::vector<folder::File>& files, const local::Mapping& mapping = {});
 // Where the folder's files land, as folder::reserved_names says it from the tree.
 [[nodiscard]] fetch::Reserved reserved_names(const std::filesystem::path& dir, const Names& names);
 // Where file `i` lands (folder::target_of).

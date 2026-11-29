@@ -81,13 +81,21 @@ inline constexpr int max_retries = 30;
 
 // [grab]'s defaults for every server (SETTINGS.md 3.4): its connect_timeout and io_timeout, read
 // as a server's are, where a server's own section sets none (engine::connect_settings: the
-// command's flag, the server's key, these, then grab's own), and retries. nullopt: not set.
+// command's flag, the server's key, these, then grab's own), and retries. nullopt: not set. And
+// the other [grab] setting Settings changes, name_replace (3.5, Transfers).
 struct GrabDefaults {
     std::optional<std::chrono::milliseconds> connect_timeout; // 0: off
     std::optional<std::chrono::milliseconds> io_timeout;
     std::optional<int> retries; // 0 to max_retries
+    // The character downloads put in place of those Windows can't have in a name
+    // (local::Mapping::replace, which local::replace_problem allows); "" grab's look-alikes.
+    std::string name_replace = {};
     bool operator==(const GrabDefaults&) const = default;
 };
+
+// [grab] name_replace as grab.conf holds it: the character itself, a space in quotes (" "), as a
+// line's value is read trimmed. The load takes either form for any character.
+[[nodiscard]] std::string name_replace_value(std::string_view c);
 
 struct GrabConfig {
     // [grab] rclone and ssh, the programs grab 0.20 and before ran: blank when not set; read only
@@ -97,7 +105,7 @@ struct GrabConfig {
     std::string ssh;
     std::optional<std::string> editor; // [grab] editor, used by `grab config`
     std::optional<std::string> default_remote;
-    GrabDefaults defaults; // [grab] connect_timeout, io_timeout and retries
+    GrabDefaults defaults; // [grab] connect_timeout, io_timeout, retries and name_replace
     std::vector<RemoteSettings> remotes;
     // Keys of [grab] and the server sections that grab doesn't read ("[Main]", "connect_timout"),
     // in file order: ignored, never an error, and named once in a notice (notices.hpp, N7).

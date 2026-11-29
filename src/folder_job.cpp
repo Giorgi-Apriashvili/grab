@@ -8,6 +8,7 @@
 #include "sftp.hpp"
 #include "ssh_walk.hpp"
 #include "util.hpp"
+#include "verify.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +16,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <format>
 #include <functional>
 #include <iterator>
@@ -238,7 +240,7 @@ SmallRun small_on(const Job& job, Tree& tree, std::mutex& m, std::uint32_t membe
                     s.index = *next;
                     s.size = f.size;
                     s.modtime = f.modtime;
-                    s.target = target_of(dir, f);
+                    s.target = target_of(dir, f, job.mapping);
                     path = f.path;
                 }
                 s.raw = rclone_enc::raw_path(child_remote_path(job.remote_path, path));
@@ -360,7 +362,7 @@ sched::BigEnd fetch_big(const Job& job, Tree& tree, std::mutex& m, const fs::pat
         std::lock_guard lock(m);
         const auto& f = tree.files[b.index];
         path = f.path;
-        target = target_of(dir, f);
+        target = target_of(dir, f, job.mapping);
     }
     fetch::Download d;
     d.source = fetch::Source{.rclone_remote = job.ctx->settings.rclone_remote, .path = child_remote_path(job.remote_path, path)};
@@ -460,14 +462,14 @@ File make_file(std::string path, std::uint64_t size, std::string modtime) {
     return f;
 }
 
-void settle_names(std::vector<File>& files) {
+void settle_names(std::vector<File>& files, const local::Mapping& mapping) {
     // Every file's local path, and every folder on the way to one, as Windows compares them.
     std::vector<fs::path> locals;
     locals.reserve(files.size());
     std::unordered_set<fs::path::string_type> names; // key() of every file's own name
     std::unordered_set<fs::path::string_type> taken; // key() of every folder, then of names given out
     for (const auto& f : files) {
-        locals.push_back(local::relative(f.path));
+        locals.push_back(local::relative(f.path, mapping));
         const auto& rel = locals.back();
         for (auto folder = rel.parent_path(); !folder.empty(); folder = folder.parent_path()) taken.insert(local::key(folder));
         names.insert(local::key(rel));
@@ -587,18 +589,18 @@ bool set_priority(Tree& tree, std::size_t index, int weight) {
     return true;
 }
 
-fetch::Reserved reserved_names(const fs::path& dir, const Tree& tree) {
+fetch::Reserved reserved_names(const fs::path& dir, const Tree& tree, const local::Mapping& mapping) {
     auto names = std::make_shared<std::unordered_set<fs::path::string_type>>();
     names->reserve(tree.files.size());
     for (const auto& f : tree.files) {
-        names->insert(local::key(dir / local::relative(f.path)));
+        names->insert(local::key(dir / local::relative(f.path, mapping)));
         if (!f.local.empty()) names->insert(local::key(dir / f.local));
     }
     return [names](const fs::path& p) { return names->contains(local::key(p)); };
 }
 
 std::optional<Discard> skip_file(Tree& tree, const fs::path& dir, const std::string& remote_path, std::size_t index,
-                                 bool* skipped) {
+                                 bool* skipped, const local::Mapping& mapping) {
     if (skipped != nullptr) *skipped = false;
     if (index >= tree.files.size()) return std::nullopt;
     auto& f = tree.files[index];
@@ -606,7 +608,11 @@ std::optional<Discard> skip_file(Tree& tree, const fs::path& dir, const std::str
     if (f.status == State::queued || f.status == State::paused || f.status == State::failed) {
         f.status = State::skipped;
         f.error.clear(); // skipped by hand: a failure's reason no longer says why (queue_view shows it)
-        if (f.big) discard = Discard{target_of(dir, f), child_remote_path(remote_path, f.path), {}};
+        if (f.big) {
+            discard = Discard{.target = target_of(dir, f, mapping),
+                              .remote_path = child_remote_path(remote_path, f.path),
+                              .reserved = {}};
+        }
     } else if (f.status == State::running && f.big) {
         if (f.stop_reason == StopReason::skip) return std::nullopt;
         f.stop_reason = StopReason::skip; // run_big discards its partial file
@@ -671,16 +677,26 @@ std::string unreadable_text(const std::vector<std::string>& unreadable) {
                        unreadable.front(), n > 1 ? ", ..." : "");
 }
 
-fs::path target_of(const fs::path& dir, const File& f) {
-    return dir / (f.local.empty() ? local::relative(f.path) : f.local);
+std::vector<Renamed> renamed(const std::vector<File>& files, const local::Mapping& mapping) {
+    std::vector<Renamed> out;
+    for (const auto& f : files) {
+        auto saved = f.local.empty() ? local::relative(f.path, mapping) : f.local;
+        if (f.local.empty() && saved == util::path_from_utf8(f.path)) continue;
+        out.push_back(Renamed{.path = f.path, .saved = std::move(saved), .numbered = !f.local.empty()});
+    }
+    return out;
+}
+
+fs::path target_of(const fs::path& dir, const File& f, const local::Mapping& mapping) {
+    return dir / (f.local.empty() ? local::relative(f.path, mapping) : f.local);
 }
 
 fs::path job_dir(const Job& job) {
-    return job.local_name.empty() ? local_dir(job.dest, job.remote_path) : job.dest / job.local_name;
+    return job.local_name.empty() ? local_dir(job.dest, job.remote_path, job.mapping) : job.dest / job.local_name;
 }
 
-fs::path local_dir(const fs::path& dest, const std::string& remote_path) {
-    return dest / local::relative(remote_basename(remote_path));
+fs::path local_dir(const fs::path& dest, const std::string& remote_path, const local::Mapping& mapping) {
+    return dest / local::relative(remote_basename(remote_path), mapping);
 }
 
 std::string child_remote_path(const std::string& folder, const std::string& rel) {
@@ -688,11 +704,11 @@ std::string child_remote_path(const std::string& folder, const std::string& rel)
 }
 
 void discard_partials(const std::string& remote_path, const fs::path& dir, const Tree& tree,
-                      std::string_view rclone_remote) {
-    const auto reserved = reserved_names(dir, tree);
+                      std::string_view rclone_remote, const local::Mapping& mapping) {
+    const auto reserved = reserved_names(dir, tree, mapping);
     for (const auto& f : tree.files) {
         if (f.big && f.status != State::done) {
-            fetch::discard(target_of(dir, f), child_remote_path(remote_path, f.path), reserved, rclone_remote);
+            fetch::discard(target_of(dir, f, mapping), child_remote_path(remote_path, f.path), reserved, rclone_remote);
         }
     }
 }
@@ -708,12 +724,12 @@ void take_listing(const Job& job, Tree& tree, std::mutex& m, std::vector<FolderF
         tree.files.clear();
         tree.files.reserve(listing.size());
         for (auto& f : listing) tree.files.push_back(make_file(std::move(f.path), f.size, std::move(f.modtime)));
-        settle_names(tree.files);
+        settle_names(tree.files, job.mapping);
         // Without long paths, a file past what Windows takes here: grab couldn't see it on disk
         // or keep a partial download beside it, so it fails saying why (review G19).
         const auto dir = job_dir(job);
         for (auto& f : tree.files) {
-            if (auto why = util::too_long(target_of(dir, f), f.big ? std::string_view(".2.grabpart.json").size() : 0)) {
+            if (auto why = util::too_long(target_of(dir, f, job.mapping), f.big ? std::string_view(".2.grabpart.json").size() : 0)) {
                 f.status = State::failed;
                 f.error = std::move(*why);
             }
@@ -767,9 +783,15 @@ void mark_existing(const Job& job, Tree& tree, std::mutex& m) {
         ++tree.requeued;     // a file's kind may have changed
         for (std::size_t i = 0; i < tree.files.size(); ++i) {
             const auto& f = tree.files[i];
-            if (f.status == State::queued) queued.push_back({i, f.path, f.size, f.modtime, f.big, target_of(dir, f)});
+            if (f.status != State::queued) continue;
+            queued.push_back(Candidate{.index = i,
+                                       .path = f.path,
+                                       .size = f.size,
+                                       .modtime = f.modtime,
+                                       .big = f.big,
+                                       .local = target_of(dir, f, job.mapping)});
         }
-        reserved = reserved_names(dir, tree);
+        reserved = reserved_names(dir, tree, job.mapping);
     }
     // Looked at on disk without the lock: a big folder means many file system calls.
     std::vector<std::pair<std::size_t, std::optional<std::uint64_t>>> found; // done (nullopt) or partial bytes
@@ -805,7 +827,9 @@ std::vector<Conflict> conflicts(const Job& job, Tree& tree, std::mutex& m) {
     {
         std::lock_guard lock(m);
         for (const auto& f : tree.files) {
-            if (f.status == State::queued) queued.push_back({f.path, target_of(dir, f), f.size, f.modtime});
+            if (f.status != State::queued) continue;
+            queued.push_back(
+                Conflict{.path = f.path, .local = target_of(dir, f, job.mapping), .size = f.size, .modtime = f.modtime});
         }
     }
     std::vector<Conflict> found; // looked at without the lock
@@ -815,11 +839,12 @@ std::vector<Conflict> conflicts(const Job& job, Tree& tree, std::mutex& m) {
     return found;
 }
 
-void apply(existing::Choice choice, const std::vector<Conflict>& found, const fs::path& dir, Tree& tree) {
+void apply(existing::Choice choice, const std::vector<Conflict>& found, const fs::path& dir, Tree& tree,
+           const local::Mapping& mapping) {
     if (choice == existing::Choice::replace || choice == existing::Choice::ask) return;
     std::unordered_set<std::string> paths;
     for (const auto& c : found) paths.insert(c.path);
-    const auto reserved = reserved_names(dir, tree);
+    const auto reserved = reserved_names(dir, tree, mapping);
     std::unordered_set<fs::path::string_type> taken; // second copies given out here
     for (auto& f : tree.files) {
         if (f.status != State::queued || !paths.contains(f.path)) continue;
@@ -827,7 +852,7 @@ void apply(existing::Choice choice, const std::vector<Conflict>& found, const fs
             f.status = State::skipped;
             continue;
         }
-        const auto second = existing::second_copy(target_of(dir, f), [&](const fs::path& p) {
+        const auto second = existing::second_copy(target_of(dir, f, mapping), [&](const fs::path& p) {
             return reserved(p) || taken.contains(local::key(p));
         });
         if (!second) {
@@ -851,7 +876,7 @@ void run(const Job& job, Tree& tree, std::mutex& m, std::stop_token stop) {
         fetch::Reserved reserved;
         {
             std::lock_guard lock(m);
-            reserved = reserved_names(dir, tree);
+            reserved = reserved_names(dir, tree, job.mapping);
         }
         return [&, reserved = std::move(reserved)](const sched::BigFile& b) { return fetch_big(job, tree, m, dir, reserved, b); };
     };
@@ -871,7 +896,7 @@ Checked verify_files(const Job& job, Tree& tree, std::mutex& m, verify::Request 
             const auto& f = tree.files[i];
             if (f.status != State::done || !f.fetched || f.verified) continue;
             // By its own path, the name not UTF-8 too (review G17): grab hashes the raw bytes.
-            r.files.push_back(verify::File{.path = f.path, .local = target_of(dir, f), .size = f.size, .modtime = f.modtime});
+            r.files.push_back(verify::File{.path = f.path, .local = target_of(dir, f, job.mapping), .size = f.size, .modtime = f.modtime});
             which.push_back(i);
         }
     }
@@ -893,7 +918,7 @@ Checked verify_files(const Job& job, Tree& tree, std::mutex& m, verify::Request 
         case verify::Verdict::same: f.verified = true; break;
         case verify::Verdict::differs: {
             std::error_code ec;
-            fs::remove(target_of(dir, f), ec); // not the server's file
+            fs::remove(target_of(dir, f, job.mapping), ec); // not the server's file
             f.status = State::failed;
             f.error = "differs from the server's copy; deleted";
             f.fetched = false;

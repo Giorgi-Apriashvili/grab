@@ -8,6 +8,7 @@
 #include <format>
 #include <set>
 #include <system_error>
+#include <vector>
 
 namespace grab::existing {
 
@@ -80,11 +81,12 @@ std::optional<fs::path> kept_copy(const fs::path& target, std::uint64_t size, st
     return std::nullopt;
 }
 
-std::vector<fs::path> pick_targets(const fs::path& dest, const std::vector<std::string>& paths, bool folders) {
+std::vector<fs::path> pick_targets(const fs::path& dest, const std::vector<std::string>& paths, bool folders,
+                                   const local::Mapping& mapping) {
     std::vector<fs::path> out;
     std::set<fs::path::string_type> taken;
     for (const auto& path : paths) {
-        auto target = dest / local::relative(remote_basename(path));
+        auto target = dest / local::relative(remote_basename(path), mapping);
         const std::string name = util::path_to_utf8(target.filename());
         for (int n = 2; taken.contains(local::key(target)) && n < 1000; ++n) {
             target = dest / util::path_from_utf8(folders ? std::format("{} ({})", name, n) : numbered(name, n));

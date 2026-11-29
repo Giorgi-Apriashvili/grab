@@ -9,6 +9,7 @@
 #include "folder_job.hpp"
 #include "gui_state.hpp"
 #include "json.hpp"
+#include "local_name.hpp"
 #include "open_file.hpp"
 #include "pins.hpp"
 #include "play_stream.hpp"
@@ -49,6 +50,7 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -322,6 +324,11 @@ private:
         upload::Existing up_existing = upload::Existing::skip;
         bool resend = false;
         std::filesystem::path local_name; // a file's Keep-both name, instead of the server's
+        // How a download names what it writes on this PC: [grab] name_replace when it was added
+        // (local::Mapping; queue.json "nameReplace"), so a change in Settings never renames a
+        // download already in the list and its partial files keep their names. Uploads: the
+        // look-alikes, unused.
+        local::Mapping mapping;
         // A done file download: the server's copy it left (fetched, already there, or a copy an
         // earlier Keep both kept) and its size, which Open opens. Unset otherwise, and when Skip
         // kept the user's own file there.
@@ -460,14 +467,28 @@ private:
         std::uint64_t bytes = 0;
         bool partial = false;
     };
-    [[nodiscard]] Needed needed_for(const json::Value& groups, const std::filesystem::path& dest);
+    // Where each item of a selection in `dest` goes (queue_row::place against the rows in the
+    // list): the names it takes, a number when another row lands on its name, or the row it joins.
+    // By (server, path, folder); an item that would land in `dest` itself has none.
+    using Placements = std::map<std::tuple<std::string, std::string, bool>, queue_row::Placed>;
+    [[nodiscard]] Placements placements_for(const json::Value& groups, const std::filesystem::path& dest);
+    // The row an item of the selection makes as `placed` says; none when it has no placement.
+    [[nodiscard]] static std::optional<queue_row::Row> placed_row(const Placements& placed, const std::string& remote,
+                                                                  const std::string& path, bool folder,
+                                                                  const std::filesystem::path& dest);
+    // `placed`: the names the selection's downloads take (placements_for).
+    [[nodiscard]] Needed needed_for(const json::Value& groups, const std::filesystem::path& dest,
+                                    const Placements& placed);
     // The files of the selection that would replace a different file in `dest` (folders as their
-    // server's saved list holds them): up to `shown` of them, and how many in all. `covered` gets
-    // the items (server, path) with such files whose all are known: files, and folders the list
-    // holds completely.
-    std::vector<Asked> conflicts_for(const json::Value& groups, const std::filesystem::path& dest, std::size_t shown,
-                                     std::size_t& count,
+    // server's saved list holds them), named as `placed` says: up to `shown` of them, and how many
+    // in all. `covered` gets the items (server, path) with such files whose all are known: files,
+    // and folders the list holds completely.
+    std::vector<Asked> conflicts_for(const json::Value& groups, const std::filesystem::path& dest,
+                                     const Placements& placed, std::size_t shown, std::size_t& count,
                                      std::set<std::pair<std::string, std::string>>* covered = nullptr);
+    // How downloads added now name their files: [grab] name_replace as grab.conf has it (the
+    // look-alikes when it can't be read: the download then fails on it anyway).
+    [[nodiscard]] local::Mapping current_mapping() const;
     // The answer for a download waiting with the question: it goes on. "resolveExisting" {id,
     // choice}: a download's choice (existing.hpp's names); an upload's (upload_existing.hpp's),
     // with `overrides` {place in its question's list: choice} and `always` (resolve_upload).
@@ -486,6 +507,8 @@ private:
     // Where a file download lands: its server name made safe, or its Keep-both name; an upload's
     // source (queue_row::local_of).
     [[nodiscard]] static std::filesystem::path item_target(const Item& item);
+    // A folder download's own local directory, by the names it started with (folder::local_dir).
+    [[nodiscard]] static std::filesystem::path item_dir(const Item& item);
     [[nodiscard]] static queue_row::Row row_of(const Item& item);
     [[nodiscard]] static bool is_up(const Item& item) { return item.direction == queue_row::Direction::up; }
     // Queue actions; `id` 0 means every item the action applies to.
@@ -618,12 +641,14 @@ private:
     // "stopRetry" {id}: the row stays Failed and isn't tried again by itself. Takes mutex_.
     void stop_auto_retry(int id);
     // Settings → Connection's values: [grab]'s connect_timeout, io_timeout and retries (in seconds
-    // and tries; null: not set) and their built-in values, and the auto-retry settings. Takes
-    // mutex_ (post_servers' thread calls it too).
+    // and tries; null: not set) and their built-in values, and the auto-retry settings; and
+    // Transfers' [grab] name_replace (nameReplace, null: the look-alikes). Takes mutex_
+    // (post_servers' thread calls it too).
     [[nodiscard]] json::Value connection_json(const GrabDefaults& defaults) const;
-    // "setSetting" {key, value, token} (SETTINGS.md 3.11): connectTimeout, ioTimeout and retries
-    // into grab.conf [grab] (value null: Default, the line removed), autoRetry {on, times, minutes}
-    // into gui.json; answered "setting" {key, value, token, error?} with what holds then.
+    // "setSetting" {key, value, token} (SETTINGS.md 3.11): connectTimeout, ioTimeout, retries and
+    // nameReplace into grab.conf [grab] (value null: Default, the line removed), autoRetry {on,
+    // times, minutes} into gui.json; answered "setting" {key, value, token, error?} with what holds
+    // then.
     void set_setting(const json::Value& msg);
     // The connection budget for a server, from grab.conf, its host and what grab (or the command)
     // learned, read from limits.json each time.

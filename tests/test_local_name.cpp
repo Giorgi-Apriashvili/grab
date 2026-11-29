@@ -158,3 +158,106 @@ TEST_CASE("a remote path never leaves the download folder") {
     CHECK(local::relative("///").empty());
     CHECK(local::relative("a:b/CON/c?.txt") == util::path_from_utf8("a：b") / "CON_" / util::path_from_utf8("c？.txt"));
 }
+
+TEST_CASE("a replacement character for what Windows can't take (SETTINGS.md decision 4)") {
+    const local::Mapping under{.replace = "_"};
+    // The nine reserved characters and control characters become it; names given in grab's form
+    // (a control character as its symbol, rclone's ／ as the '/' it stands for, ‛／ a real ／).
+    const std::vector<std::pair<std::string, std::string>> replaced{
+        {"a:b.txt", "a_b.txt"},
+        {"x?y*z\"<>|.txt", "x_y_z____.txt"},
+        {"..\\escaped.bin", ".._escaped.bin"},
+        {R"(C:\Windows\Temp\x.bin)", "C__Windows_Temp_x.bin"},
+        {R"(\\server\share\x.bin)", "__server_share_x.bin"},
+        {"tab\there.txt", "tab_here.txt"},
+        {"ctl\x01" "char.txt", "ctl_char.txt"},
+        {"ctl␁sym.txt", "ctl_sym.txt"},
+        {"␀zero.txt", "_zero.txt"},
+        {"AC／DC.txt", "AC_DC.txt"},
+        {"AC‛／DC.txt", "AC／DC.txt"},
+        // The rest as the look-alikes make it, without rclone's ‛ before what is already in a name.
+        {"colon：ful.txt", "colon：ful.txt"},
+        {"quote‛‛char.txt", "quote‛char.txt"},
+        {"trailing.", "trailing．"},
+        {"trailing ", "trailing␠"},
+        {"what?", "what_"},
+        {"del\x7F" "char.txt", "del\x7F" "char.txt"},
+        {"bad\xFF" "byte.txt", "bad‛FFbyte.txt"},
+        {" lead.txt", " lead.txt"},
+        {"Ünïcödé ✓.mkv", "Ünïcödé ✓.mkv"},
+        {"invoice\u202Efdp.exe", "invoicefdp.exe"},
+        {"\u202E", "_"},
+        {".", "．"},
+        {"..", "．．"},
+        // Device and 8.3-shaped names keep their "_", after the replacement too.
+        {"CON", "CON_"},
+        {"nul.txt", "nul_.txt"},
+        {"REPORT~1.DOC", "REPORT~1_.DOC"},
+        {"CON:", "CON_"},
+    };
+    for (const auto& [remote, local] : replaced) {
+        INFO(remote);
+        CHECK(local::name(remote, under) == local);
+    }
+    // Another character, a space among them: one that would end a name ends it as ␠ instead.
+    CHECK(local::name("a:b?", local::Mapping{.replace = "-"}) == "a-b-");
+    CHECK(local::name("a:b", local::Mapping{.replace = " "}) == "a b");
+    CHECK(local::name("what?", local::Mapping{.replace = " "}) == "what␠");
+    CHECK(local::name("a:b", local::Mapping{.replace = "＿"}) == "a＿b");
+    CHECK(local::name("REPORT:1.DOC", local::Mapping{.replace = "~"}) == "REPORT~1_.DOC");
+    // Two names can meet: a:b and a?b are both a_b (settle_names and pick_targets number them).
+    CHECK(local::name("a:b", under) == local::name("a?b", under));
+    CHECK(local::name("a:b") != local::name("a?b"));
+    // Paths part by part, never leaving the folder.
+    CHECK(local::relative("a:b/CON/c?.txt", under) == std::filesystem::path("a_b") / "CON_" / "c_.txt");
+    CHECK(local::relative("..\\up/..", under) == std::filesystem::path(".._up") / util::path_from_utf8("．．"));
+    // No replacement is the look-alikes, name for name.
+    for (const char* remote : {"a:b.txt", "x?y*z\"<>|.txt", "tab\there.txt", "trailing.", "colon：ful.txt", "CON", "AC／DC.txt"}) {
+        INFO(remote);
+        CHECK(local::name(remote, local::Mapping{}) == local::name(remote));
+    }
+}
+
+TEST_CASE("the replacement characters allowed, and why the others aren't") {
+    for (const char* c : {"", "_", "-", " ", "~", "#", "^", ";", "'", "‛", "＿", "é", "😀", "\xC2\xA0"}) {
+        INFO(c);
+        CHECK(local::replace_problem(c).empty());
+    }
+    for (const char* c : {"\\", "/", ":", "*", "?", "\"", "<", ">", "|"}) {
+        INFO(c);
+        CHECK(local::replace_problem(c) == "Windows can't use that character in a name either");
+    }
+    for (const char* c : {"\t", "\x01", "\x1F", "\x7F", "\xC2\x85"}) {
+        INFO(c);
+        CHECK(local::replace_problem(c) == "a control character can't be seen in a name");
+    }
+    CHECK(local::replace_problem(".") == "a period would change a file's type (a:exe would become a.exe)");
+    // Invisible: zero-width, bidi, soft hyphen, BOM, variation selectors, tags, the combining
+    // grapheme joiner, Hangul fillers, Mongolian FVS, Khmer inherent vowels, annotation marks; and
+    // combining marks, which merge into the letter before (a:b would be "\u00E1b").
+    for (const char* c : {"\u200B", "\u200E", "\u202E", "\u2066", "\u2060", "\u00AD", "\uFEFF", "\u061C", "\uFE00",
+                          "\uFE0F", "\U000E0100", "\U000E01EF", "\U000E0000", "\U000E0041", "\U000E007F", "\u034F",
+                          "\u115F", "\u1160", "\u3164", "\uFFA0", "\u180B", "\u180D", "\u17B4", "\u17B5", "\uFFF9",
+                          "\uFFFB", "\u0301", "\u0300", "\u036F", "\u1AB0", "\u1DC0", "\u20D0", "\u20FF", "\uFE20",
+                          "\uFE2F"}) {
+        INFO(c);
+        CHECK(local::replace_problem(c) == "that character can't be seen in a name");
+    }
+    CHECK(local::replace_problem("__") == "one character only");
+    CHECK(local::replace_problem("e\u0301") == "one character only"); // a letter and its accent are two
+    CHECK(local::replace_problem("\xFF") == "not a character grab can read");
+    // Whatever is allowed, what it makes is a name Windows takes as written.
+    for (const char* c : {"_", " ", "-", "~", "＿"}) {
+        const local::Mapping m{.replace = c};
+        for (const char* remote : {"a:b", "x?y*z\"<>|", "tab\t", "end?", "end:.", "CON", "..", "?", R"(\\host\x)"}) {
+            CAPTURE(c);
+            CAPTURE(remote);
+            const auto made = local::name(remote, m);
+            CHECK_FALSE(made.empty());
+            CHECK(made.find_first_of("\\/:*?\"<>|\x01\x09") == std::string::npos);
+            CHECK_FALSE(made.ends_with(' '));
+            CHECK_FALSE(made.ends_with('.'));
+            CHECK_FALSE(local::is_device(made));
+        }
+    }
+}

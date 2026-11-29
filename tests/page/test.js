@@ -3609,6 +3609,166 @@ try {
     sent.length = 0;
   }
 
+  // ---- Settings → Transfers: names Windows can't use, disk space (SETTINGS.md 3.5, chunk 2b) -------
+  // [grab] name_replace as one character saved on Enter or leaving the box (the pending look, what
+  // a:b becomes, the reasons a character is refused, Esc, the backend's answer before "Saved",
+  // Default, a hand edit), the look-alikes, costs and disk space texts, Find; and Connection's
+  // units following their numbers ("1 minute apart").
+  {
+    settings.asked.clear();
+    const connWas = JSON.parse(JSON.stringify({ values: conn.values, builtin: conn.builtin, autoRetry: conn.autoRetry }));
+    const status = () => $('#settings-status').textContent;
+    const quiet = () => { clearTimeout(settings.savedTimer); settings.saved = null; renderStatus(); };
+    const press = (k, mods = {}, target = document.activeElement || document.body) => {
+      const ev = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...mods });
+      target.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+    const typeIn = (sel, text) => {
+      const box = $(sel);
+      box.focus();
+      box.value = text;
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const flat = (sel) => $(sel).textContent.replace(/\s+/g, ' ');
+    onInit({ type: 'init', version: '0.0.0', remotes: state.remotes, remote: state.remote, destinations: {}, theme: state.theme,
+      connection: { connectTimeout: null, ioTimeout: null, retries: null, nameReplace: null,
+        builtin: { connectTimeout: 30, ioTimeout: 30, retries: 6, maxRetries: 30, proxyConnect: 120 },
+        autoRetry: { on: false, times: 3, minutes: 5 } } });
+    openSettings(false, 'transfers');
+    check('transfers: Names and Disk space on the Transfers page, after Uploads and before the schedule',
+      [[...$('#page-transfers').querySelectorAll(':scope > section.setting')].map((s) => s.id), $('#page-transfers').hidden],
+      [['parallel-panel', 'downloads-panel', 'uploads-panel', 'names-panel', 'space-panel', 'schedule-panel'], false]);
+    check('transfers: grab\'s look-alikes by default: the box blank, no Default, a:b as a：b; the mapping explained with examples',
+      [$('#name-replace').value, $('#name-replace-default').hidden, $('#name-replace-example').textContent,
+        ['a:b is saved as a：b', 'what? as what？', 'a symbol such as ␉', 'ends in ． or ␠', 'CON becomes CON_'].map((w) => flat('#names-mapping').includes(w))],
+      ['', true, 'a:b → a：b (the look-alikes)', [true, true, true, true, true]]);
+    check('transfers: what a replacement costs, said plainly',
+      ['download again', 'doesn\'t look for a file under the other names', 'keeps the names it started with', 'starts over',
+        'a:b and a?b are both a_b', 'saved as a_b (2)', 'among downloads in this window\'s list that haven\'t finished', 'asks first']
+        .map((w) => flat('#name-replace-costs').includes(w)),
+      [true, true, true, true, true, true, true, false]);
+    check('transfers: disk space explained, with nothing to set',
+      [['full size at the start', 'sparse file', 'room for it', 'nothing to preallocate'].map((w) => flat('#space-panel').includes(w)),
+        $('#space-panel').querySelectorAll('input, select, button').length],
+      [[true, true, true, true], 0]);
+
+    // A character: typing only edits (pending, the example), Enter saves; "Saved" only with the answer.
+    quiet();
+    sent.length = 0;
+    typeIn('#name-replace', '_');
+    const typed = [$('#name-replace-set').classList.contains('pending'), sent.length, $('#name-replace-example').textContent];
+    const enter = press('Enter');
+    const asked = sent.map((m) => JSON.stringify(m));
+    const before = status();
+    onSetting({ type: 'setting', key: 'nameReplace', value: '_', token: conn.token });
+    check('transfers: typing edits only, pending, with what a:b becomes; Enter sends setSetting; "✓ Saved" only with the answer',
+      [typed, enter, asked, before, status(), $('#name-replace-set').classList.contains('pending'), $('#name-replace').value,
+        $('#name-replace-default').hidden, replaceChar.replace],
+      [[true, 0, 'a:b → a_b'], true, [JSON.stringify({ type: 'setSetting', key: 'nameReplace', value: '_', token: conn.token })], '',
+        '✓ Saved', false, '_', false, '_']);
+    quiet();
+    // A space is a character too (one that would end a name becomes ␠); leaving the box saves.
+    sent.length = 0;
+    typeIn('#name-replace', ' ');
+    const spaced = $('#name-replace-example').textContent;
+    $('#name-replace').blur();
+    check('transfers: a space is allowed; leaving the box saves it', [sent.map((m) => [m.type, m.key, m.value]), spaced],
+      [[['setSetting', 'nameReplace', ' ']], 'a:b → a b']);
+    onSetting({ type: 'setting', key: 'nameReplace', value: '_', token: conn.token, error: '[grab] name_replace: the file is locked' });
+    check('transfers: a refusal says Not saved and why; the box shows what grab holds', [status(), $('#name-replace').value],
+      ['Not saved: [grab] name_replace: the file is locked', '_']);
+    quiet();
+
+    // Characters it can't take: why under the box, nothing sent; the held one stays.
+    const refused = [];
+    for (const c of ['?', ':', '/', '\\', '"', '|', '.', '\t', '\u007f', '​', '‮', '﻿', 'ab', '__']) {
+      sent.length = 0;
+      typeIn('#name-replace', c);
+      press('Enter');
+      refused.push([c, $('#name-replace-why').textContent, $('#name-replace-why').hidden, sent.length]);
+    }
+    const reserved = 'Windows can\'t use that character in a name either.';
+    const control = 'A control character can\'t be seen in a name.';
+    const unseen = 'That character can\'t be seen in a name.';
+    const one = 'Type one character, or nothing for the look-alikes.';
+    check('transfers: a reserved, control or invisible character, a period or more than one is refused with its reason; nothing sent',
+      refused, [['?', reserved, false, 0], [':', reserved, false, 0], ['/', reserved, false, 0], ['\\', reserved, false, 0],
+        ['"', reserved, false, 0], ['|', reserved, false, 0],
+        ['.', 'A period would change a file\'s type (a:exe would become a.exe).', false, 0], ['\t', control, false, 0],
+        ['\u007f', control, false, 0], ['​', unseen, false, 0], ['‮', unseen, false, 0], ['﻿', unseen, false, 0],
+        ['ab', one, false, 0], ['__', one, false, 0]]);
+    const escaped = press('Escape');
+    check('transfers: Esc puts the saved character back and leaves Settings open',
+      [escaped, $('#name-replace').value, $('#name-replace-why').hidden, $('#name-replace-set').classList.contains('pending'), settings.open],
+      [true, '_', true, false, true]);
+    $('#name-replace').blur();
+    check('transfers: one character Windows can use is allowed, a character outside the BMP too',
+      ['_', '-', ' ', '~', '＿', 'é', '😀', '#', '‛'].map((c) => replaceValue(c).value), ['_', '-', ' ', '~', '＿', 'é', '😀', '#', '‛']);
+    // Characters that show nothing or merge into the letter before: variation selectors, tags,
+    // the combining grapheme joiner, Hangul fillers, Mongolian FVS, Khmer inherent vowels,
+    // annotation marks, combining marks (a:b with U+0301 would be "áb").
+    const unseenCps = [0xfe00, 0xfe0f, 0xe0100, 0xe01ef, 0xe0000, 0xe0041, 0xe007f, 0x34f, 0x115f, 0x1160, 0x3164, 0xffa0,
+      0x180b, 0x180d, 0x17b4, 0x17b5, 0xfff9, 0xfffb, 0x301, 0x300, 0x36f, 0x1ab0, 0x1dc0, 0x20d0, 0x20ff, 0xfe20, 0xfe2f];
+    check('transfers: variation selectors, tags, fillers and combining marks are refused as unseen',
+      unseenCps.map((cp) => replaceValue(String.fromCodePoint(cp)).why), unseenCps.map(() => unseen));
+
+    // Default: null, the look-alikes again.
+    sent.length = 0;
+    $('#name-replace-default').click();
+    onSetting({ type: 'setting', key: 'nameReplace', value: null, token: conn.token });
+    check('transfers: Default sends null; the box is blank, Default gone, the look-alikes again',
+      [sent.map((m) => [m.type, m.key, m.value]), $('#name-replace').value, $('#name-replace-default').hidden,
+        $('#name-replace-example').textContent, status()],
+      [[['setSetting', 'nameReplace', null]], '', true, 'a:b → a：b (the look-alikes)', '✓ Saved']);
+    quiet();
+    // A hand edit of grab.conf shows when Settings opens: "servers" carries [grab]'s values.
+    takeConnection({ ...connWas.values, nameReplace: '-', builtin: connWas.builtin, autoRetry: connWas.autoRetry });
+    check('transfers: grab.conf\'s character as the backend sends it', [$('#name-replace').value, $('#name-replace-default').hidden,
+      $('#name-replace-example').textContent], ['-', false, 'a:b → a-b']);
+
+    // Find, by the words people use.
+    const found = (text) => findSettings(text).map((s) => s.id);
+    check('transfers: Find reaches the names and the disk space',
+      [found('invalid characters')[0], found('underscore')[0], found('reserved characters')[0], found('preallocate')[0], found('sparse')[0],
+        found('replace')[0]],
+      ['names-panel', 'names-panel', 'names-panel', 'space-panel', 'space-panel', 'uploads-panel']);
+    closeSettings();
+
+    // Connection's units follow the numbers: "1 minute apart", "1 time", "1 second".
+    openSettings(false, 'connection');
+    const units = () => ['conn-connect', 'conn-io', 'conn-retries', 'retry-times', 'retry-minutes'].map((b) => $(`#${b}-set .unit`).textContent);
+    conn.autoRetry = { on: true, times: 1, minutes: 1 };
+    renderConnection();
+    const ones = units();
+    conn.autoRetry = { on: true, times: 3, minutes: 5 };
+    conn.values = { connectTimeout: 1, ioTimeout: null, retries: 1 };
+    renderConnection();
+    const held = units();
+    typeIn('#retry-minutes', '1');
+    const typedOne = units()[4];
+    press('Escape');
+    typeIn('#conn-retries', '0');
+    const typedZero = units()[2];
+    press('Escape');
+    check('connection: a unit follows its number, held or typed: 1 minute apart, 1 time, 1 second; 5 minutes apart, 0 times',
+      [ones, held, typedOne, typedZero, units()],
+      [['seconds', 'seconds', 'times', 'time,', 'minute apart'], ['second', 'seconds', 'time', 'times,', 'minutes apart'], 'minute apart',
+        'times', ['second', 'seconds', 'time', 'times,', 'minutes apart']]);
+    $('#conn-retries').blur();
+    closeSettings();
+
+    conn.values = connWas.values;
+    conn.builtin = connWas.builtin;
+    conn.autoRetry = connWas.autoRetry;
+    renderConnection();
+    replaceChar.replace = null;
+    renderReplace();
+    settings.asked.clear();
+    showSettingsPage('servers');
+    sent.length = 0;
+  }
+
   // ---- drops from Explorer (UPLOADS.md 5.10, chunk 4) ---------------------------------------------
   // Every drag is kept from navigating the window; over Browse the overlay says where a drop goes
   // (the folder row under the pointer, else the folder open), Browse's refusals and the places

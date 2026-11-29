@@ -1182,6 +1182,11 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
 .num-set .num-default[hidden] { display: none; }
 .num-why { margin-top: 6px; font-size: 12px; }
 .num-why[hidden] { display: none; }
+/* Settings → Transfers' replacement character (decision 4): one character in a box of the
+   numbers' kind, saved the same way, with what a:b becomes beside it. */
+.num-set input.num.char { width: 40px; text-align: center; }
+.names-row { margin-top: 8px; }
+#name-replace-example { font-size: 12px; overflow-wrap: anywhere; }
 .retry-numbers { margin-top: 8px; padding-left: 46px; gap: 6px 10px; }
 #auto-retry-panel.off .retry-numbers { opacity: 0.55; }
 .ssh-list { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 8px 0 0; font-size: 12px; }

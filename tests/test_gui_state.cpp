@@ -512,6 +512,21 @@ TEST_CASE("the download queue round-trips and skips incomplete entries") {
     q[0].existing = "both"; // the answer to "already there", and the file's second-copy name
     q[0].local_name = "a (2).mkv";
     CHECK(parse_queue(queue_to_json(q)) == q);
+    // The names it started with (SETTINGS.md decision 4): a replacement character, a space too,
+    // kept only when set; one grab can't take reads as the look-alikes.
+    q[1].name_replace = "_";
+    CHECK(parse_queue(queue_to_json(q)) == q);
+    CHECK(queue_to_json(q).find(R"("nameReplace":"_")") != std::string::npos);
+    q[1].name_replace = " ";
+    CHECK(parse_queue(queue_to_json(q)) == q);
+    CHECK(parse_queue(queue_to_json(q))[0].name_replace.empty());
+    for (const char* bad : {"?", "ab", ".", "\t"}) {
+        CAPTURE(bad);
+        auto one = q;
+        one[1].name_replace = bad;
+        CHECK(parse_queue(queue_to_json(one))[1].name_replace.empty());
+    }
+    q[1].name_replace.clear();
     CHECK(parse_queue(R"([{"remote":"a","path":"/x","dest":"C:\\d","existing":"maybe"}])")[0].existing.empty());
     CHECK(parse_queue(R"([{"remote":"a","path":"/x","dest":"C:\\d","priority":"urgent"}])")[0].priority == "normal");
     CHECK(parse_queue("nope").empty());
@@ -630,7 +645,8 @@ TEST_CASE("unfinished uploads and what they left on servers round-trip through u
                                                              .space_ok = false,
                                                              .existing = {},
                                                              .local_name = {},
-                                                             .expanded = {}}};
+                                                             .expanded = {},
+                                                             .name_replace = {}}};
     CHECK(queue_to_json(downloads) ==
           R"([{"remote":"Main","mode":"file","path":"/a.mkv","name":"a.mkv","dest":"E:\\TV","total":5,"priority":"normal"}])");
 }

@@ -4,6 +4,7 @@
 #include "auto_retry.hpp"
 #include "config.hpp"
 #include "json.hpp"
+#include "local_name.hpp"
 #include "upload_existing.hpp"
 #include "util.hpp"
 
@@ -482,6 +483,7 @@ std::vector<SavedDownload> queue_from(const json::Value* doc) {
         if (auto e = v.string_of("existing"); e == "replace" || e == "both" || e == "skip") d.existing = *e;
         d.local_name = v.string_of("localName").value_or("");
         if (const auto* e = v.find("expanded"); e != nullptr && e->kind == json::Value::Kind::boolean) d.expanded = e->boolean;
+        if (auto r = v.string_of("nameReplace"); r && local::replace_problem(*r).empty()) d.name_replace = *r;
         if (const auto* t = v.find("total"); t != nullptr && t->kind == json::Value::Kind::number && t->number > 0) {
             d.total = static_cast<std::uint64_t>(t->number);
         }
@@ -701,6 +703,7 @@ std::string queue_to_json(const std::vector<SavedDownload>& items) {
         if (!d.existing.empty()) v.set("existing", Value::make_string(d.existing));
         if (!d.local_name.empty()) v.set("localName", Value::make_string(d.local_name));
         if (d.expanded) v.set("expanded", Value::make_bool(*d.expanded));
+        if (!d.name_replace.empty()) v.set("nameReplace", Value::make_string(d.name_replace));
         list.push(std::move(v));
     }
     // A folder's files are written straight as text, after its other keys: a 177,000-file folder

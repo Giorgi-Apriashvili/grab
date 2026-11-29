@@ -12,6 +12,7 @@
 #include <memory>
 #include <string_view>
 #include <unordered_set>
+#include <vector>
 
 namespace grab::queue_view {
 
@@ -33,8 +34,9 @@ int state_code(const Shadow& s) { return s.held ? held_code : static_cast<int>(s
 
 } // namespace
 
-Names names_of(const std::vector<folder::File>& files) {
+Names names_of(const std::vector<folder::File>& files, const local::Mapping& mapping) {
     Names n;
+    n.mapping = mapping;
     n.path.reserve(files.size());
     n.size.reserve(files.size());
     for (std::size_t i = 0; i < files.size(); ++i) {
@@ -42,7 +44,7 @@ Names names_of(const std::vector<folder::File>& files) {
         n.path.push_back(f.path);
         n.size.push_back(f.size);
         if (!f.local.empty()) n.local.emplace(i, f.local);
-        auto shown = util::path_to_utf8(f.local.empty() ? local::relative(f.path) : f.local);
+        auto shown = util::path_to_utf8(f.local.empty() ? local::relative(f.path, mapping) : f.local);
         std::string as_path = f.path;
         std::ranges::replace(as_path, '/', '\\');
         if (shown != as_path) n.shown.emplace(i, std::move(shown));
@@ -53,14 +55,14 @@ Names names_of(const std::vector<folder::File>& files) {
 fetch::Reserved reserved_names(const fs::path& dir, const Names& names) {
     auto keys = std::make_shared<std::unordered_set<fs::path::string_type>>();
     keys->reserve(names.path.size() + names.local.size());
-    for (const auto& p : names.path) keys->insert(local::key(dir / local::relative(p)));
+    for (const auto& p : names.path) keys->insert(local::key(dir / local::relative(p, names.mapping)));
     for (const auto& [i, l] : names.local) keys->insert(local::key(dir / l));
     return [keys](const fs::path& p) { return keys->contains(local::key(p)); };
 }
 
 fs::path target_of(const fs::path& dir, const Names& names, std::size_t i) {
     if (const auto it = names.local.find(i); it != names.local.end()) return dir / it->second;
-    return dir / local::relative(names.path.at(i));
+    return dir / local::relative(names.path.at(i), names.mapping);
 }
 
 std::optional<open_file::Finished> finished_file(const fs::path& dir, const Names& names,

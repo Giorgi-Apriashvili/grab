@@ -1,6 +1,7 @@
 #include "folder.hpp"
 #include "folder_job.hpp"
 #include "gui_state.hpp"
+#include "local_name.hpp"
 #include "util.hpp"
 
 #include <doctest/doctest.h>
@@ -390,4 +391,63 @@ TEST_CASE("names that are one on Windows get numbered ones (G25)") {
     CHECK(file("notes").local == std::filesystem::path("notes (2)")); // a folder has its name
     CHECK(file("caf\u00e9.txt").local.empty()); // two names to NTFS
     CHECK(file("cafe\u0301.txt").local.empty());
+}
+
+TEST_CASE("with a replacement character, names that become one get numbered ones (SETTINGS.md decision 4)") {
+    const local::Mapping under{.replace = "_"};
+    // As a listing comes, sorted: a:b, a?b and a_b are all a_b with '_'; folders x:y and x?y one x_y.
+    auto listing = [] {
+        std::vector<folder::File> files;
+        for (const char* p : {"a:b.txt", "a?b.txt", "a_b.txt", "x:y/f.txt", "x?y/f.txt", "x?y/g.txt"}) {
+            files.push_back(folder::make_file(p, 5, ""));
+        }
+        return files;
+    };
+    auto files = listing();
+    folder::settle_names(files, under);
+    auto file = [&](std::string_view p) -> const folder::File& {
+        return *std::ranges::find(files, p, &folder::File::path);
+    };
+    CHECK(file("a:b.txt").local.empty()); // the first keeps a_b.txt
+    CHECK(file("a?b.txt").local == std::filesystem::path("a_b (2).txt"));
+    CHECK(file("a_b.txt").local == std::filesystem::path("a_b (3).txt"));
+    CHECK(file("x:y/f.txt").local.empty());
+    CHECK(file("x?y/f.txt").local == std::filesystem::path("x_y") / "f (2).txt"); // one folder on Windows
+    CHECK(file("x?y/g.txt").local.empty());
+    const std::filesystem::path dir = util::path_from_utf8("D:\\Downloads\\f");
+    CHECK(folder::target_of(dir, file("a:b.txt"), under) == dir / "a_b.txt");
+    CHECK(folder::target_of(dir, file("a?b.txt"), under) == dir / "a_b (2).txt");
+    CHECK(folder::target_of(dir, file("x?y/g.txt"), under) == dir / "x_y" / "g.txt");
+    for (const auto& f : files) CHECK_FALSE(f.status == State::failed);
+    // What grab -n lists: each file saved under another name than the server's, with its folder.
+    auto plain = files;
+    plain.push_back(folder::make_file("plain.txt", 5, ""));
+    const auto shown = folder::renamed(plain, under);
+    REQUIRE(shown.size() == 6);
+    CHECK(shown[0].path == "a:b.txt");
+    CHECK(shown[0].saved == std::filesystem::path("a_b.txt"));
+    CHECK_FALSE(shown[0].numbered);
+    CHECK(shown[1].saved == std::filesystem::path("a_b (2).txt"));
+    CHECK(shown[1].numbered);
+    CHECK(shown[2].path == "a_b.txt"); // its own name, numbered
+    CHECK(shown[2].saved == std::filesystem::path("a_b (3).txt"));
+    CHECK(shown[4].path == "x?y/f.txt");
+    CHECK(shown[4].saved == std::filesystem::path("x_y") / "f (2).txt");
+    CHECK(shown[5].saved == std::filesystem::path("x_y") / "g.txt");
+    CHECK(folder::renamed({folder::make_file("a/b.txt", 1, "")}, under).empty()); // a folder isn't a rename
+    // The look-alikes keep them apart: no numbers.
+    auto apart = listing();
+    folder::settle_names(apart);
+    for (const auto& f : apart) CHECK(f.local.empty());
+    CHECK(folder::target_of(dir, apart[1]) == dir / util::path_from_utf8("a\uff1fb.txt"));
+    // The folder's own directory and what no partial download may take, by the same mapping.
+    const std::filesystem::path dest = util::path_from_utf8("D:\\Downloads");
+    CHECK(folder::local_dir(dest, "/srv/Q: A?", under) == dest / "Q_ A_");
+    CHECK(folder::local_dir(dest, "/srv/Q: A?") == dest / util::path_from_utf8("Q\uff1a A\uff1f"));
+    folder::Tree t;
+    t.files = files;
+    const auto reserved = folder::reserved_names(dir, t, under);
+    CHECK(reserved(dir / "A_B.TXT"));
+    CHECK(reserved(dir / "a_b (2).txt"));
+    CHECK_FALSE(reserved(dir / util::path_from_utf8("a\uff1ab.txt")));
 }

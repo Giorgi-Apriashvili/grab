@@ -195,7 +195,8 @@ TEST_CASE("a server's target takes [grab]'s defaults from its configuration, and
     using std::chrono::milliseconds;
     auto ctx = grab_context("Main", connection("main.example", "me", server_conf::Auth::agent));
     CHECK(engine::retries(ctx) == default_retries);
-    ctx.config.defaults = GrabDefaults{.connect_timeout = milliseconds(12'000), .io_timeout = milliseconds(90'000), .retries = 0};
+    ctx.config.defaults =
+        GrabDefaults{.connect_timeout = milliseconds(12'000), .io_timeout = milliseconds(90'000), .retries = 0, .name_replace = {}};
     const auto target = engine::ssh_target(ctx);
     REQUIRE_MESSAGE(target, target.error_or(""));
     CHECK(target->connect_timeout == milliseconds(12'000));

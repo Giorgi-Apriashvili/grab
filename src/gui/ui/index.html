@@ -481,6 +481,52 @@
             replaced.</div>
         </section>
 
+        <!-- Decision 4 (the user's choice): an optional replacement character, off by default (grab's
+             look-alikes stay the default). grab.conf [grab] name_replace, which the grab command reads too;
+             saved on Enter or when the box is left, as Connection's numbers (SETTINGS.md 7, chunk 2b). -->
+        <section id="names-panel" class="setting">
+          <div class="setting-row">
+            <span class="section-title">Names Windows can't use</span>
+          </div>
+          <div class="hint" id="names-mapping">A server's names can hold characters Windows can't have in a file
+            name. grab keeps them readable with look-alikes: a:b is saved as a：b and what? as what？ (and the same
+            for \ / * " &lt; &gt; |), a control character as a symbol such as ␉, a name that ends in a period or a
+            space ends in ． or ␠ instead, and a device name such as CON becomes CON_.</div>
+          <div class="setting-row names-row">
+            <label for="name-replace">Replace them with</label>
+            <span class="num-set" id="name-replace-set">
+              <input id="name-replace" type="text" class="num char" spellcheck="false" autocomplete="off"
+                aria-describedby="name-replace-why name-replace-hint">
+              <button type="button" class="link num-default" id="name-replace-default" hidden>Default</button>
+            </span>
+            <span id="name-replace-example" class="muted"></span>
+          </div>
+          <div class="num-why bad" id="name-replace-why" role="alert" hidden></div>
+          <div class="hint" id="name-replace-hint">Blank keeps the look-alikes. One character, such as _, takes the
+            place of \ / : * ? " &lt; &gt; | and of control characters in downloads added from then on, in this
+            window and the grab command; the rest stays as above, and uploads aren't affected. It can't be a
+            period (a:exe would become a.exe, a program) or a character that can't be seen; a space that would
+            end a name becomes ␠.</div>
+          <div class="hint" id="name-replace-costs"><strong>What it costs:</strong> files already saved under the
+            other names aren't recognised, so they download again (grab doesn't look for a file under the other
+            names). A download already in the list keeps the names it started with and goes on from its partial
+            file, but one the grab command began under the other names starts over. And two names can become
+            one: a:b and a?b are both a_b, so the second is saved as a_b (2), in a folder, among the grab
+            command's picks, and among downloads in this window's list that haven't finished.</div>
+        </section>
+
+        <!-- Decision 5: no setting; what grab already does (fetch.cpp's sparse partial file, space.hpp). -->
+        <section id="space-panel" class="setting">
+          <div class="setting-row">
+            <span class="section-title">Disk space</span>
+            <span class="muted">nothing to set</span>
+          </div>
+          <div class="hint">Before a download starts, grab makes sure the drive has room for it and for what the
+            downloads already queued there still need, and asks when it hasn't (the grab command stops and says
+            so). A file being downloaded gets its full size at the start, as a sparse file that fills as the data
+            arrives, so nothing waits for Windows to write zeros and there's nothing to preallocate.</div>
+        </section>
+
         <section id="schedule-panel" class="setting schedule-panel">
           <div class="setting-row">
             <span class="section-title">Speed schedule</span>

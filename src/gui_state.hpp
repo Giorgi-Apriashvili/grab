@@ -229,6 +229,11 @@ struct SavedDownload {
     // A folder's files shown (true) or folded (false) by the user in the Downloads table; unset:
     // open unless the folder is done or cancelled.
     std::optional<bool> expanded = {};
+    // The character it puts in place of those Windows can't have in a name, as [grab]
+    // name_replace was when it was added (local::Mapping): its partial files are found by the
+    // names it started with. "" grab's look-alikes, as every download saved before 0.28 (since
+    // 0.28; written only when set; one local::replace_problem refuses reads as "").
+    std::string name_replace = {};
     bool operator==(const SavedDownload&) const = default;
 };
 

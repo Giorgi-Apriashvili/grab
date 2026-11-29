@@ -6,6 +6,7 @@
 #include "cli.hpp"
 #include "config.hpp"
 #include "guard.hpp"
+#include "local_name.hpp"
 #include "process.hpp"
 #include "remote.hpp"
 #include "server_conf.hpp"
@@ -109,6 +110,10 @@ inline constexpr std::chrono::milliseconds proxy_connect_timeout{120'000};
 // The tries again of a download or upload of the context's configuration ([grab] retries, else
 // default_retries), read when the transfer starts.
 [[nodiscard]] int retries(const Context& ctx);
+
+// How a download of the context's configuration names its files on this PC ([grab]
+// name_replace): read when the download is added (the window) or the command starts.
+[[nodiscard]] local::Mapping mapping(const Context& ctx);
 
 // How grab's own SSH client logs in to the context's server: its grab.conf section, with the
 // secrets grab's store keeps for exactly that login and its proxy (ssh::target_for, guard::route),

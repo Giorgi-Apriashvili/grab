@@ -567,7 +567,7 @@ TEST_CASE("[grab] connect_timeout, io_timeout and retries: the defaults of every
     CHECK(parse_ok("[grab]\nconnect_timeout =\nio_timeout =\nretries =\n").defaults == GrabDefaults{});
     CHECK(parse_ok("[a]\nhost = h\n").defaults == GrabDefaults{});
     CHECK(parse_ok("[grab]\nconnect_timeout = off\nretries = 30\n").defaults ==
-          GrabDefaults{.connect_timeout = milliseconds(0), .io_timeout = std::nullopt, .retries = 30});
+          GrabDefaults{.connect_timeout = milliseconds(0), .io_timeout = std::nullopt, .retries = 30, .name_replace = {}});
     CHECK(default_retries == 6);
     CHECK(max_retries == 30);
 
@@ -591,6 +591,51 @@ TEST_CASE("[grab] connect_timeout, io_timeout and retries: the defaults of every
     for (const std::string_view text : {example_config, std::string_view(generate_grab_config(nullptr, "x"))}) {
         CHECK(text.find("\n# connect_timeout = 30s\n# io_timeout = 30s\n# retries = 6\n") != std::string_view::npos);
         CHECK(parse_ok(text).defaults == GrabDefaults{});
+    }
+}
+
+TEST_CASE("[grab] name_replace: one character in place of those Windows can't use, read by both programs") {
+    // Blank or absent: grab's look-alikes.
+    CHECK(parse_ok("[a]\nhost = h\n").defaults.name_replace.empty());
+    CHECK(parse_ok("[grab]\nname_replace =\n").defaults.name_replace.empty());
+    CHECK(parse_ok("[grab]\nname_replace = \"\"\n").defaults.name_replace.empty());
+    const auto cfg = parse_ok("[grab]\ndefault_remote = a\nname_replace = _\n[a]\nhost = h\n");
+    CHECK(cfg.defaults.name_replace == "_");
+    CHECK(cfg.unknown_keys.empty()); // N7 doesn't name it
+    // In quotes or not; a space only in quotes, as a line's value is read trimmed.
+    CHECK(parse_ok("[grab]\nname_replace = \"_\"\n").defaults.name_replace == "_");
+    CHECK(parse_ok("[grab]\nname_replace = \" \"\n").defaults.name_replace == " ");
+    CHECK(parse_ok("[grab]\nname_replace = ＿\n").defaults.name_replace == "＿");
+    CHECK(parse_ok("[grab]\nname_replace = #\n").defaults.name_replace == "#"); // a value's # is the value's
+    // As the window writes it, read back the same.
+    for (const std::string c : {"_", " ", "-", "＿", "😀"}) {
+        CAPTURE(c);
+        CHECK(parse_ok(std::format("[grab]\nname_replace = {}\n", name_replace_value(c))).defaults.name_replace == c);
+    }
+    CHECK(name_replace_value(" ") == "\" \"");
+    CHECK(name_replace_value("_") == "_");
+
+    auto error_of = [](std::string_view text) {
+        const auto doc = ini::parse(text);
+        REQUIRE(doc.has_value());
+        const auto parsed = parse_grab_config(*doc);
+        REQUIRE_FALSE(parsed.has_value());
+        return parsed.error();
+    };
+    CHECK(error_of("[grab]\nname_replace = ?\n") ==
+          "[grab] name_replace: Windows can't use that character in a name either, got '?'");
+    CHECK(error_of("[grab]\nname_replace = \":\"\n") ==
+          "[grab] name_replace: Windows can't use that character in a name either, got '\":\"'");
+    CHECK(error_of("[grab]\nname_replace = .\n") ==
+          "[grab] name_replace: a period would change a file's type (a:exe would become a.exe), got '.'");
+    CHECK(error_of("[grab]\nname_replace = ab\n") == "[grab] name_replace: one character only, got 'ab'");
+    CHECK(error_of("[grab]\nname_replace = '_'\n") == "[grab] name_replace: one character only, got ''_''");
+    CHECK(error_of("[grab]\nname_replace = \"\t\"\n").starts_with("[grab] name_replace: a control character"));
+    CHECK(error_of("[grab]\nname_replace = ​\n").starts_with("[grab] name_replace: that character can't be seen"));
+    // The template and grab --init's [grab] block say it, commented out: the look-alikes.
+    for (const std::string_view text : {example_config, std::string_view(generate_grab_config(nullptr, "x"))}) {
+        CHECK(text.find("\n# name_replace = _\n") != std::string_view::npos);
+        CHECK(parse_ok(text).defaults.name_replace.empty());
     }
 }
 
