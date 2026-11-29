@@ -588,7 +588,10 @@ TEST_CASE("[grab] connect_timeout, io_timeout and retries: the defaults of every
               std::format("[grab] retries: not a number of tries grab can take (0 to 30), got '{}'", bad));
     }
     // The template and grab --init's [grab] block say them, commented out: they parse as not set.
-    for (const std::string_view text : {example_config, std::string_view(generate_grab_config(nullptr, "x"))}) {
+    // The generated text is named first: MSVC ends a temporary in a range-for's list before the
+    // loop runs (clang keeps it, as C++23 says), so a view of it would read freed memory there.
+    const std::string generated = generate_grab_config(nullptr, "x");
+    for (const std::string_view text : {std::string_view(example_config), std::string_view(generated)}) {
         CHECK(text.find("\n# connect_timeout = 30s\n# io_timeout = 30s\n# retries = 6\n") != std::string_view::npos);
         CHECK(parse_ok(text).defaults == GrabDefaults{});
     }
@@ -632,8 +635,10 @@ TEST_CASE("[grab] name_replace: one character in place of those Windows can't us
     CHECK(error_of("[grab]\nname_replace = '_'\n") == "[grab] name_replace: one character only, got ''_''");
     CHECK(error_of("[grab]\nname_replace = \"\t\"\n").starts_with("[grab] name_replace: a control character"));
     CHECK(error_of("[grab]\nname_replace = ​\n").starts_with("[grab] name_replace: that character can't be seen"));
-    // The template and grab --init's [grab] block say it, commented out: the look-alikes.
-    for (const std::string_view text : {example_config, std::string_view(generate_grab_config(nullptr, "x"))}) {
+    // The template and grab --init's [grab] block say it, commented out: the look-alikes (the
+    // generated text named first, as above).
+    const std::string generated = generate_grab_config(nullptr, "x");
+    for (const std::string_view text : {std::string_view(example_config), std::string_view(generated)}) {
         CHECK(text.find("\n# name_replace = _\n") != std::string_view::npos);
         CHECK(parse_ok(text).defaults.name_replace.empty());
     }
