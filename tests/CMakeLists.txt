@@ -61,6 +61,7 @@ add_executable(grab_tests
     test_ui_origin.cpp
     test_window_size.cpp
     test_update.cpp
+    test_about.cpp
     test_ssh.cpp
     test_proxy.cpp
     test_sftp.cpp

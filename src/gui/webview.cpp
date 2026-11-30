@@ -396,6 +396,12 @@ void WebViewHost::set_color_scheme(COREWEBVIEW2_PREFERRED_COLOR_SCHEME scheme) {
     color_scheme_failed_ = !taken;
 }
 
+std::string WebViewHost::browser_version() const {
+    CoString version;
+    if (!env_ || FAILED(env_->get_BrowserVersionString(&version.p))) return {};
+    return util::to_utf8(version.view());
+}
+
 void WebViewHost::close() {
     deferred_.clear(); // requests still waiting: released here, on the UI thread
     if (controller_) controller_->Close();

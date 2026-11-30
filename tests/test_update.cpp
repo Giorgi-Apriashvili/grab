@@ -1,3 +1,4 @@
+#include "scoped_env.hpp"
 #include "update.hpp"
 #include "util.hpp"
 
@@ -687,6 +688,211 @@ TEST_CASE("an update check is due once a day") {
     CHECK_FALSE(update::update_due(now - day + 60, now));
     CHECK_FALSE(update::update_due(now, now));
     CHECK(update::update_due(now + 3600, now)); // the clock went back
+    // Another length of day (DailyTimes::day).
+    CHECK(update::update_due(now - 20, now, 20));
+    CHECK_FALSE(update::update_due(now - 19, now, 20));
+}
+
+TEST_CASE("What's new opens the newest release's page only when it is one of grab's") {
+    const std::string releases(update::releases_page);
+    CHECK(update::notes_page(releases + "/tag/v0.28.0") == releases + "/tag/v0.28.0");
+    CHECK(update::notes_page(releases + "/latest") == releases + "/latest");
+    // None read yet, another repository's or site's, or one that leaves grab's releases: the
+    // releases page itself.
+    const std::vector<std::string> others{
+        "",
+        releases,
+        releases + "-evil/tag/v1.0.0",
+        releases + "/../../../evil/releases",
+        releases + "/tag/v1.0.0?x=1",
+        releases + "/tag/v1.0.0#frag",
+        releases + "/tag/%2e%2e",
+        releases + "/tag/v1.0.0 x",
+        releases + "/tag/v1.0.0\"",
+        "https://github.com/someone/else/releases/tag/v1.0.0",
+        "https://github.com.evil.example/Giorgi-Apriashvili/grab/releases/tag/v1.0.0",
+        "http://github.com/Giorgi-Apriashvili/grab/releases/tag/v1.0.0",
+        "https://example.com/",
+        "file:///C:/Windows/System32/calc.exe",
+    };
+    for (const auto& page : others) {
+        CAPTURE(page);
+        CHECK(update::notes_page(page) == releases);
+    }
+}
+
+// ---- the daily check while the window stays open (SETTINGS.md 3.8) ---------------------------------
+
+namespace {
+
+constexpr std::int64_t hour_s = 3'600;
+constexpr std::int64_t day_s = 24 * hour_s;
+constexpr std::int64_t t0 = 1'760'000'000;
+
+struct Ticks {
+    std::int64_t from = 0;
+    std::int64_t to = 0; // included
+};
+
+// A window ticking every second over `span` with the switch `on`, whose checks end at once and
+// fail (`last` never moves): when it started one, counted from the span's first tick.
+std::vector<std::int64_t> failing_ticks(update::Daily& d, std::int64_t last, Ticks span, bool on = true) {
+    std::vector<std::int64_t> started;
+    for (std::int64_t now = span.from; now <= span.to; ++now) {
+        if (update::daily_tick(d, {.on = on, .busy = false, .last = last, .now = now})) started.push_back(now - span.from);
+    }
+    return started;
+}
+
+} // namespace
+
+TEST_CASE("the daily check: at the start when due, then once a day while the window stays open") {
+    update::Daily d;
+    // Never checked: the first tick starts it; while it runs, nothing more.
+    CHECK(update::daily_tick(d, {.on = true, .busy = false, .last = 0, .now = t0}));
+    CHECK_FALSE(update::daily_tick(d, {.on = true, .busy = true, .last = 0, .now = t0 + 1}));
+    CHECK_FALSE(update::daily_tick(d, {.on = true, .busy = true, .last = 0, .now = t0 + 2}));
+    // It got its answer at t0 + 3: nothing for a day of ticks, then one check, exactly a day later.
+    const std::int64_t answered = t0 + 3;
+    std::int64_t last = answered;
+    std::vector<std::int64_t> started;
+    for (std::int64_t now = answered; now <= answered + (3 * day_s); ++now) {
+        if (!update::daily_tick(d, {.on = true, .busy = false, .last = last, .now = now})) continue;
+        started.push_back(now - answered);
+        last = now; // answered at once
+    }
+    CHECK(started == std::vector<std::int64_t>{day_s, 2 * day_s, 3 * day_s});
+
+    // A window started with a check made an hour ago: not due for 23 more hours.
+    update::Daily fresh;
+    CHECK(failing_ticks(fresh, t0 - hour_s, {.from = t0, .to = t0 + day_s - 1}) == std::vector<std::int64_t>{23 * hour_s});
+}
+
+TEST_CASE("the daily check: never with the switch off, never while a check runs") {
+    update::Daily d;
+    CHECK(failing_ticks(d, 0, {.from = t0, .to = t0 + (2 * day_s)}, false).empty());
+    // Switched on: the next tick checks (it was due all along).
+    CHECK(update::daily_tick(d, {.on = true, .busy = false, .last = 0, .now = t0 + (2 * day_s) + 1}));
+
+    update::Daily busy;
+    for (std::int64_t now = t0; now < t0 + (2 * day_s); now += 7) {
+        CHECK_FALSE(update::daily_tick(busy, {.on = true, .busy = true, .last = 0, .now = now}));
+    }
+    CHECK(busy.tried == 0);
+    CHECK(update::daily_tick(busy, {.on = true, .busy = false, .last = 0, .now = t0 + (2 * day_s)}));
+    CHECK(busy.tried == t0 + (2 * day_s));
+}
+
+TEST_CASE("the daily check: one that fails is tried again an hour later, not at the next tick") {
+    update::Daily d;
+    // Six hours of failing checks, each over within the second: one an hour.
+    CHECK(failing_ticks(d, 0, {.from = t0, .to = t0 + (6 * hour_s) - 1}) ==
+          std::vector<std::int64_t>{0, hour_s, 2 * hour_s, 3 * hour_s, 4 * hour_s, 5 * hour_s});
+    // Check now meanwhile got its answer: the daily one waits its day from then.
+    const std::int64_t last = t0 + (6 * hour_s);
+    CHECK(failing_ticks(d, last, {.from = last, .to = last + day_s}) == std::vector<std::int64_t>{day_s});
+}
+
+TEST_CASE("the daily check: a PC that slept makes one check, once its network had time") {
+    update::Daily d;
+    const std::int64_t last = t0 - 60; // checked a minute before the window opened
+    CHECK(failing_ticks(d, last, {.from = t0, .to = t0 + 600}).empty());
+    // Asleep for three days: the timer stood still, the clock didn't. The first tick after waking
+    // only notes it; two minutes later the one check, and with it failing, the next an hour on.
+    const std::int64_t wake = t0 + 600 + (3 * day_s);
+    CHECK(failing_ticks(d, last, {.from = wake, .to = wake + hour_s + 300}) == std::vector<std::int64_t>{120, 120 + hour_s});
+    CHECK(d.woke == wake);
+
+    // The same sleep with the check answered when it ran: one check, and a day's quiet.
+    update::Daily ok;
+    CHECK(failing_ticks(ok, last, {.from = t0, .to = t0 + 600}).empty());
+    std::int64_t answered = last;
+    int checks = 0;
+    for (std::int64_t now = wake; now <= wake + day_s - 1; ++now) {
+        if (!update::daily_tick(ok, {.on = true, .busy = false, .last = answered, .now = now})) continue;
+        ++checks;
+        answered = now;
+    }
+    CHECK(checks == 1);
+    CHECK(answered == wake + 120);
+
+    // A short nap with nothing due: no check on waking, and the day still counts from the last one.
+    update::Daily nap;
+    CHECK(failing_ticks(nap, t0, {.from = t0, .to = t0 + 100}).empty());
+    CHECK(failing_ticks(nap, t0, {.from = t0 + 3700, .to = t0 + day_s + 10}) == std::vector<std::int64_t>{day_s - 3700});
+
+    // Waking while the switch is off is noted all the same: switched on, the check waits out the
+    // two minutes from the waking, not from the switch.
+    update::Daily off;
+    CHECK_FALSE(update::daily_tick(off, {.on = false, .busy = false, .last = last, .now = t0}));
+    CHECK(failing_ticks(off, last, {.from = wake, .to = wake + 118}, false).empty());
+    CHECK(off.woke == wake);
+    CHECK_FALSE(update::daily_tick(off, {.on = true, .busy = false, .last = last, .now = wake + 119}));
+    CHECK(update::daily_tick(off, {.on = true, .busy = false, .last = last, .now = wake + 120}));
+}
+
+TEST_CASE("the daily check: a clock set back holds nothing up") {
+    update::Daily d;
+    CHECK(update::daily_tick(d, {.on = true, .busy = false, .last = 0, .now = t0})); // tried at t0
+    // The clock goes back a week: the tick notes the jump; the last check, now in the future, is
+    // due (update_due), and the try made "later" doesn't keep the next one waiting: it comes once
+    // the two minutes after the jump are over.
+    const std::int64_t back = t0 - (7 * day_s);
+    CHECK(failing_ticks(d, t0, {.from = back, .to = back + 130}) == std::vector<std::int64_t>{120});
+    // A window that starts with its last check in the future checks at once.
+    update::Daily fresh;
+    CHECK(update::daily_tick(fresh, {.on = true, .busy = false, .last = t0 + day_s, .now = t0}));
+}
+
+TEST_CASE("the daily check: other times, for the tests") {
+    const update::DailyTimes t{.day = 20, .retry = 20, .gap = 60, .settle = 20};
+    update::Daily d;
+    std::int64_t last = t0;
+    std::vector<std::int64_t> started;
+    for (std::int64_t now = t0; now <= t0 + 65; ++now) {
+        if (!update::daily_tick(d, {.on = true, .busy = false, .last = last, .now = now}, t)) continue;
+        started.push_back(now - t0);
+        last = now;
+    }
+    CHECK(started == std::vector<std::int64_t>{20, 40, 60});
+
+    // The real times unless the check is pointed away from GitHub.
+    const test::ScopedEnv no_api("GRAB_UPDATE_API", nullptr);
+    {
+        const test::ScopedEnv no_day("GRAB_TEST_UPDATE_DAY", nullptr);
+        const auto real = update::daily_times();
+        CHECK(real.day == day_s);
+        CHECK(real.retry == hour_s);
+        CHECK(real.gap == 60);
+        CHECK(real.settle == 120);
+    }
+    {
+        const test::ScopedEnv short_day("GRAB_TEST_UPDATE_DAY", "20");
+        CHECK(update::daily_times().day == day_s); // GitHub is never asked more often
+        const test::ScopedEnv github("GRAB_UPDATE_API", std::string(update::default_api_url).c_str());
+        CHECK(update::daily_times().day == day_s);
+    }
+    const test::ScopedEnv api("GRAB_UPDATE_API", "file:///C:/scratch/latest.json");
+    {
+        const test::ScopedEnv short_day("GRAB_TEST_UPDATE_DAY", "20");
+        const auto quick = update::daily_times();
+        CHECK(quick.day == 20);
+        CHECK(quick.retry == 20);
+        CHECK(quick.settle == 20);
+        CHECK(quick.gap == 60);
+    }
+    {
+        const test::ScopedEnv long_day("GRAB_TEST_UPDATE_DAY", "7200");
+        const auto slow = update::daily_times();
+        CHECK(slow.day == 2 * hour_s);
+        CHECK(slow.retry == hour_s);
+        CHECK(slow.settle == 120);
+    }
+    for (const char* bad : {"", "0", "4", "-20", "20s", "x", "86401", "99999999999999999999"}) {
+        CAPTURE(bad);
+        const test::ScopedEnv bad_day("GRAB_TEST_UPDATE_DAY", bad);
+        CHECK(update::daily_times().day == day_s);
+    }
 }
 
 // ---- requests that survive a GitHub hiccup ---------------------------------------------------------

@@ -86,6 +86,16 @@ bool is_release_page(std::string_view url) {
            std::ranges::none_of(url, [](char c) { return static_cast<unsigned char>(c) < 0x20; });
 }
 
+std::string notes_page(std::string_view latest_page) {
+    // Under grab's own releases ("<releases_page>/tag/v0.28.0"), with nothing that climbs out of
+    // them or adds a query.
+    const bool own = is_release_page(latest_page) && latest_page.starts_with(releases_page) &&
+                     latest_page.substr(releases_page.size()).starts_with('/') &&
+                     latest_page.find("..") == std::string_view::npos &&
+                     latest_page.find_first_of("?#%") == std::string_view::npos;
+    return std::string(own ? latest_page : releases_page);
+}
+
 namespace {
 
 // "https://host[:port]" of an http or https `url`; empty for any other.
@@ -511,9 +521,37 @@ std::string fetch_error(std::string_view lead, const std::vector<Attempt>& tries
     return std::format("{}: {}; {}", lead, what, by_hand);
 }
 
-bool update_due(std::int64_t last, std::int64_t now) {
-    constexpr std::int64_t day = 24 * 60 * 60;
+bool update_due(std::int64_t last, std::int64_t now, std::int64_t day) {
     return last <= 0 || now < last || now - last >= day;
+}
+
+bool daily_tick(Daily& d, const DailyTick& at, const DailyTimes& t) {
+    const std::int64_t now = at.now;
+    // The ticks come every second: one much later than the one before (or earlier) means the PC
+    // slept meanwhile, or the clock was set.
+    if (d.seen != 0 && (now < d.seen || now - d.seen > t.gap)) d.woke = now;
+    d.seen = now;
+    if (!at.on || at.busy || !update_due(at.last, now, t.day)) return false;
+    // Still within the wait that began at `since`; one kept from before the clock went back
+    // holds nothing up.
+    const auto waiting = [now](std::int64_t since, std::int64_t wait) { return since != 0 && now >= since && now - since < wait; };
+    if (waiting(d.woke, t.settle) || waiting(d.tried, t.retry)) return false;
+    d.tried = now;
+    return true;
+}
+
+DailyTimes daily_times() {
+    DailyTimes t;
+    const auto api = util::getenv_utf8("GRAB_UPDATE_API");
+    const auto day = util::getenv_utf8("GRAB_TEST_UPDATE_DAY");
+    if (!api || api->empty() || *api == default_api_url || !day) return t;
+    std::int64_t seconds = 0;
+    const auto [end, ec] = std::from_chars(day->data(), day->data() + day->size(), seconds);
+    if (ec != std::errc{} || end != day->data() + day->size() || seconds < 5 || seconds > t.day) return t;
+    t.day = seconds;
+    t.retry = std::min(t.retry, seconds);
+    t.settle = std::min(t.settle, seconds);
+    return t;
 }
 
 std::string result_json(const Result& r) {
@@ -1002,7 +1040,8 @@ std::expected<Check, std::string> check_release(bool detached, const std::stop_t
     f.what = "the latest release";
     f.url = api;
     f.stamp = unix_ms();
-    // grab-gui's check at its start tries less: it stays silent, and the next start tries again.
+    // grab-gui's checks (the daily one and Check now) try less: a failed daily one says so only in
+    // Settings → Updates, and daily_tick tries again an hour later.
     f.waits = detached ? std::vector{0s, 3s} : std::vector{0s, 2s, 5s};
     const auto tries = fetch(f, attempt, [&stop](std::chrono::seconds d) { return pause(d, stop); }, say);
     if (stop.stop_requested()) return util::fail("stopped");

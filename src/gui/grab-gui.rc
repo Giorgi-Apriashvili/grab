@@ -16,3 +16,10 @@ APP_ICON ICON "grab.ico"
 UI_INDEX_HTML RCDATA "ui/index.html"
 UI_APP_CSS    RCDATA "ui/app.css"
 UI_APP_JS     RCDATA "ui/app.js"
+
+// The licences Settings → About shows (resources.cpp find_licence): grab's own and the third-party
+// notices that ship beside the programs, as they are in this build.
+LICENCE_GRAB    RCDATA "../../LICENSE"
+LICENCE_LIBSSH2 RCDATA "../../licenses/libssh2.txt"
+LICENCE_OPENSSL RCDATA "../../licenses/openssl.txt"
+LICENCE_RCLONE  RCDATA "../../licenses/rclone.txt"

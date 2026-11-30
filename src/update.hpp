@@ -39,6 +39,9 @@ struct Version {
 [[nodiscard]] std::optional<Version> parse_version(std::string_view text);
 [[nodiscard]] std::string to_string(const Version& v);
 
+// grab's repository on GitHub: Settings → About's link, and what its other pages are under
+// (about.hpp).
+inline constexpr std::string_view repository_page = "https://github.com/Giorgi-Apriashvili/grab";
 // Where grab is downloaded by hand: named when `grab update` can't, unless the release has its own
 // page.
 inline constexpr std::string_view releases_page = "https://github.com/Giorgi-Apriashvili/grab/releases";
@@ -62,6 +65,11 @@ struct Release {
                                                                 std::string_view api = default_api_url);
 // Whether `url` is a page on github.com, the only kind grab-gui opens for "What's new".
 [[nodiscard]] bool is_release_page(std::string_view url);
+// The page Settings → Updates' "What's new" opens: the newest release's own (`latest_page`, what
+// the last check read: gui.json latestPage) when it is a page under releases_page, else
+// releases_page itself: none read yet, or one of another repository or site (a GRAB_UPDATE_API
+// test server's, an edited gui.json).
+[[nodiscard]] std::string notes_page(std::string_view latest_page);
 // Whether `url` (an asset's "url" in the release metadata) is an API asset URL at the origin
 // (scheme, host and port) of `api`, the metadata's own URL, so a GRAB_UPDATE_API test server's
 // count too: <origin>/repos/<owner>/<repo>/releases/assets/<digits>, nothing else (no query, no
@@ -319,8 +327,47 @@ struct Check {
                                                       const SayFn& say = {});
 
 // grab-gui checks at most once a day: whether a check last made at `last` (Unix seconds, 0 =
-// never) is due at `now`. A clock that went backwards makes it due.
-[[nodiscard]] bool update_due(std::int64_t last, std::int64_t now);
+// never) is due at `now`. A clock that went backwards makes it due. `day`: a day's seconds
+// (DailyTimes::day).
+[[nodiscard]] bool update_due(std::int64_t last, std::int64_t now, std::int64_t day = 86'400);
+
+// ---- the daily check while grab-gui stays open (SETTINGS.md 3.8) ---------------------------------
+// The check used to run only when grab-gui started, so a window left open, or working in the tray,
+// for days never checked again. Now the window asks daily_tick every second (App::tick), from its
+// start on. It goes by the clock's time, never by counting ticks: the timer stands still while the
+// PC sleeps, the time doesn't, so the first tick after waking finds the check due.
+
+// The times it goes by, in seconds.
+struct DailyTimes {
+    std::int64_t day = 86'400;  // 24 hours, from a check that got its answer to the next
+    std::int64_t retry = 3'600; // an hour, from a check the window started by itself to its next: one that failed
+    std::int64_t gap = 60;      // ticks further apart than this, or going back: the PC slept, or the clock was set
+    std::int64_t settle = 120;  // after that the network gets these two minutes before a check
+};
+// What the window keeps between ticks (Unix seconds; 0: not yet).
+struct Daily {
+    std::int64_t seen = 0;  // the last tick
+    std::int64_t woke = 0;  // the last tick that found the clock had jumped (DailyTimes::gap)
+    std::int64_t tried = 0; // the last check started here
+};
+// What the window knows at a tick.
+struct DailyTick {
+    bool on = false;       // Settings → Updates' switch
+    bool busy = false;     // a check runs: this one's or Check now's
+    std::int64_t last = 0; // the last check that got its answer (gui.json lastUpdateCheck), Unix seconds; 0: never
+    std::int64_t now = 0;  // Unix seconds
+};
+// One tick: whether the window starts the check by itself now. True when the check is due
+// (update_due), except while off or busy, for `t.settle` after the PC woke (its network isn't back
+// yet: a check then would only fail), and for `t.retry` after the last check started here: one
+// that failed is tried again an hour later, not at the next tick. So a PC that slept for days
+// makes one check, two minutes after it wakes.
+[[nodiscard]] bool daily_tick(Daily& d, const DailyTick& at, const DailyTimes& t = {});
+// The times in this process: DailyTimes{}, or, for the tests and the live checks, with
+// GRAB_TEST_UPDATE_DAY=<seconds> (5 to 86400) as the day, and no retry or settle time longer than
+// it. Read only while GRAB_UPDATE_API points the check somewhere else than GitHub, which is never
+// asked more often by this.
+[[nodiscard]] DailyTimes daily_times();
 
 // The lines `grab update` prints at each step start with these; grab-gui follows the steps by
 // them (phase_of), so they are defined once.

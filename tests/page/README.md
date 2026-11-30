@@ -22,7 +22,10 @@ matches, keys and pointer, each moved setting's message and "Saved" only with th
 answer, the least window and the split), Settings → Connection ([grab]'s times and tries as numbers
 saved on Enter with the backend's answer, Default, the waits between tries, auto-retry's switch and
 numbers, the read-only SSH lists, Test's agreed methods, the server form's Connection group, and the
-rows waiting to be tried again with Retry now and Stop),
+rows waiting to be tried again with Retry now and Stop), Settings → Language (the greyed list),
+Updates (the Last checked line from the backend's word, What's new and the privacy line) and About
+(the version info, the links sent by name only, Copy version info, the licences shown as text, the
+folders),
 Browse's changes on a server, Quick access's pinned folders (the button and its list per server and
 under All servers, its keys and ARIA, Pin and Unpin in every menu, Ctrl+D and Alt+1-9, Undo,
 Rename, Unpin all and its question, reordering by keys and by a drag kept apart from Explorer's drops, the pins in the address

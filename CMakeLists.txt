@@ -46,6 +46,7 @@ add_library(grab_core STATIC
     src/process.cpp
     src/json.cpp
     src/update.cpp
+    src/about.cpp
     src/log.cpp
     src/engine.cpp
     src/existing.cpp
@@ -134,8 +135,9 @@ endif()
 # ---------------------------------------------------------------------------
 find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 include(FetchContent)
+set(GRAB_LIBSSH2_COMMIT 6e7b2076a6ced2230968b27ee7c1abb77fe5a88d)
 FetchContent_Declare(libssh2
-    URL https://github.com/libssh2/libssh2/archive/6e7b2076a6ced2230968b27ee7c1abb77fe5a88d.tar.gz
+    URL https://github.com/libssh2/libssh2/archive/${GRAB_LIBSSH2_COMMIT}.tar.gz
     URL_HASH SHA256=F45F441FB476E5C5DFF3B96F770D7925203A5DB5FB407124B68914327CCD65C6)
 block() # libssh2's options, without them leaking into grab's own settings
     set(CRYPTO_BACKEND OpenSSL)
@@ -149,6 +151,9 @@ block() # libssh2's options, without them leaking into grab's own settings
     FetchContent_MakeAvailable(libssh2)
 endblock()
 target_link_libraries(grab_core PUBLIC libssh2::libssh2_static PRIVATE OpenSSL::Crypto)
+# Settings → About and "Copy version info" name the libssh2 commit beside its version (about.cpp).
+string(SUBSTRING "${GRAB_LIBSSH2_COMMIT}" 0 7 GRAB_LIBSSH2_SHORT)
+set_property(SOURCE src/about.cpp APPEND PROPERTY COMPILE_DEFINITIONS GRAB_LIBSSH2_COMMIT="${GRAB_LIBSSH2_SHORT}")
 
 # ---------------------------------------------------------------------------
 # Executable
@@ -219,9 +224,15 @@ if(WIN32 AND GRAB_BUILD_GUI)
         src/gui/play_server.cpp
         src/gui/resources.cpp
         src/gui/grab-gui.rc)
-    # The .rc embeds the UI files and the icon; rebuild it whenever one of them changes.
+    # The licences Settings → About shows: grab's own and the notices that ship beside the programs.
+    set(GRAB_GUI_LICENCE_FILES
+        ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE
+        ${CMAKE_CURRENT_SOURCE_DIR}/licenses/libssh2.txt
+        ${CMAKE_CURRENT_SOURCE_DIR}/licenses/openssl.txt
+        ${CMAKE_CURRENT_SOURCE_DIR}/licenses/rclone.txt)
+    # The .rc embeds the UI files, the icon and those licences; rebuild it whenever one of them changes.
     set_source_files_properties(src/gui/grab-gui.rc PROPERTIES
-        OBJECT_DEPENDS "${GRAB_GUI_UI_FILES};${CMAKE_BINARY_DIR}/version.rc;${CMAKE_CURRENT_SOURCE_DIR}/src/grab.manifest")
+        OBJECT_DEPENDS "${GRAB_GUI_UI_FILES};${GRAB_GUI_LICENCE_FILES};${CMAKE_BINARY_DIR}/version.rc;${CMAKE_CURRENT_SOURCE_DIR}/src/grab.manifest")
     target_link_options(grab-gui PRIVATE /MANIFEST:NO) # src/grab.manifest, in its .rc
     target_include_directories(grab-gui PRIVATE src/gui "${CMAKE_BINARY_DIR}")
     target_include_directories(grab-gui SYSTEM PRIVATE ${webview2_SOURCE_DIR}/build/native/include)

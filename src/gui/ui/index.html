@@ -194,8 +194,11 @@
         <button type="button" role="tab" id="tab-connection" data-page="connection" aria-controls="page-connection" aria-selected="false" tabindex="-1">Connection</button>
         <button type="button" role="tab" id="tab-transfers" data-page="transfers" aria-controls="page-transfers" aria-selected="false" tabindex="-1">Transfers</button>
         <button type="button" role="tab" id="tab-interface" data-page="interface" aria-controls="page-interface" aria-selected="false" tabindex="-1">Interface</button>
+        <button type="button" role="tab" id="tab-language" data-page="language" aria-controls="page-language" aria-selected="false" tabindex="-1">Language</button>
         <button type="button" role="tab" id="tab-updates" data-page="updates" aria-controls="page-updates" aria-selected="false" tabindex="-1">Updates</button>
         <button type="button" role="tab" id="tab-logging" data-page="logging" aria-controls="page-logging" aria-selected="false" tabindex="-1">Logging</button>
+        <!-- Last, set slightly apart (app.css): it holds no settings. -->
+        <button type="button" role="tab" id="tab-about" data-page="about" aria-controls="page-about" aria-selected="false" tabindex="-1">About</button>
       </div>
       <div class="settings-nav-foot">
         <button id="open-config" type="button" class="subtle" title="The settings file itself: how searches go (find, skip_hidden) and the other advanced settings">Open grab.conf</button>
@@ -608,13 +611,33 @@
         </section>
       </section>
 
+      <!-- SETTINGS.md 3.7: English only for now: a greyed list, nothing stored, no strings pulled out. -->
+      <section id="page-language" class="settings-page" role="tabpanel" aria-labelledby="page-language-title" hidden>
+        <h2 id="page-language-title" class="page-title">Language</h2>
+
+        <section id="language-panel" class="setting">
+          <div class="setting-row">
+            <label for="language-set" class="section-title">Language</label>
+            <select id="language-set" disabled aria-describedby="language-hint">
+              <option value="en" selected>English</option>
+            </select>
+          </div>
+          <div class="hint" id="language-hint">grab is in English only for now. More languages may come later; until
+            then there is nothing to choose here, and nothing is saved.</div>
+        </section>
+      </section>
+
+      <!-- SETTINGS.md 3.8: the switch and Check now, then the last check: when, and what it found (init's
+           `updates`, again as "updateStatus" after every check, the daily one's too); What's new, which the host
+           opens by name (openLink 'whatsNew': the newest release's page, never an address from here); and what a
+           check sends. -->
       <section id="page-updates" class="settings-page" role="tabpanel" aria-labelledby="page-updates-title" hidden>
         <h2 id="page-updates-title" class="page-title">Updates</h2>
 
         <section id="updates-panel" class="setting">
           <div class="setting-row">
-            <label class="switch" title="Ask GitHub for the latest release at most once a day, when grab starts">
-              <input id="update-auto" type="checkbox" role="switch">
+            <label class="switch" title="Ask GitHub for the latest release once a day: when grab starts, and while it stays open">
+              <input id="update-auto" type="checkbox" role="switch" aria-describedby="update-hint">
               <span class="track" aria-hidden="true"></span>
               <span>Check for updates once a day</span>
             </label>
@@ -622,6 +645,27 @@
             <span id="update-result" class="muted"></span>
             <button id="update-now" type="button">Check now</button>
           </div>
+          <div class="hint update-last" id="update-last" role="status"></div>
+          <div class="hint bad" id="update-failed" hidden></div>
+          <div class="hint" id="update-hint">grab checks when it starts and, while it stays open or works in the tray,
+            again a day after the last check. The grab command checks only when you run <code>grab update --check</code>.</div>
+        </section>
+
+        <section id="whats-new-panel" class="setting">
+          <div class="setting-row">
+            <span class="section-title">What's new</span>
+            <button id="update-notes" type="button">Release notes</button>
+          </div>
+          <div class="hint" id="update-notes-hint">Opens grab's releases on GitHub in your browser: what changed in
+            each version, and the files to install one by hand.</div>
+        </section>
+
+        <section id="update-privacy-panel" class="setting">
+          <div class="setting-row"><span class="section-title">Privacy</span></div>
+          <div class="hint" id="update-privacy">The check is one request to GitHub (api.github.com) for grab's latest
+            release, made with Windows' curl.exe; an update then downloads that release's files from GitHub the same
+            way. GitHub sees your IP address, as any site you open does. grab sends nothing about you, your servers
+            or your files.</div>
         </section>
       </section>
 
@@ -679,6 +723,72 @@
           </div>
           <div class="hint">Deletes <span id="log-clear-names">grab.log and its older files (grab.1.log, …)</span> after
             asking. Nothing else in that folder is touched.</div>
+        </section>
+      </section>
+
+      <!-- SETTINGS.md 3.10: what this build is (init's `about`), its pages on GitHub (the page names one,
+           openLink; the host knows the three addresses and opens nothing else), Copy version info (the host
+           composes the line and copies it), the licences built into grab-gui (licence, shown in a dialog) and
+           the settings and log folders (openFolder). -->
+      <section id="page-about" class="settings-page" role="tabpanel" aria-labelledby="page-about-title" hidden>
+        <h2 id="page-about-title" class="page-title">About</h2>
+
+        <section id="about-panel" class="setting">
+          <div class="about-name"><span class="about-brand">grab</span> <span id="about-version"></span><span id="about-debug" class="muted"></span></div>
+          <div class="about-line">Fetch a file or folder from a Linux server by name.</div>
+          <div class="about-line muted">by <span id="about-author">Giorgi Apriashvili</span></div>
+          <div class="setting-row about-links" id="about-links">
+            <button type="button" class="link" data-link="repo" title="github.com/Giorgi-Apriashvili/grab">GitHub</button>
+            <button type="button" class="link" data-link="releases" title="github.com/Giorgi-Apriashvili/grab/releases">Releases</button>
+            <button type="button" class="link" data-link="issues" title="github.com/Giorgi-Apriashvili/grab/issues">Issues</button>
+          </div>
+          <div class="hint">Each opens in your browser: grab's page on GitHub (github.com/Giorgi-Apriashvili/grab), its
+            releases, and its issues, where a problem is reported.</div>
+        </section>
+
+        <section id="version-panel" class="setting">
+          <div class="setting-row">
+            <span class="section-title">Version info</span>
+            <button id="about-copy" type="button">Copy version info</button>
+            <span id="about-copied" role="status"></span>
+          </div>
+          <dl class="ssh-list">
+            <dt>grab</dt><dd id="about-grab"></dd>
+            <dt>Windows</dt><dd id="about-windows"></dd>
+            <dt>WebView2 Runtime</dt><dd id="about-webview2"></dd>
+            <dt>Built with</dt><dd id="about-libs"></dd>
+          </dl>
+          <div class="hint">Copy version info puts these on the clipboard as one line, for a bug report. Nothing about
+            your servers or files is in it.</div>
+        </section>
+
+        <section id="licences-panel" class="setting">
+          <div class="setting-row"><span class="section-title">Licences</span></div>
+          <ul class="licence-list" id="licence-list">
+            <li><span class="l-name">grab</span><span class="l-kind muted">MIT License</span><button type="button" data-licence="grab" aria-label="Show grab's licence">Show</button></li>
+            <li><span class="l-name">libssh2</span><span class="l-kind muted">BSD 3-Clause License</span><button type="button" data-licence="libssh2" aria-label="Show libssh2's licence">Show</button></li>
+            <li><span class="l-name">OpenSSL</span><span class="l-kind muted">Apache License 2.0</span><button type="button" data-licence="openssl" aria-label="Show OpenSSL's licence">Show</button></li>
+            <li><span class="l-name">rclone</span><span class="l-kind muted">MIT License</span><button type="button" data-licence="rclone" aria-label="Show rclone's licence">Show</button></li>
+          </ul>
+          <div class="hint">grab is free software under the MIT License. libssh2 and OpenSSL are built into it, and it
+            reuses rclone's file-name tables and its key for the passwords of an rclone.conf. Their notices also
+            ship beside the programs: LICENSE and the licenses folder.</div>
+        </section>
+
+        <section id="about-folders-panel" class="setting">
+          <div class="setting-row"><span class="section-title">Folders</span></div>
+          <div class="setting-row about-folder">
+            <span class="f-label" id="about-settings-label">Settings</span>
+            <span id="about-settings-folder" class="log-path" aria-labelledby="about-settings-label"></span>
+            <button id="about-open-settings" type="button" title="Show grab.conf in Explorer" aria-labelledby="about-open-settings about-settings-label">Open folder</button>
+          </div>
+          <div class="setting-row about-folder">
+            <span class="f-label" id="about-log-label">Log</span>
+            <span id="about-log-folder" class="log-path" aria-labelledby="about-log-label"></span>
+            <button id="about-open-log" type="button" title="Open the log's folder in Explorer" aria-labelledby="about-open-log about-log-label">Open folder</button>
+          </div>
+          <div class="hint">The settings folder holds grab.conf. The log folder is where Settings → Logging writes
+            while it is on.</div>
         </section>
       </section>
     </div>

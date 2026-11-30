@@ -1193,6 +1193,50 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
 .log-file-row { margin-top: 8px; }
 .log-path { flex: 1 1 160px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; user-select: text; }
 .log-status.bad { color: var(--danger); }
+/* Settings → Language, Updates and About (SETTINGS.md 3.7, 3.8, 3.10). About is the last category,
+   set apart by a line; the one language is greyed; the last check's line and a failed one's (in
+   red) can be selected; About's links read as links, and its licences line up as a small table. */
+#settings-tabs #tab-about { margin-top: 9px; }
+#tab-about::after { content: ""; position: absolute; top: -5px; left: 8px; right: 8px; border-top: 1px solid var(--line); }
+#language-set { height: 26px; font-size: 12px; }
+#language-set:disabled { opacity: 0.6; cursor: default; }
+.update-last, #update-failed { user-select: text; overflow-wrap: anywhere; }
+#update-failed { color: var(--danger); }
+.about-brand { font-size: 20px; font-weight: 700; }
+#about-version { font-size: 14px; font-weight: 600; user-select: text; }
+.about-line { margin-top: 3px; }
+.about-links { margin-top: 8px; gap: 4px 18px; }
+.about-links button.link { height: auto; padding: 0 2px; border: 0; background: none; color: var(--accent); font-size: 13px; }
+.about-links button.link:hover:not(:disabled) { background: none; text-decoration: underline; }
+#about-copied { font-size: 12px; }
+.licence-list {
+  display: grid;
+  grid-template-columns: max-content max-content minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 14px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.licence-list li { display: contents; }
+.licence-list .l-name { font-weight: 600; }
+.licence-list .l-kind { font-size: 12px; }
+.licence-list button { justify-self: start; height: 26px; padding: 0 10px; font-size: 12px; }
+.about-folder { flex-wrap: nowrap; margin-top: 8px; }
+.about-folder .f-label { flex: none; width: 56px; color: var(--muted); font-size: 12px; }
+/* A licence's text in the dialog: as written, in its own scrolling box. */
+.licence-text {
+  max-height: min(60vh, 520px);
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  font: 12px/1.45 "Cascadia Mono", Consolas, monospace;
+  white-space: pre-wrap;
+  user-select: text;
+}
 .retry-numbers { margin-top: 8px; padding-left: 46px; gap: 6px 10px; }
 #auto-retry-panel.off .retry-numbers { opacity: 0.55; }
 .ssh-list { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 8px 0 0; font-size: 12px; }

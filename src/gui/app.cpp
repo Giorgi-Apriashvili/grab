@@ -1,5 +1,6 @@
 #include "app.hpp"
 
+#include "about.hpp"
 #include "activity.hpp"
 #include "browse.hpp"
 #include "config.hpp"
@@ -28,6 +29,7 @@
 #include "rclone_import.hpp"
 #include "regional.hpp"
 #include "remote.hpp"
+#include "resources.hpp"
 #include "schedule.hpp"
 #include "space.hpp"
 #include "speed.hpp"
@@ -1176,10 +1178,13 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
     } else if (type == "clearFinished") {
         clear_finished();
     } else if (type == "openFolder") {
-        // A download's folder ({id}), or Settings → Logging's log folder ({which: 'log'}).
-        if (msg->string_of("which") == "log") {
+        // A download's folder ({id}), Settings → Logging's and About's log folder ({which: 'log'}),
+        // or About's settings folder ({which: 'settings'}); no other folder has a name.
+        if (const auto which = msg->string_of("which"); which == "log") {
             host_.defer([this] { open_log_folder(); });
-        } else {
+        } else if (which == "settings") {
+            host_.defer([this] { open_settings_folder(); });
+        } else if (!which) {
             const int id = int_of(*msg, "id");
             host_.defer([this, id] { open_item_folder(id); });
         }
@@ -1193,7 +1198,15 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
         std::wstring current = util::to_wide(msg->string_of("current").value_or(""));
         host_.defer([this, current = std::move(current)] { pick_file(current); });
     } else if (type == "copyText") {
-        copy_text(msg->string_of("text").value_or(""));
+        // A clipboard another program holds: nobody to tell, the page's Copy says nothing either way.
+        (void)copy_text(msg->string_of("text").value_or(""));
+    } else if (type == "openLink") {
+        // The browser is started once this handler has returned, as Explorer is for a folder.
+        host_.defer([this, which = msg->string_of("which").value_or("")] { open_link(which); });
+    } else if (type == "licence") {
+        post_licence(msg->string_of("which").value_or(""));
+    } else if (type == "copyVersionInfo") {
+        copy_version_info();
     } else if (type == "openConfig") {
         open_config();
     } else if (type == "servers") {
@@ -1415,6 +1428,10 @@ void App::send_init() {
     init.set("sizeFormat", str(state_.size_format));
     init.set("locale", regional::to_json(regional::user_patterns()));
     init.set("configPath", str(util::path_to_utf8(config_path_)));
+    // Settings → Updates' "Last checked" line (again in "updateStatus" after each check) and what
+    // About shows of this build (SETTINGS.md 3.8, 3.10).
+    init.set("updates", update_status_json());
+    init.set("about", about_json());
     // Settings → Connection: what grab offers over SSH, from the very lists its logins set
     // (ssh.hpp), so the page can't say other than the code does (decision 3).
     {
@@ -3856,6 +3873,7 @@ void App::tick() {
     update_limit();
     release_viewer_seats();
     auto_retry_tick();
+    update_tick();
 }
 
 schedule::Applied App::current_limit(schedule::Dir dir, const schedule::Now& now) const {
@@ -4035,25 +4053,28 @@ void App::show_in_explorer(const std::filesystem::path& target) const {
     }
 }
 
-void App::copy_text(const std::string& text) const {
+bool App::copy_text(const std::string& text) const {
     std::wstring w;
     for (const wchar_t c : util::to_wide(text)) {
         if (c == L'\n') w += L'\r';
         w += c;
     }
-    if (!OpenClipboard(host_.hwnd)) return;
+    if (!OpenClipboard(host_.hwnd)) return false;
     EmptyClipboard();
+    bool copied = false;
     const std::size_t bytes = (w.size() + 1) * sizeof(wchar_t);
     if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
         if (void* p = GlobalLock(mem)) {
             std::memcpy(p, w.c_str(), bytes);
             GlobalUnlock(mem);
-            if (SetClipboardData(CF_UNICODETEXT, mem) == nullptr) GlobalFree(mem); // else the clipboard owns it
+            copied = SetClipboardData(CF_UNICODETEXT, mem) != nullptr;
+            if (!copied) GlobalFree(mem); // else the clipboard owns it
         } else {
             GlobalFree(mem);
         }
     }
     CloseClipboard();
+    return copied;
 }
 
 void App::worker_loop(std::stop_token stop) {
@@ -5211,26 +5232,65 @@ void App::maybe_check_updates() {
                                update::is_release_page(state_.latest_page) ? state_.latest_page : "", {}, {}, false, {}};
         post_update();
     }
-    if (state_.update_check && update::update_due(state_.last_update_check, unix_now())) start_update_check(false);
+    update_tick(); // the check at the start, when it is due
+}
+
+void App::update_tick() {
+    if (!update_checks_started_) return; // the page's first init comes first: its banner, then the check
+    const update::DailyTick at{.on = state_.update_check,
+                               .busy = update_check_busy_ || update_.state == "running",
+                               .last = state_.last_update_check,
+                               .now = unix_now()};
+    if (update::daily_tick(daily_, at, daily_times_)) start_update_check(false);
 }
 
 void App::start_update_check(bool manual) {
+    // Check now while a check runs (the daily one's): that check's result is its answer.
+    if (manual) update_check_asked_ = true;
     if (update_check_busy_.exchange(true)) return;
     update_check_thread_ = std::jthread([this, manual](std::stop_token stop) {
         std::optional<Activity> act(std::in_place, *this, "Checking GitHub for a grab update…", "update", !manual);
         auto result = update::check(true, stop);
         if (!result) act->failed();
         act.reset();
-        update_check_busy_ = false;
-        if (stop.stop_requested()) return;
-        host_.defer([this, manual, result = std::move(result)] { on_update_checked(result, manual); });
+        if (stop.stop_requested()) return; // the window closes
+        // Busy until the result is taken, on the UI thread: update_tick starts no check in between.
+        host_.defer([this, result = std::move(result)] {
+            update_check_busy_ = false;
+            on_update_checked(result, std::exchange(update_check_asked_, false));
+        });
     });
+}
+
+json::Value App::update_status_json() const {
+    const auto current = update::parse_version(GRAB_VERSION).value_or(update::Version{});
+    const auto seen = update::parse_version(state_.latest_version);
+    Value v = Value::make_object();
+    v.set("last", num(static_cast<double>(state_.last_update_check)));
+    v.set("latest", str(seen ? update::to_string(*seen) : ""));
+    v.set("newer", Value::make_bool(seen && *seen > current));
+    // Whether What's new has that release's own page to open, or grab's releases (update::notes_page).
+    v.set("page", Value::make_bool(seen && update::notes_page(state_.latest_page) != update::releases_page));
+    v.set("failed", num(static_cast<double>(update_failed_.at)));
+    v.set("error", str(update_failed_.error));
+    return v;
+}
+
+void App::post_update_status() const {
+    Value v = Value::make_object();
+    v.set("type", str("updateStatus"));
+    v.set("status", update_status_json());
+    post(v);
 }
 
 void App::on_update_checked(const std::expected<update::Check, std::string>& result, bool manual) {
     Value msg = Value::make_object();
     msg.set("type", str("updateChecked"));
-    if (!result) { // a failed automatic check stays silent; the next start tries again
+    if (!result) {
+        // A failed check the window started by itself says so only in Settings → Updates' line;
+        // update_tick tries again an hour later.
+        update_failed_ = FailedCheck{.at = unix_now(), .error = result.error()};
+        post_update_status();
         msg.set("ok", Value::make_bool(false));
         msg.set("text", str("Could not check: " + result.error()));
         if (manual) post(msg);
@@ -5241,7 +5301,9 @@ void App::on_update_checked(const std::expected<update::Check, std::string>& res
     state_.last_update_check = unix_now();
     state_.latest_version = latest;
     state_.latest_page = c.release.page;
+    update_failed_ = FailedCheck{.at = 0, .error = {}};
     save_state();
+    post_update_status();
     // A failure stays until it is dismissed; its Try again installs the latest release anyway.
     if (update_.state != "running" && update_.state != "installed" && update_.state != "failed") {
         if (c.available()) {
@@ -5400,6 +5462,66 @@ void App::mark_for_restart(bool on) {
 void App::open_release_page() const {
     if (!update::is_release_page(update_.page)) return;
     ShellExecuteW(host_.hwnd, L"open", util::to_wide(update_.page).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+// ---- Settings → About, and Updates' "What's new" (SETTINGS.md 3.8, 3.10) ------------------------
+
+void App::open_link(const std::string& which) const {
+    const auto link = about::link_named(which);
+    if (!link) return; // not one of grab's own pages: nothing is opened
+    const std::string url = about::address(*link, state_.latest_page);
+#ifndef NDEBUG
+    // Tests: the address goes to this file, and no browser opens.
+    if (const auto test = util::getenv_utf8("GRAB_TEST_OPENS"); test && !test->empty()) {
+        const auto file = util::path_from_utf8(*test);
+        const auto before = util::read_file(file).value_or("");
+        if (auto noted = util::write_file_atomic(file, before + url + "\n"); !noted) {
+            OutputDebugStringW(util::to_wide(noted.error()).c_str());
+        }
+        return;
+    }
+#endif
+    ShellExecuteW(host_.hwnd, L"open", util::to_wide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void App::post_licence(const std::string& which) const {
+    const auto text = find_licence(which);
+    if (!text) return; // not a licence grab has
+    Value v = Value::make_object();
+    v.set("type", str("licence"));
+    v.set("which", str(which));
+    v.set("text", str(std::string(*text)));
+    post(v);
+}
+
+void App::copy_version_info() const {
+    const std::string text = about::version_info(about::info(host_.webview_version ? host_.webview_version() : ""));
+    Value v = Value::make_object();
+    v.set("type", str("versionInfoCopied"));
+    v.set("ok", Value::make_bool(copy_text(text)));
+    v.set("text", str(text));
+    post(v);
+}
+
+void App::open_settings_folder() const {
+    std::error_code ec;
+    std::filesystem::create_directories(config_path_.parent_path(), ec);
+    show_in_explorer(config_path_); // grab.conf selected when there is one, else its folder
+}
+
+json::Value App::about_json() const {
+    const auto info = about::info(host_.webview_version ? host_.webview_version() : "");
+    Value v = Value::make_object();
+    v.set("version", str(info.version));
+    v.set("arch", str(info.arch));
+    v.set("debug", Value::make_bool(info.debug));
+    v.set("author", str(std::string(about::author)));
+    v.set("windows", str(info.windows));
+    v.set("webview2", str(info.webview2));
+    v.set("libssh2", str(info.libssh2));
+    v.set("openssl", str(info.openssl));
+    v.set("settingsFolder", str(util::path_to_utf8(config_path_.parent_path())));
+    return v;
 }
 
 // ---- the page's view of the queue (DOWNLOADS-UI.md 6) -------------------------------------------

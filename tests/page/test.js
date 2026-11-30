@@ -7,7 +7,8 @@
 // and 4; Settings → Appearance; Browse's changes on a server; Quick access's pinned folders and the
 // address field's error, PINS.md chunk 2; Settings' categories and Find a setting, SETTINGS.md chunk
 // 1; Settings → Connection, the server form's Connection group and auto-retry's rows, chunk 2a;
-// Settings → Logging, chunk 4), run in headless Edge by run_page_test.ps1.
+// Settings → Logging, chunk 4; Settings → Language, Updates' last check and About, chunk 5), run in
+// headless Edge by run_page_test.ps1.
 const out = [];
 window.pageTestOut = out; // read by run_page_test.ps1 when test.js never finishes, to name where it stopped
 let failed = 0;
@@ -2966,15 +2967,15 @@ try {
       [$('.settings-head .title').textContent, $('#settings-tabs').getAttribute('role'), $('#settings-tabs').getAttribute('aria-orientation'),
         tabs().map((t) => [t.textContent, t.getAttribute('role'), t.getAttribute('aria-controls')])],
       ['Settings', 'tablist', 'vertical', [['Servers', 'tab', 'page-servers'], ['Connection', 'tab', 'page-connection'],
-        ['Transfers', 'tab', 'page-transfers'], ['Interface', 'tab', 'page-interface'], ['Updates', 'tab', 'page-updates'],
-        ['Logging', 'tab', 'page-logging']]]);
+        ['Transfers', 'tab', 'page-transfers'], ['Interface', 'tab', 'page-interface'], ['Language', 'tab', 'page-language'],
+        ['Updates', 'tab', 'page-updates'], ['Logging', 'tab', 'page-logging'], ['About', 'tab', 'page-about']]]);
     check('settings: each page a tab panel named by its heading',
       SETTINGS_PAGES.map((p) => {
         const el = $(`#page-${p.id}`);
         return [el.getAttribute('role'), $(`#${el.getAttribute('aria-labelledby')}`).firstChild.textContent];
       }),
-      [['tabpanel', 'Servers'], ['tabpanel', 'Connection'], ['tabpanel', 'Transfers'], ['tabpanel', 'Interface'], ['tabpanel', 'Updates'],
-        ['tabpanel', 'Logging']]);
+      [['tabpanel', 'Servers'], ['tabpanel', 'Connection'], ['tabpanel', 'Transfers'], ['tabpanel', 'Interface'], ['tabpanel', 'Language'],
+        ['tabpanel', 'Updates'], ['tabpanel', 'Logging'], ['tabpanel', 'About']]);
     const where = (sel) => $(sel).closest('.settings-page').id;
     check('settings: each of today\'s settings on its category\'s page',
       ['#server-list', '#server-form', '#add-server', '#parallel-panel', '#downloads-panel', '#uploads-panel', '#schedule-panel',
@@ -3006,9 +3007,9 @@ try {
     }
     check('settings: ↑ ↓ in the list around the ends, Home and End; the page and the focus follow', keyed, [
       'ArrowDown:true:connection|page-connection:tab-connection', 'ArrowDown:true:transfers|page-transfers:tab-transfers',
-      'ArrowDown:true:interface|page-interface:tab-interface', 'ArrowDown:true:updates|page-updates:tab-updates',
+      'ArrowDown:true:interface|page-interface:tab-interface', 'ArrowDown:true:language|page-language:tab-language',
       'ArrowUp:true:interface|page-interface:tab-interface', 'Home:true:servers|page-servers:tab-servers',
-      'End:true:logging|page-logging:tab-logging', 'ArrowDown:true:servers|page-servers:tab-servers']);
+      'End:true:about|page-about:tab-about', 'ArrowDown:true:servers|page-servers:tab-servers']);
     check('settings: ... the shown one is the Tab stop; other keys and Alt+↓ are left alone', [stops(), press('a'), press('ArrowDown', { altKey: true }), page()],
       [['servers'], false, false, 'servers|page-servers']);
     $('#tab-transfers').click();
@@ -3020,8 +3021,8 @@ try {
       stepped.push(`${press(k, mods)}:${chosen()}:${at()}`);
     }
     check('settings: Ctrl+Tab and Ctrl+PgDn the next category, Ctrl+Shift+Tab and Ctrl+PgUp the one before, around the ends', stepped,
-      ['true:interface:tab-interface', 'true:updates:tab-updates', 'true:logging:tab-logging', 'true:updates:tab-updates',
-        'true:logging:tab-logging', 'true:updates:tab-updates', 'true:interface:tab-interface', 'true:transfers:tab-transfers']);
+      ['true:interface:tab-interface', 'true:language:tab-language', 'true:updates:tab-updates', 'true:language:tab-language',
+        'true:updates:tab-updates', 'true:language:tab-language', 'true:interface:tab-interface', 'true:transfers:tab-transfers']);
     $('#verify-on').focus();
     $('#find-setting').value = 'abc';
     check('settings: Ctrl+F goes to Find, its words selected', [press('f', { ctrlKey: true }), at(), $('#find-setting').selectionStart,
@@ -3121,8 +3122,8 @@ try {
         [...$('#find-list').children].map((o) => o.getAttribute('role'))],
       [['Interface › Appearance'], false, 'true', 'listbox', ['option']]);
     type('check');
-    check('settings: a word in two categories: the one with it in its name first, then the one with it in its hint',
-      lines(), ['Updates › Check for updates once a day', 'Transfers › Verify downloads and uploads']);
+    check('settings: a word in two categories: the one with it in its name first, then those with it in their hints',
+      lines(), ['Updates › Check for updates once a day', 'Transfers › Verify downloads and uploads', 'Updates › Privacy']);
     type('MD5');
     const md5 = lines();
     type('timeout');
@@ -3149,13 +3150,13 @@ try {
     const sel = () => [settings.foundSel, $('#find-setting').getAttribute('aria-activedescendant'),
       [...$('#find-list').querySelectorAll('.opt.on')].map((o) => o.id), [...$('#find-list').querySelectorAll('[aria-selected="true"]')].length];
     const picks = [sel()];
-    for (const k of ['ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowUp']) {
+    for (const k of ['ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowUp']) {
       press(k);
       picks.push(sel());
     }
     check('settings: Find: none highlighted at first; ↓ ↑ highlight one around the ends, named by aria-activedescendant', picks,
-      [[-1, null, [], 0], [0, 'find-opt-0', ['find-opt-0'], 1], [1, 'find-opt-1', ['find-opt-1'], 1], [0, 'find-opt-0', ['find-opt-0'], 1],
-        [1, 'find-opt-1', ['find-opt-1'], 1]]);
+      [[-1, null, [], 0], [0, 'find-opt-0', ['find-opt-0'], 1], [1, 'find-opt-1', ['find-opt-1'], 1], [2, 'find-opt-2', ['find-opt-2'], 1],
+        [0, 'find-opt-0', ['find-opt-0'], 1], [2, 'find-opt-2', ['find-opt-2'], 1]]);
     $('#find-opt-0').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
     const overFirst = sel();
     $('#find-list').dispatchEvent(new PointerEvent('pointerleave'));
@@ -3386,8 +3387,8 @@ try {
     check('settings: one category shaded: the chosen one, or the one under the pointer while the chosen keeps its bar (none in a gap); ' +
       'the page stays',
       [before, over, overChosen, overGap, shades()],
-      [['', '', 'sel', '', '', ''], [['', '', '', 'hover', '', ''], true, 'transfers|page-transfers'], ['', '', 'sel', '', '', ''],
-        ['', '', '', '', '', ''], ['', '', 'sel', '', '', '']]);
+      [['', '', 'sel', '', '', '', '', ''], [['', '', '', 'hover', '', '', '', ''], true, 'transfers|page-transfers'],
+        ['', '', 'sel', '', '', '', '', ''], ['', '', '', '', '', '', '', ''], ['', '', 'sel', '', '', '', '', '']]);
     // The pointer resting on a category, the keys move the choice: the shade goes with it.
     $('#tab-updates').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
     tab.focus();
@@ -3396,7 +3397,7 @@ try {
     $('#tab-servers').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
     press('Tab', { ctrlKey: true });
     check('settings: a key after the pointer: only the chosen category shaded (↓, Ctrl+Tab)', [keyedShade, [page(), shades()]],
-      [['interface|page-interface', ['', '', '', 'sel', '', '']], ['updates|page-updates', ['', '', '', '', 'sel', '']]]);
+      [['interface|page-interface', ['', '', '', 'sel', '', '', '', '']], ['language|page-language', ['', '', '', '', 'sel', '', '', '']]]);
     $('#settings-tabs').dispatchEvent(new PointerEvent('pointerleave'));
     closeSettings();
     clearTimeout(settings.foundTimer);
@@ -4236,8 +4237,8 @@ try {
     openSettings(false, 'logging');
     const tabs = [...$('#settings-tabs').querySelectorAll('[role=tab]')].map((t) => t.dataset.page);
     check('logging: a category after Updates, its page a tab panel named Logging, with the switch, the files kept and Clear logs',
-      [tabs.slice(-2), $('#page-logging').hidden, $('#page-logging').getAttribute('role'), $('#page-logging-title').textContent,
-        [...$('#page-logging').querySelectorAll(':scope > section.setting')].map((x) => x.id)],
+      [tabs.slice(tabs.indexOf('updates'), tabs.indexOf('updates') + 2), $('#page-logging').hidden, $('#page-logging').getAttribute('role'),
+        $('#page-logging-title').textContent, [...$('#page-logging').querySelectorAll(':scope > section.setting')].map((x) => x.id)],
       [['updates', 'logging'], false, 'tabpanel', 'Logging', ['log-panel', 'log-keep-panel', 'log-clear-panel']]);
     check('logging: off by default: the switch off, the default file shown with no Default link, the status says off; the box blank with 1 as its placeholder',
       [$('#log-on').checked, $('#log-file').textContent, $('#log-file').title, $('#log-file-default').hidden, flat('#log-status'),
@@ -4429,6 +4430,350 @@ try {
 
     takeConnection({ ...connWas.values, log: false, logFile: null, logKeep: null, logStatus: logStatus(), builtin: connWas.builtin,
       autoRetry: connWas.autoRetry });
+    settings.asked.clear();
+    showSettingsPage('servers');
+    closeSettings();
+    sent.length = 0;
+  }
+
+  // ---- Settings → Language, Updates and About (SETTINGS.md 3.7, 3.8, 3.10, chunk 5) -----------------
+  // Language: a greyed list with English only; nothing is sent or saved. Updates: the Last checked line
+  // from init's `updates` and again from "updateStatus" (never, the newest, a newer one, a check that got
+  // no answer in red, in the window's date format), What's new asked of the backend by name, the privacy
+  // line, Check now as before. About: last in the list and set apart; the version, the author, the three
+  // links sent by name only (never an address), Copy version info and its answer, the licences asked by
+  // name and shown as text in a dialog, the settings and log folders with Open folder; Find's words; the
+  // least window.
+  {
+    settings.asked.clear();
+    const flat = (sel) => $(sel).textContent.replace(/\s+/g, ' ').trim();
+    const sentNow = () => sent.map((m) => JSON.stringify(m));
+    const token = (name, prop = 'color') => {
+      const probe = document.createElement('span');
+      probe.style[prop] = `var(--${name})`;
+      document.body.append(probe);
+      const c = getComputedStyle(probe)[prop];
+      probe.remove();
+      return c;
+    };
+    const updatesWas = { ...updates };
+    const aboutWas = { ...about, copied: null, copiedTimer: 0 };
+    const formatsWas = { date: formats.date, locale: formats.locale };
+    const logStatusWas = { ...logs.status };
+    const noCheck = { last: 0, latest: '', newer: false, page: false, failed: 0, error: '' };
+    const at = 1764500700; // a check's time; the page writes it in this PC's time zone
+    const when = fmtDate(at, false, 'iso');
+    const build = { version: '0.28.0', arch: 'x64', debug: false, author: 'Giorgi Apriashvili', windows: 'Windows 11 Enterprise 24H2 (26100.2314)',
+      webview2: '131.0.2903.86', libssh2: '1.11.2_DEV (6e7b207)', openssl: '3.5.9', settingsFolder: 'C:\\Users\\u\\AppData\\Roaming\\grab' };
+    const initWith = (over) => onInit({ type: 'init', version: '0.28.0', remotes: state.remotes, remote: state.remote, destinations: {},
+      theme: state.theme, ...over });
+
+    // The categories: Language after Interface, About last and set apart by a line.
+    openSettings(false, 'language');
+    const tabIds = [...$('#settings-tabs').querySelectorAll('[role=tab]')].map((t) => t.dataset.page);
+    check('chunk 5: Language comes after Interface, About last, set apart from the others by a line above it',
+      [tabIds.slice(tabIds.indexOf('interface'), tabIds.indexOf('interface') + 2), tabIds[tabIds.length - 1], SETTINGS_PAGES[SETTINGS_PAGES.length - 1].id,
+        parseFloat(getComputedStyle($('#tab-about')).marginTop) > parseFloat(getComputedStyle($('#tab-logging')).marginTop),
+        getComputedStyle($('#tab-about'), '::after').borderTopWidth, getComputedStyle($('#tab-about'), '::after').borderTopColor === token('line')],
+      [['interface', 'language'], 'about', 'about', true, '1px', true]);
+
+    // Language: greyed, English only, the plain line; nothing to send.
+    sent.length = 0;
+    $('#language-set').dispatchEvent(new Event('change', { bubbles: true }));
+    check('language: a greyed list with English only, described by its line; nothing is sent',
+      [$('#page-language').hidden, $('#page-language').getAttribute('role'), $('#page-language-title').textContent, $('#language-set').disabled,
+        [...$('#language-set').options].map((o) => [o.value, o.textContent, o.selected]), getComputedStyle($('#language-set')).opacity,
+        $('#language-set').getAttribute('aria-describedby'), $(`label[for="language-set"]`).textContent, flat('#language-hint'), sent.length,
+        document.documentElement.lang],
+      [false, 'tabpanel', 'Language', true, [['en', 'English', true]], '0.6', 'language-hint', 'Language',
+        'grab is in English only for now. More languages may come later; until then there is nothing to choose here, and nothing is saved.',
+        0, 'en']);
+
+    // Updates: the last check's line.
+    showSettingsPage('updates');
+    takeUpdates(noCheck);
+    check('updates: never checked: the line says so; no failed line; What\'s new opens the releases',
+      [flat('#update-last'), $('#update-last').getAttribute('role'), $('#update-failed').hidden, $('#update-notes').textContent, flat('#update-notes-hint')],
+      ['Never checked.', 'status', true, 'Release notes',
+        'Opens grab\'s releases on GitHub in your browser: what changed in each version, and the files to install one by hand.']);
+    initWith({ updates: { ...noCheck, last: at, latest: '0.28.0', page: true }, about: build });
+    check('updates: init brings the last check: when (ISO, this PC\'s time) and that this is the newest release',
+      [/^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(when), flat('#update-last'), $('#update-failed').hidden, $('#update-notes').textContent, flat('#update-notes-hint')],
+      [true, `Last checked ${when} · grab 0.28.0 is the newest release.`, true, 'Release notes for grab 0.28.0',
+        'Opens grab 0.28.0\'s page on GitHub in your browser: what changed, and the files to install it by hand.']);
+    takeUpdates({ ...noCheck, last: at + 60, latest: '0.29.0', newer: true, page: true });
+    check('updates: "updateStatus" after a check (the daily one\'s too) moves the line: a newer release is available',
+      [flat('#update-last'), $('#update-notes').textContent],
+      [`Last checked ${fmtDate(at + 60, false, 'iso')} · grab 0.29.0 is available.`, 'Release notes for grab 0.29.0']);
+    takeUpdates({ failed: at + 3600, error: 'could not read the latest release: could not reach api.github.com (timed out)' });
+    check('updates: a check since then that failed: when and why, in red, under the last one that got its answer',
+      [flat('#update-last'), $('#update-failed').hidden, flat('#update-failed'), getComputedStyle($('#update-failed')).color === token('danger')],
+      [`Last checked ${fmtDate(at + 60, false, 'iso')} · grab 0.29.0 is available.`, false,
+        `The check on ${fmtDate(at + 3600, false, 'iso')} failed: could not read the latest release: could not reach api.github.com (timed out)`, true]);
+    takeUpdates({ ...noCheck, failed: at + 3600, error: '' });
+    const failedBare = [flat('#update-last'), flat('#update-failed')];
+    takeUpdates({ last: at + 7200, latest: '0.29.0', newer: true, page: true, failed: 0, error: '' });
+    check('updates: ... also before any check got one; the next answer takes the red line away',
+      [failedBare, flat('#update-last'), $('#update-failed').hidden, $('#update-failed').textContent],
+      [['Never checked.', `The check on ${fmtDate(at + 3600, false, 'iso')} failed.`],
+        `Last checked ${fmtDate(at + 7200, false, 'iso')} · grab 0.29.0 is available.`, true, '']);
+    takeUpdates({ latest: '', newer: false, page: false });
+    const noLatest = [flat('#update-last'), $('#update-notes').textContent];
+    takeUpdates({ latest: '0.29.0', newer: true, page: false });
+    check('updates: no release known: only when; a release whose page isn\'t grab\'s own: What\'s new opens the releases',
+      [noLatest, flat('#update-last'), $('#update-notes').textContent, flat('#update-notes-hint').startsWith('Opens grab\'s releases on GitHub')],
+      [[`Last checked ${fmtDate(at + 7200, false, 'iso')}.`, 'Release notes'], `Last checked ${fmtDate(at + 7200, false, 'iso')} · grab 0.29.0 is available.`,
+        'Release notes', true]);
+    const held = JSON.stringify(updates);
+    takeUpdates({ last: 'soon', latest: 5, newer: 'yes', page: 1, failed: null, error: {} });
+    takeUpdates(null);
+    takeUpdates('x');
+    check('updates: a word of the wrong kind changes nothing', JSON.stringify(updates), held);
+    takeUpdates({ last: at, latest: '0.28.0', newer: false, page: true, failed: at + 5, error: 'x\u202Ey' });
+    check('updates: the failure\'s words show a hidden direction mark', flat('#update-failed').endsWith('failed: x⟨U+202E⟩y'), true);
+    takeUpdates({ failed: 0, error: '' });
+    // Like Windows: the line follows the window's date format, at once.
+    formats.locale = { shortDate: 'dd.MM.yyyy', shortTime: 'HH:mm', longTime: 'HH:mm:ss' };
+    formats.date = 'windows';
+    applyFormats();
+    const d = new Date(at * 1000);
+    const likeWindows = flat('#update-last');
+    formats.date = formatsWas.date;
+    formats.locale = formatsWas.locale;
+    applyFormats();
+    check('updates: the line is written in the window\'s date format, and again when that changes',
+      [likeWindows, flat('#update-last')],
+      [`Last checked ${pad2(d.getDate())}.${pad2(d.getMonth() + 1)}.${d.getFullYear()} ${pad2(d.getHours())}:${pad2(d.getMinutes())} · grab 0.28.0 is the newest release.`,
+        `Last checked ${fmtDate(at)} · grab 0.28.0 is the newest release.`]);
+
+    // What's new, the hint and the privacy line; Check now as before.
+    sent.length = 0;
+    $('#update-notes').click();
+    check('updates: What\'s new asks the backend by name: no address leaves the page', sentNow(), [JSON.stringify({ type: 'openLink', which: 'whatsNew' })]);
+    check('updates: the switch says when grab checks: at its start and while it stays open; the grab command only when asked',
+      [$('#update-auto').getAttribute('aria-describedby'), ['when it starts', 'while it stays open or works in the tray', 'a day after the last check',
+        'grab update --check'].map((w) => flat('#update-hint').includes(w)), $('#update-auto').closest('label').title],
+      ['update-hint', [true, true, true, true], 'Ask GitHub for the latest release once a day: when grab starts, and while it stays open']);
+    check('updates: the privacy line says what a check sends: one request to GitHub through curl.exe, nothing about you',
+      [flat('#update-privacy-panel .section-title'), ['one request to GitHub (api.github.com)', 'curl.exe', 'GitHub sees your IP address',
+        'grab sends nothing about you, your servers or your files'].map((w) => flat('#update-privacy').includes(w))],
+      ['Privacy', [true, true, true, true]]);
+    check('updates: the page holds the switch with its line, What\'s new and Privacy',
+      [...$('#page-updates').querySelectorAll(':scope > section.setting')].map((x) => x.id), ['updates-panel', 'whats-new-panel', 'update-privacy-panel']);
+    sent.length = 0;
+    $('#update-now').click();
+    const checking = [sentNow(), $('#update-now').disabled, flat('#update-result')];
+    onUpdateChecked({ type: 'updateChecked', ok: true, available: false, text: 'grab 0.28.0 is up to date' });
+    takeUpdates({ last: at + 9000, latest: '0.28.0', newer: false, page: true, failed: 0, error: '' });
+    check('updates: Check now asks, then shows its answer beside the button and the new time in the line',
+      [checking, $('#update-now').disabled, flat('#update-result'), flat('#update-last')],
+      [[[JSON.stringify({ type: 'updateCheckNow' })], true, 'Checking…'], false, 'grab 0.28.0 is up to date',
+        `Last checked ${fmtDate(at + 9000)} · grab 0.28.0 is the newest release.`]);
+    $('#update-result').textContent = '';
+
+    // "Later" on the banner hides the release it was pressed for, not the next one: the daily check
+    // can find a newer release while the window stays open. Check now finding one shows it again.
+    {
+      const ub = $('#update-banner');
+      const laterWas = state.updateLater;
+      const offer = (version) => { state.update = { state: 'available', version, page: '', completing: false }; renderUpdate(); return ub.hidden; };
+      state.updateLater = '';
+      const first = offer('0.28.0');
+      ub.querySelector('[data-act="later"]').click();
+      const afterLater = ub.hidden;
+      const same = offer('0.28.0');
+      const newer = offer('0.29.0');
+      const text = flat('#update-banner .text');
+      const back = offer('0.28.0');
+      onUpdateChecked({ type: 'updateChecked', ok: true, available: true, text: 'grab 0.28.0 is available' });
+      check('update: Later hides that release until grab starts again; a newer one shows, and so does Check now finding one',
+        [first, afterLater, same, newer, text, back, ub.hidden], [false, true, true, false, 'grab 0.29.0 is available', true, false]);
+      state.update = { state: '' };
+      state.updateLater = laterWas;
+      renderUpdate();
+      $('#update-result').className = 'muted';
+      $('#update-result').textContent = '';
+    }
+
+    // About: what this build is.
+    showSettingsPage('about');
+    check('about: the last category\'s page: grab and its version, what it is, who made it',
+      [$('#page-about').hidden, $('#page-about').getAttribute('role'), $('#page-about-title').textContent,
+        [...$('#page-about').querySelectorAll(':scope > section.setting')].map((x) => x.id), flat('.about-name'), $('#about-debug').textContent,
+        [...$('#about-panel').querySelectorAll('.about-line')].map((x) => x.textContent.replace(/\s+/g, ' ').trim())],
+      [false, 'tabpanel', 'About', ['about-panel', 'version-panel', 'licences-panel', 'about-folders-panel'], 'grab 0.28.0', '',
+        ['Fetch a file or folder from a Linux server by name.', 'by Giorgi Apriashvili']]);
+    check('about: the version info as the backend names it: grab, Windows, the WebView2 Runtime, libssh2 and OpenSSL',
+      [...$('#version-panel dl').children].map((x) => x.textContent),
+      ['grab', '0.28.0 (x64)', 'Windows', 'Windows 11 Enterprise 24H2 (26100.2314)', 'WebView2 Runtime', '131.0.2903.86', 'Built with',
+        'libssh2 1.11.2_DEV (6e7b207), OpenSSL 3.5.9']);
+    takeAbout({ debug: true, webview2: '', windows: '' });
+    const debugBuild = [flat('.about-name'), $('#about-grab').textContent, $('#about-webview2').textContent, $('#about-windows').textContent];
+    takeAbout({ version: 7, debug: 'no', webview2: null });
+    const wrongKinds = [$('#about-version').textContent, $('#about-debug').textContent];
+    takeAbout(build);
+    check('about: a debug build says so; what the backend doesn\'t know is "not known"; a word of the wrong kind changes nothing',
+      [debugBuild, wrongKinds, flat('.about-name'), $('#about-webview2').textContent],
+      [['grab 0.28.0 (debug build)', '0.28.0 (x64, debug build)', 'not known', 'not known'], ['0.28.0', ' (debug build)'], 'grab 0.28.0', '131.0.2903.86']);
+
+    // The links: by name only; the page holds no address to open and sends none.
+    sent.length = 0;
+    for (const b of $('#about-links').querySelectorAll('button')) b.click();
+    check('about: GitHub, Releases and Issues each ask the backend by name', [[...$('#about-links').querySelectorAll('button')].map((b) => b.textContent), sentNow()],
+      [['GitHub', 'Releases', 'Issues'], ['repo', 'releases', 'issues'].map((which) => JSON.stringify({ type: 'openLink', which }))]);
+    sent.length = 0;
+    const repo = $('#about-links [data-link="repo"]');
+    for (const bad of ['https://evil.example/', 'file:///C:/Windows/System32/calc.exe', 'Repo', 'toString', '']) {
+      repo.dataset.link = bad;
+      repo.click();
+      openLink(bad);
+    }
+    repo.dataset.link = 'repo';
+    check('about: nothing but the four names is ever sent: an address or another name sends nothing; the page has no web link of its own',
+      [sent.length, LINKS, document.querySelectorAll('#page-about a, #page-updates a, #page-language a').length], [0, ['repo', 'releases', 'issues', 'whatsNew'], 0]);
+
+    // Copy version info: the backend composes and copies the line; its answer shows for a moment.
+    sent.length = 0;
+    $('#about-copy').click();
+    const copyAsked = [sentNow(), $('#about-copied').textContent];
+    onVersionInfoCopied({ type: 'versionInfoCopied', ok: true, text: 'grab 0.28.0 (x64) · Windows 11 Enterprise 24H2 (26100.2314)' });
+    const copied = [$('#about-copied').textContent, $('#about-copied').className, getComputedStyle($('#about-copied')).color === token('ok'),
+      $('#about-copied').getAttribute('role')];
+    await new Promise((r) => setTimeout(r, SAVED_MS + 200));
+    const copiedGone = $('#about-copied').textContent;
+    onVersionInfoCopied({ type: 'versionInfoCopied', ok: false, text: '' });
+    check('about: Copy version info sends copyVersionInfo with no text of the page\'s; "✓ Copied" with the answer, gone after a moment; a busy clipboard is said in red',
+      [copyAsked, copied, copiedGone, $('#about-copied').textContent, $('#about-copied').className],
+      [[[JSON.stringify({ type: 'copyVersionInfo' })], ''], ['✓ Copied', 'good', true, 'status'], '',
+        'Not copied: another program holds the clipboard; try again.', 'bad']);
+    clearTimeout(about.copiedTimer);
+    about.copied = null;
+    renderAbout();
+
+    // The licences: asked by name, shown as text.
+    check('about: grab\'s licence and the three notices that ship, each with Show',
+      [...$('#licence-list').children].map((li) => [...li.children].map((x) => (x.tagName === 'BUTTON' ? `${x.dataset.licence}:${x.textContent}:${x.getAttribute('aria-label')}` : x.textContent))),
+      [['grab', 'MIT License', 'grab:Show:Show grab\'s licence'], ['libssh2', 'BSD 3-Clause License', 'libssh2:Show:Show libssh2\'s licence'],
+        ['OpenSSL', 'Apache License 2.0', 'openssl:Show:Show OpenSSL\'s licence'], ['rclone', 'MIT License', 'rclone:Show:Show rclone\'s licence']]);
+    sent.length = 0;
+    for (const b of $('#licence-list').querySelectorAll('button')) b.click();
+    const licAsked = sentNow();
+    const wasModal = $('#modal').hidden;
+    $('#licence-list [data-licence="openssl"]').focus();
+    onLicence({ type: 'licence', which: 'openssl', text: '\r\n   Apache License\r\n<b onclick="x">bold</b> & "quoted"\r\n' });
+    const pre = $('#modal-body pre.licence-text');
+    const shownLicence = [$('#modal').hidden, $('#modal-title').textContent, pre && pre.textContent, pre && pre.children.length,
+      pre && getComputedStyle(pre).whiteSpace, pre && getComputedStyle(pre).overflowY, $('#modal-ok').textContent, $('#modal-cancel').hidden,
+      $('#modal .modal').classList.contains('wide'), document.activeElement.id];
+    $('#modal-ok').click();
+    check('about: each Show asks for its licence by name; the text shows in a dialog as written (never as markup), scrolling in its box, with Close',
+      [licAsked, wasModal, shownLicence, $('#modal').hidden, document.activeElement.dataset.licence],
+      [['grab', 'libssh2', 'openssl', 'rclone'].map((which) => JSON.stringify({ type: 'licence', which })), true,
+        [false, 'OpenSSL: Apache License 2.0', '\n   Apache License\n<b onclick="x">bold</b> & "quoted"\n', 0, 'pre-wrap', 'auto', 'Close', true, true, 'modal-ok'],
+        true, 'openssl']);
+    onLicence({ type: 'licence', which: 'evil', text: 'x' });
+    onLicence({ type: 'licence', which: 'toString', text: 'x' });
+    onLicence({ type: 'licence', which: 'grab' });
+    onLicence({ type: 'licence', which: 'grab', text: 5 });
+    const noDialog = $('#modal').hidden;
+    sent.length = 0;
+    const lic = $('#licence-list [data-licence="grab"]');
+    lic.dataset.licence = 'toString';
+    lic.click();
+    lic.dataset.licence = 'grab';
+    onLicence({ type: 'licence', which: 'grab', text: 'MIT License\n\nCopyright (c) 2026 Giorgi Apriashvili\n' });
+    check('about: a licence grab doesn\'t have, or one without text, opens nothing, and no other name is asked for; grab\'s own opens',
+      [noDialog, sent.length, $('#modal').hidden, $('#modal-title').textContent, $('#modal-body pre').textContent.startsWith('MIT License')],
+      [true, 0, false, 'grab: MIT License', true]);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    check('about: Esc closes the licence; Settings stays on About', [$('#modal').hidden, settings.open, settings.page], [true, true, 'about']);
+    check('about: the licences\' line says what each is for and that the notices ship beside the programs',
+      ['MIT License', 'libssh2 and OpenSSL are built into it', 'rclone\'s file-name tables', 'LICENSE and the licenses folder']
+        .map((w) => flat('#licences-panel .hint').includes(w)), [true, true, true, true]);
+
+    // The folders: the settings' from init, the log's as Logging has it; Open folder asks the backend.
+    onLogStatus({ type: 'logStatus', status: { ...logStatusWas, folder: 'C:\\Users\\u\\AppData\\Local\\grab\\logs' } });
+    sent.length = 0;
+    $('#about-open-settings').click();
+    $('#about-open-log').click();
+    check('about: the settings and log folders, each whole in its tooltip, with Open folder asking the backend by name',
+      [$('#about-settings-folder').textContent, $('#about-settings-folder').title, $('#about-log-folder').textContent, $('#about-log-folder').title,
+        $('#about-open-settings').disabled, $('#about-open-log').disabled, sentNow()],
+      ['C:\\Users\\u\\AppData\\Roaming\\grab', 'C:\\Users\\u\\AppData\\Roaming\\grab', 'C:\\Users\\u\\AppData\\Local\\grab\\logs',
+        'C:\\Users\\u\\AppData\\Local\\grab\\logs', false, false,
+        [JSON.stringify({ type: 'openFolder', which: 'settings' }), JSON.stringify({ type: 'openFolder', which: 'log' })]]);
+    // Both read "Open folder": each is named by its row too, so a screen reader tells them apart.
+    const named = (id) => ($(id).getAttribute('aria-labelledby') || '').split(' ').filter(Boolean)
+      .map((n) => document.getElementById(n)?.textContent.trim()).join(' ');
+    check('about: the two Open folder buttons have their own names, the row\'s after the visible words',
+      [named('#about-open-settings'), named('#about-open-log')], ['Open folder Settings', 'Open folder Log']);
+    onLogStatus({ type: 'logStatus', status: { ...logStatusWas, folder: 'D:\\logs' } });
+    const moved = $('#about-log-folder').textContent;
+    onLogStatus({ type: 'logStatus', status: { ...logStatusWas, folder: '' } });
+    takeAbout({ settingsFolder: '' });
+    check('about: the log folder follows Logging\'s file; a folder the backend didn\'t name is "not known" with Open folder greyed',
+      [moved, $('#about-log-folder').textContent, $('#about-open-log').disabled, $('#about-settings-folder').textContent, $('#about-open-settings').disabled],
+      ['D:\\logs', 'not known', true, 'not known', true]);
+    takeAbout(build);
+
+    // Find, by the words people use.
+    const found = (text) => findSettings(text).map((s) => s.id);
+    check('chunk 5: Find reaches Language, the last check, What\'s new, Privacy and About\'s parts',
+      [found('language')[0], found('english')[0], found('translation')[0], found('last checked')[0], found('what\'s new')[0], found('release notes')[0],
+        found('changelog')[0], found('privacy')[0], found('ip address')[0], found('telemetry')[0], found('about')[0], found('author')[0],
+        found('issues')[0], found('report a problem')[0], found('version info')[0], found('copy version')[0], found('webview2')[0], found('licence')[0],
+        found('license')[0], found('apache')[0], found('settings folder')[0], found('log folder')[0]],
+      ['language-panel', 'language-panel', 'language-panel', 'updates-panel', 'whats-new-panel', 'whats-new-panel', 'whats-new-panel',
+        'update-privacy-panel', 'update-privacy-panel', 'update-privacy-panel', 'about-panel', 'about-panel', 'about-panel', 'about-panel',
+        'version-panel', 'version-panel', 'version-panel', 'licences-panel', 'licences-panel', 'licences-panel', 'about-folders-panel',
+        'about-folders-panel']);
+    $('#find-setting').focus();
+    $('#find-setting').value = 'licences';
+    $('#find-setting').dispatchEvent(new Event('input', { bubbles: true }));
+    $('#find-setting').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    const openedLicences = [settings.page, $('#licences-panel').classList.contains('found'), document.activeElement.dataset.licence];
+    $('#find-setting').focus();
+    $('#find-setting').value = 'language';
+    $('#find-setting').dispatchEvent(new Event('input', { bubbles: true }));
+    $('#find-setting').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    check('chunk 5: a match opens its page and outlines it; Language, with nothing to change, keeps the focus where it was',
+      [openedLicences, settings.page, $('#language-panel').classList.contains('found'), $('#page-language').contains(document.activeElement)],
+      [['about', true, 'grab'], 'language', true, false]);
+    clearTimeout(settings.foundTimer);
+    for (const x of document.querySelectorAll('#settings-view .found')) x.classList.remove('found');
+
+    // The least window (744 × 560 inside): the three pages fit their width; long words wrap, a long folder is cut with ….
+    {
+      const bodyWas = [document.body.style.width, document.body.style.height];
+      document.body.style.width = '744px';
+      document.body.style.height = '560px';
+      takeUpdates({ last: at, latest: '0.28.0', newer: false, page: true, failed: at + 5,
+        error: 'could not read the latest release: could not reach api.github.com (timed out) at every try; check the internet connection and try again, or get grab from https://github.com/Giorgi-Apriashvili/grab/releases' });
+      $('#update-result').textContent = 'Could not check: could not read the latest release';
+      takeAbout({ ...build, debug: true, settingsFolder: 'C:\\Users\\somebody with a long name\\AppData\\Roaming\\a long folder name\\another one\\grab-settings-here' });
+      const fit = [];
+      for (const p of ['language', 'updates', 'about']) {
+        showSettingsPage(p);
+        const page = $(`#page-${p}`);
+        const right = page.getBoundingClientRect().right;
+        fit.push([p, page.scrollWidth <= page.clientWidth,
+          [...page.querySelectorAll('.setting, .setting-row, .hint, dl, ul, button')].every((x) => x.hidden || x.getBoundingClientRect().right <= right + 0.5)]);
+      }
+      check('chunk 5: at the least window Language, Updates and About fit their width', fit, [['language', true, true], ['updates', true, true], ['about', true, true]]);
+      check('chunk 5: ... a long settings folder is cut with … and whole in its tooltip, its Open folder still beside it',
+        [$('#about-settings-folder').scrollWidth > $('#about-settings-folder').clientWidth, $('#about-settings-folder').title.endsWith('grab-settings-here'),
+          Math.abs($('#about-open-settings').getBoundingClientRect().top - $('#about-settings-folder').getBoundingClientRect().top) < 12],
+        [true, true, true]);
+      document.body.style.width = bodyWas[0];
+      document.body.style.height = bodyWas[1];
+      $('#update-result').textContent = '';
+    }
+
+    Object.assign(updates, updatesWas);
+    Object.assign(about, aboutWas);
+    logs.status = logStatusWas;
+    renderLog();
+    renderUpdates();
     settings.asked.clear();
     showSettingsPage('servers');
     closeSettings();

@@ -64,6 +64,9 @@ public:
     [[nodiscard]] bool follows_theme() const { return !color_scheme_failed_; }
     void close();
     [[nodiscard]] bool ready() const { return webview_ != nullptr; }
+    // The WebView2 Runtime the page runs on ("131.0.2903.86"), for Settings → About; empty before
+    // the environment is there, or when the runtime doesn't say.
+    [[nodiscard]] std::string browser_version() const;
 
 private:
     HRESULT on_environment(HRESULT result, ICoreWebView2Environment* env);

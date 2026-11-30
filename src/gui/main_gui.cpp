@@ -613,6 +613,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int show)
     host.theme_changed = [] {
         if (g.hwnd != nullptr) apply_theme(g.hwnd);
     };
+    host.webview_version = [] { return g.webview.browser_version(); };
     g.app = std::make_unique<gui::App>(std::move(host), default_grab_config_path(),
                                        state_dir(default_grab_config_path()) / "gui.json");
 

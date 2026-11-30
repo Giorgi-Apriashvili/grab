@@ -74,6 +74,9 @@ public:
         // ok, and what it said: "Done", the counts skipped or failed, or what went wrong). Not
         // while the window closes.
         std::function<void(const std::string& what, bool ok, const std::string& said)> on_change_ended;
+        // UI thread: the WebView2 Runtime the page runs on ("131.0.2903.86"), for Settings → About;
+        // empty when it isn't known.
+        std::function<std::string()> webview_version;
     };
 
     App(Host host, std::filesystem::path config_path, std::filesystem::path state_path);
@@ -593,7 +596,8 @@ private:
     void open_log_folder() const;
     void clear_logs();
     void open_item_folder(int id);
-    void copy_text(const std::string& text) const; // to the Windows clipboard, lines ending in CR LF
+    // To the Windows clipboard, lines ending in CR LF; false when it couldn't be put there.
+    [[nodiscard]] bool copy_text(const std::string& text) const;
     void open_config() const;
 
     // Settings: server operations run one at a time on settings_thread_.
@@ -620,8 +624,19 @@ private:
         std::string note;
     };
     void maybe_check_updates(); // once, at the page's first init
+    // Every second (tick), from the page's first init on: starts the daily check when
+    // update::daily_tick says so, so a window left open or in the tray for days keeps checking
+    // (SETTINGS.md 3.8). Never while a check or an update runs.
+    void update_tick();
     void start_update_check(bool manual);
     void on_update_checked(const std::expected<update::Check, std::string>& result, bool manual);
+    // Settings → Updates' "Last checked" line: {last, latest, newer, page, failed, error}: the last
+    // check that got its answer (Unix seconds; 0: never) and the newest release it read (`newer`:
+    // than this build; `page`: What's new has its own page to open), then a check since that
+    // didn't (when, and why; 0 and "": none). In init, and as "updateStatus" after every check,
+    // the daily one's too.
+    [[nodiscard]] json::Value update_status_json() const;
+    void post_update_status() const;
     void start_update();        // runs `grab.exe update` from this program's folder
     void on_update_line(const std::string& line);
     void on_update_finished(int exit_code, const std::string& last_error);
@@ -632,6 +647,18 @@ private:
     void post_update() const;
     void open_release_page() const;
 
+    // Settings → About and Updates' "What's new" (SETTINGS.md 3.10). "openLink" {which} opens one
+    // of grab's own pages in the browser by its name (about::link_named): the page never says an
+    // address. Debug builds: with GRAB_TEST_OPENS=<file> the address is added to that file as a
+    // line instead, so the live checks need no browser. "licence" {which} is answered with the
+    // text built into this program (find_licence); "copyVersionInfo" puts about::version_info on
+    // the clipboard and answers "versionInfoCopied" {ok, text}; "openFolder" {which: 'settings'}
+    // shows grab.conf in Explorer (its folder, made if missing, when there is no grab.conf yet).
+    void open_link(const std::string& which) const;
+    void post_licence(const std::string& which) const;
+    void copy_version_info() const;
+    void open_settings_folder() const;
+    [[nodiscard]] json::Value about_json() const; // init's `about`: what the page shows of this build
     void worker_loop(std::stop_token stop);
     void run_item(const std::shared_ptr<Item>& item, std::stop_token app_stop);
     void run_file(const std::shared_ptr<Item>& item, const std::stop_token& item_stop);
@@ -976,7 +1003,18 @@ private:
 
     UpdateBanner update_;
     bool update_checks_started_ = false;
+    // A check runs: from its start until its result is taken on the UI thread, so the tick starts
+    // none in between.
     std::atomic<bool> update_check_busy_{false};
+    bool update_check_asked_ = false; // UI thread: Check now waits for the check running, whoever started it
+    update::Daily daily_;             // UI thread: update_tick's
+    const update::DailyTimes daily_times_ = update::daily_times();
+    // UI thread: the last check that got no answer, until one does (update_status_json).
+    struct FailedCheck {
+        std::int64_t at = 0; // Unix seconds; 0: none
+        std::string error;
+    };
+    FailedCheck update_failed_;
     std::jthread update_check_thread_;
     std::jthread update_thread_; // follows a running `grab update`
     // Set while an update is about to restart grab-gui: save_queue() then saves the marked

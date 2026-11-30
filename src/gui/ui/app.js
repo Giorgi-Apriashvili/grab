@@ -12,7 +12,8 @@
 //                 updates: updateCheckNow, setUpdateCheck, updateStart, updateRestart, updateDismiss, openReleasePage,
 //                 settings: servers, serverSave, serverConfirm, serverCancel, serverTrust,
 //                 serverTest, serverRemove, serverDefault, pickFile, openConfig, setSetting,
-//                 logging: pickSaveFile, openFolder {which: 'log'}, clearLogs
+//                 logging: pickSaveFile, openFolder {which: 'log'}, clearLogs,
+//                 about and What's new: openLink {which}, licence {which}, copyVersionInfo, openFolder {which: 'settings'}
 //   from backend: init, searchResult, searchError, browseResult, suggestions, activity, folderPicked, queue, queueDelta,
 //                 files, fileDelta, speed, openAsk, downloadsNote, error, update, spaceShort, existing,
 //                 updateChecked, limit, played, uploadCheck, uploadExisting, theme, pageRestored (from the window itself),
@@ -21,7 +22,8 @@
 //                 locale (Windows' date patterns again, after a change in Region settings),
 //                 settings: servers, settingsBusy, hostKeys, serverSaved, serverTested,
 //                 serverError, filePicked, importBanner,
-//                 logging: fileSaved, logStatus, logsCleared
+//                 logging: fileSaved, logStatus, logsCleared,
+//                 updates' last check: updateStatus; about: licence, versionInfoCopied
 
 const $ = (sel) => document.querySelector(sel);
 const ROW = 32; // keep in sync with --row in app.css
@@ -65,7 +67,7 @@ const state = {
   browseLive: false,     // Settings → Interface: each folder opened is listed from the server (freshly)
   update: { state: '' }, // the backend's update banner: state, version, page, phase, error, completing, note
   lists: [],             // the last search's sources per server: age, live, refreshing, error, notes
-  updateLater: false,    // "Later": hidden until grab starts again
+  updateLater: '',       // "Later": the version it was pressed for, hidden until grab starts again
   // Browse mode: the folder shown, and what it holds. `server` '' is All servers' own top (the
   // servers themselves); `top` a server's top; `under` a search below the folder, while its
   // results show; `typed` the server of an address typed in the path bar, until its answer.
@@ -7385,6 +7387,8 @@ function onInit(msg) {
   if (msg.uploadExisting) setUploadExisting(msg.uploadExisting, false);
   setTheme(msg.theme, false);
   takeInterface(msg); // browseLive, dateFormat, sizeFormat and Windows' date patterns (locale)
+  takeUpdates(msg.updates); // the last check, in the date format just taken
+  takeAbout(msg.about);
   if (msg.ssh) conn.ssh = msg.ssh;
   takeConnection(msg.connection);
   renderRemotes();
@@ -7418,7 +7422,9 @@ const UPDATE_PHASE = {
 function renderUpdate() {
   const u = state.update;
   const b = $('#update-banner');
-  const show = !!u.state && !(u.state === 'available' && state.updateLater);
+  // "Later" hides the release it was pressed for: a newer one the daily check finds while the
+  // window stays open shows again.
+  const show = !!u.state && !(u.state === 'available' && !!state.updateLater && state.updateLater === u.version);
   b.hidden = !show;
   b.classList.toggle('failed', u.state === 'failed');
   if (!show) return;
@@ -7451,7 +7457,7 @@ $('#update-banner').addEventListener('click', (ev) => {
   if (act === 'update') send({ type: 'updateStart' });
   else if (act === 'notes') send({ type: 'openReleasePage' });
   else if (act === 'restart') { el.disabled = true; send({ type: 'updateRestart' }); }
-  else if (act === 'later') { state.updateLater = true; renderUpdate(); }
+  else if (act === 'later') { state.updateLater = state.update.version || ''; renderUpdate(); }
   else if (act === 'dismiss') { state.update = { state: '' }; renderUpdate(); send({ type: 'updateDismiss' }); }
 });
 
@@ -7568,6 +7574,7 @@ function applyFormats() {
   drawSpeedGraph();
   if (viewer.open && viewer.list[viewer.index]) $('#viewer-info').textContent = viewerInfo(viewer.list[viewer.index]);
   renderInterface();
+  renderUpdates(); // the last check's date
 }
 
 // A date or size choice (Settings → Interface): applied at once, and sent.
@@ -7645,8 +7652,132 @@ function onUpdateChecked(msg) {
   const r = $('#update-result');
   r.className = msg.ok ? (msg.available ? 'good' : 'muted') : 'bad';
   r.textContent = bidiVisible(msg.text);
-  if (msg.available) { state.updateLater = false; renderUpdate(); }
+  if (msg.available) { state.updateLater = ''; renderUpdate(); }
 }
+
+// ---- settings: updates' last check, What's new (SETTINGS.md 3.8, chunk 5) ----------------------
+// Under the switch: when grab last got an answer from GitHub and what it found, then a check since
+// that got none (in red, with why). The daily check runs while the window stays open, so the line
+// moves by itself ("updateStatus"). What's new asks the backend for the newest release's page by
+// name (openLink): it knows the address, the page never says one.
+
+// "Last checked 2026-11-30 14:05 · grab 0.28.0 is available.", in the window's date format.
+function lastCheckedText(u) {
+  if (!(u.last > 0)) return 'Never checked.';
+  const found = !u.latest ? '' : u.newer ? ` · grab ${u.latest} is available` : ` · grab ${u.latest} is the newest release`;
+  return `Last checked ${fmtDate(u.last)}${found}.`;
+}
+
+function renderUpdates() {
+  const u = updates;
+  $('#update-last').textContent = bidiVisible(lastCheckedText(u));
+  const failed = $('#update-failed');
+  failed.hidden = !(u.failed > 0);
+  failed.textContent = u.failed > 0 ? bidiVisible(`The check on ${fmtDate(u.failed)} failed${u.error ? `: ${u.error}` : '.'}`) : '';
+  const own = !!(u.latest && u.page);
+  $('#update-notes').textContent = bidiVisible(own ? `Release notes for grab ${u.latest}` : 'Release notes');
+  $('#update-notes-hint').textContent = bidiVisible(own
+    ? `Opens grab ${u.latest}'s page on GitHub in your browser: what changed, and the files to install it by hand.`
+    : 'Opens grab\'s releases on GitHub in your browser: what changed in each version, and the files to install one by hand.');
+}
+
+// The backend's word (init, "updateStatus"): only what it says, each as its kind.
+function takeUpdates(u) {
+  if (u && typeof u === 'object') {
+    if (Number.isFinite(u.last)) updates.last = u.last;
+    if (typeof u.latest === 'string') updates.latest = u.latest;
+    if (typeof u.newer === 'boolean') updates.newer = u.newer;
+    if (typeof u.page === 'boolean') updates.page = u.page;
+    if (Number.isFinite(u.failed)) updates.failed = u.failed;
+    if (typeof u.error === 'string') updates.error = u.error;
+  }
+  renderUpdates();
+}
+
+// The pages grab opens in the browser, by name: its own on GitHub (About's three) and the newest
+// release's (What's new). The backend knows the addresses and opens nothing else.
+const LINKS = ['repo', 'releases', 'issues', 'whatsNew'];
+function openLink(which) {
+  if (LINKS.includes(which)) send({ type: 'openLink', which });
+}
+$('#update-notes').addEventListener('click', () => openLink('whatsNew'));
+
+// ---- settings: about (SETTINGS.md 3.10, chunk 5) ------------------------------------------------
+// What this build is (init's `about`), its links, Copy version info (the backend composes the line
+// from what it knows, puts it on the clipboard and answers "versionInfoCopied"), the licences (the
+// backend sends a text built into grab-gui, "licence", shown in a dialog) and the folders of the
+// settings and the log, each with Open folder (openFolder).
+
+function renderAbout() {
+  const a = about;
+  $('#about-version').textContent = a.version;
+  $('#about-debug').textContent = a.debug ? ' (debug build)' : '';
+  $('#about-author').textContent = bidiVisible(a.author);
+  const kind = [a.arch, a.debug ? 'debug build' : ''].filter(Boolean).join(', ');
+  $('#about-grab').textContent = bidiVisible(`${a.version}${kind ? ` (${kind})` : ''}`);
+  $('#about-windows').textContent = bidiVisible(a.windows || 'not known');
+  $('#about-webview2').textContent = bidiVisible(a.webview2 || 'not known');
+  $('#about-libs').textContent = bidiVisible([a.libssh2 && `libssh2 ${a.libssh2}`, a.openssl && `OpenSSL ${a.openssl}`]
+    .filter(Boolean).join(', ') || 'not known');
+  for (const [sel, path, open] of [['#about-settings-folder', a.settingsFolder, '#about-open-settings'],
+    ['#about-log-folder', logs.status.folder, '#about-open-log']]) {
+    $(sel).textContent = bidiVisible(path || 'not known');
+    $(sel).title = path || '';
+    $(open).disabled = !path;
+  }
+  const c = $('#about-copied');
+  c.textContent = a.copied ? a.copied.text : '';
+  c.className = a.copied ? (a.copied.ok ? 'good' : 'bad') : '';
+}
+
+// The backend's word in init: only what it says, as text.
+function takeAbout(a) {
+  if (a && typeof a === 'object') {
+    for (const key of ['version', 'arch', 'author', 'windows', 'webview2', 'libssh2', 'openssl', 'settingsFolder']) {
+      if (typeof a[key] === 'string') about[key] = a[key];
+    }
+    if (typeof a.debug === 'boolean') about.debug = a.debug;
+  }
+  renderAbout();
+}
+
+$('#about-links').addEventListener('click', (ev) => {
+  const b = ev.target.closest('button[data-link]');
+  if (b) openLink(b.dataset.link);
+});
+$('#about-copy').addEventListener('click', () => send({ type: 'copyVersionInfo' }));
+// "✓ Copied" for a moment once the backend put the line on the clipboard, or that it couldn't.
+function onVersionInfoCopied(msg) {
+  clearTimeout(about.copiedTimer);
+  about.copied = msg.ok ? { ok: true, text: '✓ Copied' }
+    : { ok: false, text: 'Not copied: another program holds the clipboard; try again.' };
+  renderAbout();
+  about.copiedTimer = setTimeout(() => {
+    about.copied = null;
+    renderAbout();
+  }, msg.ok ? SAVED_MS : NOT_SAVED_MS);
+}
+
+// The licences grab-gui has built in, by the backend's names, and what each dialog is titled.
+const LICENCES = {
+  grab: 'grab: MIT License',
+  libssh2: 'libssh2: BSD 3-Clause License',
+  openssl: 'OpenSSL: Apache License 2.0',
+  rclone: 'rclone: MIT License',
+};
+$('#licence-list').addEventListener('click', (ev) => {
+  const b = ev.target.closest('button[data-licence]');
+  if (b && Object.hasOwn(LICENCES, b.dataset.licence)) send({ type: 'licence', which: b.dataset.licence });
+});
+// A licence's text from the backend in a dialog with Close: as written (set as text, never as
+// markup; a first empty line stays), scrolling in its own box, which the keys reach.
+function onLicence(msg) {
+  if (!Object.hasOwn(LICENCES, msg.which) || typeof msg.text !== 'string') return;
+  showModal({ title: LICENCES[msg.which], html: '<pre class="licence-text" tabindex="0"></pre>', ok: 'Close', cancel: null, wide: true });
+  $('#modal-body pre').textContent = bidiVisible(msg.text.replace(/\r\n?/g, '\n'));
+}
+$('#about-open-settings').addEventListener('click', () => send({ type: 'openFolder', which: 'settings' }));
+$('#about-open-log').addEventListener('click', () => send({ type: 'openFolder', which: 'log' }));
 
 // ---- settings: speed schedule -------------------------------------------------------------
 
@@ -7876,15 +8007,34 @@ const settings = {
   foundTimer: 0,
 };
 
-// The categories, in their order: each a tab (#tab-<id>) and a page (#page-<id>). One is listed
-// once its settings are here (SETTINGS.md 4): Language and About come with theirs.
+// Settings → Updates' last check (SETTINGS.md 3.8), as the backend says it in init (`updates`) and
+// again as "updateStatus" after every check, the daily one's too: `last` the last check that got
+// its answer (Unix seconds; 0: never), `latest` the newest release it read ("0.28.0"; '': none),
+// `newer` whether that is newer than this build, `page` whether What's new has that release's own
+// page to open (else grab's releases); `failed` and `error`: a check since then that got no
+// answer, when and why (0 and '': none).
+const updates = { last: 0, latest: '', newer: false, page: false, failed: 0, error: '' };
+
+// Settings → About (SETTINGS.md 3.10): what this build is, from init's `about`: the version, "x64",
+// whether it is a debug build, the author, Windows, the WebView2 Runtime, libssh2 and OpenSSL as
+// the backend names them, and the folder that holds grab.conf. `copied`: Copy version info's
+// answer for a moment ({ ok, text }).
+const about = {
+  version: '', arch: '', debug: false, author: 'Giorgi Apriashvili', windows: '', webview2: '', libssh2: '', openssl: '',
+  settingsFolder: '', copied: null, copiedTimer: 0,
+};
+
+// The categories, in their order: each a tab (#tab-<id>) and a page (#page-<id>). About is last,
+// set apart in the list (app.css).
 const SETTINGS_PAGES = [
   { id: 'servers', name: 'Servers' },
   { id: 'connection', name: 'Connection' },
   { id: 'transfers', name: 'Transfers' },
   { id: 'interface', name: 'Interface' },
+  { id: 'language', name: 'Language' },
   { id: 'updates', name: 'Updates' },
   { id: 'logging', name: 'Logging' },
+  { id: 'about', name: 'About' },
 ];
 
 // What Find a setting reaches, in the pages' order: the page ('' for the list's foot), the element
@@ -7929,8 +8079,14 @@ const SETTINGS_FIND = [
   { page: 'interface', id: 'sizes-panel', label: 'Sizes and speeds',
     words: 'size sizes filesize file format formats units bytes kib mib gib kb mb gb kilobytes megabytes decimal ' +
       'binary 1000 1024 explorer speed speeds' },
+  { page: 'language', id: 'language-panel', label: 'Language',
+    words: 'languages english translation translate translated locale words' },
   { page: 'updates', id: 'updates-panel', label: 'Check for updates once a day',
-    words: 'updates version release new github automatic check now upgrade' },
+    words: 'updates version release new github automatic check now upgrade last checked daily' },
+  { page: 'updates', id: 'whats-new-panel', label: 'What\'s new',
+    words: 'release notes changelog changes changed news whats latest version github' },
+  { page: 'updates', id: 'update-privacy-panel', label: 'Privacy',
+    words: 'private data telemetry tracking phone home sends sent ip address curl github api' },
   { page: 'logging', id: 'log-panel', label: 'Write a log file',
     words: 'log logs logging logfile file debug trace diagnostics record events history what happened errors ' +
       'choose folder path open explorer log_file' },
@@ -7938,6 +8094,14 @@ const SETTINGS_FIND = [
     words: 'log logs rotate rotation rotated keep kept older archive size cap 10 mib unlimited count number log_keep' },
   { page: 'logging', id: 'log-clear-panel', label: 'Clear logs',
     words: 'log logs clear delete remove erase empty wipe clean' },
+  { page: 'about', id: 'about-panel', label: 'About grab',
+    words: 'author giorgi apriashvili github repository website home page links releases issues report problem bug feedback' },
+  { page: 'about', id: 'version-panel', label: 'Version info',
+    words: 'copy clipboard windows webview2 runtime edge libssh2 openssl build number bug report' },
+  { page: 'about', id: 'licences-panel', label: 'Licences',
+    words: 'licence license licenses mit apache bsd libssh2 openssl rclone third party notices legal copyright open source' },
+  { page: 'about', id: 'about-folders-panel', label: 'Settings and log folders',
+    words: 'folder open explorer config configuration grab.conf appdata logs path where location' },
   { page: '', id: 'open-config', label: 'Open grab.conf',
     words: 'advanced config configuration file text edit find method skip_hidden max_depth search_roots' },
 ];
@@ -7962,6 +8126,8 @@ function showSettingsPage(id, focus = false) {
     $(`#page-${p.id}`).hidden = !on;
   }
   if (id === 'interface') renderInterface(); // its date examples are of now
+  if (id === 'updates') renderUpdates();
+  if (id === 'about') renderAbout();
   if (focus) $(`#tab-${id}`).focus();
 }
 
@@ -8518,6 +8684,7 @@ function renderLog() {
   el.textContent = bidiVisible(status);
   el.classList.toggle('bad', !!(logs.on && s.error && !logs.said));
   $('#log-clear').disabled = false;
+  renderAbout(); // its log folder
 }
 
 // The backend's word in init and "servers" (takeConnection): the keys and the standing.
@@ -8597,6 +8764,7 @@ function onLogsCleared(msg) {
   $('#log-status').classList.toggle('bad', !!msg.error);
 }
 renderLog();
+renderUpdates(); // "Never checked." until init says otherwise
 
 // ---- settings: servers -------------------------------------------------------------------
 
@@ -9214,6 +9382,9 @@ if (webview) {
       case 'fileSaved': onFileSaved(msg); break;
       case 'logStatus': onLogStatus(msg); break;
       case 'logsCleared': onLogsCleared(msg); break;
+      case 'updateStatus': takeUpdates(msg.status); break;
+      case 'licence': onLicence(msg); break;
+      case 'versionInfoCopied': onVersionInfoCopied(msg); break;
       case 'importBanner': showImportBanner(msg.text); break;
       case 'pageRestored': onPageRestored(msg); break;
     }
