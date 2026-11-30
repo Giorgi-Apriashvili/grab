@@ -491,7 +491,8 @@ TEST_CASE("Settings → Connection writes [grab]'s defaults, checked by the load
     set = server_ops::set_grab_default(s.conf, "retries", "2");
     REQUIRE(set.has_value());
     CHECK(*set ==
-          GrabDefaults{.connect_timeout = milliseconds(0), .io_timeout = milliseconds(45'000), .retries = 2, .name_replace = {}});
+          GrabDefaults{.connect_timeout = milliseconds(0), .io_timeout = milliseconds(45'000), .retries = 2, .name_replace = {},
+                       .log = false, .log_file = std::nullopt, .log_keep = std::nullopt});
     auto text = s.read("grab.conf");
     CHECK(text.starts_with("[grab]\ndefault_remote = box\nconnect_timeout = off\nio_timeout = 45s\nretries = 2\n"));
     CHECK(s.env().cfg.defaults == *set);
@@ -539,6 +540,42 @@ TEST_CASE("Settings → Transfers writes [grab] name_replace after the connectio
     REQUIRE(set.has_value());
     CHECK(set->name_replace.empty());
     CHECK(s.read("grab.conf").find("name_replace") == std::string::npos);
+}
+
+TEST_CASE("Settings → Logging writes [grab] log, log_file and log_keep after name_replace; Default removes the line") {
+    Scratch s;
+    s.write("grab.conf", grab_conf);
+    REQUIRE(server_ops::set_grab_default(s.conf, "name_replace", "_").has_value());
+    auto set = server_ops::set_grab_default(s.conf, "log", "on");
+    REQUIRE_MESSAGE(set.has_value(), set.error_or(""));
+    CHECK(set->log);
+    CHECK(set->name_replace == "_"); // the others as they were
+    set = server_ops::set_grab_default(s.conf, "log_keep", "-1");
+    REQUIRE(set.has_value());
+    set = server_ops::set_grab_default(s.conf, "log_file", "C:\\logs\\mine.log");
+    REQUIRE(set.has_value());
+    CHECK(set->log_file == std::filesystem::path("C:\\logs\\mine.log"));
+    CHECK(set->log_keep == -1);
+    CHECK(s.read("grab.conf").starts_with("[grab]\ndefault_remote = box\nname_replace = _\nlog = on\nlog_file = C:\\logs\\mine.log\nlog_keep = -1\n"));
+    CHECK(s.env().cfg.defaults == *set);
+    // One the load refuses is never written: its words.
+    const auto text = s.read("grab.conf");
+    const auto refused = server_ops::set_grab_default(s.conf, "log_keep", "100");
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().starts_with("[grab] log_keep: not a number of older log files to keep"));
+    CHECK_FALSE(server_ops::set_grab_default(s.conf, "log_file", "grab.log").has_value());
+    CHECK_FALSE(server_ops::set_grab_default(s.conf, "log", "maybe").has_value());
+    CHECK(s.read("grab.conf") == text);
+    // Default: each line goes; off is the line removed too.
+    for (const char* key : {"log", "log_file", "log_keep"}) {
+        set = server_ops::set_grab_default(s.conf, key, std::nullopt);
+        REQUIRE_MESSAGE(set.has_value(), key);
+    }
+    CHECK_FALSE(set->log);
+    CHECK_FALSE(set->log_file);
+    CHECK_FALSE(set->log_keep);
+    CHECK(s.read("grab.conf").find("log") == std::string::npos);
+    CHECK(s.read("grab.conf").find("name_replace = _") != std::string::npos);
 }
 
 TEST_CASE("a change starts from grab.conf as it is now, not as it was loaded (G175)") {

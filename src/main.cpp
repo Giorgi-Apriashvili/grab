@@ -11,6 +11,7 @@
 #include "file_list.hpp"
 #include "gui_state.hpp"
 #include "ini.hpp"
+#include "log.hpp"
 #include "match.hpp"
 #include "notices.hpp"
 #include "process.hpp"
@@ -499,25 +500,56 @@ int main(int argc, char** argv) {
         if (auto note = update::incomplete_folder_note()) std::println(stderr, "grab: {}", *note);
     }
 
-    switch (parsed->action) {
-    case CliAction::help:
+    if (parsed->action == CliAction::help) {
         std::print("{}", usage());
         return exit_ok;
-    case CliAction::version:
+    }
+    if (parsed->action == CliAction::version) {
         std::println("grab {}", GRAB_VERSION);
         return exit_ok;
-    case CliAction::init:
-        return do_init(parsed->opts.config.value_or(default_grab_config_path()));
-    case CliAction::config:
-        return do_config(parsed->opts.config.value_or(default_grab_config_path()));
-    case CliAction::update:
-        return update::run(parsed->opts.check);
-    case CliAction::server:
-        return run_server_command(parsed->opts);
-    case CliAction::upload:
-        return run_upload_command(parsed->opts);
-    case CliAction::run:
-        return run(parsed->opts);
     }
-    return exit_usage;
+
+    // grab's log (log.hpp): [grab]'s log keys as grab.conf holds them now, read quietly (a file
+    // that can't be read is said where the command loads it for real). The run's start names the
+    // command and what it was given, never the arguments as typed (nothing on the command line is
+    // a secret today, and nothing here would make one so) and never TARGET, which is the search
+    // words when it isn't a path (SETTINGS.md 3.9: never written): the download lines name what
+    // was fetched.
+    const auto& opts = parsed->opts;
+    const auto cfg_path = opts.config.value_or(default_grab_config_path());
+    log::set_program("cli");
+    log::apply(cfg_path);
+    log::on_failure([](const std::string& why) {
+        if (why.empty()) return; // it works again: nothing to say here
+        std::println(stderr, "grab: couldn't write its log ({}); it goes on without it", why);
+    });
+    const char* action = parsed->action == CliAction::init     ? "--init"
+                         : parsed->action == CliAction::config ? "config"
+                         : parsed->action == CliAction::update ? "update"
+                         : parsed->action == CliAction::server ? "server"
+                         : parsed->action == CliAction::upload ? "upload"
+                                                                : "grab";
+    std::vector<std::string> start{std::format("grab {}", GRAB_VERSION), action};
+    if (parsed->action == CliAction::server) start.push_back(util::join(opts.server_args, " "));
+    if (opts.remote) start.push_back("-r " + *opts.remote);
+    for (const auto& l : opts.locals) start.push_back(l);
+    if (parsed->action == CliAction::upload) start.push_back("-> " + opts.remote_dir);
+    if (opts.dest) start.push_back("-> " + util::path_to_utf8(*opts.dest));
+    if (opts.dry_run) start.emplace_back("-n");
+    start.push_back(util::path_to_utf8(cfg_path));
+    log::write("start", start);
+
+    int code = exit_usage;
+    switch (parsed->action) {
+    case CliAction::help:
+    case CliAction::version: break; // answered above
+    case CliAction::init: code = do_init(cfg_path); break;
+    case CliAction::config: code = do_config(cfg_path); break;
+    case CliAction::update: code = update::run(opts.check); break;
+    case CliAction::server: code = run_server_command(opts); break;
+    case CliAction::upload: code = run_upload_command(opts); break;
+    case CliAction::run: code = run(opts); break;
+    }
+    log::write("stop", {std::format("exit code {}", code)});
+    return code;
 }

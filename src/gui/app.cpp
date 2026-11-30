@@ -13,6 +13,7 @@
 #include "ini.hpp"
 #include "listing.hpp"
 #include "local_name.hpp"
+#include "log.hpp"
 #include "notices.hpp"
 #include "open_file.hpp"
 #include "pins.hpp"
@@ -245,6 +246,30 @@ App::App(Host host, std::filesystem::path config_path, std::filesystem::path sta
     verify_downloads_ = state_.verify_downloads;
     auto_retry_.set(state_.auto_retry);
     apply_formats();
+    // grab's log (log.hpp): [grab]'s keys as grab.conf holds them now (read again when Settings
+    // opens and after each change there); a log that can't be written is said once, in the banner,
+    // and Settings' status line follows it both ways (an empty why: it is written again).
+    log::set_program("gui");
+    log::apply(config_path_);
+    log::on_failure([this](const std::string& why) {
+        host_.defer([this, why] {
+            if (why.empty()) {
+                if (page_ready_) post_log_status();
+                return;
+            }
+            const std::string text = std::format("grab couldn't write its log ({}); it goes on without it.", why);
+            if (!page_ready_) {
+                notices_.push_back(text);
+                return;
+            }
+            Value v = Value::make_object();
+            v.set("type", str("error"));
+            v.set("message", str(text));
+            post(v);
+            post_log_status();
+        });
+    });
+    log::write("start", {std::format("grab-gui {}", GRAB_VERSION), util::path_to_utf8(config_path_)});
     upload_existing_ = upload::parse_existing(state_.upload_existing).value_or(upload::Existing::ask);
     // The speed limits that hold now; the first tick() tells the page and drops a change that no
     // longer holds.
@@ -348,6 +373,8 @@ App::~App() {
 void App::close() {
     if (closed_) return;
     closed_ = true;
+    log::write("stop", {"grab-gui"});
+    log::on_failure({}); // nothing deferred onto a window that is going
     // First what outlives the program: running downloads are saved as unfinished (marked to go
     // on by themselves when an update restarts grab-gui), however the threads end below.
     save_state();
@@ -1149,8 +1176,19 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
     } else if (type == "clearFinished") {
         clear_finished();
     } else if (type == "openFolder") {
-        const int id = int_of(*msg, "id");
-        host_.defer([this, id] { open_item_folder(id); });
+        // A download's folder ({id}), or Settings → Logging's log folder ({which: 'log'}).
+        if (msg->string_of("which") == "log") {
+            host_.defer([this] { open_log_folder(); });
+        } else {
+            const int id = int_of(*msg, "id");
+            host_.defer([this, id] { open_item_folder(id); });
+        }
+    } else if (type == "pickSaveFile") {
+        // Settings → Logging's Choose…: a Save As dialog, not from inside WebView2's handler.
+        std::filesystem::path current = util::path_from_utf8(msg->string_of("current").value_or(""));
+        host_.defer([this, current = std::move(current)] { pick_log_file(current); });
+    } else if (type == "clearLogs") {
+        clear_logs();
     } else if (type == "pickFile") {
         std::wstring current = util::to_wide(msg->string_of("current").value_or(""));
         host_.defer([this, current = std::move(current)] { pick_file(current); });
@@ -1733,6 +1771,7 @@ void App::start_refresh(const std::string& server, bool asked) {
                              : std::expected<file_list::List, std::string>(std::unexpected(ready.error()));
         walk.reset();
         if (!fetched) act.failed();
+        log::write("list", {server, fetched ? std::format("{} entries", fetched->entries.size()) : "failed: " + fetched.error()});
         if (fetched) (void)file_list::save(file_list::path_for(lists_dir_, server), *fetched);
         const bool answered = fetched.has_value();
         bool again = false; // Browse changed the server meanwhile (files_changed): fetched once more
@@ -2297,6 +2336,97 @@ void App::pick_file(std::wstring current) {
     post(v);
 }
 
+std::optional<std::filesystem::path> App::pick_save_file(const std::filesystem::path& current) const {
+    ComPtr<IFileSaveDialog> dialog;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
+        return std::nullopt;
+    }
+    DWORD options = 0;
+    dialog->GetOptions(&options);
+    options |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+    options &= ~static_cast<DWORD>(FOS_OVERWRITEPROMPT); // grab appends to a file that is there
+    dialog->SetOptions(options);
+    dialog->SetTitle(L"Log file");
+    const std::array<COMDLG_FILTERSPEC, 2> types{{{.pszName = L"Log files (*.log)", .pszSpec = L"*.log"},
+                                                  {.pszName = L"All files", .pszSpec = L"*.*"}}};
+    dialog->SetFileTypes(static_cast<UINT>(types.size()), types.data());
+    dialog->SetDefaultExtension(L"log");
+    dialog->SetFileName(current.filename().c_str());
+    // Start in the file's folder, or its nearest existing parent.
+    std::filesystem::path start = current.parent_path();
+    std::error_code ec;
+    while (!start.empty() && !std::filesystem::is_directory(start, ec)) {
+        if (start == start.parent_path()) break;
+        start = start.parent_path();
+    }
+    ComPtr<IShellItem> folder;
+    if (!start.empty() && SUCCEEDED(SHCreateItemFromParsingName(start.c_str(), nullptr, IID_PPV_ARGS(&folder)))) {
+        dialog->SetFolder(folder.Get());
+    }
+    if (FAILED(dialog->Show(host_.hwnd))) return std::nullopt; // cancelled
+    ComPtr<IShellItem> result;
+    PWSTR path = nullptr;
+    if (FAILED(dialog->GetResult(&result)) || FAILED(result->GetDisplayName(SIGDN_FILESYSPATH, &path))) return std::nullopt;
+    std::filesystem::path picked(path);
+    CoTaskMemFree(path);
+    return picked;
+}
+
+void App::pick_log_file(std::filesystem::path current) {
+    if (current.empty()) current = log::file();
+    const auto picked = pick_save_file(current);
+    if (!picked) return;
+    Value v = Value::make_object();
+    v.set("type", str("fileSaved"));
+    v.set("purpose", str("log"));
+    v.set("path", str(util::path_to_utf8(*picked)));
+    post(v);
+}
+
+void App::apply_log(const GrabDefaults& defaults) const { log::configure(log::settings_of(defaults), config_path_); }
+
+json::Value App::log_status_json() const {
+    const auto s = log::status();
+    Value v = Value::make_object();
+    v.set("on", Value::make_bool(log::on()));
+    v.set("path", str(util::path_to_utf8(s.path)));
+    v.set("folder", str(util::path_to_utf8(s.path.parent_path())));
+    v.set("defaultFile", str(util::path_to_utf8(log::default_file(config_path_))));
+    v.set("bytes", num(static_cast<double>(s.bytes)));
+    v.set("error", str(s.error)); // why the last write failed; "" when it worked
+    // The page's words for the hints: the cap and log_keep's range.
+    v.set("capMiB", num(static_cast<double>(log::cap()) / (1024 * 1024)));
+    v.set("defaultKeep", num(log::default_keep));
+    v.set("minKeep", num(min_log_keep));
+    v.set("maxKeep", num(max_log_keep));
+    return v;
+}
+
+void App::post_log_status() const {
+    Value v = Value::make_object();
+    v.set("type", str("logStatus"));
+    v.set("status", log_status_json());
+    post(v);
+}
+
+void App::open_log_folder() const {
+    const auto file = log::file();
+    std::error_code ec;
+    std::filesystem::create_directories(file.parent_path(), ec);
+    show_in_explorer(file); // selected when it exists, else its folder
+}
+
+void App::clear_logs() {
+    const auto cleared = log::clear();
+    Value v = Value::make_object();
+    v.set("type", str("logsCleared"));
+    v.set("deleted", num(cleared.value_or(0)));
+    if (!cleared) v.set("error", str(cleared.error()));
+    v.set("status", log_status_json());
+    post(v);
+    if (cleared) log::write("log", {"cleared", std::format("{} file(s) deleted", *cleared)});
+}
+
 // Like `grab config`: [grab] editor, $VISUAL, $EDITOR, else Notepad. Started, not waited for.
 void App::open_config() const {
     std::error_code ec;
@@ -2373,6 +2503,7 @@ std::expected<server_ops::Env, std::string> App::load_env() const {
 }
 
 void App::post_servers(const server_ops::Env& env) const {
+    apply_log(env.cfg.defaults); // a hand edit of grab.conf's log keys reaches the window here
     const auto learned = load_learned_limits(limits_path_);
     // Read once for every server's Edit offer below, not once per server.
     const auto store = passwords::load(env.passwords);
@@ -3309,6 +3440,12 @@ json::Value App::connection_json(const GrabDefaults& defaults) const {
     // Transfers' replacement character, the other [grab] setting the page changes; null: the
     // look-alikes.
     v.set("nameReplace", defaults.name_replace.empty() ? Value{} : str(defaults.name_replace));
+    // Logging's keys (log.hpp): the switch, the file (null: the default) and the older files kept
+    // (null: not set, 1), with the log's standing now.
+    v.set("log", Value::make_bool(defaults.log));
+    v.set("logFile", defaults.log_file ? str(util::path_to_utf8(*defaults.log_file)) : Value{});
+    v.set("logKeep", defaults.log_keep ? num(*defaults.log_keep) : Value{});
+    v.set("logStatus", log_status_json());
     // grab's own, which a blank one means, and the proxy's least time to connect.
     Value builtin = Value::make_object();
     builtin.set("connectTimeout", num(static_cast<double>(ssh::Target{}.connect_timeout.count()) / 1000));
@@ -3400,14 +3537,19 @@ void App::set_setting(const Value& msg) {
         held.set("minutes", num(state_.auto_retry.minutes));
         return answer(std::move(held), saved ? std::string() : saved.error());
     }
-    // grab.conf [grab]: whole seconds (0 is off for the time to connect), tries and the names'
-    // replacement character, checked here and again by the load (set_grab_default).
+    // grab.conf [grab]: whole seconds (0 is off for the time to connect), tries, the names'
+    // replacement character and the log's keys, checked here and again by the load
+    // (set_grab_default).
     const char* conf = key == "connectTimeout" ? "connect_timeout"
                        : key == "ioTimeout"    ? "io_timeout"
                        : key == "retries"      ? "retries"
                        : key == "nameReplace"  ? "name_replace"
+                       : key == "log"          ? "log"
+                       : key == "logFile"      ? "log_file"
+                       : key == "logKeep"      ? "log_keep"
                                                : nullptr;
     if (conf == nullptr) return;
+    const bool log_key = key.starts_with("log");
     std::optional<std::string> written;
     // What grab.conf holds, so the page shows it again after a refusal.
     auto held_now = [&] {
@@ -3421,6 +3563,26 @@ void App::set_setting(const Value& msg) {
         if (value->kind != Value::Kind::string) return answer(held_now(), "one character only");
         if (const auto why = local::replace_problem(value->str); !why.empty()) return answer(held_now(), why);
         if (!value->str.empty()) written = name_replace_value(value->str);
+    } else if (key == "log") {
+        // On is the line; off (false or null) removes it, as blank means off.
+        if (!blank && value->kind != Value::Kind::boolean) return answer(held_now(), "on or off");
+        if (!blank && value->boolean) written = "on";
+    } else if (!blank && key == "logFile") {
+        // The full path of a file grab can write now (log::probe makes its folder and opens it for
+        // appending); null is the default file.
+        if (value->kind != Value::Kind::string) return answer(held_now(), "the full path of a file");
+        const auto p = util::path_from_utf8(value->str);
+        if (!p.is_absolute() || !p.has_filename()) {
+            return answer(held_now(), R"(the full path of a file (such as C:\Users\alice\grab.log))");
+        }
+        if (auto writable = log::probe(p); !writable) return answer(held_now(), "grab can't write there: " + writable.error());
+        written = value->str;
+    } else if (!blank && key == "logKeep") {
+        const double n = value->kind == Value::Kind::number ? value->number : -2;
+        if (n != std::floor(n) || n < min_log_keep || n > max_log_keep) {
+            return answer(Value{}, std::format("a whole number from {} (all of them) to {}", min_log_keep, max_log_keep));
+        }
+        written = std::to_string(static_cast<int>(n));
     } else if (!blank) {
         const double n = value->kind == Value::Kind::number ? value->number : -1;
         const bool whole = n == std::floor(n);
@@ -3437,9 +3599,16 @@ void App::set_setting(const Value& msg) {
     }
     auto set = server_ops::set_grab_default(config_path_, conf, written);
     if (!set) return answer(held_now(), set.error());
+    if (log_key) {
+        // Applied at once; a log just switched on gets the line about it (set_grab_default wrote
+        // its line while the log was still off).
+        apply_log(*set);
+        if (key == "log" && set->log) log::write("setting", {"[grab] log", "on"});
+    }
     const Value now = connection_json(*set);
     const Value* held = now.find(key);
     answer(held != nullptr ? *held : Value{}, {});
+    if (log_key) post_log_status();
 }
 
 void App::file_action(const Value& msg) {
@@ -3932,6 +4101,19 @@ void App::worker_loop(std::stop_token stop) {
         }
         request_save();
         dirty_ = true;
+        // The log (log.hpp): the transfer's start, by its server and what goes where, and its end.
+        std::string kind;
+        std::string server;
+        std::string what;
+        std::string where;
+        {
+            std::lock_guard lock(mutex_);
+            kind = is_up(*item) ? "upload" : "download";
+            server = item->remote;
+            what = is_up(*item) ? util::path_to_utf8(item->source) : item->path;
+            where = is_up(*item) ? item->into : util::path_to_utf8(item->dest);
+        }
+        log::write(kind, {"start", server, what, where});
         run_item(item, stop);
         wake_.notify_all(); // a slot is free for the next queued download
         request_save(true); // soon: a download ended
@@ -3940,12 +4122,14 @@ void App::worker_loop(std::stop_token stop) {
         Status status{};
         std::string name;
         std::string error;
+        std::string checked; // what verifying found, when it ran
         bool again = false; // waits to be tried again by itself
         {
             std::lock_guard lock(mutex_);
             status = item->status;
             name = item->name;
             error = item->error;
+            if (item->check != verify::Mark::none) checked = item->note;
             // Auto-retry (auto_retry.hpp): a failure by its connection waits for another try; the
             // end of a try decides for the others waiting on its server.
             using auto_retry::End;
@@ -3958,6 +4142,12 @@ void App::worker_loop(std::stop_token stop) {
                                                        : End::stopped;
             again = auto_retry_.ended(item->id, item->remote, end, auto_retry::Clock::now());
         }
+        // Its end: how, then only what there is to say (the error, Verify's result, another try).
+        std::vector<std::string> ended{status_name(static_cast<int>(status)), server, what};
+        if (!error.empty()) ended.push_back(error);
+        if (!checked.empty()) ended.push_back(checked);
+        if (again) ended.emplace_back("to be tried again by itself");
+        log::write(kind, ended);
         if (again) dirty_ = true;
         // A failure that waits to be tried again by itself isn't the end of it: its row says so.
         if ((status == Status::done || (status == Status::failed && !again)) && host_.on_finished) {
@@ -4054,6 +4244,7 @@ void App::on_budget_learned(const std::string& server, int budget) {
         std::lock_guard lock(mutex_);
         learned_[server] = budget;
     }
+    log::write("connections", {server, std::format("refused: using {}", budget)});
     report_save("the learned connection limits", save_learned_limit(limits_path_, server, budget), limits_unsaved_);
 }
 

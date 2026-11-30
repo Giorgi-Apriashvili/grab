@@ -12,6 +12,7 @@
 #include "file_list.hpp"
 #include "gui_state.hpp"
 #include "json.hpp"
+#include "log.hpp"
 #include "pins.hpp"
 #include "rclone_encoding.hpp"
 #include "server_files.hpp"
@@ -232,6 +233,9 @@ void App::start_files_task(int token, bool change, std::string what, std::functi
                 }
                 const std::string what = raw->what;
                 raw->over = true;
+                // The change and how it ended, for grab's log (log.hpp): its words ("Renaming x",
+                // "Deleting 3 items") and what it said.
+                if (ended) log::write("files", {what, ended->first ? "ok" : "failed", ended->second});
                 if (ended && !files_closing_ && host_.on_change_ended) host_.on_change_ended(what, ended->first, ended->second);
             });
             return;

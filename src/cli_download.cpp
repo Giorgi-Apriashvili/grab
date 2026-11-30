@@ -8,6 +8,7 @@
 #include "folder_job.hpp"
 #include "gui_state.hpp"
 #include "local_name.hpp"
+#include "log.hpp"
 #include "process.hpp"
 #include "progress_line.hpp"
 #include "quote.hpp"
@@ -66,7 +67,15 @@ struct Session {
     std::shared_ptr<ssh::Pool> pool = nullptr;
     // How its downloads name their files on this PC ([grab] name_replace, read as it starts).
     local::Mapping mapping = {};
+    // What the pick's end line in grab's log says beside how it ended (log.hpp): the failure's
+    // words as stderr had them, or what verifying found.
+    std::string* said = nullptr;
 };
+
+// Keeps `text` for the log's end line of the pick being fetched.
+void say(const Session& s, std::string text) {
+    if (s.said != nullptr) *s.said = std::move(text);
+}
 
 // What a verification of download `id` needs from the session.
 verify::Request verify_request(const Session& s, int id) {
@@ -138,18 +147,21 @@ int fetch_file(const Session& s, const std::string& path, int id, std::filesyste
         if (choice == existing::Choice::skip) {
             fetch::discard(target, path, {}, rclone_remote); // what was fetched for it won't be used (G74)
             s.line.finish("skipped: your file is kept");
+            say(s, "skipped: your file is kept");
             return 0;
         }
         if (choice == existing::Choice::keep_both) {
             // A copy an earlier run kept that already is the server's file (review G112).
             if (const auto kept = existing::kept_copy(target, result.size, util::parse_rfc3339(result.modtime))) {
                 s.line.finish(std::format("already there as {}, nothing fetched", util::path_to_utf8(kept->filename())));
+                say(s, "already there, nothing fetched");
                 return 0;
             }
             const auto second = existing::second_copy(target);
             if (!second) {
                 s.line.clear();
                 std::println(stderr, "grab: error: no free name for a second copy next to {}", util::path_to_utf8(target));
+                say(s, "no free name for a second copy");
                 return exit_download_failed;
             }
             // What was fetched goes on under the new name, done already if it was complete (G74).
@@ -171,6 +183,7 @@ int fetch_file(const Session& s, const std::string& path, int id, std::filesyste
     case fetch::Outcome::done: {
         if (result.present) {
             s.line.finish("already there, nothing fetched");
+            say(s, "already there, nothing fetched");
             return 0;
         }
         std::error_code ec;
@@ -188,8 +201,10 @@ int fetch_file(const Session& s, const std::string& path, int id, std::filesyste
         }
         if (s.stop.stop_requested()) {
             s.line.finish("stopped while verifying: the file is complete, but not verified");
+            say(s, "stopped while verifying: the file is complete, but not verified");
             return proc::exit_stopped;
         }
+        say(s, verify::summary(checked));
         switch (checked.files.front().verdict) {
         case verify::Verdict::differs:
         case verify::Verdict::missing:
@@ -222,6 +237,7 @@ int fetch_file(const Session& s, const std::string& path, int id, std::filesyste
     }
     s.line.clear();
     std::println(stderr, "grab: error: {}", result.error);
+    say(s, result.error);
     if (fetch::saved_progress(target, path, {}, rclone_remote)) {
         std::println(stderr, "grab: what was fetched is kept; run the same command again to continue");
     }
@@ -275,6 +291,7 @@ int fetch_folder(const Session& s, const std::string& path, int id, const std::f
     if (auto listed = folder::list(job, tree, m, s.stop); !listed) {
         s.line.clear();
         std::println(stderr, "grab: error: {}", listed.error());
+        say(s, listed.error());
         return exit_download_failed;
     }
     if (s.stop.stop_requested()) {
@@ -329,6 +346,7 @@ int fetch_folder(const Session& s, const std::string& path, int id, const std::f
     if (const auto free = space::free_bytes(s.dest); free && needed > *free) {
         s.line.clear();
         std::println(stderr, "grab: error: {}", space::shortage(space::drive_of(s.dest), needed, *free));
+        say(s, space::shortage(space::drive_of(s.dest), needed, *free));
         return exit_download_failed;
     }
     {
@@ -369,17 +387,20 @@ int fetch_folder(const Session& s, const std::string& path, int id, const std::f
         s.line.clear();
         std::print(stderr, "{}", progress::folder_failed(folder::failed_text(o), checked_text));
         std::fflush(stderr);
+        say(s, folder::failed_text(o) + (checked_text.empty() ? "" : "; " + checked_text));
         return exit_download_failed;
     }
     if (already == t.files && t.files > 0) {
         s.line.finish(std::format("already there, nothing fetched ({} file{}, {})", t.files, t.files == 1 ? "" : "s",
                                   util::format_size(t.total)));
+        say(s, "already there, nothing fetched");
         return 0;
     }
     std::string text = progress::done(t.total, t.bytes - std::min(before, t.bytes), seconds_since(start), t.files);
     if (already > 0) text += std::format("; {} {} already there", already, already == 1 ? "was" : "were");
     s.line.finish(text);
     if (!checked_text.empty()) s.line.finish(checked_text);
+    say(s, checked_text);
     return 0;
 }
 
@@ -522,6 +543,8 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
     s.for_rest = &for_rest;
     s.several = paths.size() > 1;
     s.mapping = engine::mapping(ctx);
+    std::string logged; // of the pick being fetched, for the log's end line
+    s.said = &logged;
     if (opts.verbose) {
         s.trace = [&line](const std::vector<std::string>& argv) { line.message("+ " + quote::display_cmdline(argv)); };
         std::println(stderr, "grab: up to {} connections to {}", budget, server);
@@ -614,9 +637,23 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
         std::println(stderr, "grab: {}{} {}  ->  {}{}", mode_noun(opts.mode), position,
                      remote_spec(ctx.settings.rclone_remote, path), util::path_to_utf8(targets[i]),
                      renamed ? "  (another pick has that name)" : "");
+        // The log (log.hpp): the transfer's start and its end, by the server, the path and where it
+        // went; then its time and, when there is something to say, the words of a failure as
+        // stderr had them or what verifying found. [q]uit at a question is "quit", not a failure.
+        log::write("download", {"start", server, path, util::path_to_utf8(targets[i])});
+        logged.clear();
+        const auto started = std::chrono::steady_clock::now();
         const int code = opts.mode == Mode::file
                              ? fetch_file(s, path, id, targets[i])
                              : fetch_folder(s, path, id, renamed ? targets[i].filename() : std::filesystem::path());
+        const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+        std::vector<std::string> ended{code == 0                    ? "done"
+                                       : code == proc::exit_stopped ? "stopped"
+                                       : code == exit_aborted       ? "quit"
+                                                                    : "failed",
+                                       server, path, std::format("{:.1f} s", static_cast<double>(took.count()) / 1000)};
+        if (!logged.empty()) ended.push_back(logged);
+        log::write("download", ended);
         if (code == 0) {
             ++tally.done;
             continue;

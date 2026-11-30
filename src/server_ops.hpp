@@ -253,9 +253,10 @@ struct ProxyOffer {
 
 [[nodiscard]] std::expected<void, std::string> set_default(const Env& env, std::string_view name);
 
-// Settings → Connection and Transfers (SETTINGS.md 3.4, 3.5): [grab]'s `key` (connect_timeout,
-// io_timeout, retries or name_replace) set to `value` as grab.conf takes it ("45s", "off", "3",
-// "_", name_replace_value's "\" \""), or its line removed (nullopt: Default),
+// Settings → Connection, Transfers and Logging (SETTINGS.md 3.4, 3.5, 3.9): [grab]'s `key`
+// (connect_timeout, io_timeout, retries, name_replace, log, log_file or log_keep) set to `value` as
+// grab.conf takes it ("45s", "off", "3", "_", name_replace_value's "\" \"", "on", a full path,
+// "-1"), or its line removed (nullopt: Default), and the change written to the log (log.hpp),
 // under the settings lock and only when grab.conf reads back with it (parse_grab_config's checks,
 // which name the key). grab.conf is made when it isn't there yet. [grab]'s defaults as they are then.
 [[nodiscard]] std::expected<GrabDefaults, std::string> set_grab_default(const std::filesystem::path& grab_conf,

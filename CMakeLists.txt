@@ -46,6 +46,7 @@ add_library(grab_core STATIC
     src/process.cpp
     src/json.cpp
     src/update.cpp
+    src/log.cpp
     src/engine.cpp
     src/existing.cpp
     src/file_type.cpp

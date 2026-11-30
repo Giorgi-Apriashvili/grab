@@ -6,8 +6,8 @@
 // grip and the head's free space; uploads in the window and drops from Explorer, UPLOADS.md chunks 3
 // and 4; Settings → Appearance; Browse's changes on a server; Quick access's pinned folders and the
 // address field's error, PINS.md chunk 2; Settings' categories and Find a setting, SETTINGS.md chunk
-// 1; Settings → Connection, the server form's Connection group and auto-retry's rows, chunk 2a), run
-// in headless Edge by run_page_test.ps1.
+// 1; Settings → Connection, the server form's Connection group and auto-retry's rows, chunk 2a;
+// Settings → Logging, chunk 4), run in headless Edge by run_page_test.ps1.
 const out = [];
 window.pageTestOut = out; // read by run_page_test.ps1 when test.js never finishes, to name where it stopped
 let failed = 0;
@@ -2966,13 +2966,15 @@ try {
       [$('.settings-head .title').textContent, $('#settings-tabs').getAttribute('role'), $('#settings-tabs').getAttribute('aria-orientation'),
         tabs().map((t) => [t.textContent, t.getAttribute('role'), t.getAttribute('aria-controls')])],
       ['Settings', 'tablist', 'vertical', [['Servers', 'tab', 'page-servers'], ['Connection', 'tab', 'page-connection'],
-        ['Transfers', 'tab', 'page-transfers'], ['Interface', 'tab', 'page-interface'], ['Updates', 'tab', 'page-updates']]]);
+        ['Transfers', 'tab', 'page-transfers'], ['Interface', 'tab', 'page-interface'], ['Updates', 'tab', 'page-updates'],
+        ['Logging', 'tab', 'page-logging']]]);
     check('settings: each page a tab panel named by its heading',
       SETTINGS_PAGES.map((p) => {
         const el = $(`#page-${p.id}`);
         return [el.getAttribute('role'), $(`#${el.getAttribute('aria-labelledby')}`).firstChild.textContent];
       }),
-      [['tabpanel', 'Servers'], ['tabpanel', 'Connection'], ['tabpanel', 'Transfers'], ['tabpanel', 'Interface'], ['tabpanel', 'Updates']]);
+      [['tabpanel', 'Servers'], ['tabpanel', 'Connection'], ['tabpanel', 'Transfers'], ['tabpanel', 'Interface'], ['tabpanel', 'Updates'],
+        ['tabpanel', 'Logging']]);
     const where = (sel) => $(sel).closest('.settings-page').id;
     check('settings: each of today\'s settings on its category\'s page',
       ['#server-list', '#server-form', '#add-server', '#parallel-panel', '#downloads-panel', '#uploads-panel', '#schedule-panel',
@@ -3006,7 +3008,7 @@ try {
       'ArrowDown:true:connection|page-connection:tab-connection', 'ArrowDown:true:transfers|page-transfers:tab-transfers',
       'ArrowDown:true:interface|page-interface:tab-interface', 'ArrowDown:true:updates|page-updates:tab-updates',
       'ArrowUp:true:interface|page-interface:tab-interface', 'Home:true:servers|page-servers:tab-servers',
-      'End:true:updates|page-updates:tab-updates', 'ArrowDown:true:servers|page-servers:tab-servers']);
+      'End:true:logging|page-logging:tab-logging', 'ArrowDown:true:servers|page-servers:tab-servers']);
     check('settings: ... the shown one is the Tab stop; other keys and Alt+↓ are left alone', [stops(), press('a'), press('ArrowDown', { altKey: true }), page()],
       [['servers'], false, false, 'servers|page-servers']);
     $('#tab-transfers').click();
@@ -3018,8 +3020,8 @@ try {
       stepped.push(`${press(k, mods)}:${chosen()}:${at()}`);
     }
     check('settings: Ctrl+Tab and Ctrl+PgDn the next category, Ctrl+Shift+Tab and Ctrl+PgUp the one before, around the ends', stepped,
-      ['true:interface:tab-interface', 'true:updates:tab-updates', 'true:servers:tab-servers', 'true:updates:tab-updates',
-        'true:servers:tab-servers', 'true:updates:tab-updates', 'true:interface:tab-interface', 'true:transfers:tab-transfers']);
+      ['true:interface:tab-interface', 'true:updates:tab-updates', 'true:logging:tab-logging', 'true:updates:tab-updates',
+        'true:logging:tab-logging', 'true:updates:tab-updates', 'true:interface:tab-interface', 'true:transfers:tab-transfers']);
     $('#verify-on').focus();
     $('#find-setting').value = 'abc';
     check('settings: Ctrl+F goes to Find, its words selected', [press('f', { ctrlKey: true }), at(), $('#find-setting').selectionStart,
@@ -3384,8 +3386,8 @@ try {
     check('settings: one category shaded: the chosen one, or the one under the pointer while the chosen keeps its bar (none in a gap); ' +
       'the page stays',
       [before, over, overChosen, overGap, shades()],
-      [['', '', 'sel', '', ''], [['', '', '', 'hover', ''], true, 'transfers|page-transfers'], ['', '', 'sel', '', ''], ['', '', '', '', ''],
-        ['', '', 'sel', '', '']]);
+      [['', '', 'sel', '', '', ''], [['', '', '', 'hover', '', ''], true, 'transfers|page-transfers'], ['', '', 'sel', '', '', ''],
+        ['', '', '', '', '', ''], ['', '', 'sel', '', '', '']]);
     // The pointer resting on a category, the keys move the choice: the shade goes with it.
     $('#tab-updates').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
     tab.focus();
@@ -3394,7 +3396,7 @@ try {
     $('#tab-servers').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
     press('Tab', { ctrlKey: true });
     check('settings: a key after the pointer: only the chosen category shaded (↓, Ctrl+Tab)', [keyedShade, [page(), shades()]],
-      [['interface|page-interface', ['', '', '', 'sel', '']], ['updates|page-updates', ['', '', '', '', 'sel']]]);
+      [['interface|page-interface', ['', '', '', 'sel', '', '']], ['updates|page-updates', ['', '', '', '', 'sel', '']]]);
     $('#settings-tabs').dispatchEvent(new PointerEvent('pointerleave'));
     closeSettings();
     clearTimeout(settings.foundTimer);
@@ -4198,6 +4200,238 @@ try {
     renderBrowseBar();
     settings.asked.clear();
     showSettingsPage('servers');
+    sent.length = 0;
+  }
+
+  // ---- Settings → Logging (SETTINGS.md 3.9, decision 8 with the user's additions, chunk 4) ---------
+  // The Logging category after Updates; the switch (setSetting log), the file with Choose… (pickSaveFile,
+  // fileSaved, setSetting logFile and the host's refusal under the field), Open folder and Default; the
+  // older files kept as a number box (-1 all of them, 0 none; Default); the status line from the
+  // host's logStatus; Clear logs with its question, Cancel keeping, OK sending clearLogs, and what the
+  // host said; Find's words; the least window.
+  {
+    settings.asked.clear();
+    const status = () => $('#settings-status').textContent;
+    const quiet = () => { clearTimeout(settings.savedTimer); settings.saved = null; renderStatus(); };
+    const press = (k, mods = {}, target = document.activeElement || document.body) => {
+      const ev = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...mods });
+      target.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+    const typeIn = (sel, text) => {
+      const box = $(sel);
+      box.focus();
+      box.value = text;
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const flat = (sel) => $(sel).textContent.replace(/\s+/g, ' ').trim();
+    const connWas = { values: { ...conn.values }, builtin: { ...conn.builtin }, autoRetry: { ...conn.autoRetry } };
+    const defaultFile = 'C:\\Users\\u\\AppData\\Local\\grab\\logs\\grab.log';
+    const logStatus = (over) => ({ on: false, path: defaultFile, folder: 'C:\\Users\\u\\AppData\\Local\\grab\\logs', defaultFile,
+      bytes: 0, error: '', capMiB: 10, defaultKeep: 1, minKeep: -1, maxKeep: 99, ...over });
+    onInit({ type: 'init', version: '0.0.0', remotes: state.remotes, remote: state.remote, destinations: {}, theme: state.theme,
+      connection: { connectTimeout: null, ioTimeout: null, retries: null, nameReplace: null, log: false, logFile: null, logKeep: null,
+        logStatus: logStatus(), builtin: { connectTimeout: 30, ioTimeout: 30, retries: 6, maxRetries: 30, proxyConnect: 120, logKeep: 1 },
+        autoRetry: { on: false, times: 3, minutes: 5 } } });
+    openSettings(false, 'logging');
+    const tabs = [...$('#settings-tabs').querySelectorAll('[role=tab]')].map((t) => t.dataset.page);
+    check('logging: a category after Updates, its page a tab panel named Logging, with the switch, the files kept and Clear logs',
+      [tabs.slice(-2), $('#page-logging').hidden, $('#page-logging').getAttribute('role'), $('#page-logging-title').textContent,
+        [...$('#page-logging').querySelectorAll(':scope > section.setting')].map((x) => x.id)],
+      [['updates', 'logging'], false, 'tabpanel', 'Logging', ['log-panel', 'log-keep-panel', 'log-clear-panel']]);
+    check('logging: off by default: the switch off, the default file shown with no Default link, the status says off; the box blank with 1 as its placeholder',
+      [$('#log-on').checked, $('#log-file').textContent, $('#log-file').title, $('#log-file-default').hidden, flat('#log-status'),
+        $('#log-status').classList.contains('bad'), $('#log-keep').value, $('#log-keep').placeholder, flat('#log-keep-set .unit'),
+        $('#log-keep-set .num-default').hidden, $('#log-keep-default').textContent],
+      [false, defaultFile, defaultFile, true, 'Off: nothing is written.', false, '', '1', 'file', true, 'Default: 1 older file.']);
+    check('logging: the hints: what is never written, the cap and the names, 0 and -1, what Clear deletes and nothing else',
+      [['Passwords, passphrases, proxy passwords and keys are never written', 'nothing can turn that on', 'ISO, with the UTC offset',
+        'gui or cli', 'never stops a download', 'says so once'].map((w) => flat('#log-hint').includes(w)),
+        $('#log-cap').textContent, $('#log-rotated').textContent, ['0 keeps none', '-1 keeps every one'].map((w) => flat('#log-keep-panel').includes(w)),
+        flat('#log-clear-names'), flat('#log-clear-panel').includes('Nothing else in that folder is touched')],
+      [[true, true, true, true, true, true], '10 MiB', 'grab.1.log', [true, true],
+        'grab.log and its older files (grab.1.log, …) in C:\\Users\\u\\AppData\\Local\\grab\\logs', true]);
+
+    // The switch: setSetting log, "Saved" only with the answer; the status follows logStatus.
+    quiet();
+    sent.length = 0;
+    $('#log-on').click();
+    const switched = [sent.map((m) => [m.type, m.key, m.value]), $('#log-on').checked, status()];
+    onSetting({ type: 'setting', key: 'log', value: true, token: conn.token });
+    check('logging: the switch sends setSetting log; "✓ Saved" only with the answer', [switched, status(), $('#log-on').checked, logs.on],
+      [[[['setSetting', 'log', true]], true, ''], '✓ Saved', true, true]);
+    quiet();
+    onLogStatus({ type: 'logStatus', status: logStatus({ on: true, bytes: 2411724 }) });
+    const writing = [flat('#log-status'), $('#log-status').classList.contains('bad')];
+    onLogStatus({ type: 'logStatus', status: logStatus({ on: true, bytes: 0, error: 'can\'t make C:\\x: Access is denied.' }) });
+    check('logging: the status line: writing to the file with its size; red with why when writing fails',
+      [writing, flat('#log-status'), $('#log-status').classList.contains('bad')],
+      [[`Writing to ${defaultFile} (2.3 MiB).`, false], 'grab can\'t write there: can\'t make C:\\x: Access is denied.', true]);
+    onLogStatus({ type: 'logStatus', status: logStatus({ on: true, bytes: 0 }) });
+    check('logging: nothing written yet', flat('#log-status'), `Writing to ${defaultFile} (nothing yet).`);
+    sent.length = 0;
+    $('#log-on').click();
+    onSetting({ type: 'setting', key: 'log', value: false, token: conn.token, error: '[grab] log: the file is locked' });
+    check('logging: off sends false; a refusal says Not saved and the switch shows what grab holds',
+      [sent.map((m) => [m.type, m.key, m.value]), status(), $('#log-on').checked], [[['setSetting', 'log', false]], 'Not saved: [grab] log: the file is locked', false]);
+    quiet();
+    onSetting({ type: 'setting', key: 'log', value: true, token: conn.token });
+    quiet();
+
+    // Older files kept: a number saved as Connection's, -1 allowed and worded, 0 none; refusals.
+    sent.length = 0;
+    typeIn('#log-keep', '3');
+    const typed = [$('#log-keep-set').classList.contains('pending'), sent.length, flat('#log-keep-set .unit')];
+    const enter = press('Enter');
+    const asked = sent.map((m) => JSON.stringify(m));
+    onSetting({ type: 'setting', key: 'logKeep', value: 3, token: conn.token });
+    check('logging: typing a count edits only (pending); Enter sends setSetting logKeep; "✓ Saved" with the answer; Default shows',
+      [typed, enter, asked, status(), $('#log-keep').value, $('#log-keep-set .num-default').hidden, conn.values.logKeep],
+      [[true, 0, 'files'], true, [JSON.stringify({ type: 'setSetting', key: 'logKeep', value: 3, token: conn.token })], '✓ Saved', '3', false, 3]);
+    quiet();
+    sent.length = 0;
+    typeIn('#log-keep', '-1');
+    const minus = flat('#log-keep-set .unit');
+    $('#log-keep').blur();
+    onSetting({ type: 'setting', key: 'logKeep', value: -1, token: conn.token });
+    typeIn('#log-keep', '0');
+    const zero = flat('#log-keep-set .unit');
+    press('Enter');
+    onSetting({ type: 'setting', key: 'logKeep', value: 0, token: conn.token });
+    typeIn('#log-keep', '1');
+    const one = flat('#log-keep-set .unit');
+    press('Enter');
+    onSetting({ type: 'setting', key: 'logKeep', value: 1, token: conn.token });
+    check('logging: -1 (all of them) is allowed and said; leaving the box saves; 0 and 1 with their units',
+      [sent.map((m) => [m.key, m.value]), minus, zero, one], [[['logKeep', -1], ['logKeep', 0], ['logKeep', 1]], 'files (all of them)', 'files', 'file']);
+    quiet();
+    const refused = [];
+    for (const c of ['-2', '100', 'x', '1.5', '']) {
+      sent.length = 0;
+      typeIn('#log-keep', c);
+      press('Enter');
+      refused.push([c, $('#log-keep-why').hidden, $('#log-keep-why').textContent, sent.map((m) => [m.key, m.value])]);
+    }
+    const why = 'Type a whole number of older files from -1 (all of them) to 99; 0 keeps none.';
+    check('logging: -2, 100, letters and a fraction are refused with the reason, nothing sent; blank is Default',
+      refused, [['-2', false, why, []], ['100', false, why, []], ['x', false, why, []], ['1.5', false, why, []],
+        ['', true, '', [['logKeep', null]]]]);
+    onSetting({ type: 'setting', key: 'logKeep', value: null, token: conn.token });
+    quiet();
+    conn.values.logKeep = 2;
+    renderConnection();
+    sent.length = 0;
+    $('#log-keep-set .num-default').click();
+    onSetting({ type: 'setting', key: 'logKeep', value: null, token: conn.token });
+    check('logging: Default sends null; the box is blank again with Default gone', [sent.map((m) => [m.key, m.value]), $('#log-keep').value,
+      $('#log-keep-set .num-default').hidden, status()], [[['logKeep', null]], '', true, '✓ Saved']);
+    quiet();
+
+    // Choose…: the host's Save As dialog, its pick saved as logFile; the host's refusal under the
+    // field; Default back to the default file; Open folder.
+    sent.length = 0;
+    $('#log-choose').click();
+    check('logging: Choose… asks the host for a Save As dialog at the current file', sent.map((m) => JSON.stringify(m)),
+      [JSON.stringify({ type: 'pickSaveFile', purpose: 'log', current: defaultFile })]);
+    sent.length = 0;
+    onFileSaved({ type: 'fileSaved', purpose: 'log', path: 'D:\\logs\\mine.log' });
+    const picked = sent.map((m) => [m.type, m.key, m.value]);
+    onSetting({ type: 'setting', key: 'logFile', value: null, token: conn.token, error: 'grab can\'t write there: Access is denied.' });
+    check('logging: the pick is sent as setSetting logFile; the host\'s refusal says Not saved, why under the file, the default stays',
+      [picked, status(), $('#log-file-why').hidden, $('#log-file-why').textContent, $('#log-file').textContent, $('#log-file-default').hidden],
+      [[['setSetting', 'logFile', 'D:\\logs\\mine.log']], 'Not saved: grab can\'t write there: Access is denied.', false,
+        'grab can\'t write there: Access is denied.', defaultFile, true]);
+    quiet();
+    onFileSaved({ type: 'fileSaved', purpose: 'dest', path: 'D:\\x' });
+    onFileSaved({ type: 'fileSaved', purpose: 'log', path: '' });
+    check('logging: another purpose or no path sends nothing', sent.length, 1);
+    sent.length = 0;
+    onFileSaved({ type: 'fileSaved', purpose: 'log', path: 'D:\\logs\\mine.log' });
+    onSetting({ type: 'setting', key: 'logFile', value: 'D:\\logs\\mine.log', token: conn.token });
+    onLogStatus({ type: 'logStatus', status: logStatus({ on: true, path: 'D:\\logs\\mine.log', folder: 'D:\\logs', bytes: 10 }) });
+    check('logging: saved: the file shows with Default, why is gone, the names follow it (mine.1.log) and the status writes to it',
+      [status(), $('#log-file').textContent, $('#log-file-default').hidden, $('#log-file-why').hidden, $('#log-rotated').textContent,
+        $('#log-rotated-2').textContent, flat('#log-keep-panel').includes('grab.2.log'), flat('#log-clear-names'), flat('#log-status')],
+      ['✓ Saved', 'D:\\logs\\mine.log', false, true, 'mine.1.log', 'mine.2.log', false,
+        'mine.log and its older files (mine.1.log, …) in D:\\logs',
+        'Writing to D:\\logs\\mine.log (10 B).']);
+    quiet();
+    sent.length = 0;
+    $('#log-open').click();
+    check('logging: Open folder asks the host for the log\'s folder', sent.map((m) => JSON.stringify(m)), [JSON.stringify({ type: 'openFolder', which: 'log' })]);
+    sent.length = 0;
+    $('#log-file-default').click();
+    onSetting({ type: 'setting', key: 'logFile', value: null, token: conn.token });
+    onLogStatus({ type: 'logStatus', status: logStatus({ on: true }) });
+    check('logging: Default sends null; the default file again', [sent.map((m) => [m.type, m.key, m.value]), $('#log-file').textContent,
+      $('#log-file-default').hidden, status()], [[['setSetting', 'logFile', null]], defaultFile, true, '✓ Saved']);
+    quiet();
+
+    // Clear logs: the question names what goes; Cancel sends nothing, OK sends clearLogs; the host's word.
+    sent.length = 0;
+    $('#log-clear').click();
+    const asked2 = [$('#modal').hidden, $('#modal-title').textContent, flat('#modal-body'), $('#modal-ok').textContent,
+      $('#modal-ok').classList.contains('danger')];
+    $('#modal-cancel').click();
+    const cancelled = [$('#modal').hidden, sent.length];
+    $('#log-clear').click();
+    $('#modal-ok').click();
+    check('logging: Clear logs asks, naming the file, its older files and the folder; Cancel keeps them; OK sends clearLogs',
+      [asked2, cancelled, $('#modal').hidden, sent.map((m) => JSON.stringify(m))],
+      [[false, 'Clear grab\'s logs?', 'grab.log and its older files (grab.1.log, …) in C:\\Users\\u\\AppData\\Local\\grab\\logs will be deleted. ' +
+        'Nothing else in that folder is touched. Logging goes on with a new file if it is on.', 'Clear logs', true],
+        [true, 0], true, [JSON.stringify({ type: 'clearLogs' })]]);
+    onLogsCleared({ type: 'logsCleared', deleted: 3, status: logStatus({ on: true, bytes: 0 }) });
+    const cleared = [flat('#log-status'), $('#log-status').classList.contains('bad')];
+    onLogsCleared({ type: 'logsCleared', deleted: 1, status: logStatus({ on: true }) });
+    const clearedOne = flat('#log-status');
+    onLogsCleared({ type: 'logsCleared', deleted: 0, status: logStatus({ on: true }) });
+    const nothing = flat('#log-status');
+    onLogsCleared({ type: 'logsCleared', deleted: 0, error: 'grab.1.log: The process cannot access the file', status: logStatus({ on: true }) });
+    check('logging: what Clear did: how many files, nothing to clear, or why not (in red)',
+      [cleared, clearedOne, nothing, flat('#log-status'), $('#log-status').classList.contains('bad')],
+      [['Cleared: 3 files deleted.', false], 'Cleared: 1 file deleted.', 'Nothing to clear: there were no log files.',
+        'Couldn\'t clear the logs: grab.1.log: The process cannot access the file', true]);
+    // The next word from the host replaces it.
+    onLogStatus({ type: 'logStatus', status: logStatus({ on: true, bytes: 120 }) });
+    check('logging: the host\'s next status replaces Clear\'s word', flat('#log-status'), `Writing to ${defaultFile} (120 B).`);
+
+    // A hand edit of grab.conf shows when Settings opens: "servers" carries [grab]'s values.
+    takeConnection({ ...connWas.values, log: false, logFile: 'E:\\g.log', logKeep: 5, logStatus: logStatus({ path: 'E:\\g.log', folder: 'E:\\' }),
+      builtin: connWas.builtin, autoRetry: connWas.autoRetry });
+    check('logging: grab.conf\'s keys as the backend sends them', [$('#log-on').checked, $('#log-file').textContent, $('#log-file-default').hidden,
+      $('#log-keep').value, flat('#log-status')], [false, 'E:\\g.log', false, '5', 'Off: nothing is written.']);
+
+    // Find, by the words people use.
+    const found = (text) => findSettings(text).map((s) => s.id);
+    check('logging: Find reaches the log, its rotation and Clear logs',
+      [found('log')[0], found('log file')[0], found('debug')[0], found('rotation')[0], found('older files')[0], found('clear logs')[0],
+        found('erase')[0], found('log_keep')[0]],
+      ['log-panel', 'log-panel', 'log-panel', 'log-keep-panel', 'log-keep-panel', 'log-clear-panel', 'log-clear-panel', 'log-keep-panel']);
+
+    // The least window (744 × 560 inside): the page fits its width; the path is cut with …, whole in its tooltip.
+    {
+      const bodyWas = [document.body.style.width, document.body.style.height];
+      document.body.style.width = '744px';
+      document.body.style.height = '560px';
+      takeConnection({ ...connWas.values, log: true, logFile: 'C:\\Users\\somebody\\AppData\\Local\\a long folder name\\another\\grab-gui-window.log',
+        logKeep: null, logStatus: logStatus(), builtin: connWas.builtin, autoRetry: connWas.autoRetry });
+      showSettingsPage('logging');
+      const page = $('#page-logging');
+      const right = page.getBoundingClientRect().right;
+      const fit = [page.scrollWidth <= page.clientWidth,
+        [...page.querySelectorAll('.setting, .setting-row')].every((x) => x.getBoundingClientRect().right <= right + 0.5),
+        $('#log-file').scrollWidth > $('#log-file').clientWidth, $('#log-file').title.endsWith('grab-gui-window.log')];
+      check('logging: at the least window the page fits its width; a long path is cut with … and whole in its tooltip', fit, [true, true, true, true]);
+      document.body.style.width = bodyWas[0];
+      document.body.style.height = bodyWas[1];
+    }
+
+    takeConnection({ ...connWas.values, log: false, logFile: null, logKeep: null, logStatus: logStatus(), builtin: connWas.builtin,
+      autoRetry: connWas.autoRetry });
+    settings.asked.clear();
+    showSettingsPage('servers');
+    closeSettings();
     sent.length = 0;
   }
 

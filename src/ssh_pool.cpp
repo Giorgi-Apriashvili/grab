@@ -1,12 +1,17 @@
 #include "ssh_pool.hpp"
 
 #include "conn_budget.hpp"
+#include "log.hpp"
+#include "proxy.hpp"
+#include "ssh.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <format>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -70,6 +75,31 @@ std::expected<ExecResult, ExecError> Session::exec(std::string_view /*command*/,
 }
 
 std::unique_ptr<Session> open_session(const Target& target) { return std::make_unique<SshSession>(target); }
+
+std::unique_ptr<Session> open_session(const Target& target, std::string_view server) {
+    // Plain parts only: the login (no secret in user@host:port) and the route as proxy::said says
+    // it (never the proxy's password).
+    const std::string who = std::format("{}@{}:{}", target.user, target.host, target.port);
+    const std::string route = target.proxy.kind == proxy::Kind::none ? "directly" : "through " + proxy::said(target.proxy);
+    try {
+        auto session = open_session(target);
+        std::string agreed;
+        std::chrono::milliseconds took{0};
+        if (const Connection* c = session->connection()) {
+            const Agreed a = c->agreed();
+            agreed = std::format("{} · {} · {}{}", a.kex, a.host_key, a.cipher, a.mac.empty() ? "" : " · " + a.mac);
+            took = c->login_time();
+        }
+        log::write("login", {server, who, route, std::format("ok in {:.1f} s", static_cast<double>(took.count()) / 1000), agreed});
+        return session;
+    } catch (const Error& e) {
+        const char* kind = e.kind == budget::Failure::refused ? "refused"
+                           : e.kind == budget::Failure::fatal ? "fatal"
+                                                              : "other";
+        log::write("login", {server, who, route, std::format("failed ({}): {}", kind, e.what())});
+        throw;
+    }
+}
 
 int hashes_at_once_for(std::string_view host) { return budget::is_storage_box(host) ? 2 : 1; }
 
@@ -469,7 +499,7 @@ std::shared_ptr<Pool> Pools::get(const std::string& server, const Target& target
     }
     auto options = download_options(limit);
     options.hashes_at_once = hashes_at_once_for(target.host);
-    auto pool = std::make_shared<Pool>([target] { return open_session(target); }, std::move(options));
+    auto pool = std::make_shared<Pool>([target, server] { return open_session(target, server); }, std::move(options));
     pools_[server] = Entry{target, pool};
     return pool;
 }

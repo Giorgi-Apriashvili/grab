@@ -576,6 +576,22 @@ private:
     // `start` when it is a folder; empty when cancelled.
     [[nodiscard]] std::vector<std::filesystem::path> pick_paths(const std::wstring& title, bool folders, bool multi,
                                                                 const std::filesystem::path& start) const;
+    // Windows' Save As dialog (UI thread, SETTINGS.md 3.9): a *.log file, named `current`'s name
+    // and starting in its folder, with no overwrite question (grab appends); nullopt when
+    // cancelled. The page's "pickSaveFile" {purpose: 'log', current}, answered with "fileSaved"
+    // {purpose, path}; the page then sends setSetting logFile, which checks the file can be written.
+    [[nodiscard]] std::optional<std::filesystem::path> pick_save_file(const std::filesystem::path& current) const;
+    void pick_log_file(std::filesystem::path current);
+    // Settings → Logging (log.hpp): what this window writes with, from [grab]'s keys (at the
+    // start, when Settings reads grab.conf again and after each change here); the log's standing
+    // for the page ("logStatus": the file, its size, why writing fails) and Explorer at the log's
+    // folder (made if missing) with the file selected; Clear logs, which deletes grab's own log
+    // files only, answered with "logsCleared" {deleted, error?} and the status.
+    void apply_log(const GrabDefaults& defaults) const;
+    [[nodiscard]] json::Value log_status_json() const;
+    void post_log_status() const;
+    void open_log_folder() const;
+    void clear_logs();
     void open_item_folder(int id);
     void copy_text(const std::string& text) const; // to the Windows clipboard, lines ending in CR LF
     void open_config() const;

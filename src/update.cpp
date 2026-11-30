@@ -1,6 +1,7 @@
 #include "update.hpp"
 
 #include "json.hpp"
+#include "log.hpp"
 #include "process.hpp"
 #include "util.hpp"
 
@@ -958,7 +959,10 @@ std::optional<std::string> incomplete_folder_note() {
 #endif
 }
 
-std::expected<Check, std::string> check(bool detached, std::stop_token stop, const SayFn& say) {
+namespace {
+
+// check() itself; check writes its result to grab's log.
+std::expected<Check, std::string> check_release(bool detached, const std::stop_token& stop, const SayFn& say) {
 #ifndef _WIN32
     (void)detached;
     (void)stop;
@@ -1023,6 +1027,21 @@ std::expected<Check, std::string> check(bool detached, std::stop_token stop, con
     if (c.mode == InstallMode::portable) c.missing = missing_programs(exe.parent_path(), release_programs());
     return c;
 #endif
+}
+
+} // namespace
+
+std::expected<Check, std::string> check(bool detached, std::stop_token stop, const SayFn& say) {
+    auto result = check_release(detached, stop, say);
+    // The check and its answer (log.hpp): the versions, or why GitHub couldn't be read; a check
+    // stopped by the window closing isn't worth a line.
+    if (!result) {
+        if (!stop.stop_requested()) log::write("update", {"check failed", result.error()});
+    } else {
+        log::write("update", {"checked", result->available() ? std::format("grab {} is available", to_string(result->release.version))
+                                                             : std::format("grab {} is the newest", to_string(result->current))});
+    }
+    return result;
 }
 
 #ifdef _WIN32

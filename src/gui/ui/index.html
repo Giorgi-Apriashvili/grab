@@ -195,6 +195,7 @@
         <button type="button" role="tab" id="tab-transfers" data-page="transfers" aria-controls="page-transfers" aria-selected="false" tabindex="-1">Transfers</button>
         <button type="button" role="tab" id="tab-interface" data-page="interface" aria-controls="page-interface" aria-selected="false" tabindex="-1">Interface</button>
         <button type="button" role="tab" id="tab-updates" data-page="updates" aria-controls="page-updates" aria-selected="false" tabindex="-1">Updates</button>
+        <button type="button" role="tab" id="tab-logging" data-page="logging" aria-controls="page-logging" aria-selected="false" tabindex="-1">Logging</button>
       </div>
       <div class="settings-nav-foot">
         <button id="open-config" type="button" class="subtle" title="The settings file itself: how searches go (find, skip_hidden) and the other advanced settings">Open grab.conf</button>
@@ -621,6 +622,63 @@
             <span id="update-result" class="muted"></span>
             <button id="update-now" type="button">Check now</button>
           </div>
+        </section>
+      </section>
+
+      <!-- SETTINGS.md 3.9 (decision 8 with the user's additions): grab.conf [grab] log, log_file and log_keep,
+           which the grab command reads too. The switch, the file with Choose… (a Save As dialog) and Open folder,
+           the older files kept (-1: all of them) saved as Connection's numbers, and Clear logs after a question. -->
+      <section id="page-logging" class="settings-page" role="tabpanel" aria-labelledby="page-logging-title" hidden>
+        <h2 id="page-logging-title" class="page-title">Logging</h2>
+        <p class="page-lead muted">One line per event, for finding out what happened: logins and their failures,
+          downloads and uploads, changes to servers, files and settings, update checks. The window and the grab
+          command both write it.</p>
+
+        <section id="log-panel" class="setting">
+          <div class="setting-row">
+            <label class="switch">
+              <input id="log-on" type="checkbox" role="switch" aria-describedby="log-hint">
+              <span class="track" aria-hidden="true"></span>
+              <span>Write a log file</span>
+            </label>
+          </div>
+          <div class="setting-row log-file-row">
+            <span class="section-title" id="log-file-title">Log file</span>
+            <span id="log-file" class="log-path" aria-labelledby="log-file-title"></span>
+            <button id="log-choose" type="button" title="Pick another file (a Save As dialog)">Choose…</button>
+            <button id="log-open" type="button" title="Open the log's folder in Explorer">Open folder</button>
+            <button id="log-file-default" type="button" class="link num-default" hidden>Default</button>
+          </div>
+          <div class="num-why bad" id="log-file-why" role="alert" hidden></div>
+          <div class="hint log-status" id="log-status" role="status"></div>
+          <div class="hint" id="log-hint">It names your servers, folders and files. Passwords, passphrases, proxy
+            passwords and keys are never written, and nothing can turn that on. Each line starts with the time
+            (always ISO, with the UTC offset), the program (gui or cli) and its process id. A log that can't be
+            written never stops a download: grab says so once and goes on without it.</div>
+        </section>
+
+        <section id="log-keep-panel" class="setting">
+          <div class="setting-row">
+            <label for="log-keep" class="section-title">Older log files kept</label>
+            <span class="num-set" id="log-keep-set">
+              <input id="log-keep" type="text" inputmode="numeric" class="num" aria-describedby="log-keep-why">
+              <span class="unit">files</span>
+              <button type="button" class="link num-default" data-key="logKeep" hidden>Default</button>
+            </span>
+          </div>
+          <div class="num-why bad" id="log-keep-why" role="alert" hidden></div>
+          <div class="hint">When the file reaches <span id="log-cap">10 MiB</span> it becomes <span id="log-rotated">grab.1.log</span>
+            and a new one starts; the older files move up a number (<span id="log-rotated-2">grab.2.log</span>, …) and the ones past this count are
+            deleted. 0 keeps none, -1 keeps every one. <span id="log-keep-default"></span></div>
+        </section>
+
+        <section id="log-clear-panel" class="setting">
+          <div class="setting-row">
+            <span class="section-title">Clear logs</span>
+            <button id="log-clear" type="button" class="danger">Clear logs…</button>
+          </div>
+          <div class="hint">Deletes <span id="log-clear-names">grab.log and its older files (grab.1.log, …)</span> after
+            asking. Nothing else in that folder is touched.</div>
         </section>
       </section>
     </div>

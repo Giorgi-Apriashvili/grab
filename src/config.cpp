@@ -56,6 +56,16 @@ default_remote = hetzner
 # second is saved as a_b (2). One character Windows can use in a name, not a period; a space in
 # quotes: " ".
 # name_replace = _
+# A log of what grab does (grab's Settings, Logging), written by the window and the grab command
+# alike, one line per event: logins and their failures, downloads and uploads, changes to servers,
+# files and settings, update checks. It names servers, folders and files; a password, passphrase
+# or key is never written. Blank = off. log_file: blank = %LOCALAPPDATA%\grab\logs\grab.log
+# (another configuration: logs\<its folder>\grab.log), else a full path. At 10 MiB the file
+# becomes grab.1.log and a new one starts; log_keep is how many older files stay (blank = 1;
+# 0 = none; -1 = all of them).
+# log = on
+# log_file = C:\Users\alice\grab.log
+# log_keep = 1
 
 # One section per server. The section name is what you pass to -r/--remote.
 [hetzner]
@@ -156,7 +166,8 @@ constexpr std::array grab_keys{std::string_view("rclone"),          std::string_
                                std::string_view("ssh"),             std::string_view("editor"),
                                std::string_view("default_remote"),  std::string_view("connect_timeout"),
                                std::string_view("io_timeout"),      std::string_view("retries"),
-                               std::string_view("name_replace")};
+                               std::string_view("name_replace"),    std::string_view("log"),
+                               std::string_view("log_file"),        std::string_view("log_keep")};
 constexpr std::array server_keys{
     std::string_view("rclone_remote"),   std::string_view("search_roots"), std::string_view("find"),
     std::string_view("max_depth"),       std::string_view("max_connections"), std::string_view("skip_hidden"),
@@ -210,6 +221,30 @@ std::expected<GrabDefaults, std::string> grab_defaults(const ini::Section& g) {
             return util::failf("[{}] name_replace: {}, got '{}'", g.name, why, *v);
         }
         out.name_replace = std::string(c);
+    }
+    // The log (log.hpp): on or off, a full path, and how many older files a rotation keeps.
+    if (const auto v = nonblank(g, "log")) {
+        const std::string lower = util::to_lower(*v);
+        if (lower == "true" || lower == "yes" || lower == "on" || lower == "1") out.log = true;
+        else if (lower == "false" || lower == "no" || lower == "off" || lower == "0") out.log = false;
+        else return util::failf("[{}] log: on or off, got '{}'", g.name, *v);
+    }
+    if (const auto v = nonblank(g, "log_file")) {
+        const auto p = util::path_from_utf8(*v);
+        if (!p.is_absolute() || !p.has_filename()) {
+            return util::failf(R"([{}] log_file: not the full path of a file (such as C:\Users\alice\grab.log), got '{}')",
+                               g.name, *v);
+        }
+        out.log_file = p;
+    }
+    if (const auto v = nonblank(g, "log_keep")) {
+        int n = 0;
+        const auto [ptr, ec] = std::from_chars(v->data(), v->data() + v->size(), n);
+        if (ec != std::errc{} || ptr != v->data() + v->size() || n < min_log_keep || n > max_log_keep) {
+            return util::failf("[{}] log_keep: not a number of older log files to keep (-1 for all of them, 0 to {}), got '{}'",
+                               g.name, max_log_keep, *v);
+        }
+        out.log_keep = n;
     }
     return out;
 }
@@ -684,7 +719,16 @@ std::string generate_grab_config(const ini::Document* rclone, std::string_view r
            "# downloads added after it; files saved under the other names download again, and names\n"
            "# can meet (a:b and a?b as a_b: the second gets \"a_b (2)\"). Not a period; a space in\n"
            "# quotes: \" \".\n"
-           "# name_replace = _\n";
+           "# name_replace = _\n"
+           "# A log of what grab does (Settings, Logging), written by the window and the command alike:\n"
+           "# logins, downloads and uploads, changes to servers, files and settings, update checks, with\n"
+           "# the names of servers, folders and files, never a password or key. Blank = off. log_file:\n"
+           "# blank = %LOCALAPPDATA%\\grab\\logs\\grab.log, else a full path. At 10 MiB the file becomes\n"
+           "# grab.1.log and a new one starts; log_keep is how many older files stay (blank = 1; 0 =\n"
+           "# none; -1 = all of them).\n"
+           "# log = on\n"
+           "# log_file = C:\\Users\\alice\\grab.log\n"
+           "# log_keep = 1\n";
     for (const auto& r : usable) {
         out += '\n';
         out += remote_section(r);

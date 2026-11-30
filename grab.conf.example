@@ -35,6 +35,16 @@ default_remote = hetzner
 # second is saved as a_b (2). One character Windows can use in a name, not a period; a space in
 # quotes: " ".
 # name_replace = _
+# A log of what grab does (grab's Settings, Logging), written by the window and the grab command
+# alike, one line per event: logins and their failures, downloads and uploads, changes to servers,
+# files and settings, update checks. It names servers, folders and files; a password, passphrase
+# or key is never written. Blank = off. log_file: blank = %LOCALAPPDATA%\grab\logs\grab.log
+# (another configuration: logs\<its folder>\grab.log), else a full path. At 10 MiB the file
+# becomes grab.1.log and a new one starts; log_keep is how many older files stay (blank = 1;
+# 0 = none; -1 = all of them).
+# log = on
+# log_file = C:\Users\alice\grab.log
+# log_keep = 1
 
 # One section per server. The section name is what you pass to -r/--remote.
 [hetzner]

@@ -13,6 +13,7 @@
 #include "ini.hpp"
 #include "sftp.hpp"
 #include "ssh_find.hpp"
+#include "ssh_pool.hpp"
 #include "ssh_target.hpp"
 #include "ssh_walk.hpp"
 #include "util.hpp"
@@ -394,7 +395,7 @@ std::expected<std::shared_ptr<ssh::Pool>, std::string> grab_pool(const Context& 
     if (side.pool) return side.pool;
     auto target = ssh_target(ctx);
     if (!target) return util::fail(target.error());
-    return std::make_shared<ssh::Pool>([t = std::move(*target)] { return ssh::open_session(t); },
+    return std::make_shared<ssh::Pool>([t = std::move(*target), name = ctx.settings.name] { return ssh::open_session(t, name); },
                                        ssh::Pools::download_options(4));
 }
 

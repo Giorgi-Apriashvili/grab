@@ -223,6 +223,18 @@ std::string bidi_visible(std::string_view text) {
     return out;
 }
 
+std::string log_visible(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const auto& p : pieces(text)) {
+        const auto r = static_cast<std::uint32_t>(p.rune);
+        if (p.bad >= 0) out += std::format("\\x{:02x}", p.bad);
+        else if (is_bidi(p.rune) || (r >= 0x80 && r <= 0x9F) || r == 0x2028 || r == 0x2029) out += std::format("⟨U+{:04X}⟩", r);
+        else append_utf8(out, p.rune);
+    }
+    return out;
+}
+
 std::filesystem::path::string_type key(const std::filesystem::path& p) {
     auto s = p.native();
 #ifdef _WIN32

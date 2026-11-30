@@ -155,7 +155,8 @@ TEST_CASE("[grab]'s connection defaults: the command's flag, the server's key, [
     using std::chrono::milliseconds;
     RemoteSettings s;
     s.name = "Main";
-    const GrabDefaults all{.connect_timeout = milliseconds(45'000), .io_timeout = milliseconds(20'000), .retries = 2};
+    const GrabDefaults all{.connect_timeout = milliseconds(45'000), .io_timeout = milliseconds(20'000), .retries = 2,
+                           .name_replace = {}, .log = false, .log_file = std::nullopt, .log_keep = std::nullopt};
     const auto with_all = engine::connect_settings(s, {}, all);
     REQUIRE(with_all);
     CHECK(with_all->io_timeout == milliseconds(20'000));
@@ -184,11 +185,11 @@ TEST_CASE("[grab]'s time to connect through a proxy: at least 2 minutes; off sta
     s.name = "Box";
     auto time = [&](const GrabDefaults& all) { return engine::connect_time(engine::connect_settings(s, {}, all).value(), true); };
     CHECK(time({}) == engine::proxy_connect_timeout);
-    CHECK(time({.connect_timeout = milliseconds(30'000), .io_timeout = {}, .retries = {}}) == engine::proxy_connect_timeout);
-    CHECK(time({.connect_timeout = milliseconds(300'000), .io_timeout = {}, .retries = {}}) == milliseconds(300'000));
-    CHECK(time({.connect_timeout = milliseconds(0), .io_timeout = {}, .retries = {}}) == milliseconds(0)); // no limit
+    CHECK(time({.connect_timeout = milliseconds(30'000), .io_timeout = {}, .retries = {}, .name_replace = {}, .log = false, .log_file = {}, .log_keep = {}}) == engine::proxy_connect_timeout);
+    CHECK(time({.connect_timeout = milliseconds(300'000), .io_timeout = {}, .retries = {}, .name_replace = {}, .log = false, .log_file = {}, .log_keep = {}}) == milliseconds(300'000));
+    CHECK(time({.connect_timeout = milliseconds(0), .io_timeout = {}, .retries = {}, .name_replace = {}, .log = false, .log_file = {}, .log_keep = {}}) == milliseconds(0)); // no limit
     s.connect_timeout = milliseconds(10'000); // the server's own: as written, through a proxy too
-    CHECK(time({.connect_timeout = milliseconds(300'000), .io_timeout = {}, .retries = {}}) == milliseconds(10'000));
+    CHECK(time({.connect_timeout = milliseconds(300'000), .io_timeout = {}, .retries = {}, .name_replace = {}, .log = false, .log_file = {}, .log_keep = {}}) == milliseconds(10'000));
 }
 
 TEST_CASE("a server's target takes [grab]'s defaults from its configuration, and its retries") {
@@ -196,7 +197,8 @@ TEST_CASE("a server's target takes [grab]'s defaults from its configuration, and
     auto ctx = grab_context("Main", connection("main.example", "me", server_conf::Auth::agent));
     CHECK(engine::retries(ctx) == default_retries);
     ctx.config.defaults =
-        GrabDefaults{.connect_timeout = milliseconds(12'000), .io_timeout = milliseconds(90'000), .retries = 0, .name_replace = {}};
+        GrabDefaults{.connect_timeout = milliseconds(12'000), .io_timeout = milliseconds(90'000), .retries = 0, .name_replace = {},
+                     .log = false, .log_file = std::nullopt, .log_keep = std::nullopt};
     const auto target = engine::ssh_target(ctx);
     REQUIRE_MESSAGE(target, target.error_or(""));
     CHECK(target->connect_timeout == milliseconds(12'000));

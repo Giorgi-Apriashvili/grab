@@ -5,6 +5,7 @@
 #include "file_list.hpp"
 #include "gui_state.hpp"
 #include "ini.hpp"
+#include "log.hpp"
 #include "passwords.hpp"
 #include "pins.hpp"
 #include "proxy.hpp"
@@ -441,6 +442,18 @@ Resolved resolve(const RemoteSettings& s, const server_conf::Connection& conn, c
 // What grab's comment above a section says how it logs in, when the remote can't say it.
 std::string_view login_said(const server_conf::Connection& conn) {
     return conn.auth == servers::Auth::stored_key ? "key in grab's store" : "";
+}
+
+// How a server logs in, for grab's log (log.hpp): the kind only, in the words `grab server list`
+// uses, never whether a password is saved or anything of it.
+std::string_view login_logged(servers::Auth auth) {
+    switch (auth) {
+    case servers::Auth::agent: return "ssh-agent";
+    case servers::Auth::key: return "key file";
+    case servers::Auth::stored_key: return "key in grab's store";
+    case servers::Auth::password: return "password";
+    }
+    return "password";
 }
 
 } // namespace
@@ -906,6 +919,7 @@ std::expected<std::string, std::string> add_server(const Env& loaded, const serv
     }
     if (!set) return undo(set.error());
     if (auto written = write_grab_conf(env, *set); !written) return undo(written.error());
+    log::write("server", {"added", s.name, std::format("{}@{}:{}", c.user, c.host, c.port), login_logged(c.auth)});
     // A new server starts with no pins, whatever was left under its name.
     std::vector<std::string> notes;
     if (!note.empty()) notes.push_back(note);
@@ -1109,6 +1123,8 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
     const std::string described = servers::replace_lead_in(
         *text, wanted.name, lead_in(wanted.name, describe_remote(remote, resolved.search, login_said(next))));
     if (auto written = write_grab_conf(env, described); !written) return undo(written.error());
+    log::write("server", {"edited", wanted.name, std::format("{}@{}:{}", next.user, next.host, next.port),
+                          login_logged(next.auth)});
 
     std::vector<std::string> notes;
     if (!store_note.empty()) notes.push_back(std::move(store_note));
@@ -1136,7 +1152,9 @@ std::expected<void, std::string> trust_server(const Env& loaded, std::string_vie
         return util::failf("[{}] has no connection details in grab.conf: fill them in with Edit (grab server edit {})",
                            name, name);
     }
-    return pin_host_keys(env.known_hosts, (*c)->host, (*c)->port, keys.lines);
+    auto pinned = pin_host_keys(env.known_hosts, (*c)->host, (*c)->port, keys.lines);
+    if (pinned) log::write("server", {"trusted", std::string(name), std::format("{}:{}", (*c)->host, (*c)->port)});
+    return pinned;
 }
 
 std::expected<std::string, std::string> remove_server(const Env& loaded, std::string_view name) {
@@ -1159,6 +1177,7 @@ std::expected<std::string, std::string> remove_server(const Env& loaded, std::st
     }
     if (!text) return util::fail(text.error());
     if (auto written = write_grab_conf(env, *text); !written) return util::fail(written.error());
+    log::write("server", {"removed", std::string(name)});
 
     // The server is gone from grab either way; what couldn't be cleaned up is said.
     const std::string server(name);
@@ -1194,18 +1213,24 @@ std::expected<void, std::string> set_default(const Env& loaded, std::string_view
     if (find_server(env.cfg, name) == nullptr) return util::failf("no server called {} in grab.conf", name);
     auto text = servers::set_value(env.grab_text, "grab", "default_remote", name);
     if (!text) return util::fail(text.error());
-    return write_grab_conf(env, *text);
+    auto written = write_grab_conf(env, *text);
+    if (written) log::write("server", {"default", std::string(name)});
+    return written;
 }
 
 std::expected<GrabDefaults, std::string> set_grab_default(const std::filesystem::path& grab_conf, std::string_view key,
                                                          const std::optional<std::string>& value) {
     // The keys before it in [grab], which a new line follows.
-    static constexpr std::array<std::string_view, 6> order{"rclone_config",   "editor",     "default_remote",
-                                                          "connect_timeout", "io_timeout", "retries"};
+    static constexpr std::array<std::string_view, 9> order{"rclone_config", "editor",       "default_remote",
+                                                          "connect_timeout", "io_timeout", "retries",
+                                                          "name_replace",    "log",        "log_file"};
     const std::size_t after = key == "connect_timeout" ? 3
                               : key == "io_timeout"    ? 4
                               : key == "retries"       ? 5
                               : key == "name_replace"  ? 6
+                              : key == "log"           ? 7
+                              : key == "log_file"      ? 8
+                              : key == "log_keep"      ? 9
                                                        : 0;
     if (after == 0) return util::failf("[grab] {} isn't a setting the window changes", key);
     Env loaded;
@@ -1227,6 +1252,8 @@ std::expected<GrabDefaults, std::string> set_grab_default(const std::filesystem:
     auto cfg = parse_grab_config(*doc);
     if (!cfg) return util::fail(cfg.error());
     if (auto written = write_grab_conf(env, text); !written) return util::fail(written.error());
+    // The change itself (a value grab.conf holds, never a secret: these keys hold none).
+    log::write("setting", {std::format("[grab] {}", key), value ? *value : std::string("default")});
     return cfg->defaults;
 }
 
@@ -1422,7 +1449,7 @@ void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path
     ssh::Pool::Options options;
     options.limit = 1;
     options.idle_timer = false;
-    ssh::Pool pool([&target] { return ssh::open_session(*target); }, options);
+    ssh::Pool pool([&target, &ctx] { return ssh::open_session(*target, ctx.settings.name); }, options);
     try {
         auto lease = pool.acquire(stop, ssh::interactive_retry);
         if (!lease) return;
@@ -1509,6 +1536,10 @@ std::expected<TestResult, std::string> test_connection(const Env& env, std::stri
     }
     test_grab(env, ctx, learned_limits_path(env.grab_conf), stop, result);
     if (stop.stop_requested()) return util::fail("cancelled");
+    // The test's own line beside its login's (the pool's open_session wrote that one).
+    log::write("server", {"tested", std::string(name), result.ok() ? "ok" : "failed",
+                          result.ok() ? result.grab_search + (result.checksums.empty() ? "" : ", " + result.checksums)
+                                      : result.grab_error});
     return result;
 }
 

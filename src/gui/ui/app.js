@@ -11,7 +11,8 @@
 //                 Quick access: pinsAdd, pinsRemove, pinsRename, pinsMove, pinsClear,
 //                 updates: updateCheckNow, setUpdateCheck, updateStart, updateRestart, updateDismiss, openReleasePage,
 //                 settings: servers, serverSave, serverConfirm, serverCancel, serverTrust,
-//                 serverTest, serverRemove, serverDefault, pickFile, openConfig
+//                 serverTest, serverRemove, serverDefault, pickFile, openConfig, setSetting,
+//                 logging: pickSaveFile, openFolder {which: 'log'}, clearLogs
 //   from backend: init, searchResult, searchError, browseResult, suggestions, activity, folderPicked, queue, queueDelta,
 //                 files, fileDelta, speed, openAsk, downloadsNote, error, update, spaceShort, existing,
 //                 updateChecked, limit, played, uploadCheck, uploadExisting, theme, pageRestored (from the window itself),
@@ -19,7 +20,8 @@
 //                 Settings' answers to its changes: verify, updateCheck, parallel, schedule, setting (and theme, uploadExisting),
 //                 locale (Windows' date patterns again, after a change in Region settings),
 //                 settings: servers, settingsBusy, hostKeys, serverSaved, serverTested,
-//                 serverError, filePicked, importBanner
+//                 serverError, filePicked, importBanner,
+//                 logging: fileSaved, logStatus, logsCleared
 
 const $ = (sel) => document.querySelector(sel);
 const ROW = 32; // keep in sync with --row in app.css
@@ -7875,13 +7877,14 @@ const settings = {
 };
 
 // The categories, in their order: each a tab (#tab-<id>) and a page (#page-<id>). One is listed
-// once its settings are here (SETTINGS.md 4): Language, Logging and About come with theirs.
+// once its settings are here (SETTINGS.md 4): Language and About come with theirs.
 const SETTINGS_PAGES = [
   { id: 'servers', name: 'Servers' },
   { id: 'connection', name: 'Connection' },
   { id: 'transfers', name: 'Transfers' },
   { id: 'interface', name: 'Interface' },
   { id: 'updates', name: 'Updates' },
+  { id: 'logging', name: 'Logging' },
 ];
 
 // What Find a setting reaches, in the pages' order: the page ('' for the list's foot), the element
@@ -7928,6 +7931,13 @@ const SETTINGS_FIND = [
       'binary 1000 1024 explorer speed speeds' },
   { page: 'updates', id: 'updates-panel', label: 'Check for updates once a day',
     words: 'updates version release new github automatic check now upgrade' },
+  { page: 'logging', id: 'log-panel', label: 'Write a log file',
+    words: 'log logs logging logfile file debug trace diagnostics record events history what happened errors ' +
+      'choose folder path open explorer log_file' },
+  { page: 'logging', id: 'log-keep-panel', label: 'Older log files kept',
+    words: 'log logs rotate rotation rotated keep kept older archive size cap 10 mib unlimited count number log_keep' },
+  { page: 'logging', id: 'log-clear-panel', label: 'Clear logs',
+    words: 'log logs clear delete remove erase empty wipe clean' },
   { page: '', id: 'open-config', label: 'Open grab.conf',
     words: 'advanced config configuration file text edit find method skip_hidden max_depth search_roots' },
 ];
@@ -8106,8 +8116,10 @@ function onSettingAnswer(key, msg) {
 // not set, grab's own applies), and the auto-retry settings (gui.json); the host sends them in
 // init, with every "servers" (a hand edit shows when Settings opens) and in each "setting" answer.
 const conn = {
-  values: { connectTimeout: null, ioTimeout: null, retries: null },
-  builtin: { connectTimeout: 30, ioTimeout: 30, retries: 6, maxRetries: 30, proxyConnect: 120 },
+  // logKeep is Logging's (SETTINGS.md 3.9), a [grab] number saved the same way (the log's others
+  // are in `logs` below).
+  values: { connectTimeout: null, ioTimeout: null, retries: null, logKeep: null },
+  builtin: { connectTimeout: 30, ioTimeout: 30, retries: 6, maxRetries: 30, proxyConnect: 120, logKeep: 1 },
   autoRetry: { on: false, times: 3, minutes: 5 },
   ssh: null, // the lists grab's logins offer: { kex, ciphers, macs, hostKeys }
   token: 0,
@@ -8129,6 +8141,8 @@ const CONN_NUMS = [
     why: 'Type how many times, from 1 to 10.' },
   { key: 'minutes', box: 'retry-minutes', least: 1, most: 60, auto: true, unit: ['minute apart', 'minutes apart'],
     why: 'Type the minutes apart, from 1 to 60.' },
+  { key: 'logKeep', box: 'log-keep', least: -1, most: 99, unit: ['file', 'files'],
+    why: 'Type a whole number of older files from -1 (all of them) to 99; 0 keeps none.' },
 ];
 for (const n of CONN_NUMS) Object.assign(n, { edited: false, typed: 0, whyTimer: 0 });
 const connNum = (box) => CONN_NUMS.find((n) => n.box === box);
@@ -8148,7 +8162,7 @@ function defaultOf(n) {
 function numValue(n, text) {
   const t = text.trim();
   if (!t) return n.auto ? { why: n.why } : { value: null };
-  if (!/^\d+$/.test(t)) return { why: n.why };
+  if (!/^-?\d+$/.test(t)) return { why: n.why }; // a minus only where `least` allows it (-1: all the log files)
   const v = Number(t);
   if (v < n.least || v > n.most) return { why: n.why };
   return { value: v };
@@ -8177,7 +8191,7 @@ function showNumPending(n) {
 function renderUnit(n) {
   const typed = numValue(n, $(`#${n.box}`).value);
   const shown = typed.why === undefined && typed.value !== null ? typed.value : heldOf(n) ?? defaultOf(n);
-  $(`#${n.box}-set .unit`).textContent = n.unit[shown === 1 ? 0 : 1];
+  $(`#${n.box}-set .unit`).textContent = n.key === 'logKeep' && shown === -1 ? 'files (all of them)' : n.unit[shown === 1 ? 0 : 1];
 }
 
 function onNumTyped(n) {
@@ -8235,12 +8249,14 @@ function sendAutoRetry() {
 // [grab]'s values and the auto-retry settings from the backend (init, servers).
 function takeConnection(c) {
   if (!c) return;
-  conn.values = { connectTimeout: c.connectTimeout ?? null, ioTimeout: c.ioTimeout ?? null, retries: c.retries ?? null };
+  conn.values = { connectTimeout: c.connectTimeout ?? null, ioTimeout: c.ioTimeout ?? null, retries: c.retries ?? null,
+    logKeep: c.logKeep ?? null };
   if (c.builtin) conn.builtin = { ...conn.builtin, ...c.builtin };
   if (c.autoRetry) conn.autoRetry = { ...c.autoRetry };
   renderConnection();
   replaceChar.replace = c.nameReplace ?? null; // Transfers', the other [grab] setting
   renderReplace();
+  takeLog(c); // Logging's switch, file and standing
 }
 
 // The backend's answer to setSetting: what grab holds now ("Not saved: why" when it refused).
@@ -8250,6 +8266,8 @@ function onSetting(msg) {
   } else if (msg.key === 'nameReplace') {
     replaceChar.replace = msg.value ?? null;
     renderReplace();
+  } else if (msg.key === 'log' || msg.key === 'logFile') {
+    onLogSetting(msg);
   } else if (msg.key === 'browseLive' || msg.key in FORMAT_SETS) {
     takeInterface({ [msg.key]: msg.value });
   } else if (msg.key in conn.values) {
@@ -8290,7 +8308,7 @@ function renderConnection() {
     box.placeholder = d === null ? '' : String(d);
     if (!n.auto) {
       $(`#${n.box}-set .num-default`).hidden = heldOf(n) === null;
-      const word = n.key === 'retries' ? `Default: ${d} tries.` : `Default: ${d} s.`;
+      const word = n.key === 'retries' ? `Default: ${d} tries.` : n.key === 'logKeep' ? `Default: ${d} older file.` : `Default: ${d} s.`;
       $(`#${n.box}-default`).textContent = word;
     }
     showNumPending(n);
@@ -8322,16 +8340,20 @@ for (const n of CONN_NUMS) {
   });
   box.addEventListener('blur', () => commitNum(n, false));
 }
-// Default: the [grab] line removed (null), grab's own value applies again.
-$('#page-connection').addEventListener('click', (ev) => {
-  const b = ev.target.closest('.num-default');
-  if (!b) return;
-  const n = CONN_NUMS.find((x) => x.key === b.dataset.key);
-  n.edited = false;
-  showNumWhy(n, '');
-  sendNum(n, null);
-  renderConnection();
-});
+// Default: the [grab] line removed (null), grab's own value applies again (Connection's numbers,
+// and Logging's older files kept).
+for (const page of ['#page-connection', '#page-logging']) {
+  $(page).addEventListener('click', (ev) => {
+    const b = ev.target.closest('.num-default[data-key]');
+    if (!b) return;
+    const n = CONN_NUMS.find((x) => x.key === b.dataset.key);
+    if (!n) return;
+    n.edited = false;
+    showNumWhy(n, '');
+    sendNum(n, null);
+    renderConnection();
+  });
+}
 $('#retry-on').addEventListener('change', (ev) => {
   conn.autoRetry = { ...conn.autoRetry, on: ev.target.checked };
   renderConnection();
@@ -8451,6 +8473,130 @@ $('#name-replace-default').addEventListener('click', () => {
   renderReplace();
 });
 renderReplace();
+
+// ---- settings: logging (SETTINGS.md 3.9, decision 8, chunk 4) ---------------------------------
+// grab.conf [grab] log (the switch), log_file (null: the default file, %LOCALAPPDATA%\grab\logs\
+// grab.log) and log_keep (Connection's number boxes, logKeep). The host sends them with
+// Connection's values (init, every "servers", each "setting" answer), with the log's standing
+// (logStatus: the file written now, its size, why writing fails) and again as "logStatus" when that
+// changes. Choose… asks the host for a Save As dialog (pickSaveFile), whose answer (fileSaved) is
+// sent back as setSetting logFile: the host checks it can write there before saving the path.
+// Clear logs asks first, then sends clearLogs; the host deletes grab's own log files only.
+const logs = {
+  on: false,
+  file: null, // log_file as held; null: the default
+  status: { on: false, path: '', folder: '', defaultFile: '', bytes: 0, error: '', capMiB: 10, defaultKeep: 1, minKeep: -1, maxKeep: 99 },
+  said: '', // Clear logs' outcome, shown in the status line until the next change
+};
+
+// The file's name and its first two older ones, for the hints: grab.log → grab.1.log, grab.2.log;
+// notes.txt → notes.1.txt, notes.2.txt.
+function logNames(path) {
+  const name = path.split(/[\\/]/).pop() || 'grab.log';
+  const dot = name.lastIndexOf('.');
+  const older = (k) => (dot > 0 ? `${name.slice(0, dot)}.${k}${name.slice(dot)}` : `${name}.${k}`);
+  return { name, rotated: older(1), rotated2: older(2) };
+}
+
+function renderLog() {
+  const s = logs.status;
+  const path = logs.file ?? s.defaultFile ?? s.path;
+  $('#log-on').checked = !!logs.on;
+  $('#log-file').textContent = bidiVisible(path);
+  $('#log-file').title = path;
+  $('#log-file-default').hidden = logs.file === null;
+  const { name, rotated, rotated2 } = logNames(path);
+  $('#log-rotated').textContent = rotated;
+  $('#log-rotated-2').textContent = rotated2;
+  $('#log-cap').textContent = `${fmtNum(s.capMiB)} MiB`;
+  $('#log-clear-names').textContent = `${name} and its older files (${rotated}, …) in ${s.folder || 'its folder'}`;
+  const el = $('#log-status');
+  const status = logs.said ? logs.said
+    : !logs.on ? 'Off: nothing is written.'
+      : s.error ? `grab can't write there: ${s.error}`
+        : s.bytes > 0 ? `Writing to ${path} (${fmtSize(s.bytes)}).` : `Writing to ${path} (nothing yet).`;
+  el.textContent = bidiVisible(status);
+  el.classList.toggle('bad', !!(logs.on && s.error && !logs.said));
+  $('#log-clear').disabled = false;
+}
+
+// The backend's word in init and "servers" (takeConnection): the keys and the standing.
+function takeLog(c) {
+  if (typeof c.log === 'boolean') logs.on = c.log;
+  if ('logFile' in c) logs.file = c.logFile ?? null;
+  if (c.logStatus && typeof c.logStatus === 'object') logs.status = { ...logs.status, ...c.logStatus };
+  logs.said = '';
+  renderLog();
+}
+
+// A "setting" answer for log or logFile: what grab holds (a refusal puts it back, and names why
+// under the file when it was the file).
+function onLogSetting(msg) {
+  if (msg.key === 'log') logs.on = !!msg.value;
+  else logs.file = msg.value ?? null;
+  logs.said = '';
+  const why = $('#log-file-why');
+  why.textContent = msg.key === 'logFile' && msg.error ? msg.error : '';
+  why.hidden = !why.textContent;
+  renderLog();
+}
+
+// The host's word on the log's standing (after a change, a failure, Clear): it replaces Clear's.
+function onLogStatus(msg) {
+  if (msg.status && typeof msg.status === 'object') logs.status = { ...logs.status, ...msg.status };
+  if (typeof logs.status.on === 'boolean') logs.on = logs.status.on;
+  logs.said = '';
+  renderLog();
+}
+
+function sendLog(key, value) {
+  askSaved(`setting:${key}`);
+  send({ type: 'setSetting', key, value, token: ++conn.token });
+}
+
+$('#log-on').addEventListener('change', (ev) => {
+  logs.on = ev.target.checked;
+  logs.said = '';
+  renderLog();
+  sendLog('log', logs.on);
+});
+$('#log-choose').addEventListener('click', () => {
+  send({ type: 'pickSaveFile', purpose: 'log', current: logs.file ?? logs.status.defaultFile ?? '' });
+});
+// The dialog's pick, saved as the file (the host checks it can write there first; its refusal
+// shows under the file).
+function onFileSaved(msg) {
+  if (msg.purpose !== 'log' || !msg.path) return;
+  $('#log-file-why').hidden = true;
+  sendLog('logFile', msg.path);
+}
+$('#log-open').addEventListener('click', () => send({ type: 'openFolder', which: 'log' }));
+$('#log-file-default').addEventListener('click', () => {
+  $('#log-file-why').hidden = true;
+  sendLog('logFile', null);
+});
+// Clear logs: the question names what goes, and only OK sends.
+$('#log-clear').addEventListener('click', () => {
+  const path = logs.file ?? logs.status.defaultFile ?? logs.status.path;
+  const { name, rotated } = logNames(path);
+  showModal({
+    title: 'Clear grab\'s logs?',
+    html: `<p><b>${esc(name)}</b> and its older files (${esc(rotated)}, …) in <b>${esc(logs.status.folder || path)}</b> will be deleted.</p>\n` +
+      '<p class="muted">Nothing else in that folder is touched. Logging goes on with a new file if it is on.</p>',
+    ok: 'Clear logs',
+    danger: true,
+    onOk: () => send({ type: 'clearLogs' }),
+  });
+});
+function onLogsCleared(msg) {
+  if (msg.status && typeof msg.status === 'object') logs.status = { ...logs.status, ...msg.status };
+  const n = msg.deleted || 0;
+  logs.said = msg.error ? `Couldn't clear the logs: ${msg.error}` : n === 0 ? 'Nothing to clear: there were no log files.'
+    : `Cleared: ${n === 1 ? '1 file' : `${fmtNum(n)} files`} deleted.`;
+  renderLog();
+  $('#log-status').classList.toggle('bad', !!msg.error);
+}
+renderLog();
 
 // ---- settings: servers -------------------------------------------------------------------
 
@@ -9065,6 +9211,9 @@ if (webview) {
       case 'serverTested': settings.tests[msg.name] = msg; renderServers(); break;
       case 'serverError': onServerError(msg); break;
       case 'filePicked': $('#f-key').value = msg.path; setSecretPlaceholder(); break;
+      case 'fileSaved': onFileSaved(msg); break;
+      case 'logStatus': onLogStatus(msg); break;
+      case 'logsCleared': onLogsCleared(msg); break;
       case 'importBanner': showImportBanner(msg.text); break;
       case 'pageRestored': onPageRestored(msg); break;
     }

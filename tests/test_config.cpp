@@ -567,7 +567,8 @@ TEST_CASE("[grab] connect_timeout, io_timeout and retries: the defaults of every
     CHECK(parse_ok("[grab]\nconnect_timeout =\nio_timeout =\nretries =\n").defaults == GrabDefaults{});
     CHECK(parse_ok("[a]\nhost = h\n").defaults == GrabDefaults{});
     CHECK(parse_ok("[grab]\nconnect_timeout = off\nretries = 30\n").defaults ==
-          GrabDefaults{.connect_timeout = milliseconds(0), .io_timeout = std::nullopt, .retries = 30, .name_replace = {}});
+          GrabDefaults{.connect_timeout = milliseconds(0), .io_timeout = std::nullopt, .retries = 30, .name_replace = {},
+                       .log = false, .log_file = std::nullopt, .log_keep = std::nullopt});
     CHECK(default_retries == 6);
     CHECK(max_retries == 30);
 
@@ -641,6 +642,49 @@ TEST_CASE("[grab] name_replace: one character in place of those Windows can't us
     for (const std::string_view text : {std::string_view(example_config), std::string_view(generated)}) {
         CHECK(text.find("\n# name_replace = _\n") != std::string_view::npos);
         CHECK(parse_ok(text).defaults.name_replace.empty());
+    }
+}
+
+TEST_CASE("[grab] log, log_file and log_keep: the log's keys, read by both programs (SETTINGS.md 3.9)") {
+    // Blank or absent: off, the default file, one older file kept.
+    CHECK(parse_ok("[a]\nhost = h\n").defaults == GrabDefaults{});
+    CHECK(parse_ok("[grab]\nlog =\nlog_file =\nlog_keep =\n").defaults == GrabDefaults{});
+    const auto cfg = parse_ok("[grab]\ndefault_remote = a\nlog = on\nlog_file = C:\\logs\\mine.log\nlog_keep = -1\n[a]\nhost = h\n");
+    CHECK(cfg.defaults.log);
+    CHECK(cfg.defaults.log_file == std::filesystem::path("C:\\logs\\mine.log"));
+    CHECK(cfg.defaults.log_keep == -1);
+    CHECK(cfg.unknown_keys.empty()); // N7 doesn't name them
+    for (const char* on : {"on", "true", "yes", "1", "ON"}) CHECK_MESSAGE(parse_ok(std::format("[grab]\nlog = {}\n", on)).defaults.log, on);
+    for (const char* off : {"off", "false", "no", "0"}) CHECK_MESSAGE(!parse_ok(std::format("[grab]\nlog = {}\n", off)).defaults.log, off);
+    CHECK(parse_ok("[grab]\nlog_keep = 0\n").defaults.log_keep == 0);
+    CHECK(parse_ok("[grab]\nlog_keep = 99\n").defaults.log_keep == 99);
+    CHECK(min_log_keep == -1);
+    CHECK(max_log_keep == 99);
+
+    auto error_of = [](std::string_view text) {
+        const auto doc = ini::parse(text);
+        REQUIRE(doc.has_value());
+        const auto parsed = parse_grab_config(*doc);
+        REQUIRE_FALSE(parsed.has_value());
+        return parsed.error();
+    };
+    CHECK(error_of("[grab]\nlog = maybe\n") == "[grab] log: on or off, got 'maybe'");
+    for (const char* bad : {"logs\\grab.log", "grab.log", "C:\\logs\\", "C:"}) {
+        CAPTURE(bad);
+        CHECK(error_of(std::format("[grab]\nlog_file = {}\n", bad)) ==
+              std::format("[grab] log_file: not the full path of a file (such as C:\\Users\\alice\\grab.log), got '{}'", bad));
+    }
+    for (const char* bad : {"-2", "100", "x", "1.5", "all"}) {
+        CAPTURE(bad);
+        CHECK(error_of(std::format("[grab]\nlog_keep = {}\n", bad)) ==
+              std::format("[grab] log_keep: not a number of older log files to keep (-1 for all of them, 0 to 99), got '{}'", bad));
+    }
+    // The template and grab --init's [grab] block say them, commented out: off (the generated text
+    // named first, as above).
+    const std::string generated = generate_grab_config(nullptr, "x");
+    for (const std::string_view text : {std::string_view(example_config), std::string_view(generated)}) {
+        CHECK(text.find("\n# log = on\n# log_file = C:\\Users\\alice\\grab.log\n# log_keep = 1\n") != std::string_view::npos);
+        CHECK(parse_ok(text).defaults == GrabDefaults{});
     }
 }
 

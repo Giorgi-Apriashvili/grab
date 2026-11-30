@@ -7,6 +7,7 @@
 #include "gui_state.hpp"
 #include "local_name.hpp"
 #include "local_walk.hpp"
+#include "log.hpp"
 #include "process.hpp"
 #include "progress_line.hpp"
 #include "quote.hpp"
@@ -487,6 +488,7 @@ int send_file(UploadSetup& s, const upload::Check& check, std::size_t k, upload:
     std::atomic<std::uint64_t> sent{0};
     u.on_sent = [&sent](std::uint64_t n) { sent += n; };
     const auto start = Clock::now();
+    log::write("upload", {"start", s.server, util::path_to_utf8(p.source), p.target});
     upload::Result r;
     for (;;) {
         r = upload::run(u, *s.connections, [&](const fetch::Progress& pr) {
@@ -513,6 +515,14 @@ int send_file(UploadSetup& s, const upload::Check& check, std::size_t k, upload:
     }
     const double secs = seconds_since(start);
     if (!r.note.empty() && r.outcome != upload::Outcome::skipped) line.message("grab: note: " + r.note);
+    // The log (log.hpp): how it ended and its time, with the error's words when it failed.
+    std::vector<std::string> ended{r.outcome == upload::Outcome::done      ? "done"
+                                   : r.outcome == upload::Outcome::skipped ? "skipped"
+                                   : r.outcome == upload::Outcome::stopped ? "stopped"
+                                                                           : "failed",
+                                   s.server, p.target, std::format("{:.1f} s", secs)};
+    if ((r.outcome == upload::Outcome::failed || r.outcome == upload::Outcome::exists) && !r.error.empty()) ended.push_back(r.error);
+    log::write("upload", ended);
 
     switch (r.outcome) {
     case upload::Outcome::done: {

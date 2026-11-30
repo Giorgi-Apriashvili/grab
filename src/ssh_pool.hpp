@@ -72,6 +72,10 @@ public:
 // Logs in to `target`; SFTP starts when the session's sftp() is first called, so a login used only
 // for commands (find) never pays for it. Throws Error.
 [[nodiscard]] std::unique_ptr<Session> open_session(const Target& target);
+// The same, with the login written to grab's log (log.hpp) as `server`'s: user@host:port, the
+// route (directly, or through which proxy: never its password), what it agreed to and its time,
+// or why it failed and the failure's kind. The pools of both programs log in through this one.
+[[nodiscard]] std::unique_ptr<Session> open_session(const Target& target, std::string_view server);
 
 // What a server answered grab's find check (ssh_find.hpp): whether its GNU find works as grab
 // needs it, and what it said, in a few words for -v and errors.

@@ -60,6 +60,11 @@ struct Mapping {
 // `text` with each bidi control shown as "⟨U+202E⟩", so a server's name can't read backwards on
 // screen (the window does the same, app.js).
 [[nodiscard]] std::string bidi_visible(std::string_view text);
+// `text` for a line of grab's log (log.hpp): the bidi controls as bidi_visible shows them, and so
+// the C1 controls (U+0080 to U+009F, NEL among them) and the line and paragraph separators (U+2028,
+// U+2029), which many readers break a line at; a byte that isn't UTF-8 as \xNN, so the file stays
+// UTF-8 whatever a server's name holds.
+[[nodiscard]] std::string log_visible(std::string_view text);
 
 // A local path as Windows compares names (ignoring case), for sets of paths.
 [[nodiscard]] std::filesystem::path::string_type key(const std::filesystem::path& p);

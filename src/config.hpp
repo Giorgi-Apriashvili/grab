@@ -90,8 +90,18 @@ struct GrabDefaults {
     // The character downloads put in place of those Windows can't have in a name
     // (local::Mapping::replace, which local::replace_problem allows); "" grab's look-alikes.
     std::string name_replace = {};
+    // The log (log.hpp, SETTINGS.md 3.9): whether both programs write it (`log`; blank or absent:
+    // off), the file (`log_file`, a full path; nullopt: %LOCALAPPDATA%\grab\logs\grab.log) and
+    // how many older files a rotation keeps (`log_keep`, -1 all of them to 99; nullopt: 1).
+    bool log = false;
+    std::optional<std::filesystem::path> log_file;
+    std::optional<int> log_keep;
     bool operator==(const GrabDefaults&) const = default;
 };
+
+// log_keep's range: -1 keeps every older file, 0 none.
+inline constexpr int min_log_keep = -1;
+inline constexpr int max_log_keep = 99;
 
 // [grab] name_replace as grab.conf holds it: the character itself, a space in quotes (" "), as a
 // line's value is read trimmed. The load takes either form for any character.
@@ -105,7 +115,7 @@ struct GrabConfig {
     std::string ssh;
     std::optional<std::string> editor; // [grab] editor, used by `grab config`
     std::optional<std::string> default_remote;
-    GrabDefaults defaults; // [grab] connect_timeout, io_timeout, retries and name_replace
+    GrabDefaults defaults; // [grab] connect_timeout, io_timeout, retries, name_replace and the log's keys
     std::vector<RemoteSettings> remotes;
     // Keys of [grab] and the server sections that grab doesn't read ("[Main]", "connect_timout"),
     // in file order: ignored, never an error, and named once in a notice (notices.hpp, N7).
