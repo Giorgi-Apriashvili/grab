@@ -53,16 +53,18 @@ default_remote = hetzner
 # Blank = grab's look-alikes (a fullwidth colon for :, and so on), which keep names readable and
 # as earlier downloads saved them. A change applies to downloads added after it; files saved
 # under the other names download again, and names can meet: a:b and a?b are both a_b, so the
-# second is saved as a_b (2). One character Windows can use in a name, not a period; a space in
+# second is saved as a_b (2). One character Windows can use in a name and that shows: not a
+# period, a control, an invisible or bidi character or a combining mark alone; a space in
 # quotes: " ".
 # name_replace = _
 # A log of what grab does (grab's Settings, Logging), written by the window and the grab command
-# alike, one line per event: logins and their failures, downloads and uploads, changes to servers,
-# files and settings, update checks. It names servers, folders and files; a password, passphrase
-# or key is never written. Blank = off. log_file: blank = %LOCALAPPDATA%\grab\logs\grab.log
-# (another configuration: logs\<its folder>\grab.log), else a full path. At 10 MiB the file
-# becomes grab.1.log and a new one starts; log_keep is how many older files stay (blank = 1;
-# 0 = none; -1 = all of them).
+# alike, one line per event: logins and their failures, downloads and uploads, servers added,
+# edited, removed, trusted and tested, update checks; the window also logs its changes to files
+# on servers and to [grab]'s settings. It names servers, folders and files; a password,
+# passphrase or key is never written. Blank = off. log_file: blank =
+# %LOCALAPPDATA%\grab\logs\grab.log (another configuration: logs\<its folder>-<id>\grab.log),
+# else a full path. At 10 MiB the file becomes grab.1.log and a new one starts; log_keep is how
+# many older files stay (blank = 1; 0 = none; up to 99; -1 = all of them).
 # log = on
 # log_file = C:\Users\alice\grab.log
 # log_keep = 1
@@ -102,8 +104,9 @@ max_connections =
 # Skip dot-directories such as .cache and .config while searching.
 skip_hidden = true
 # How every connection to this server is made: the local address to connect from (blank =
-# any), the time to reach the server (blank = [grab]'s, else 30s, 2m through a proxy; off = as
-# long as TCP tries, though a proxy's answer still gets io_timeout) and the longest wait for it
+# any), the time to reach the server (blank = [grab]'s, else 30s; through a proxy at least 2m
+# unless [grab] says off; off = as long as TCP tries, though a proxy's answer still gets
+# io_timeout) and the longest wait for it
 # after that (blank = [grab]'s, else 30s; 1s to 24h). A run's --bind, --contimeout and --timeout
 # win over them.
 # bind = 192.0.2.10
@@ -668,7 +671,7 @@ std::string remote_section(const RcloneRemote& remote, const std::vector<std::st
     s += "skip_hidden = true\n";
     s += "# The local address to connect from, the time to reach the server (off = as long as TCP\n";
     s += "# tries) and the longest wait for it after that (1s to 24h). Blank = any, then [grab]'s,\n";
-    s += "# else 30s (2m through a proxy) and 30s.\n";
+    s += "# else 30s (through a proxy at least 2m, unless [grab] says off) and 30s.\n";
     s += "# bind = 192.0.2.10\n";
     s += "# connect_timeout = 30s\n";
     s += "# io_timeout = 30s\n";
@@ -717,15 +720,18 @@ std::string generate_grab_config(const ini::Document* rclone, std::string_view r
            "# \" < > | and control characters), in the window and the command (Settings, Transfers).\n"
            "# Blank = grab's look-alikes (a fullwidth colon for :, and so on). A change applies to\n"
            "# downloads added after it; files saved under the other names download again, and names\n"
-           "# can meet (a:b and a?b as a_b: the second gets \"a_b (2)\"). Not a period; a space in\n"
+           "# can meet (a:b and a?b as a_b: the second gets \"a_b (2)\"). One character that shows: not\n"
+           "# a period, a control, an invisible or bidi character or a combining mark alone; a space in\n"
            "# quotes: \" \".\n"
            "# name_replace = _\n"
            "# A log of what grab does (Settings, Logging), written by the window and the command alike:\n"
-           "# logins, downloads and uploads, changes to servers, files and settings, update checks, with\n"
-           "# the names of servers, folders and files, never a password or key. Blank = off. log_file:\n"
-           "# blank = %LOCALAPPDATA%\\grab\\logs\\grab.log, else a full path. At 10 MiB the file becomes\n"
-           "# grab.1.log and a new one starts; log_keep is how many older files stay (blank = 1; 0 =\n"
-           "# none; -1 = all of them).\n"
+           "# logins, downloads and uploads, servers added, edited, removed, trusted and tested, update\n"
+           "# checks (the window also logs its changes to files on servers and to [grab]'s settings),\n"
+           "# with the names of servers, folders and files, never a password or key. Blank = off.\n"
+           "# log_file: blank = %LOCALAPPDATA%\\grab\\logs\\grab.log (another configuration:\n"
+           "# logs\\<its folder>-<id>\\grab.log), else a full path. At 10 MiB the file becomes grab.1.log\n"
+           "# and a new one starts; log_keep is how many older files stay (blank = 1; 0 = none; up to\n"
+           "# 99; -1 = all of them).\n"
            "# log = on\n"
            "# log_file = C:\\Users\\alice\\grab.log\n"
            "# log_keep = 1\n";
