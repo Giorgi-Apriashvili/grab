@@ -3371,32 +3371,34 @@ try {
     check('settings: the outline drawn inside the setting', [parseFloat(ol.outlineWidth), parseFloat(ol.outlineOffset) + parseFloat(ol.outlineWidth) <= 0],
       [2, true]);
     clearFind();
-    // One category shaded at a time: the one under the pointer, the chosen one keeping its bar.
+    // Only the chosen category is shaded, wherever the pointer is: hovering shades nothing in this
+    // list (the user's choice, 2026-12-01), over another category, the chosen one or a gap.
     const shades = () => tabs().map((t) => {
       const bg = getComputedStyle(t).backgroundColor;
       return bg === token('sel', 'backgroundColor') ? 'sel' : bg === token('hover', 'backgroundColor') ? 'hover' : '';
     });
+    const onlyChosen = ['', '', 'sel', '', '', '', '', ''];
     const before = shades();
+    $('#tab-interface').dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
     $('#tab-interface').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
-    const over = [shades(), getComputedStyle(tab, '::before').backgroundColor === token('accent', 'backgroundColor'), page()];
+    const over = [shades(), getComputedStyle(tab, '::before').backgroundColor === token('accent', 'backgroundColor'), page(),
+      $('#tab-interface').classList.length, $('#settings-tabs').className];
     $('#tab-transfers').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
     const overChosen = shades();
     $('#settings-tabs').dispatchEvent(new PointerEvent('pointermove', { bubbles: true })); // a gap between two
     const overGap = shades();
     $('#settings-tabs').dispatchEvent(new PointerEvent('pointerleave'));
-    check('settings: one category shaded: the chosen one, or the one under the pointer while the chosen keeps its bar (none in a gap); ' +
-      'the page stays',
+    check('settings: only the chosen category shaded, the pointer over another, the chosen one, a gap or gone; the page stays',
       [before, over, overChosen, overGap, shades()],
-      [['', '', 'sel', '', '', '', '', ''], [['', '', '', 'hover', '', '', '', ''], true, 'transfers|page-transfers'],
-        ['', '', 'sel', '', '', '', '', ''], ['', '', '', '', '', '', '', ''], ['', '', 'sel', '', '', '', '', '']]);
-    // The pointer resting on a category, the keys move the choice: the shade goes with it.
+      [onlyChosen, [onlyChosen, true, 'transfers|page-transfers', 0, 'settings-tabs'], onlyChosen, onlyChosen, onlyChosen]);
+    // The keys move the choice: the shade goes with it, the pointer resting on another category.
     $('#tab-updates').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
     tab.focus();
     press('ArrowDown');
     const keyedShade = [page(), shades()];
     $('#tab-servers').dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
     press('Tab', { ctrlKey: true });
-    check('settings: a key after the pointer: only the chosen category shaded (↓, Ctrl+Tab)', [keyedShade, [page(), shades()]],
+    check('settings: a key moves the shade with the choice, the pointer elsewhere (↓, Ctrl+Tab)', [keyedShade, [page(), shades()]],
       [['interface|page-interface', ['', '', '', 'sel', '', '', '', '']], ['language|page-language', ['', '', '', '', 'sel', '', '', '']]]);
     $('#settings-tabs').dispatchEvent(new PointerEvent('pointerleave'));
     closeSettings();

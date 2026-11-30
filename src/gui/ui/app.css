@@ -1073,8 +1073,8 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
 .settings-find { position: relative; flex: none; margin-bottom: 8px; }
 #find-setting { width: 100%; }
 .settings-tabs { flex: 0 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
-/* One shaded entry, as in the menus: the category under the pointer (.hot, app.js, not :hover),
-   while the chosen one keeps only its bar and bold name; with the pointer elsewhere, the chosen one. */
+/* Only the chosen category is shaded (with its bar and bold name), wherever the pointer is: the
+   pointer shades nothing in this list, which is less distracting (the user's choice, 2026-12-01). */
 #settings-tabs [role=tab] {
   position: relative;
   flex: none;
@@ -1088,9 +1088,7 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
   text-align: left;
   outline: none;
 }
-#settings-tabs [role=tab].hot { background: var(--hover); }
 #settings-tabs [role=tab][aria-selected=true] { background: var(--sel); font-weight: 600; }
-#settings-tabs.pointing [role=tab][aria-selected=true]:not(.hot) { background: none; }
 .settings-tabs [role=tab][aria-selected=true]::before {
   content: "";
   position: absolute;

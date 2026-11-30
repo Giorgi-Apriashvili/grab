@@ -8131,20 +8131,11 @@ function showSettingsPage(id, focus = false) {
   if (focus) $(`#tab-${id}`).focus();
 }
 
-// The category under the pointer (`tab`; null: none), shaded in the chosen one's place (app.css);
-// `pointing`: the pointer is over the list, so the chosen one isn't shaded (none in a gap between
-// two). The keys take the shading back: shadeTab(null).
-function shadeTab(tab, pointing = tab !== null) {
-  for (const t of $('#settings-tabs').querySelectorAll('[role=tab]')) t.classList.toggle('hot', t === tab);
-  $('#settings-tabs').classList.toggle('pointing', pointing);
-}
-
 // Ctrl+Tab and Ctrl+PgDn (`by` 1), Ctrl+Shift+Tab and Ctrl+PgUp (-1): the next or previous category,
 // around the ends.
 function stepSettingsPage(by) {
   const n = SETTINGS_PAGES.length;
   const at = SETTINGS_PAGES.findIndex((p) => p.id === settings.page);
-  shadeTab(null);
   showSettingsPage(SETTINGS_PAGES[(at + by + n) % n].id, true);
 }
 
@@ -9968,12 +9959,7 @@ $('#settings-tabs').addEventListener('click', (ev) => {
   const tab = ev.target.closest('[role=tab]');
   if (tab) showSettingsPage(tab.dataset.page, true);
 });
-// One category shaded at a time, as in the menus: the one under the pointer (the chosen one keeps
-// only its bar meanwhile); none pointed at, the chosen one. The focus stays put: it would choose.
-$('#settings-tabs').addEventListener('pointermove', (ev) => {
-  shadeTab(ev.target instanceof Element ? ev.target.closest('[role=tab]') : null, true);
-});
-$('#settings-tabs').addEventListener('pointerleave', () => shadeTab(null));
+// Only the chosen category is shaded; the pointer shades nothing here (app.css).
 $('#settings-tabs').addEventListener('keydown', (ev) => {
   if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
   const n = SETTINGS_PAGES.length;
@@ -9981,7 +9967,6 @@ $('#settings-tabs').addEventListener('keydown', (ev) => {
   const to = { ArrowUp: at - 1, ArrowDown: at + 1, Home: 0, End: n - 1 }[ev.key];
   if (to === undefined) return;
   ev.preventDefault();
-  shadeTab(null);
   showSettingsPage(SETTINGS_PAGES[(to + n) % n].id, true);
 });
 // Find a setting: the matches follow the typing; ↑ ↓ highlight one (around the ends), Enter opens
