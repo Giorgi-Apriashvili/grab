@@ -5459,9 +5459,12 @@ void App::mark_for_restart(bool on) {
     save_queue();
 }
 
+// The banner's What's new: the release's own page only when it is under grab's own releases on
+// GitHub, else grab's releases page (update::notes_page, as Settings → Updates' Release notes):
+// a release's html_url can't send the browser anywhere else on github.com.
 void App::open_release_page() const {
-    if (!update::is_release_page(update_.page)) return;
-    ShellExecuteW(host_.hwnd, L"open", util::to_wide(update_.page).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    const std::string page = update::notes_page(update_.page);
+    ShellExecuteW(host_.hwnd, L"open", util::to_wide(page).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 // ---- Settings → About, and Updates' "What's new" (SETTINGS.md 3.8, 3.10) ------------------------
