@@ -57,6 +57,11 @@ connections, building and releasing) is in the full documentation,
 - **Quick access.** Pin the folders you go back to, per server: a button beside the window's
   address bar lists them, Ctrl+D pins the open folder and Alt+1 to Alt+9 open the first nine.
   Pins stay on your PC, encrypted, and follow grab's own renames and moves.
+- **Settings in categories.** The window's Settings lists Servers, Connection, Transfers,
+  Interface, Language, Updates, Logging and About, with a Find box: timeouts and tries for every
+  server, dates and sizes your way, and more. **Logging to a file** is one of them, off by
+  default: the window and the `grab` command both write the log, and it never holds a password
+  or key.
 
 ## Requirements
 
@@ -196,7 +201,8 @@ PATH. More in [Build](docs/doc.md#build) and [From source](docs/doc.md#from-sour
 - [GUI](docs/doc.md#gui): the window's folders, search and filters, previews and Play,
   downloads, the queue, priorities, speed limit and schedule, Verify downloads, connections per
   server, updates, [Quick access](docs/doc.md#quick-access),
-  [changing files on the server](docs/doc.md#changing-files-on-the-server)
+  [changing files on the server](docs/doc.md#changing-files-on-the-server),
+  [Settings](docs/doc.md#settings) by category
 - [Configure](docs/doc.md#configure): servers, logins, grab's password store and host keys,
   [grab.conf](docs/doc.md#grabconf),
   [servers grab won't connect to](docs/doc.md#servers-grab-wont-connect-to),
@@ -209,8 +215,10 @@ PATH. More in [Build](docs/doc.md#build) and [From source](docs/doc.md#from-sour
 - [Uploading](docs/doc.md#uploading): uploads from the window and with `grab upload`
 - [Lookup methods](docs/doc.md#lookup-methods): find, the walk over SFTP, the find check
 - [File lists](docs/doc.md#file-lists): the saved lists searches use
-- [Connections](docs/doc.md#connections): `max_connections`, `bind`, the timeouts, and what
+- [Connections](docs/doc.md#connections): `max_connections`, `bind`, the timeouts, the
+  defaults for every server in `[grab]`, tries and waits, the SSH methods grab offers, and what
   grab fixes
+- [Logging](docs/doc.md#logging): the log file the window and the `grab` command write
 - [Install](docs/doc.md#install), [Build](docs/doc.md#build), [Layout](docs/doc.md#layout),
   [Releasing](docs/doc.md#releasing)
 - [Third-party software](docs/doc.md#third-party-software): versions, pins and how to bump them

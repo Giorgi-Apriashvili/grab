@@ -14,6 +14,7 @@ This is grab's full documentation; [README.md](../README.md) is the short introd
 - [GUI](#gui)
   - [Quick access](#quick-access)
   - [Changing files on the server](#changing-files-on-the-server)
+  - [Settings](#settings)
 - [Configure](#configure)
   - [Servers](#servers)
     - [Through a proxy](#through-a-proxy)
@@ -31,6 +32,7 @@ This is grab's full documentation; [README.md](../README.md) is the short introd
 - [Lookup methods](#lookup-methods)
 - [File lists](#file-lists)
 - [Connections](#connections)
+- [Logging](#logging)
 - [Layout](#layout)
 - [Releasing](#releasing)
 - [Third-party software](#third-party-software)
@@ -242,10 +244,12 @@ them.
   - Downloads takes its height from that share, not from its rows, so rows coming and going
     never move it. While the queue is empty, Downloads is hidden; it comes back where it was.
 - **Folders:** the address bar shows where you are (`Box.Guest › movies › georgian.movies`),
-  with ↑ (Backspace) to go up and ⟳ to list the folder from the server again.
+  with ↑ (Backspace) to go up and ⟳ (or F5) to list the folder from the server again.
   - Folders open instantly from the server's saved file list (see [File lists](#file-lists)),
     with their date and item count. Folders deeper than the list (past `max_depth`) are listed
-    from the server (one SFTP listing) and remembered while the window is open.
+    from the server (one SFTP listing) and remembered while the window is open. To have every
+    folder listed from the server as it opens, turn on "List each folder from the server when I
+    open it" in Settings → Interface (see [Settings](#settings)).
   - **A folder the list shows empty is listed from the server** when it opens (one SFTP listing,
     about 0.3 s), since a folder your account can't read looks empty in the list too. The listing
     is remembered while the window is open, as deeper folders' are, so it reopens at once until a
@@ -332,7 +336,8 @@ them.
   parts like `.r00` and `.001`), programs (`.exe`, `.msi`, scripts) and disc images (`.iso`,
   `.vhdx`); anything else gets a plain file icon. The Downloads list shows them too.
 - **Modified and sorting:** every row shows when the file or folder was last modified
-  (`2026-10-16 14:32`, your local time; hovering adds the seconds and the age). A folder's date
+  (`2026-10-16 14:32`, your local time, or in Windows' own format when Settings → Interface says
+  so; hovering adds the seconds and the age). A folder's date
   is its own, as file managers show it: it changes when something directly inside it is added,
   removed or renamed.
   - Click Name, Size or Modified to sort: the first click gives A→Z, largest first or newest
@@ -425,6 +430,8 @@ them.
     `invoiceexe.pdf`), are left out of the saved name (`invoicefdp.exe`) and show as `⟨U+202E⟩` in
     the window and its notifications. A folder like `Mission: Impossible (1996)` lands in one
     `Mission： Impossible (1996)`, also when the Save-to folder's own name has such characters.
+    Settings → Transfers can put one character of your choice (such as `_`) in place of the
+    reserved and control characters instead, at a cost (see [Settings](#settings)).
   - **Names that are one on Windows** in a server folder (`README` and `readme`, folders `Docs`
     and `docs`) all arrive: the later file gets a number (`readme (2)`), which the download's
     file list and the command say. The same goes for a name spelled two ways in Unicode (`café`),
@@ -537,8 +544,10 @@ them.
     13 s at 2 MiB/s).
   - **The two buttons** stay in the same places on every row: Pause or Resume (Retry, or Resume
     from what came, after a failure; Show in folder once done) and Cancel; on a file of a folder,
-    Pause or Resume and Skip, Retry and Skip after a failure, and Show in folder once done. One
-    that doesn't apply leaves its place empty.
+    Pause or Resume and Skip, Retry and Skip after a failure, and Show in folder once done. A
+    failed row that waits to be tried again by itself (see "Try failed transfers again by
+    themselves" under [Settings](#settings)) shows **Retry now** and **Stop** instead; Cancel
+    stays in its menu and on Delete. One that doesn't apply leaves its place empty.
   - **What needs you** gets a line of its own under the download: a failure's error, the question
     about files already there, the free-space pause, folders the server wouldn't list. Its tooltip
     holds the whole text, and Copy error is in the download's menu.
@@ -610,8 +619,9 @@ them.
     status's tooltip), then the rest goes compact: icon buttons, and sizes without "of" (it's in
     the tooltip). Compact columns keep their own widths; widened columns make the steps come
     sooner.
-- **Downloads** run several at a time: "At once" in the Downloads bar, 1–8, default 4, is how many
-  files download at the same time, all downloads together. Each file of a folder counts (each
+- **Downloads** run several at a time: "At once" in the Downloads bar (or Files at once in
+  Settings → Transfers, the same value), 1–8, default 4, is how many files download at the same
+  time, all downloads together. Each file of a folder counts (each
   one of 2 MiB and more; smaller ones go beside them, see Folders): at 1
   a folder goes file by file; at 4 it runs up to 4 of its files, fewer while other downloads run.
   A file then gets more of the server's connections, so fewer at once costs no speed. The
@@ -727,7 +737,7 @@ them.
     next few seconds.
     Switching the limit off brings full speed back within a second, the first second a little
     above it while the connections fill up again.
-- **Verify downloads** (Settings → Downloads, off by default): after each download, the server
+- **Verify downloads** (Settings → Transfers, Checksums; off by default): after each download, the server
   computes an MD5 checksum of its copy (`md5sum`, run through grab's own SSH connection) while
   grab computes yours, and the two are compared. The row reads Verifying (a folder counts the
   files checked: "12/40"), then Done with a ✓, its status's tooltip saying "checksum verified
@@ -751,13 +761,13 @@ them.
   - Files that were already there are not checked, since nothing was downloaded.
   - It covers uploads too, where nothing local is ever deleted (see [Uploading](#uploading)).
   - The `grab` command and `grab upload` follow the same setting (see [Usage](#usage)).
-- **When a file is already on the server** (Settings → Uploads, Ask by default): what an upload
+- **When a file is already on the server** (Settings → Transfers, Uploads; Ask by default): what an upload
   does with a file of the same name there. Ask lists them in the upload dialog, starting on
   Skip; Replace, Replace if different, Replace if newer, Skip or Keep both go without asking (the
   dialog says which, and its Change picks another for that upload). Kept in gui.json as
   `"uploadExisting"` (absent: Ask); `grab upload` follows it too, unless given `--existing` (see
   [Uploading](#uploading)).
-- **Speed schedule** (Settings → Speed schedule) caps the speeds at set times, for example
+- **Speed schedule** (Settings → Transfers) caps the speeds at set times, for example
   downloads at 5 MiB/s and uploads at 1 MiB/s on weekdays from 18:00 to 24:00.
   - Each time has its days, a from–to time and two speeds, ↓ for downloads and ↑ for uploads;
     a blank one leaves that direction alone at those times (a time needs at least one, and
@@ -830,11 +840,16 @@ them.
     and folder listings that walk the server's folders take their connections from the same
     budget (see [File lists](#file-lists)).
   - Which connections, how long grab waits for a server, and the local address to connect from
-    are set per server: see [Connections](#connections).
+    are set per server (Settings → Servers, Edit), how long it waits and how often it tries again
+    also for every server at once (Settings → Connection): see [Connections](#connections).
 
-- **Updates:** once a day, when the window opens, grab asks GitHub for the latest release (a
-  second time a few seconds later when GitHub fails; a failure stays silent). A newer one shows a
-  banner: `grab 0.7.0 is available · What's new · Update · Later`.
+- **Updates:** once a day grab asks GitHub for the latest release: when the window opens, and
+  again a day after the last check while it stays open or works in the tray. It goes by the
+  clock, so a PC that slept for days checks once, two minutes after it wakes. When GitHub fails,
+  it asks a second time a few seconds later; a check that still fails shows no banner, is said in
+  red on Settings → Updates ("The check on <date> failed: …") until a later one gets an answer,
+  and is tried again an hour later. A newer release shows a banner:
+  `grab 0.7.0 is available · What's new · Update · Later`.
   - Update runs `grab update` (the same SHA-256 check) and the banner follows it:
     downloading, verifying, installing. While GitHub fails a request, the banner says what it
     answered and which try comes next.
@@ -850,29 +865,13 @@ them.
     piece it is in and clean up, with the window already gone, and what it can't clean up then is
     removed the next time grab starts (see [Changing files on the server](#changing-files-on-the-server)).
     Starting grab again meanwhile waits for that and then opens the window.
-  - Later hides the banner until the window opens again. Settings → Updates has the daily
-    check's switch and "Check now".
-- **Settings** (the gear, or Ctrl+,) manages servers like `grab server` does: add, edit,
-  test, trust, make default and remove (Remove drops the server's pins in Quick access too, and
-  its dialog says so; Edit keeps them). Each server's search folders and depth are edited
-  there too, and its proxy: the Connect row (Directly, SOCKS5 proxy or HTTP proxy, see
-  [Through a proxy](#through-a-proxy)). Adding a server, or changing its address, shows the host key fingerprints
-  and writes nothing until you trust them. A saved password stays with the user, host and port
-  it was typed for: changing any of them asks for it again. A server without connection details
-  (one grab couldn't import, see [Servers](#servers)) opens with Edit to fill them in. "Open
-  grab.conf" covers the rarer settings: `bind`, `connect_timeout` and `io_timeout` (see
-  [Connections](#connections)) and the find method. A server grab won't connect to says "Not
-  usable" and why on its card (see [Servers grab won't connect to](#servers-grab-wont-connect-to)),
-  a server with a proxy says which ("· through the SOCKS5 proxy 127.0.0.1:9050"),
-  and the settings' one-time notes (see [Notes about settings](#notes-about-settings)) show once
-  in the notice above the search.
-  - **Appearance:** Auto (follow Windows), Light or Dark; Auto by default. A choice applies at
-    once, the title bar, scrollbars and fields too, with no restart, and the window opens in it
-    from then on. Auto follows Windows' app mode (Personalization → Colors), also when it changes
-    while grab runs. Windows' own dialogs (choosing a folder or a file, questions such as "Open a
-    link?"), the tray icon's menu and notifications keep Windows' look whatever is chosen here,
-    and the image viewer is dark in both. Kept in gui.json as `"theme"` (`"light"` or
-    `"dark"`; absent: Auto); an older grab ignores it and follows Windows.
+  - Later hides the banner for that release until grab starts again; a newer one the daily check
+    finds meanwhile shows, and so does one Check now finds. Settings → Updates has the daily
+    check's switch, Check now, when grab last checked and what it found, and What's new (see
+    [Settings](#settings)).
+- **Settings** (the gear, or Ctrl+,): the servers and the window's settings, in categories:
+  Servers, Connection, Transfers, Interface, Language, Updates, Logging and About, with a Find
+  box. All of it is in [Settings](#settings).
 - **The window's page** is grab's own and nothing else: it only shows https://grab.ui/index.html,
   only that page's messages reach grab, and nothing dragged in from outside opens in it (files and
   folders dropped on Browse are uploads, see [Uploading](#uploading)).
@@ -888,7 +887,10 @@ them.
 - Start-up is about half a second. Memory use is ~20 MB for grab-gui plus the WebView2
   browser processes, typically 150–300 MB.
 - UI development: set `GRAB_UI_DIR` to `src\gui\ui` and grab-gui serves the page from there,
-  so edits need only a reload (Debug builds have DevTools and F5).
+  so edits need only a reload (Debug builds have DevTools, and Ctrl+F5 or Shift+F5 reload the
+  page, as F5 does in Settings and dialogs, and in Browse while the cursor is in a text box or a
+  list or the image viewer is open; elsewhere in Browse F5 lists the folder again, as in a
+  release build).
 
 The GUI is built with the rest (`GRAB_BUILD_GUI=ON` by default); in a source build run
 `build\<preset>\grab-gui.exe`, or `cmake --install` it with grab.
@@ -983,7 +985,7 @@ pin lists its folder, from the file list when the list holds it.
     marked.
   - A folder deleted outside grab since its file list was fetched may still open from the list, as
     any folder can, until the list's refresh arrives (a list older than 15 minutes is refreshed as
-    it's used); ⟳ lists it from the server.
+    it's used); ⟳ or F5 lists it from the server.
 - **grab's own changes carry pins** (see
   [Changing files on the server](#changing-files-on-the-server)): renaming a pinned folder in
   Browse, or moving it with Cut and Paste (to Keep both's "tv (2)" too), takes its pin, and the
@@ -1183,6 +1185,263 @@ choose so.
   of the server, undoing a change (there is no Ctrl+Z), changing permissions or owners, making
   links, and changes from the command line (no `grab rm` or `grab mv`).
 
+### Settings
+
+Settings (the gear, or Ctrl+,) takes Browse's place above Downloads, which stays as it is (the
+grip between them works as in Browse). Its categories are listed on the left and their pages
+shown one at a time on the right, each scrolling on its own: **Servers**, **Connection**,
+**Transfers**, **Interface**, **Language**, **Updates**, **Logging** and, set apart, **About**.
+**Open grab.conf**, at the foot of the list, opens the settings file itself in your editor, as
+`grab config` does, for what has no place on the pages: how searches go (`find`, `skip_hidden`)
+and the other keys in [grab.conf](#grabconf). Settings opens on the category shown last while
+the window is open (Servers at first).
+
+- **Changes count at once.** A switch, a choice or a list is saved as soon as you change it. A
+  number (and Transfers' replacement character) is saved when you press Enter or leave its box,
+  as the speed limits' boxes are: while it holds what you typed it looks pending, a value grab
+  can't take says why under it, and Esc puts back the saved one. "✓ Saved" shows at the top for a
+  moment once grab has written the change; a change it couldn't write says "Not saved:" and why,
+  in red. For a grab.conf key (Connection's times and tries, the replacement character, Logging)
+  the old value comes back; the window's own settings (Appearance, Checksums, Files at once,
+  Uploads, the speed schedule, the update check, folders listed from the server, the date and size
+  formats, trying again by itself) keep the new value until grab closes. **Default**, beside a number you set, goes back to grab's
+  own (for a grab.conf key, its line is removed). Only the server form has a Save and Cancel.
+- **Find a setting**, the box above the list (Ctrl+F in Settings), lists up to 10 settings as you
+  type: those whose name or category match first, then those whose hint or other words for them
+  do (timeout, SSL, cipher, retry, reconnect, KiB, proxy, theme, log, version...), each as
+  "Connection › Give up if nothing comes for". ↑/↓ and Enter, or a click, open the setting's
+  page with the setting outlined for 2 seconds, and the box empties. Nothing found says "No
+  setting matches “xyz”". Open grab.conf is found as "Advanced › Open grab.conf".
+- **Keys:** opening Settings puts the cursor in Find. In the list, ↑/↓ (round at the ends), Home
+  and End pick a category, and its page shows at once. Anywhere in Settings, Ctrl+Tab or Ctrl+PgDn
+  goes to the next category, Ctrl+Shift+Tab or Ctrl+PgUp to the one before, and Ctrl+F to Find.
+  Esc empties Find when it holds text, else cancels an open server form, else closes Settings;
+  ← Back, Alt+← and the keyboard's Browser Back key do the same, and Ctrl+, closes Settings too.
+- **Links into Settings:** Add server in an empty Browse opens Servers with the form, the notice
+  after an import of servers opens Servers, and the status bar's speed schedule hint opens
+  Transfers at the schedule.
+
+**Servers**
+
+- **The servers**, managed as `grab server` does: Add server (at the page's top right), and on
+  each server's card Test, Trust…, Edit, Make default and Remove (Remove drops the server's pins
+  in Quick access too, and its dialog says so; Edit keeps them). Adding a server, or changing its
+  address, shows the host key fingerprints and writes nothing until you trust them. A saved
+  password stays with the user, host and port it was typed for: changing any of them asks for it
+  again. A server without connection details (one grab couldn't import, see
+  [Servers](#servers)) opens with Edit to fill them in. A server grab won't connect to says "Not
+  usable" and why on its card (see [Servers grab won't connect to](#servers-grab-wont-connect-to)),
+  a server with a proxy says which ("· through the SOCKS5 proxy 127.0.0.1:9050"), a server's own
+  connection keys show on its card ("bind 10.0.0.2"), and the settings' one-time notes (see
+  [Notes about settings](#notes-about-settings)) show once in the notice above the search.
+- **The form** (Add or Edit) is a page of its own, "Servers › Add a server" or "Servers › Edit
+  Main", with Save and Cancel. It stays as you typed it while you look at another category; Esc
+  or ← Back cancels it, from any category. It holds the login, the proxy (the Connect row:
+  Directly, SOCKS5 proxy or HTTP proxy, see [Through a proxy](#through-a-proxy)), the search
+  folders, the depth and the connections, and last a **Connection** group with the server's own
+  values, where blank means Settings → Connection's:
+  - **Connect from** (`bind`): the address on this PC its connections leave from, such as a VPN's;
+    blank: any.
+  - **Connecting: give up after [ ] seconds** (`connect_timeout`): 0 (no limit) to 86400.
+  - **No data: give up if nothing comes for [ ] seconds** (`io_timeout`): 1 to 86400.
+  - They take whole seconds or seconds to the millisecond (`1.5`), and go into the server's
+    section as `45s` (`1500ms` for 1.5, `off` for 0); a blank one removes its line.
+    A time grab.conf holds in another form (`1m30s`) shows as 90 and stays as written unless you
+    change it. A value grab can't take says why under its field before anything is saved.
+    `grab server add` and `edit` don't ask for them: there they are grab.conf lines (see
+    [Connections](#connections)).
+- **Test** logs in as downloads do and says what it found, ending with what the server agreed to:
+  "✓ Connection OK · home folder listed · searches with find (GNU find) · checksums: md5sum ·
+  agreed: curve25519-sha256@libssh.org · ssh-ed25519 · chacha20-poly1305@openssh.com", the key
+  exchange, the host key and the cipher (and the integrity method, beside a cipher without its
+  own). `grab server test` ends with the same, separated by spaces (", agreed:
+  curve25519-sha256@libssh.org ssh-ed25519 chacha20-poly1305@openssh.com").
+
+**Connection**
+
+The defaults for every server, kept in grab.conf's `[grab]`, so the `grab` command follows them
+too (see [Connections](#connections)). A run's `--contimeout` or `--timeout` wins, then the
+server's own value (Servers, Edit), then these, then grab's own.
+
+- **Give up connecting after [30] seconds** (`connect_timeout`, 0 to 86400): the time to reach a
+  server and finish the SSH handshake; 0 means no limit, as long as Windows keeps trying. Through
+  a proxy, a server without a time of its own takes at least 2 minutes, since Tor and other
+  proxies are slow to connect: the larger of this one and 2 minutes (0 stays no limit).
+- **Give up if nothing comes for [30] seconds** (`io_timeout`, 1 to 86400): when a server sends
+  nothing for this long, grab closes that connection, and a download or upload tries again and
+  goes on from where it was. A short time can cut a slow server off (a Storage Box under load); a
+  long one holds a dead connection that long. A search, or verifying a file, keeps its link alive
+  with keepalives while the server works instead.
+- **Tries again before failing [6] times** (`retries`, 0 to 30): how many times in a row a
+  download or upload tries again after its connection fails, before it fails. It waits 2, 4, 8,
+  16, 30 and 30 seconds between tries (about 1.5 minutes in all), then 30 seconds each (30 tries
+  take about 13.5 minutes); the page shows the waits for the number in the box. Any progress
+  starts the count again, and 0 fails at the first error. A transfer takes the number when it
+  starts (which first connections the tries cover: [Connections](#connections)). A refused
+  login (a wrong password, a changed host key) is never tried again, since servers may ban an
+  address after a few failed logins; a busy server, which refuses connections, is asked again for
+  up to 5 minutes, and that isn't counted here.
+- **Try failed transfers again by themselves** (off by default; 3 times, 5 minutes apart when
+  on; 1 to 10 times, 1 to 60 minutes): a download or upload that failed by its connection (the
+  network, a timeout, a proxy) waits and tries again, its row saying "Failed · trying again in 4
+  min (2 of 3)" with **Retry now** and **Stop**. Never one that failed for a refused login, a host
+  key, a refused permission, a full disk or a file that is gone.
+  - **One try at a time on each server**, so a server that is down isn't asked again and again:
+    the others that failed there wait for its outcome. When it gets through, they all go, as At
+    once and the server's connections allow; when the server is still out of reach, they wait
+    another round, which isn't counted; when it answers otherwise (a refused login), none of them
+    is tried again by itself.
+  - A folder tries again only its files that failed by their connection. A folder upload that
+    failed before its files started (looking at the server, making its folders) isn't tried again
+    by itself.
+  - **This window only, and not over a restart:** a failed row the window brings back after a
+    restart waits for Retry, and the `grab` command ends with its failures (a scheduled run is
+    run again by its schedule). Kept in gui.json as `"autoRetry"`.
+- **Security (SSH)**, read only: grab connects over SSH (not SSL/TLS) and offers only current
+  methods, best first: key exchange (ML-KEM-768 with X25519, Curve25519, ECDH, Diffie-Hellman with
+  SHA-256 or SHA-512), ciphers (ChaCha20-Poly1305, AES-GCM, AES-CTR), integrity (HMAC-SHA2-256 and
+  -512) and host keys of the types you trusted (Ed25519, ECDSA, RSA with SHA-2). Never offered:
+  SHA-1, DSA, CBC ciphers, old Diffie-Hellman groups; compression isn't built in. Nothing here can
+  be changed, so nothing can be weakened. Test in Servers says what each server agreed to.
+
+**Transfers**
+
+- **Files at once** (1–8, default 4): how many files download or upload at the same time, each
+  file of a folder counting. It is At once in Downloads (changing one changes the other), which
+  the `grab` command follows too; gui.json keeps it as `"parallel"`.
+- **Checksums:** Verify downloads and uploads against the server's checksum (see Verify downloads,
+  under [GUI](#gui)).
+- **Uploads:** When a file is already on the server: Ask, Replace, Replace if different, Replace if
+  newer, Skip or Keep both (see [Uploading](#uploading)).
+- **Names Windows can't use** says what grab does with them: look-alikes (a:b is saved as a：b and
+  what? as what？, a control character as a symbol such as ␉, a name that ends in a period or a
+  space ends in ． or ␠, and CON becomes CON_; see Download, under [GUI](#gui)).
+  - **Replace them with [ ]** (blank by default: the look-alikes) puts one character of your
+    choice, such as `_`, in place of `\ / : * ? " < > |` and the control characters, in downloads
+    added from then on, in the window and the `grab` command; beside it, "a:b → a_b" shows what
+    it does. The rest keeps its rules: a period or space at a name's end becomes ． or ␠ (a
+    replacement space too), device names and names shaped like 8.3 short names get their `_`
+    (`CON:` becomes `CON_`), and bidi controls are left out. Uploads aren't affected, and previews
+    and Play save nothing to name.
+  - It takes one character, which can't be one of those nine, a period (a:exe would become a.exe,
+    a program) or one that can't be seen (a control character, an invisible one such as a
+    zero-width space, a bidi control, or an accent on its own). A space can: in grab.conf it is
+    written in quotes, `name_replace = " "`.
+  - **What it costs:** files already saved under the other names aren't recognised, since grab
+    doesn't look for a file under them: they download again. And two names can become one: a:b
+    and a?b are both a_b, so the second is saved as `a_b (2)`, in a folder, among the `grab`
+    command's picks, and among the downloads in the window's list that haven't finished (against
+    a finished or cleared one, the second is a file already there, asked about as any).
+  - **Softened where grab can:** a download keeps the names it was added with (queue.json keeps
+    them), so Resume, Retry and a restart go on from its partial file whatever the setting says
+    now, and the same file added again into the same place while its row is in the list is that
+    download. Only a partial file the `grab` command began under the other names starts over (the
+    command has no list that keeps names).
+  - Kept in grab.conf's `[grab]` as `name_replace`. `grab -n` lists, under a folder's line, each
+    file saved under another name than the server's (see [Usage](#usage)).
+- **Disk space** has nothing to set: before a download starts, grab makes sure the drive has room
+  for it and for what the downloads already queued there still need, and asks when it hasn't (the
+  `grab` command stops and says so). The file being downloaded gets its full size at the start,
+  as a sparse file that fills as the data arrives, so nothing waits for Windows to write zeros and
+  there's nothing to preallocate.
+- **Speed schedule:** the times that cap the speeds (see Speed schedule, under [GUI](#gui)).
+
+**Interface**
+
+- **Appearance:** Auto (follow Windows), Light or Dark; Auto by default. A choice applies at
+  once, the title bar, scrollbars and fields too, with no restart, and the window opens in it
+  from then on. Auto follows Windows' app mode (Personalization → Colors), also when it changes
+  while grab runs. Windows' own dialogs (choosing a folder or a file, questions such as "Open a
+  link?"), the tray icon's menu and notifications keep Windows' look whatever is chosen here,
+  and the image viewer is dark in both. Kept in gui.json as `"theme"` (`"light"` or
+  `"dark"`; absent: Auto); an older grab ignores it and follows Windows.
+- **Folders: List each folder from the server when I open it** (off by default). Off, a folder
+  opens at once from the server's file list (fetched again every 15 minutes), and ⟳ or F5 lists
+  it from the server. On, every folder you open (a click, Up, Back and Forward, a crumb, a typed
+  path, a pin, a search result's folder) is listed from the server: about 0.3 s each on a fast
+  server, longer when grab has to log in first, and it takes one of the server's connections. The
+  Contents column then has no item counts. A folder listed less than 5 seconds before opens from
+  that listing (a double-click, Back then Forward), and All servers' top never asks a server.
+  Kept in gui.json as `"browseLive"`.
+  - **When the server can't be reached,** the folder opens from the newest rows grab has for it
+    (the file list, or this window's last listing of it), and the bottom line says so: "from the
+    file list, 5 min old: Main can’t be reached". For the next minute that server's folders open
+    from the list straight away, rather than wait for it, until ⟳ or F5 lists one from it again
+    (any listing that works ends the minute, the file list's refresh too). So only the first click
+    waits for the connect timeout. A folder grab has no rows for (not in the file list, not listed
+    before) still waits for the server, then shows the error.
+- **F5**, whatever that setting, lists the open folder from the server, as ⟳ does (its tooltip
+  says so): in Browse, when you aren't typing in a field, and not in Settings, a dialog or the
+  viewer. Where ⟳ can't (All servers' top, search results, a folder still opening) it does
+  nothing. Ctrl+F5 and Shift+F5 are left alone.
+- **Dates and times:** **ISO** (`2026-11-30 14:05`, the default), which reads the same everywhere
+  and sorts as text, or **Like Windows**: your own short date and time from Windows' Region
+  settings, followed when you change them there. Each choice shows the time now in its format,
+  and the hint names your patterns. Where seconds show (a row's tooltip, Properties), Like Windows
+  uses your long time; month and day names come from Windows, in the forms your pattern uses.
+  - Columns sort by the time itself either way. Browse's Modified column widens to fit the
+    format's longest date (up to 220 pixels; past that a date ends in … and its tooltip has it
+    whole).
+  - grab's own messages in the window follow it too, such as the find check's "checked on
+    <date>". Not followed: a calendar other than the Gregorian one. The speed schedule's times
+    stay 24-hour `HH:MM`, as the schedule takes them, and the log's times are always ISO.
+  - Kept in gui.json as `"dateFormat"` (`"windows"`; absent: ISO).
+- **Sizes and speeds:** **KiB** (KiB, MiB and GiB, steps of 1024, as grab has always written them;
+  the default), **KB like Explorer** (KB, MB and GB for the same steps of 1024) or **kB decimal**
+  (kB, MB and GB, steps of 1000, as drive makers and many Linux tools count). The same size reads
+  1.5 MiB, 1.5 MB or 1.6 MB.
+  - Every size and speed the window shows follows it: Browse, the viewer, the Downloads table, the
+    status bar and its graph, Properties, the dialogs and grab's messages (a download's free-space
+    error, say). A message written before a change keeps its units until it is written again.
+  - **What you type stays in MiB:** the speed limits and their texts, the speed schedule and the
+    size filter take and say MiB/s and MiB in every choice, and while a limit shows beside the
+    status bar's totals, the totals are in MiB/s too. Fixed limits of grab's own stay in its units
+    (a pin's path of at most 4 KiB).
+  - **Rounding:** a size just under a step, which one decimal would show as `1024.0 KiB`, is
+    written in the next unit, `1.0 MiB` (and `1.0 MB`, not `1000.0 kB`), in every choice and in
+    the `grab` command too.
+  - Kept in gui.json as `"sizeFormat"` (`"explorer"` or `"si"`; absent: KiB).
+- Dates and sizes are the window's only: the `grab` command keeps ISO dates and KiB, which scripts
+  read. An older grab ignores `browseLive`, `dateFormat` and `sizeFormat`, and one that saves
+  gui.json drops them.
+
+**Language:** English, greyed: grab is in English only for now. Nothing is chosen or saved.
+
+**Updates**
+
+- **Check for updates once a day** (on by default; see Updates, under [GUI](#gui), for when it
+  runs) and **Check now**, with its result beside it. Check now pressed while the daily check
+  runs gets that check's answer. Kept in gui.json as `"updateCheck"`.
+- Under them, when grab last got an answer and what it found, in the window's date format: "Last
+  checked 2026-11-30 14:05 · grab 0.28.0 is the newest release." (or "… is available."), and
+  "Never checked." before the first. A check since that got no answer is said in red ("The check
+  on <date> failed: …") until one gets an answer.
+- **What's new:** **Release notes** opens grab's releases on GitHub in your browser, or, once a
+  check found the newest release, its own page ("Release notes for grab 0.28.0").
+- **Privacy:** the check is one request to GitHub (api.github.com) for grab's latest release,
+  made with Windows' curl.exe; an update downloads that release's files from GitHub the same way.
+  GitHub sees your IP address, as any site you open does; grab sends nothing about you, your
+  servers or your files. The `grab` command checks only when you run `grab update --check`.
+
+**Logging:** **Write a log file** (off by default); the **Log file** with **Choose…**, **Open
+folder** and **Default**; a status line ("Writing to C:\…\grab.log (2.3 MiB).", or in red why it
+can't); **Older log files kept** (1 by default; 0 none, -1 all of them); and **Clear logs…**. The
+window and the `grab` command both write the log; what it holds, and never holds, is in
+[Logging](#logging).
+
+**About**
+
+- **grab**: its version ("grab 0.28.0", with "(debug build)" for one) and who made it, with links
+  to grab's page on GitHub, its releases and its issues (where a problem is reported). They open
+  in your browser, and grab opens only those three addresses from here.
+- **Version info:** grab (x64), Windows ("Windows 11 Enterprise 24H2 (26100.2314)"), the WebView2
+  Runtime, and the libssh2 and OpenSSL grab is built with. **Copy version info** puts them on the
+  clipboard as one line, for a bug report, with nothing about your servers or files.
+- **Licences:** grab's MIT License, and libssh2's, OpenSSL's and rclone's notices, each shown with
+  **Show**. They also ship beside the programs: LICENSE and the licenses folder.
+- **Folders:** the settings folder (**Open folder** shows grab.conf in Explorer) and the log folder
+  (where Logging writes, or would).
+
 ## Configure
 
 ### Servers
@@ -1267,8 +1526,12 @@ that are set (`bind 10.0.0.2`), and a proxy it goes through (`through the SOCKS5
 
 ```
 Testing box (u123456@u123456.your-storagebox.de:23) ...
-  grab: OK, home folder listed, searches by listing folders (a Storage Box has no find, so grab doesn't ask), checksums: md5sum
+  grab: OK, home folder listed, searches by listing folders (a Storage Box has no find, so grab doesn't ask), checksums: md5sum, agreed: curve25519-sha256@libssh.org ssh-ed25519 chacha20-poly1305@openssh.com
 ```
+
+The last part is what the server agreed to: the key exchange, the host key and the cipher (and the
+integrity method, beside a cipher without its own); see Security (SSH) under
+[Connections](#connections).
 
 A server with a proxy says so on the first line (`Testing box (u123456@u123456.your-storagebox.de:23)
 through the SOCKS5 proxy 127.0.0.1:9050 ...`). A server grab won't connect to shows
@@ -1372,12 +1635,14 @@ proxy = socks5://alice@127.0.0.1:1080
   through the proxy is SSH, encrypted end to end as always: the proxy sees which server you
   connect to, never your server password or your files.
 - **Time:** `connect_timeout` covers the whole way: reaching the proxy, its answer, and its own
-  connection to the server. Through a proxy an unwritten `connect_timeout` is 2 min instead of
-  30 s (a first Tor connection can take a minute); a written one, or `--contimeout`, wins. With
-  `off`, reaching the proxy takes as long as TCP tries, but the proxy's answer (its connection to
-  the server included) still gets `io_timeout`, 30 s by default, so that a silent proxy can't hang
-  grab: shorter than the 2 min, so for Tor leave `connect_timeout` out or write a time. `bind` is
-  the address grab connects to the proxy from.
+  connection to the server. Through a proxy a server without its own `connect_timeout` gets 2 min
+  instead of 30 s (a first Tor connection can take a minute), or `[grab]`'s `connect_timeout`
+  (Settings → Connection) when that is longer; the server's own, or `--contimeout`, wins as
+  written. With `off` (the server's, `[grab]`'s or `--contimeout off`), reaching the proxy takes
+  as long as TCP tries, but the proxy's answer (its connection to the server included) still gets
+  `io_timeout`, 30 s by default, so that a silent proxy can't hang grab: shorter than the 2 min,
+  so for Tor leave `connect_timeout` out or write a time. `bind` is the address grab connects to
+  the proxy from.
 - **Host keys stay the server's.** known_hosts holds the server's keys under its own name and
   port, never the proxy's, and a proxy that answers with a key of its own is refused like any
   changed key. When Trust, Add or Edit read a key through a proxy that isn't pinned yet, they add:
@@ -1386,9 +1651,10 @@ proxy = socks5://alice@127.0.0.1:1080
   when only the proxy changes.
 - **Where the route shows:** the server's card in Settings and `grab server list` ("through the
   SOCKS5 proxy alice@127.0.0.1:1080"), Test and `grab server test` ("✓ Connection OK through the
-  SOCKS5 proxy ...", "Testing box (...) through the SOCKS5 proxy ..."), and `-v` ("grab: box
+  SOCKS5 proxy ...", "Testing box (...) through the SOCKS5 proxy ..."), `-v` ("grab: box
   through grab's own SSH client, through the SOCKS5 proxy alice@127.0.0.1:1080 (2 min to
-  connect)"). Never a password.
+  connect): 2 min to connect, 30 s for each answer, 6 tries again") and the log's login lines.
+  Never a password.
 - **Only grab's own setting counts.** grab doesn't follow Windows' proxy setting (nor its
   auto-detect or PAC scripts) or the `ALL_PROXY`, `HTTPS_PROXY` and `HTTP_PROXY` variables for
   servers: a server goes through a proxy only where you set one, so nothing reroutes it, or takes
@@ -1552,7 +1818,8 @@ grab --init          # writes %APPDATA%\grab\grab.conf, if absent
 grab config          # opens it in your editor, creating it first if needed
 ```
 
-`--init` writes the `[grab]` block. If you already have sftp remotes in the standard
+`--init` writes the `[grab]` block, with its defaults for every server, `name_replace` and the
+log as commented-out lines (see below). If you already have sftp remotes in the standard
 rclone.conf (`$RCLONE_CONFIG`, else `%APPDATA%\rclone\rclone.conf`), it adds one grab.conf section
 for each, with its connection details and its password moved as described in
 [Coming from an earlier grab](#coming-from-an-earlier-grab) (rclone.conf is only read):
@@ -1585,13 +1852,41 @@ max_depth     = 4
 
 `grab server add` writes sections like this for you.
 
+The `[grab]` section holds grab's own settings and the defaults for every server. Settings in the
+window writes the ones it shows (Connection, Transfers' replacement character, Logging), and its
+Default removes a line:
+
+| key               | default | what |
+|-------------------|---------|------|
+| `default_remote`  | blank = the only server, when there is one | the server for a run without `-r` |
+| `editor`          | blank = `$VISUAL`, then `$EDITOR`, then Notepad | the editor `grab config` and Open grab.conf start |
+| `rclone_config`   | blank = grab's own, then rclone's standard one | the rclone.conf grab 0.19's servers came from (see [Coming from an earlier grab](#coming-from-an-earlier-grab)) |
+| `connect_timeout` | `30s`; `off` = as long as TCP tries | the time to reach a server, for every server without its own; through a proxy at least `2m` (see [Connections](#connections)) |
+| `io_timeout`      | `30s`; `1s` to `24h` | the longest wait for a server after that, for every server without its own |
+| `retries`         | `6`; `0` to `30` | how many times in a row a download or upload tries again after its connection fails, before it fails |
+| `name_replace`    | blank = grab's look-alikes | one character that takes the place of `\ / : * ? " < > \|` and control characters in downloads' names; a space in quotes (`" "`); see Settings → Transfers under [Settings](#settings) |
+| `log`             | blank = off | `on` writes the log (`off`, `true`, `false`, `yes`, `no`, `1` and `0` are taken too; see [Logging](#logging)) |
+| `log_file`        | blank = `%LOCALAPPDATA%\grab\logs\grab.log` | the log's full path |
+| `log_keep`        | `1`; `-1` to `99` | how many older log files stay: `0` none, `-1` all of them |
+
+A value grab can't take in one of them stops grab before it does anything, as a server's key does
+(`[grab] retries: not a number of tries grab can take (0 to 30), got 'x'`), so every server waits
+until the line is fixed; the window never writes such a value. A misspelt key name isn't one of
+them: it is named once ("[grab] retires isn't a grab.conf setting (ignored)") and the key's
+default applies. grab 0.20 to 0.27 don't know `connect_timeout`, `io_timeout`, `retries`,
+`name_replace`, `log`, `log_file` and `log_keep` in `[grab]`: they name each once ("isn't a
+grab.conf setting") and work without them (30 s, 6 tries, the look-alikes, no log). grab 0.19
+and before ignore them without a word, and don't read a server's `bind`, `connect_timeout` or
+`io_timeout` either.
+
 All keys and their defaults are documented in [grab.conf.example](../grab.conf.example).
 The config path can be overridden with `--config PATH` or the `GRAB_CONFIG` env var.
 grab-gui then runs one window per configuration folder, and each configuration other than the
 default keeps its own window settings, queue, recent searches and pins in
 `%APPDATA%\grab\configs\<folder>-<id>` and its file lists in
 `%LOCALAPPDATA%\grab\lists\<folder>-<id>` (the command reads the same), and its saved passwords
-there too, since two configurations can have servers of the same name. Moving such a
+there too, since two configurations can have servers of the same name; its log goes, by default,
+to `%LOCALAPPDATA%\grab\logs\<folder>-<id>`. Moving such a
 configuration's folder leaves its passwords behind (`grab server list` then says "no password
 saved"), as it leaves its lists. grab's known_hosts is shared by all of them.
 Add one `[section]` per server and choose with `-r NAME`.
@@ -1818,7 +2113,8 @@ grab config [-c PATH]
   - A file already in DEST with the same size, and not older than the server's copy, is not
     fetched again (`already there, nothing fetched`); in a folder, the same goes per file.
   - Server names become safe Windows names, as in the window (see [GUI](#gui)): nothing lands
-    outside DEST.
+    outside DEST. With `name_replace` set in `[grab]` (Settings → Transfers), its character takes
+    the place of the reserved and control characters, as in the window's downloads.
   - A different file already in DEST (another size, or older than the server's) is never
     replaced without asking. grab lists them, yours and the server's, and asks:
     `[r]eplace, [k]eep both, [s]kip, [q]uit` (Keep both saves `name (2).ext`). Picked files are
@@ -1852,7 +2148,9 @@ grab config [-c PATH]
   says so: `grab: error: 12 files found, but none is video, at least 1.0 GiB` (exit code `3`).
 - `--bind ADDRESS`, `--contimeout TIME` (`off` for none) and `--timeout TIME` (1 s to 24 h) set
   how every connection of the run is made, over the server's `bind`, `connect_timeout` and
-  `io_timeout` (see [Connections](#connections)); `--bind=` (blank) connects from any address.
+  `io_timeout` and `[grab]`'s defaults (see [Connections](#connections)); `--bind=` (blank)
+  connects from any address. How many times a download tries again is `[grab]`'s `retries`
+  (Settings → Connection), read when the run starts.
   A value grab can't use stops the run before anything connects (exit code `1`). `grab server`,
   `config`, `update` and `--init` refuse them: a server's own are set in its section.
 - A server with a bind left in an old key (`common_flags`, `folder_flags`, `ssh_options`) and no
@@ -1861,10 +2159,20 @@ grab config [-c PATH]
 - `--rclone`, the plain rclone copy of grab 0.19, is gone: it stops before anything runs (exit
   code `1`) with "--rclone is gone: this grab has no rclone; it downloads with its own SSH
   client".
-- `-v` says how grab connects and searches ("Main through grab's own SSH client", "the file list
-  of Main comes with find (GNU find, checked on 2026-11-03)"), each SFTP read and command it
-  sends (`+ sftp read ... --offset 0 --count 1048576`, `+ exec md5sum -z ...`), and the server's
+- `-v` says how grab connects and searches ("Main through grab's own SSH client: 30 s to connect,
+  30 s for each answer, 6 tries again", "the file list of Main comes with find (GNU find, checked
+  on 2026-11-03)"), each SFTP read and command it sends (`+ sftp read ... --offset 0 --count
+  1048576`, `+ exec md5sum -z ...`), and the server's
   [notes about settings](#notes-about-settings) again.
+- `-n` lists, under a folder's line, each of its files that is saved under another name than the
+  server's: `grab:   a?b.txt is saved as "a？b.txt"`, ending with ": another file of the
+  folder has its name on Windows" when it is numbered.
+- The command writes sizes in KiB, MiB and GiB and dates as ISO, whatever the window's Settings →
+  Interface says, since scripts read them. A size just under a step, which one decimal would show
+  as `1024.0 KiB`, is written `1.0 MiB`, as in the window (grab 0.27 and before wrote
+  `1024.0 KiB`).
+- With `log = on` in `[grab]` (Settings → Logging) the command writes the log too, its lines
+  marked `cli` (see [Logging](#logging)).
 
 Exit codes: `0` ok, `1` usage (also an option value grab can't use, `--` followed by a flag of
 grab 0.20's, and `--rclone`), `2` config (also a bind left in an old key), `3` target not found
@@ -1901,7 +2209,7 @@ the same rules.
   read-only for this account: nothing can be uploaded to software", "Main doesn't let this
   account write in /srv", or, when it runs out of room, "Main:/srv is full: 1.2 GiB free, 3.2
   GiB needed".
-- **Verify** (Settings → Downloads, or `--verify`) covers uploads: the server's MD5 of its copy
+- **Verify** (Settings → Transfers, Checksums, or `--verify`) covers uploads: the server's MD5 of its copy
   against yours. A copy that differs fails the upload, "the server's copy differs (MD5)", and is
   sent again over that copy with Retry in the window. The command lists such files with the
   command that sends each one alone (`grab upload "E:\Photos\a.jpg" -r Main "/srv/photos"
@@ -1943,7 +2251,7 @@ the same rules.
   and time beside them. One choice for all of them (each saying how many it would replace)
   starts on **Skip**; each listed file can have its own instead, and the dialog says what
   happens ("5 replaced, 32 skipped", or "nothing on Main is replaced"). **Always do this** saves
-  the choice for all as the setting (Settings → Uploads, "When a file is already on the
+  the choice for all as the setting (Settings → Transfers, "When a file is already on the
   server": Ask, or one of the five); with a setting the dialog says "Files already there:
   Replace if newer (your setting)", and **Change** opens the question for that upload.
 - A file that turns up at its name after the dialog follows the upload's choice. Under Ask,
@@ -2007,7 +2315,7 @@ grab upload LOCAL... [-r SERVER] REMOTE_DIR [options]
   (exit code `6` and the server's refusal in plain words when not), its free space (a note when
   it's short), and the files already there.
 - **Files already there:** `--existing ask|replace|different|newer|skip|both` decides, else the
-  window's setting (Settings → Uploads; Ask at first), and grab says what it does: "3 files
+  window's setting (Settings → Transfers; Ask at first), and grab says what it does: "3 files
   already on Main:/srv: 3 newer here; --existing newer: 3 replaced". A file that is the same
   (size and time) is skipped under every choice but Replace (sent before, or by a run that was
   stopped; under Keep both too, where the window would make a second copy). Under Ask the others
@@ -2130,25 +2438,79 @@ sub-account's list in 3.5 s where rclone took 9.6 s.)
 
 ## Connections
 
-Per server in grab.conf (Open grab.conf in Settings, or `grab config`). The window has no fields
-for `bind` and the times; its server card and `grab server list` show the ones that are set. A
-proxy has its own row in Settings → Edit, Connect.
+Per server in Settings → Servers, Edit (Connections, and the Connection group: Connect from,
+Connecting, No data), or in its grab.conf section (Open grab.conf in Settings, or `grab config`);
+its server card and `grab server list` show the keys that are set. A proxy has its own row in
+Settings → Edit, Connect.
 
 | key               | default | what |
 |-------------------|---------|------|
 | `max_connections` | blank = automatic: 14 on Storage Boxes, 12 elsewhere | how many connections downloads (and walks) may hold to the server at once, all downloads together; 1–64. Also in Settings → Edit. Automatic is lowered when the server refuses connections and raised again by clean downloads |
 | `proxy`           | blank = directly, unless grab's store keeps a proxy for the server (Directly in Edit drops it) | `socks5://[user@]host:port` or `http://[user@]host:port`: every connection to the server goes through that proxy, never around it (see [Through a proxy](#through-a-proxy)) |
 | `bind`            | blank = any | the local address to connect from (one of this PC's addresses, to pick a network); with a proxy, the address grab reaches the proxy from |
-| `connect_timeout` | `30s`, `2m` through a proxy; `off` = as long as TCP tries (a proxy's answer still gets `io_timeout`) | how long a new connection may take to reach the server (through a proxy: the proxy, its answer and its connection to the server together) |
-| `io_timeout`      | `30s`; `1s` to `24h` | the longest single wait after that: the handshake, the login, each read or listing. A download's piece that waits longer fails and is tried again |
+| `connect_timeout` | blank = `[grab]`'s, else `30s`; through a proxy at least `2m` (below); `off` = as long as TCP tries (a proxy's answer still gets `io_timeout`) | how long a new connection may take to reach the server (through a proxy: the proxy, its answer and its connection to the server together) |
+| `io_timeout`      | blank = `[grab]`'s, else `30s`; `1s` to `24h` | the longest single wait after that: the handshake, the login, each read or listing. A download's piece that waits longer fails and is tried again |
+
+For every server, in `[grab]` (Settings → Connection):
+
+| key               | default | what |
+|-------------------|---------|------|
+| `connect_timeout` | `30s`; `off` = as long as TCP tries | the time to reach a server that has no `connect_timeout` of its own. Through a proxy such a server takes the larger of this and `2m`; `off` stays off |
+| `io_timeout`      | `30s`; `1s` to `24h` | the longest single wait, for a server that has no `io_timeout` of its own |
+| `retries`         | `6`; `0` to `30` | how many times in a row a download or upload tries again after its connection fails, before it fails (below) |
+
+The order: a run's `--bind`, `--contimeout` and `--timeout` (see [Usage](#usage)), then the
+server's key, then `[grab]`'s, then grab's own (any address, 30 s, 30 s; 2 min to connect through
+a proxy). `-v` says what a run takes: "grab: Main through grab's own SSH client: 30 s to connect,
+30 s for each answer, 6 tries again". Settings → Connection takes whole seconds (0 to 86400 to
+connect, 0 for no limit; 1 to 86400 for the rest) and writes them as `45s` (`off` for 0). The
+server form takes the same, or seconds to the millisecond (`1.5`), which it writes as
+milliseconds (`1500ms`).
 
 Times are written as `30s`, `1m30s`, `500ms` or `2h`. A bad value stops grab before it does
 anything: `[Main] io_timeout: not a time grab can read (such as 30s or 1m30s; 1s to 24h)`.
-`io_timeout` has no `off`: a read that waits for ever couldn't be cancelled. A run's `--bind`,
-`--contimeout` and `--timeout` win over the three keys (see [Usage](#usage)).
+`io_timeout` has no `off`: a read that waits for ever couldn't be cancelled.
 
 The keys reach every connection to the server: grab's own client, and the host key fetch of
 Trust, Add and Edit (which keeps its own 10 s limit for the handshake).
+
+**Tries and waits** (`retries`, Settings → Connection's "Tries again before failing"): a download
+or upload whose connection fails (it breaks, goes silent for `io_timeout`, or can't be made) tries
+again up to `retries` times in a row, 6 by default, over a new login, and goes on from where it
+was. The waits between tries grow: 2, 4, 8, 16, 30 and 30 seconds (about 1.5 minutes in all),
+then 30 seconds each. Any progress starts the count again; `0` fails at the first error. A
+transfer takes the number when it starts. The tries also cover a server that can't be reached
+when a single file's download or upload starts (before 0.28 that failed it at once), and a
+folder's files once the folder is listed. A first look that finds what to transfer still fails
+at once when the server can't be reached: a folder download's listing, a folder upload's first
+look at the server, the `grab` command's lookup (exit code 4, unless a fresh saved file list
+answers) and `grab upload`'s look at the folder ("Couldn't reach Main: …").
+- How long a server that is down takes to fail: the waits add up to about 1.5 minutes, and each
+  of the 7 tries also takes its own time to fail to connect. A server that refuses at once (no
+  route, connection refused) fails after about 1.5 minutes; one that doesn't answer at all costs
+  up to `connect_timeout` per try too (30 s, 2 minutes through a proxy), about 5 minutes in all
+  with the defaults.
+- Never tried again: a refused login (a wrong password, a changed host key: servers may ban an
+  address after a few failed logins), a file that isn't there, a server without SFTP.
+- A server that refuses connections because it is full is asked again 1, 2, 4, 8, then 15
+  seconds apart, for up to 5 minutes, and that isn't counted against `retries` (see Connections
+  per server, under [GUI](#gui)).
+- The window can also try a failed download or upload again by itself, minutes later: see
+  "Try failed transfers again by themselves" in Settings → Connection, under [Settings](#settings).
+
+**Security (SSH).** grab offers only current methods, best first, and nothing can be added:
+- key exchange: `mlkem768x25519-sha256` (post-quantum, with X25519), `curve25519-sha256`,
+  ECDH on NIST P-256, P-384 and P-521, then Diffie-Hellman group exchange with SHA-256 and the
+  fixed groups 16 and 18 with SHA-512 and 14 with SHA-256;
+- ciphers: `chacha20-poly1305@openssh.com`, AES-GCM (128 and 256), AES-CTR (128, 192 and 256);
+- integrity: HMAC-SHA2-256 and -512, encrypt-then-MAC first;
+- host keys: the types known_hosts holds for the server (Ed25519, ECDSA, RSA with SHA-2).
+
+SHA-1, DSA, CBC ciphers and older Diffie-Hellman groups are never offered, and compression isn't
+built in. Settings → Connection lists these, read only. Test says what a server agreed to
+("agreed: curve25519-sha256@libssh.org · ssh-ed25519 · chacha20-poly1305@openssh.com"), `grab
+server test` the same separated by spaces, and the log's login lines hold it as a field after
+"ok in 0.6 s" ("curve25519-sha256@libssh.org · ssh-ed25519 · chacha20-poly1305@openssh.com").
 
 grab 0.20 and before also read `common_flags`, `folder_flags` and `file_flags` (rclone's flags)
 and `ssh_options` (ssh.exe's). This grab ignores them, each with a note that says what to write
@@ -2163,18 +2525,88 @@ The rest is grab's, with nothing to set:
   with up to a quarter second's worth in flight across a download's connections (at least two
   reads each); a limit switched on or lowered below what a connection has in flight (at least
   two full reads) drops that connection, which logs in again.
-- **Files at once:** "At once" in the window's Downloads bar (1–8, default 4), which the command
-  follows too; a big file's pieces spread over the server's connections, small files of a folder
-  go beside them (see [GUI](#gui)).
+- **Files at once:** "At once" in the window's Downloads bar, or Files at once in Settings →
+  Transfers (1–8, default 4), which the command follows too; a big file's pieces spread over the
+  server's connections, small files of a folder go beside them (see [GUI](#gui)).
 - **Speed:** the ↓ (downloads) and ↑ (uploads) limits in the window's status bar and the speed schedule in Settings; `--limit` for a command (which, without it, follows the schedule's ↓ speeds).
 - **Staying connected:** connections stay open between files, searches and downloads, and close
   by themselves after 15 to 60 seconds without use (Play keeps its own up to five minutes, see
   Previews). A command the server works on quietly (find, md5sum over a big folder) gets a
   keepalive every 15 s, and the link counts as lost only after 45 s without an answer.
-- **Retries:** a piece that fails is tried again; a server that refuses connections gets fewer
-  (see Connections per server, under [GUI](#gui)).
+- **Fewer connections:** a server that refuses connections gets fewer (see Connections per
+  server, under [GUI](#gui)).
 - **Checking:** SSH protects the bytes in flight. To compare downloads with the server's copy
   end to end, turn on Verify downloads (or `--verify`).
+
+## Logging
+
+grab can keep a log of what it does, for finding out what happened: Settings → Logging, or
+`log = on` in grab.conf's `[grab]`. It is off by default. The window and the `grab` command both
+write it, into the same file.
+
+- **Where:** `%LOCALAPPDATA%\grab\logs\grab.log`, on this PC only (another configuration's is in
+  `logs\<folder>-<id>`, so two never share a log). **Choose…** in Settings picks another file, in
+  a Save As dialog that asks nothing about a file already there, since grab appends to it; grab
+  first checks it can write there, and when it can't, "grab can't write there: …" shows under the
+  file and nothing changes. **Default** goes back to the usual file, and **Open folder** shows the
+  log in Explorer (making its folder first when needed). In grab.conf it is `log_file`, a full
+  path.
+- **The status line** under the file says "Off: nothing is written.", "Writing to
+  C:\…\grab.log (2.3 MiB).", or, in red, why grab can't.
+- **A line** holds the time (ISO with milliseconds and the UTC offset, whatever Settings →
+  Interface says), the program (`gui` for the window, `cli` for the command) and its process id,
+  then the event and its fields, separated by tabs:
+  ```
+  2026-11-30 06:47:12.193 +04:00	cli 9488	download	done	Main	/tmp/x/cli.bin	1.7 s	checksum verified (MD5)
+  ```
+- **What is logged** by both programs: each one's start and stop (its version and grab.conf; for
+  the command what it was asked to do, with `-r`, an upload's local files, `-> DEST` and `-n`, but
+  never the search words, and at the end its exit code); logins (the server, user@host:port,
+  directly or through which proxy, and "ok in 0.6 s" with what was agreed, or "failed" with the
+  kind of failure and grab's words); downloads and uploads (their start with the server, the path
+  and where it goes, and how they ended, with the error, Verify's result and "to be tried again
+  by itself" where there is one: in the window done, failed, paused, cancelled or skipped; from
+  the command done, failed, stopped, skipped or quit (an upload: done, skipped, stopped or
+  failed), with the seconds); servers added (with how they log in: password, ssh-agent, key file,
+  key in grab's store), edited, removed, trusted and tested; and update checks with what they
+  found. The window adds servers made default, its changes to files on servers (rename, move,
+  copy, delete, new folder) and their results, file list refreshes, a connection limit learned
+  from a server's refusals ("refused: using 2"), and the changes to grab.conf's `[grab]` made in
+  Settings.
+- **Never written:** passwords, passphrases, proxy passwords and keys, or anything from grab's
+  password store; nothing can turn that on. Searches aren't logged at all, nor are the window's own
+  settings (Appearance, Checksums, Files at once, the update check, folders and formats, trying
+  again by itself). The log does name your servers, user names, addresses, folders and files,
+  which is why it is off until you turn it on.
+- **A name can't fake a line:** a server's names can hold line breaks, so a backslash is written
+  `\\`, a tab, line feed and carriage return `\t`, `\n` and `\r`, other control characters and
+  bytes that aren't UTF-8 `\xNN`, and bidi controls, C1 controls, U+2028 and U+2029 as
+  `⟨U+202E⟩`. The file is always UTF-8.
+- **Size:** when a line would take the log past 10 MiB, it becomes `grab.1.log` and a new one
+  starts; the older ones move up a number (`grab.2.log`, …), and those past "Older log files kept"
+  (`log_keep`: 1 by default, up to 99; 0 keeps none, -1 every one) are deleted. A file you named
+  keeps its pattern (`notes.txt`, `notes.1.txt`). While another program holds the log open
+  without letting it be renamed, nothing rotates, and the log grows past 10 MiB until that program
+  lets go.
+- **grab touches only its own files:** the log and its row `.1`, `.2`, …, counted up to the first
+  number that isn't there. Another file in the folder, such as a dated copy (`grab.20261130.log`),
+  is never renamed or deleted.
+- **Clear logs…** deletes the log and its older files after asking ("Clear grab's logs?", naming
+  the file and its folder); nothing else in the folder is touched. While logging is on, a new file
+  starts with a line saying so.
+- **Two programs at once:** each line goes into the file whole, one writer at a time across the
+  window and every `grab` command (a lock named after the file), rotation included, so no line is
+  lost or split.
+- **When it can't be written** (its folder gone, a full disk, a share away), nothing stops: the
+  window says so once in its banner ("grab couldn't write its log (…); it goes on without it."),
+  the command once on stderr, and the status line turns red. For 30 seconds after a failure no
+  line is tried, so a log on a share that is away slows nothing down; the first line written again
+  says how many weren't ("6 lines not written: the log couldn't be written"), and the status line
+  reads "Writing to …" again.
+- **When a change counts:** the window applies it at once; the command reads `log`, `log_file` and
+  `log_keep` when it starts. A hand edit of grab.conf reaches the window when Settings opens, or at
+  its next start.
+- grab 0.27 and before write no log, and name the three keys once as not grab.conf settings.
 
 ## Layout
 
@@ -2206,6 +2638,10 @@ src/progress_line.* that line's text
 src/upload.*    one file's resumable upload: temps, records, placing, the write check
 src/upload_folder.* a folder upload (scheduled as folder downloads, folder_sched.hpp); src/local_walk.* its files
 src/upload_check.*  the check before an upload: what goes, the server's side; src/upload_existing.* the five choices
+src/auto_retry.* the window's failed transfers tried again by themselves: one try per server, the waits
+src/log.*       the log file: lines, escaping, rotation, two writers under one lock
+src/regional.*  Windows' date and time patterns, for the window's "Like Windows" dates
+src/about.*     Settings → About: grab's links, Windows' name, the version info line
 src/rate.*      speed limit: token bucket, --limit / --bwlimit rates
 src/schedule.*  speed schedule: rules, the limit at a time of the week, its next change
 src/verify.*    checking downloads: the server's md5sum and grab's MD5, by path; what proves a mismatch
