@@ -11,6 +11,7 @@
 #include "file_list.hpp"
 #include "gui_state.hpp"
 #include "ini.hpp"
+#include "jump.hpp"
 #include "log.hpp"
 #include "match.hpp"
 #include "notices.hpp"
@@ -550,6 +551,9 @@ int main(int argc, char** argv) {
     case CliAction::upload: code = run_upload_command(opts); break;
     case CliAction::run: code = run(opts); break;
     }
+    // The jump hosts' logins end now, never after their linger, and their threads are joined here,
+    // not by a static destructor (JUMPHOSTS.md 3.3).
+    jump::stop_all();
     log::write("stop", {std::format("exit code {}", code)});
     return code;
 }

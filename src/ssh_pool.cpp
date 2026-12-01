@@ -2,7 +2,6 @@
 
 #include "conn_budget.hpp"
 #include "log.hpp"
-#include "proxy.hpp"
 #include "ssh.hpp"
 
 #include <algorithm>
@@ -77,10 +76,10 @@ std::expected<ExecResult, ExecError> Session::exec(std::string_view /*command*/,
 std::unique_ptr<Session> open_session(const Target& target) { return std::make_unique<SshSession>(target); }
 
 std::unique_ptr<Session> open_session(const Target& target, std::string_view server) {
-    // Plain parts only: the login (no secret in user@host:port) and the route as proxy::said says
-    // it (never the proxy's password).
+    // Plain parts only: the login (no secret in user@host:port) and the route as route_said says
+    // it (never the proxy's password; a jump host by its name and login).
     const std::string who = std::format("{}@{}:{}", target.user, target.host, target.port);
-    const std::string route = target.proxy.kind == proxy::Kind::none ? "directly" : "through " + proxy::said(target.proxy);
+    const std::string route = route_said(target);
     try {
         auto session = open_session(target);
         std::string agreed;

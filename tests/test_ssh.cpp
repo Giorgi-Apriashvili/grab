@@ -31,6 +31,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -267,6 +268,17 @@ TEST_CASE("ssh: --bind connects from that address, and one this machine can't us
     t.host = "127.0.0.1";
     t.port = 1; // nothing listens
     t.connect_timeout = std::chrono::seconds(5);
+    // Pinned, so that each gets as far as the dial (an unpinned server isn't dialled at all).
+    t.known_hosts = std::filesystem::temp_directory_path() / "grab-test-bind-known_hosts";
+    std::ofstream(t.known_hosts, std::ios::binary | std::ios::trunc)
+        << "[127.0.0.1]:1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB6Bsa4oXG6xHsftTM6N3ppyaddx/DT22OmQ7A6jE8Tq\n";
+    struct Remove {
+        std::filesystem::path file;
+        ~Remove() {
+            std::error_code ec;
+            std::filesystem::remove(file, ec);
+        }
+    } remove{t.known_hosts};
     auto kind_of = [&](const std::string& bind) {
         t.bind = bind;
         try {

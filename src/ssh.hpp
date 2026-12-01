@@ -29,12 +29,31 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 struct _LIBSSH2_SESSION;
 struct _LIBSSH2_CHANNEL;
 
 namespace grab::ssh {
+
+struct Jump;
+
+// A Target's jump host (JUMPHOSTS.md): held through a pointer, as a Target holds it and a jump host
+// is a Target itself, and compared by value, so two Targets are equal only when their jump hosts
+// are too (Pools::get gives a server a new pool when its jump host's settings change). Empty: none.
+class JumpRef {
+public:
+    JumpRef() = default;
+    explicit JumpRef(Jump jump);
+    [[nodiscard]] explicit operator bool() const { return jump_ != nullptr; }
+    [[nodiscard]] const Jump& operator*() const { return *jump_; }
+    [[nodiscard]] const Jump* operator->() const { return jump_.get(); }
+    [[nodiscard]] bool operator==(const JumpRef& other) const;
+
+private:
+    std::shared_ptr<const Jump> jump_;
+};
 
 struct Target {
     std::string host;
@@ -67,8 +86,38 @@ struct Target {
     // connect_timeout covers the proxy's handshake and its own connection to the server too. A
     // proxy that fails fails the connection: nothing is tried directly.
     proxy::Proxy proxy;
+    // The jump host the server is reached through (JUMPHOSTS.md; none: directly or through
+    // `proxy`, never both): its own login carries this connection in a direct-tcpip channel
+    // (jump.hpp), the server's name goes to it as written and is never looked up here, and
+    // connect_timeout covers the onward hop, from its login being ready until the channel is
+    // open. `bind` belongs to the jump host's Target. A jump host that fails fails the connection:
+    // nothing is tried directly.
+    JumpRef jump;
     bool operator==(const Target&) const = default;
 };
+
+// A jump host: the saved server's name, for messages ("the jump host Main"), and how grab logs in
+// to it, as it does on its own (its host key, login, proxy, bind and time limits).
+struct Jump {
+    std::string name;
+    Target target;
+    bool operator==(const Jump&) const = default;
+};
+
+inline JumpRef::JumpRef(Jump jump) : jump_(std::make_shared<const Jump>(std::move(jump))) {}
+inline bool JumpRef::operator==(const JumpRef& other) const {
+    if (!jump_ || !other.jump_) return jump_ == other.jump_;
+    return jump_ == other.jump_ || *jump_ == *other.jump_;
+}
+
+// Whether `t` goes through anything (a proxy or a jump host) rather than straight to the server:
+// the handshake's "closed before the banner" rule and the login log's route (JUMPHOSTS.md 3.1).
+[[nodiscard]] bool routed(const Target& t);
+// The route for the log and -v, never a password: "directly", "through the SOCKS5 proxy
+// alice@127.0.0.1:9050", "through the jump host Main (dragon@65.21.224.123:39909)".
+[[nodiscard]] std::string route_said(const Target& t);
+// "the jump host Main (dragon@65.21.224.123:39909)".
+[[nodiscard]] std::string jump_said(const Jump& jump);
 
 // What a login agreed with its server (libssh2_session_methods), as Test shows it: the key exchange,
 // the host key's algorithm, the cipher (the server's way to grab, which libssh2 picks from the same
@@ -84,20 +133,28 @@ struct Agreed {
 // Whether `cipher` authenticates its own packets, so that no MAC is used beside it.
 [[nodiscard]] bool aead_cipher(std::string_view cipher);
 
+// Which step of a login failed, where a jump host's messages need it (JUMPHOSTS.md 3.13): its host
+// key (not pinned, changed, of a kind grab can't check), the login itself, or anything else.
+enum class LoginStep { other, host_key, login };
+
 // Why a connection failed, in the terms conn_budget uses: refused (the server turned it away
 // before the login: MaxStartups, a full Storage Box; try again later), fatal (trying again can't
 // help: unknown or changed host key, login refused), other (network, timeouts).
 struct Error : std::runtime_error {
-    Error(budget::Failure kind, const std::string& what, std::optional<budget::Failure> proxied = std::nullopt)
-        : std::runtime_error(what), kind(kind), proxied(proxied) {}
+    Error(budget::Failure kind, const std::string& what, std::optional<budget::Failure> proxied = std::nullopt,
+          LoginStep step = LoginStep::other)
+        : std::runtime_error(what), kind(kind), proxied(proxied), step(step) {}
     budget::Failure kind;
     // Set on a `refused` that came through a proxy (PROXIES.md 3.4): the proxy turned grab away
     // (SOCKS 02, HTTP 403/405), or closed the connection before it answered, or the tunnel closed
     // before the server said anything. A proxy or a server behind it that caps its connections
     // looks like that, and so does a server that is down (ssh -D answers success before it
     // connects): refused while another connection to the server is open, else this kind (fatal
-    // for a proxy that doesn't allow the server, other for a closed connection).
+    // for a proxy that doesn't allow the server, other for a closed connection). The same for a
+    // jump host (JUMPHOSTS.md 3.6): no room for another channel there, or the tunnel closing
+    // before the server said anything while the jump host's login stays up.
     std::optional<budget::Failure> proxied;
+    LoginStep step; // which step of the login failed, for the jump host's messages
 };
 
 // A command's result: what it wrote to stdout and stderr (each cut at the limit given, `cut`
@@ -186,6 +243,16 @@ public:
     // How long the connect, key exchange and login took.
     [[nodiscard]] std::chrono::milliseconds login_time() const { return login_time_; }
 
+    // For a jump host's pump (jump.cpp): the login's session and socket, which the caller then
+    // owns, drives from the thread that logged in (it repoints the session's callbacks and their
+    // abstract first), frees and closes (close_tracked_socket); the Connection is left empty.
+    struct Released {
+        _LIBSSH2_SESSION* session = nullptr;
+        std::uintptr_t socket = ~std::uintptr_t{0};
+        std::uint64_t received = 0;
+    };
+    [[nodiscard]] Released release();
+
 private:
     void open(const Target& target);
     void close();
@@ -201,6 +268,7 @@ private:
     std::chrono::milliseconds login_time_{0};
     bool dropped_ = false;
     bool link_lost_ = false; // a socket read saw the server close, or a send or read failed
+    bool jumped_ = false;    // the socket is a tunnel's near end (jump::ended knows why it ended)
     // The socket call that just failed: -EAGAIN when it only has to wait, else the link is lost.
     long long socket_failed();
     friend struct SessionAccess;
@@ -307,12 +375,14 @@ using Shake = std::function<std::expected<std::string, ShakeError>(std::string_v
 
 // How a scan reaches the server: from the server's `bind` address (empty: any; `bind_from` names
 // the setting in messages) within its connect_timeout (nullopt: the scan's own time), through its
-// proxy (none: directly), as its connections do.
+// proxy or its jump host (none: directly), as its connections do. Through a jump host each
+// handshake is a channel of the one jump-host login (JUMPHOSTS.md 3.4).
 struct Reach {
     std::string bind;
     std::string bind_from = "--bind";
     std::optional<std::chrono::milliseconds> connect_timeout;
     proxy::Proxy proxy;
+    JumpRef jump;
 };
 
 // Every host key `host`:`port` has of the types grab checks (scan_algorithms), read without a
@@ -340,5 +410,17 @@ struct Reach {
 void close_all_connections();
 void allow_connections();
 inline constexpr std::string_view closing_text = "grab is closing";
+
+// ---- sockets, for a jump host's pairs (jump.cpp) ---------------------------------------------
+
+// `s` joins the sockets close_all_connections cuts; once the program is closing it is closed
+// instead (false). Winsock is started first.
+[[nodiscard]] bool track_socket(std::uintptr_t s);
+// Closes a tracked socket, which leaves them first; not one close_all_connections closed already.
+void close_tracked_socket(std::uintptr_t s);
+// close_all_connections was called (and allow_connections not since).
+[[nodiscard]] bool connections_closing();
+// Error(fatal, closing_text): what a connection cut by close_all_connections ends with.
+[[nodiscard]] Error closing_error();
 
 } // namespace grab::ssh

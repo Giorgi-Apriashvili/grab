@@ -252,7 +252,7 @@ TEST_CASE("proxy: live, Trust's host-key scan through the proxy (GRAB_TEST_PROXY
         MESSAGE("skipped: GRAB_TEST_PROXY / GRAB_TEST_SSH / GRAB_TEST_KNOWN_HOSTS / GRAB_TEST_SCAN not set");
         return;
     }
-    const ssh::Reach reach{.bind = "", .bind_from = "--bind", .connect_timeout = std::nullopt, .proxy = t->proxy};
+    const ssh::Reach reach{.bind = "", .bind_from = "--bind", .connect_timeout = std::nullopt, .proxy = t->proxy, .jump = {}};
     const auto started = Clock::now();
     const auto keys = ssh::scan_host_keys(t->host, t->port, std::chrono::seconds(30), {}, reach);
     REQUIRE_MESSAGE(keys, keys.error_or(""));

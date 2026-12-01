@@ -1,5 +1,6 @@
 #include "ssh.hpp"
 
+#include "jump.hpp"
 #include "proxy.hpp"
 #include "util.hpp"
 
@@ -68,8 +69,6 @@ Sockets& sockets() {
 }
 
 bool closing() { return sockets().closing.load(); }
-
-Error closing_error() { return {budget::Failure::fatal, std::string(closing_text)}; }
 
 // `s` joins the open sockets; once the program is closing it is closed instead (false).
 bool track(socket_t s) {
@@ -151,18 +150,49 @@ constexpr int connection_refused = WSAECONNREFUSED;
 constexpr int connection_refused = ECONNREFUSED;
 #endif
 
+// What `t`'s route can't do, before anything else (its pin, a lookup, a dial): a request its proxy
+// or jump host can't take (a name with control characters, an address with a zone), or a route
+// that can't be followed (a proxy and a jump host together, a bind beside a jump host: refused,
+// never one of them ignored). Throws Error(fatal).
+void check_route(const Target& t) {
+    if (t.jump) {
+        if (t.proxy.kind != proxy::Kind::none) {
+            throw Error(budget::Failure::fatal,
+                        std::format("{} has both a proxy and a jump host: choose one (a jump host's own proxy "
+                                    "carries the first step)",
+                                    t.host));
+        }
+        if (!t.bind.empty()) {
+            throw Error(budget::Failure::fatal,
+                        std::format("{} ({}): the connections leave this PC through the jump host {}: set bind "
+                                    "on {} instead",
+                                    t.bind, t.bind_from, t.jump->name, t.jump->name));
+        }
+        if (auto bad = jump::onward_problem(*t.jump, t.host, t.port)) throw Error(budget::Failure::fatal, *bad);
+    } else if (t.proxy.kind != proxy::Kind::none) {
+        if (auto bad = proxy::check_request(t.proxy, t.host, t.port)) throw Error(budget::Failure::fatal, *bad);
+    }
+}
+
 // A TCP connection to host:port within `connect_timeout`, from the `bind` address when one is set
 // (an address of the same family as the server's). Through a proxy it is one to the proxy (only
 // the proxy's name is looked up here: the proxy looks up the server's), which its handshake then
 // turns into a tunnel to host:port, all within connect_timeout from the dial; `bind` is checked
 // against the proxy's addresses. A proxy that fails fails it: nothing is tried directly.
+// Through a jump host it is a tunnel's near end (JUMPHOSTS.md 3.1): nothing is looked up or dialled
+// here for the server, whose name goes to the jump host as written; a jump host that fails fails it.
 socket_t connect_tcp(const Target& t) {
     if (closing()) throw closing_error();
+    check_route(t);
+    if (t.jump) {
+        const auto s = static_cast<socket_t>(jump::tunnel(*t.jump, t.host, t.port, t.connect_timeout));
+        if (t.send_buffer > 0) {
+            setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&t.send_buffer), sizeof t.send_buffer);
+        }
+        return s;
+    }
     const proxy::Proxy& via = t.proxy;
     const bool proxied = via.kind != proxy::Kind::none;
-    if (proxied) {
-        if (auto bad = proxy::check_request(via, t.host, t.port)) throw Error(budget::Failure::fatal, *bad);
-    }
     const std::string proxy_at = proxied ? proxy::address(via.host, via.port) : std::string();
     Addresses found;
     if (!found.resolve(proxied ? via.host : t.host, proxied ? via.port : t.port)) {
@@ -304,9 +334,22 @@ socket_t connect_tcp(const Target& t) {
 // like that when the proxy answers success before it connects, and so does one turning grab away
 // (PROXIES.md 3.4, 3.8).
 std::string closed_before_banner(const Target& t) {
+    // Through a jump host: OpenSSH confirms a channel only once its own connect worked (3.6, 3.13).
+    if (t.jump) {
+        return std::format("{} connected onward, then the connection closed before {} said anything: is the server "
+                           "up on port {}?",
+                           t.jump->name, t.host, t.port);
+    }
     return std::format("the proxy connected, then the connection closed before {} said anything: is the server up on "
                        "port {}?",
                        t.host, t.port);
+}
+
+// Through a jump host, a tunnel whose jump-host login was lost (the pump says so, JUMPHOSTS.md 3.3):
+// never "closed before the banner", whatever the handshake saw.
+std::optional<Error> jump_lost(const Target& t, socket_t s) {
+    if (!t.jump || jump::ended(static_cast<std::uintptr_t>(s)) != jump::Ended::lost) return std::nullopt;
+    return Error(budget::Failure::other, jump::lost_text(*t.jump));
 }
 
 std::string last_error(LIBSSH2_SESSION* s) {
@@ -641,12 +684,16 @@ std::expected<std::string, ShakeError> read_host_key(const Target& t, std::strin
             // No algorithm in common; with the same key exchanges and ciphers as the first
             // handshake, that is the host key types asked for.
             const bool no_match = rc == LIBSSH2_ERROR_KEX_FAILURE || rc == LIBSSH2_ERROR_METHOD_NOT_SUPPORTED;
-            // Through a proxy, closed before the server's banner (a scan is the first contact).
-            const bool silent = t.proxy.kind != proxy::Kind::none && libssh2_session_banner_get(session) == nullptr &&
+            // Through a proxy or a jump host, closed before the server's banner (a scan is the first
+            // contact); through a jump host whose login was lost, that loss.
+            const bool silent = routed(t) && libssh2_session_banner_get(session) == nullptr &&
                                 (rc == LIBSSH2_ERROR_SOCKET_DISCONNECT || rc == LIBSSH2_ERROR_SOCKET_RECV ||
                                  rc == LIBSSH2_ERROR_BANNER_RECV);
-            result = std::unexpected(
-                ShakeError{.no_match = no_match, .message = silent ? closed_before_banner(t) : last_error(session)});
+            const auto lost = jump_lost(t, s);
+            result = std::unexpected(ShakeError{.no_match = no_match && !lost,
+                                                .message = lost     ? lost->what()
+                                                           : silent ? closed_before_banner(t)
+                                                                    : last_error(session)});
         } else if (const char* key = libssh2_session_hostkey(session, &len, &type); key && len > 0) {
             result = std::string(key, len);
         } else {
@@ -655,6 +702,7 @@ std::expected<std::string, ShakeError> read_host_key(const Target& t, std::strin
         libssh2_session_disconnect(session, "grab has read the host key");
         libssh2_session_free(session);
     }
+    if (t.jump) jump::forget(static_cast<std::uintptr_t>(s));
     close_tracked(s);
     if (!result && closing()) result = std::unexpected(ShakeError{.message = std::string(closing_text)});
     return result;
@@ -723,6 +771,7 @@ std::expected<std::vector<HostKey>, std::string> scan_host_keys(const std::strin
     t.bind = reach.bind;
     t.bind_from = reach.bind_from;
     t.proxy = reach.proxy;
+    t.jump = reach.jump;
     const Shake shake = [&t](std::string_view offer) { return read_host_key(t, offer); };
     return scan_host_keys(shake, std::format("{}:{}", host, port), stop);
 }
@@ -794,14 +843,36 @@ void Connection::close() {
         session_ = nullptr;
     }
     if (socket_ != ~std::uintptr_t{0}) {
+        if (jumped_) jump::forget(socket_);
         close_tracked(static_cast<socket_t>(socket_));
         socket_ = ~std::uintptr_t{0};
     }
     std::ranges::fill(password_, '\0');
 }
 
+Connection::Released Connection::release() {
+    Released out{.session = session_, .socket = socket_, .received = received_.load(std::memory_order_relaxed)};
+    session_ = nullptr;
+    socket_ = ~std::uintptr_t{0};
+    std::ranges::fill(password_, '\0');
+    return out;
+}
+
 void Connection::open(const Target& target) {
     auto started = std::chrono::steady_clock::now();
+    // The server's pin is checked before anything is dialled (JUMPHOSTS.md 3.1): a server grab
+    // would refuse costs no TCP connection, and through a jump host no login there and no channel.
+    // Only a route that can't be taken is said first. known_hosts is read here (libssh2's own
+    // reader takes a narrow path).
+    check_route(target);
+    std::string text;
+    if (std::ifstream in{target.known_hosts, std::ios::binary}) text.assign(std::istreambuf_iterator<char>(in), {});
+    std::string hostkeys = pinned_algorithms(text, target.host, target.port);
+    if (hostkeys.empty()) {
+        throw Error(budget::Failure::fatal, std::format("{}'s host key isn't trusted yet", target.host), std::nullopt,
+                    LoginStep::host_key);
+    }
+    jumped_ = static_cast<bool>(target.jump);
     socket_ = static_cast<std::uintptr_t>(connect_tcp(target));
     password_ = target.password;
     session_ = libssh2_session_init_ex(nullptr, nullptr, nullptr, this);
@@ -813,11 +884,6 @@ void Connection::open(const Target& target) {
     libssh2_session_set_blocking(session_, 1);
     libssh2_session_set_timeout(session_, ms_or_none(target.timeout));
 
-    std::string text;
-    if (std::ifstream in{target.known_hosts, std::ios::binary}) text.assign(std::istreambuf_iterator<char>(in), {});
-    std::string hostkeys = pinned_algorithms(text, target.host, target.port);
-    if (hostkeys.empty())
-        throw Error(budget::Failure::fatal, std::format("{}'s host key isn't trusted yet", target.host));
     libssh2_session_method_pref(session_, LIBSSH2_METHOD_KEX, std::string(kex_algorithms).c_str());
     libssh2_session_method_pref(session_, LIBSSH2_METHOD_CRYPT_CS, std::string(cipher_algorithms).c_str());
     libssh2_session_method_pref(session_, LIBSSH2_METHOD_CRYPT_SC, std::string(cipher_algorithms).c_str());
@@ -829,9 +895,13 @@ void Connection::open(const Target& target) {
     if (int rc = libssh2_session_handshake(session_, static_cast<socket_t>(socket_)); rc != 0) {
         // A dropped or reset connection before the login is the server turning grab away
         // (MaxStartups, a full Storage Box); libssh2 reports a drop during the key exchange as a
-        // key exchange failure, so the link's own state tells the two apart.
+        // key exchange failure, so the link's own state tells the two apart. Through a jump host
+        // the pump says whether its login was lost meanwhile, which is that loss instead.
         const bool lost = link_lost_;
-        if (lost && target.proxy.kind != proxy::Kind::none && received_.load(std::memory_order_relaxed) == 0)
+        if (lost) {
+            if (auto gone = jump_lost(target, static_cast<socket_t>(socket_))) throw *gone;
+        }
+        if (lost && routed(target) && received_.load(std::memory_order_relaxed) == 0)
             throw Error(budget::Failure::refused, closed_before_banner(target), budget::Failure::other);
         // No common algorithm can't get better by trying again.
         bool hopeless = !lost && (rc == LIBSSH2_ERROR_KEX_FAILURE || rc == LIBSSH2_ERROR_METHOD_NOT_SUPPORTED);
@@ -839,8 +909,17 @@ void Connection::open(const Target& target) {
         fail(hopeless ? budget::Failure::fatal : slow ? budget::Failure::other : budget::Failure::refused,
              "SSH handshake with " + target.host + " failed");
     }
-    check_host_key(target, text);
-    log_in(target);
+    try {
+        check_host_key(target, text);
+        log_in(target);
+    } catch (const Error&) {
+        // Through a jump host whose login went meanwhile: that loss, never a login refused (which
+        // previews would keep).
+        if (link_lost_) {
+            if (auto gone = jump_lost(target, static_cast<socket_t>(socket_))) throw *gone;
+        }
+        throw;
+    }
     login_time_ =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
 }
@@ -860,17 +939,20 @@ void Connection::check_host_key(const Target& target, std::string_view known_hos
     case LIBSSH2_HOSTKEY_TYPE_ECDSA_521:
     case LIBSSH2_HOSTKEY_TYPE_ED25519: break;
     default:
-        throw Error(budget::Failure::fatal, std::format("{} offered a host key grab can't check", target.host));
+        throw Error(budget::Failure::fatal, std::format("{} offered a host key grab can't check", target.host),
+                    std::nullopt, LoginStep::host_key);
     }
     // known_hosts was read by open() (libssh2's own reader takes a narrow path).
     switch (check_known(session_, known_hosts_text, target.host, target.port, std::string_view(key, len))) {
     case KnownHost::match: return;
     case KnownHost::mismatch:
         throw Error(budget::Failure::fatal,
-                    std::format("{}'s host key has changed: grab won't log in until you trust it again", target.host));
+                    std::format("{}'s host key has changed: grab won't log in until you trust it again", target.host),
+                    std::nullopt, LoginStep::host_key);
     case KnownHost::unknown: break;
     }
-    throw Error(budget::Failure::fatal, std::format("{}'s host key isn't trusted yet", target.host));
+    throw Error(budget::Failure::fatal, std::format("{}'s host key isn't trusted yet", target.host), std::nullopt,
+                LoginStep::host_key);
 }
 
 // Tries what the target has, in rclone's order: ssh-agent's keys, the key file, the password.
@@ -937,7 +1019,8 @@ void Connection::log_in(const Target& target) {
     if (tried.empty()) tried.emplace_back("there is no agent, key or password to log in with");
     std::string why;
     for (const auto& t : tried) why += (why.empty() ? "" : "; ") + t;
-    throw Error(budget::Failure::fatal, std::format("{} refused the login: {}", target.host, why));
+    throw Error(budget::Failure::fatal, std::format("{} refused the login: {}", target.host, why), std::nullopt,
+                LoginStep::login);
 }
 
 std::unique_ptr<sftp::Channel> Connection::open_sftp() {
@@ -1140,5 +1223,29 @@ void close_all_connections() {
 }
 
 void allow_connections() { sockets().closing = false; }
+
+Error closing_error() { return {budget::Failure::fatal, std::string(closing_text)}; }
+
+bool track_socket(std::uintptr_t s) {
+    init_once();
+    return track(static_cast<socket_t>(s));
+}
+
+void close_tracked_socket(std::uintptr_t s) { close_tracked(static_cast<socket_t>(s)); }
+
+bool connections_closing() { return closing(); }
+
+bool routed(const Target& t) { return t.proxy.kind != proxy::Kind::none || static_cast<bool>(t.jump); }
+
+std::string jump_said(const Jump& jump) {
+    return std::format("the jump host {} ({}@{})", jump.name, jump.target.user,
+                       proxy::address(jump.target.host, jump.target.port));
+}
+
+std::string route_said(const Target& t) {
+    if (t.jump) return "through " + jump_said(*t.jump);
+    if (t.proxy.kind != proxy::Kind::none) return "through " + proxy::said(t.proxy);
+    return "directly";
+}
 
 } // namespace grab::ssh

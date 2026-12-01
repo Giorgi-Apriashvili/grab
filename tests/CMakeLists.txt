@@ -85,6 +85,8 @@ add_executable(grab_tests
     test_live_ops.cpp
     test_live_files.cpp
     test_live_proxy.cpp
+    test_jump.cpp
+    test_live_jump.cpp
     test_guard.cpp
     test_notices.cpp
     test_ssh_keys.cpp)

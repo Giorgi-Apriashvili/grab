@@ -123,7 +123,8 @@ inline constexpr std::chrono::milliseconds proxy_connect_timeout{120'000};
 // check_pinned passes.
 [[nodiscard]] std::expected<ssh::Target, std::string> ssh_target(const Context& ctx, const ConnectOptions& given = {});
 // The route of `target` for -v, after "Box through grab's own SSH client": "" directly, else
-// ", through the SOCKS5 proxy alice@127.0.0.1:9050 (2 min to connect)", never the password.
+// ", through the SOCKS5 proxy alice@127.0.0.1:9050 (2 min to connect)", never the password, or
+// ", through the jump host Main (dragon@65.21.224.123:39909)" (JUMPHOSTS.md 3.12).
 [[nodiscard]] std::string route_text(const ssh::Target& target);
 // The times `target` connects with and the tries again of a transfer (`retries`), for -v: "30 s to
 // connect, 30 s for each answer, 6 tries again" ("no time limit to connect" for off).

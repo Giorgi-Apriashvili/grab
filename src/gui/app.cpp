@@ -12,6 +12,7 @@
 #include "guard.hpp"
 #include "gui_state.hpp"
 #include "ini.hpp"
+#include "jump.hpp"
 #include "listing.hpp"
 #include "local_name.hpp"
 #include "log.hpp"
@@ -459,6 +460,9 @@ void App::close() {
     // A login, read or command waiting on a server ends now; whatever is still connecting fails
     // at once. Without this a login stuck in the handshake held the exit for io_timeout, twice.
     ssh::close_all_connections();
+    // Then the jump hosts' logins (JUMPHOSTS.md 3.3), their threads joined here, never left to a
+    // static destructor: their sockets are cut already, so they end at once.
+    jump::stop_all();
     // What the changes left is saved as it is now: a copy that ended removed its records, one cut
     // above keeps them as leftovers (the saver's last save may come before its thread ends).
     if (changing) save_queue();

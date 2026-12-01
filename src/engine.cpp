@@ -229,6 +229,8 @@ std::expected<ssh::Target, std::string> ssh_target(const Context& ctx, const Con
         target->bind = *reach->bind;
         target->bind_from = reach->bind_from;
     }
+    // A proxy's own time (2 min, Tor's first circuit); a jump host's onward hop keeps the 30 s of
+    // one TCP connect from there (JUMPHOSTS.md 3.7), the jump host connecting by its own.
     if (const auto time = connect_time(*reach, target->proxy.kind != proxy::Kind::none)) target->connect_timeout = *time;
     // io_timeout and --timeout are 1 s to 24 h (grab.conf's load, parse_args): never off, so
     // a stalled READ can't wait for ever (sftp::Client::pump doesn't look at the stop token).
@@ -237,6 +239,7 @@ std::expected<ssh::Target, std::string> ssh_target(const Context& ctx, const Con
 }
 
 std::string route_text(const ssh::Target& target) {
+    if (target.jump) return ", " + ssh::route_said(target);
     if (target.proxy.kind == proxy::Kind::none) return {};
     const auto limit = target.connect_timeout;
     const std::string time = limit.count() > 0 ? proxy::say_time(limit) + " to connect" : "no time limit to connect";

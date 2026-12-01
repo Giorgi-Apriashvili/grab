@@ -89,6 +89,7 @@ add_library(grab_core STATIC
     src/window_size.cpp
     src/sftp.cpp
     src/proxy.cpp
+    src/jump.cpp
     src/ssh.cpp
     src/ssh_pool.cpp
     src/ssh_find.cpp
