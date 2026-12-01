@@ -42,6 +42,10 @@ struct RemoteSettings {
     FindMethod find = FindMethod::auto_detect;
     int max_depth = 4;
     std::optional<int> max_connections; // grab-gui downloads; nullopt = automatic
+    // `jump_only = true` (JUMPHOSTS.md decision 5): used only as other servers' jump host, so kept out
+    // of searches, downloads, Browse, All servers, default_remote and -r (select); its Test only
+    // logs in.
+    bool jump_only = false;
     bool skip_hidden = true;
     std::optional<Engine> engine; // `engine = grab | rclone`, for a notice only
     // How every connection to the server is made (grab's own client and Trust's host-key fetch;
@@ -121,9 +125,15 @@ struct GrabConfig {
     // in file order: ignored, never an error, and named once in a notice (notices.hpp, N7).
     std::vector<std::pair<std::string, std::string>> unknown_keys;
 
+    // The server `name` names (-r), else default_remote, else the only one: never a jump-only one
+    // (RemoteSettings::jump_only), which no search, download or list goes to.
     [[nodiscard]] std::expected<const RemoteSettings*, std::string>
     select(const std::optional<std::string>& name) const;
 };
+
+// "[Main] is used only as a jump host (jump_only in [Main]), so grab doesn't search, list or
+// download there".
+[[nodiscard]] std::string jump_only_text(std::string_view name);
 
 // A server's connection details: from its grab.conf section (server_conf::to_remote), or an sftp
 // remote of rclone.conf for `grab --init`. Renamed in phase 9.

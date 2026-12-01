@@ -36,6 +36,11 @@ struct NewServer {
     // in proxy->password (memory only): empty keeps the one saved for the same proxy and user, if
     // any, and drops one saved for another.
     std::optional<proxy::Proxy> proxy;
+    // The jump host (JUMPHOSTS.md 3.9): another saved server's name; nullopt keeps the server's
+    // `jump` line as it is (a new server has none), "" is none. Never beside a proxy.
+    std::optional<std::string> jump;
+    // `jump_only` (JUMPHOSTS.md decision 5): nullopt keeps the section's (a new server: false).
+    std::optional<bool> jump_only;
     // Its own connection keys (SETTINGS.md 3.3, the window's Connection group): nullopt keeps the
     // section's as they are (an edit from a form that doesn't ask: `grab server`); given, each one
     // unset has its line removed, so [grab]'s value applies, else grab's own.

@@ -381,10 +381,19 @@ void cut(socket_t s) {
 #endif
 }
 
+// What a connection through a jump host says when its link fails because the jump host's login was
+// lost (the pump says so, JUMPHOSTS.md 3.3): that loss, never the generic failure. Empty: directly.
+struct JumpLoss {
+    std::uintptr_t socket = ~std::uintptr_t{0};
+    std::string text; // jump::lost_text
+    [[nodiscard]] bool happened() const { return !text.empty() && jump::ended(socket) == jump::Ended::lost; }
+};
+
 // An SSH channel as the byte stream an sftp::Client reads and writes.
 class ChannelStream : public sftp::Channel {
 public:
-    ChannelStream(LIBSSH2_SESSION* session, LIBSSH2_CHANNEL* channel) : session_(session), channel_(channel) {}
+    ChannelStream(LIBSSH2_SESSION* session, LIBSSH2_CHANNEL* channel, JumpLoss loss)
+        : session_(session), channel_(channel), loss_(std::move(loss)) {}
     ~ChannelStream() override { libssh2_channel_free(channel_); }
     ChannelStream(const ChannelStream&) = delete;
     ChannelStream& operator=(const ChannelStream&) = delete;
@@ -392,14 +401,14 @@ public:
     void write(std::string_view bytes) override {
         while (!bytes.empty()) {
             auto n = libssh2_channel_write(channel_, bytes.data(), bytes.size());
-            if (n < 0) throw sftp::Broken("sending to the server failed: " + last_error(session_));
+            if (n < 0) broken("sending to the server failed: " + last_error(session_));
             bytes.remove_prefix(static_cast<std::size_t>(n));
         }
     }
     std::size_t read(std::span<char> buffer) override {
         auto n = libssh2_channel_read(channel_, buffer.data(), buffer.size());
-        if (n < 0) throw sftp::Broken("reading from the server failed: " + last_error(session_));
-        if (n == 0) throw sftp::Broken("the server closed the SFTP channel");
+        if (n < 0) broken("reading from the server failed: " + last_error(session_));
+        if (n == 0) broken("the server closed the SFTP channel");
         return static_cast<std::size_t>(n);
     }
     // What libssh2 took off the socket for this channel and holds (it reads whatever came while it
@@ -412,8 +421,14 @@ public:
     }
 
 private:
+    [[noreturn]] void broken(std::string what) const {
+        if (loss_.happened()) throw sftp::Broken(loss_.text);
+        throw sftp::Broken(std::move(what));
+    }
+
     LIBSSH2_SESSION* session_;
     LIBSSH2_CHANNEL* channel_;
+    JumpLoss loss_;
 };
 
 // The receive window offered per channel: more than the 64 READs of 255 KiB a connection keeps in
@@ -426,8 +441,9 @@ constexpr unsigned command_window = 2 * 1024 * 1024;
 // A command's channel on a libssh2 session, which is non-blocking while it lives.
 class SshCommand final : public CommandChannel {
 public:
-    SshCommand(LIBSSH2_SESSION* session, socket_t socket, const std::atomic<std::uint64_t>& received, bool& dropped)
-        : session_(session), socket_(socket), received_(received), dropped_(dropped) {
+    SshCommand(LIBSSH2_SESSION* session, socket_t socket, const std::atomic<std::uint64_t>& received, bool& dropped,
+               JumpLoss loss)
+        : session_(session), socket_(socket), received_(received), dropped_(dropped), loss_(std::move(loss)) {
         libssh2_session_set_blocking(session_, 0);
         libssh2_keepalive_config(session_, 1, 1); // with want_reply; 1 is libssh2's least, 2 s
     }
@@ -541,7 +557,7 @@ private:
     using Clock = std::chrono::steady_clock;
     // The link failed: the connection is dropped and cut, so that nothing waits on it.
     [[noreturn]] void fail(std::string_view what) {
-        std::string why = std::format("{}: {}", what, last_error(session_));
+        std::string why = loss_.happened() ? loss_.text : std::format("{}: {}", what, last_error(session_));
         dropped_ = true;
         cut(socket_);
         throw Error(budget::Failure::other, why);
@@ -551,6 +567,7 @@ private:
     socket_t socket_;
     const std::atomic<std::uint64_t>& received_;
     bool& dropped_;
+    JumpLoss loss_;
     LIBSSH2_CHANNEL* channel_ = nullptr;
     bool ran_ = false; // the server took the exec request
     int status_ = -1;
@@ -873,6 +890,7 @@ void Connection::open(const Target& target) {
                     LoginStep::host_key);
     }
     jumped_ = static_cast<bool>(target.jump);
+    if (target.jump) jump_lost_ = jump::lost_text(*target.jump);
     socket_ = static_cast<std::uintptr_t>(connect_tcp(target));
     password_ = target.password;
     session_ = libssh2_session_init_ex(nullptr, nullptr, nullptr, this);
@@ -925,6 +943,9 @@ void Connection::open(const Target& target) {
 }
 
 void Connection::fail(budget::Failure kind, std::string_view what) const {
+    // A jump host's login lost meanwhile is the cause, whatever libssh2 says (3.13), as
+    // ChannelStream and SshCommand say it: a channel or SFTP failing to start included.
+    if (!jump_lost_.empty() && jump::ended(socket_) == jump::Ended::lost) throw Error(budget::Failure::other, jump_lost_);
     throw Error(kind, session_ ? std::format("{}: {}", what, last_error(session_)) : std::string(what));
 }
 
@@ -1039,7 +1060,7 @@ std::unique_ptr<sftp::Channel> Connection::open_sftp() {
         libssh2_channel_free(ch);
         fail(budget::Failure::other, "SFTP didn't start");
     }
-    return std::make_unique<ChannelStream>(session_, ch);
+    return std::make_unique<ChannelStream>(session_, ch, JumpLoss{.socket = socket_, .text = jump_lost_});
 }
 
 bool Connection::keepalive() {
@@ -1053,7 +1074,8 @@ bool Connection::keepalive() {
 }
 
 std::expected<ExecResult, ExecError> Connection::exec(std::string_view command, const ExecOptions& options) {
-    SshCommand channel(session_, static_cast<socket_t>(socket_), received_, dropped_);
+    SshCommand channel(session_, static_cast<socket_t>(socket_), received_, dropped_,
+                       JumpLoss{.socket = socket_, .text = jump_lost_});
     return run_command(channel, command, options);
 }
 

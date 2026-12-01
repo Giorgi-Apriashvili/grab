@@ -48,6 +48,11 @@ public:
         // Bytes the session took off the socket but hasn't sorted into packets yet (libssh2's input
         // buffer after an open or a free read its own answer): read_in moves them to inbox.
         std::string buffered;
+        // lose_after_newkeys: the client's bytes until its NEWKEYS, whether that came, and the
+        // client's writes since.
+        std::string handshake;
+        bool keyed = false;
+        int after_keys = 0;
     };
 
     FakeJumpHost() {
@@ -107,6 +112,11 @@ public:
     std::string refuse;                 // the opens' answer: "Channel open failure (...)"
     Clock::time_point open_after{};     // the opens answer `again` until then
     bool open_never = false;            // the opens never answer
+    int open_never_port = 0;            // the opens to this port never answer (a filtered address)
+    // The login is lost with a channel's client's n-th write after its NEWKEYS (a relayed SSH
+    // session; 0: never). libssh2 waits for each answer: the 1st is the handshake's own request
+    // for the login service, the 2nd the server's login's first request.
+    int lose_after_newkeys = 0;
     jump::ChannelId interleave_to = 0;  // a read of another channel brings this one bytes too
     int half_send_every = 0;            // every n-th write is caught half-sent (libssh2's trap)
     std::chrono::milliseconds hold_for{100};
@@ -119,6 +129,7 @@ public:
     int reads_waited = 0; // reads that answered `again` (reads_wait_until)
     int logins = 0;
     int opens_done = 0;
+    std::vector<std::pair<std::string, int>> asked; // each open answered (done or refused): host, port
     int bad_windows = 0; // opens that didn't offer jump::window
     int keepalives = 0;
     int zero_writes = 0;
@@ -181,10 +192,6 @@ public:
         if (!called()) return jump::Opened{.io = jump::Io::again, .channel = 0, .refusal = {}};
         if (host_->lost) return jump::Opened{.io = jump::Io::failed, .channel = 0, .refusal = {}};
         if (window != jump::window) ++host_->bad_windows;
-        if (host_->open_never || Clock::now() < host_->open_after) {
-            return jump::Opened{.io = jump::Io::again, .channel = 0, .refusal = {}};
-        }
-        if (!host_->refuse.empty()) return jump::Opened{.io = jump::Io::failed, .channel = 0, .refusal = host_->refuse};
         // The message as RFC 4254 7.2 has it: host, port, originator, its port.
         const std::string_view m(message.data(), message.size());
         const auto u32 = [&](std::size_t at) {
@@ -196,6 +203,12 @@ public:
         const std::uint32_t host_len = u32(0);
         c.host = std::string(m.substr(4, host_len));
         c.port = static_cast<int>(u32(4 + host_len));
+        if (host_->open_never || Clock::now() < host_->open_after ||
+            (host_->open_never_port != 0 && c.port == host_->open_never_port)) {
+            return jump::Opened{.io = jump::Io::again, .channel = 0, .refusal = {}};
+        }
+        host_->asked.emplace_back(c.host, c.port);
+        if (!host_->refuse.empty()) return jump::Opened{.io = jump::Io::failed, .channel = 0, .refusal = host_->refuse};
         c.source = host_->source;
         if (host_->relaying_) {
             c.relay = connect_relay(c.port);
@@ -235,6 +248,13 @@ public:
         auto& c = host_->channels.at(channel);
         const std::string_view data(bytes.data(), bytes.size());
         taken = bytes.size();
+        if (host_->lose_after_newkeys > 0 && lose_now(c, data, host_->lose_after_newkeys)) {
+            // Lost with that write: nothing of it goes on.
+            host_->lost = true;
+            const char one = 1;
+            ::send(static_cast<SOCKET>(host_->link_.conn_end), &one, 1, 0);
+            return jump::Io::done;
+        }
         if (c.relay != jump::no_socket) {
             lock.unlock();
             for (std::size_t at = 0; at < data.size();) {
@@ -334,6 +354,30 @@ private:
         if (!hold_) return true;
         ++host_->calls_while_holding;
         ++host_->violations;
+        return false;
+    }
+    // Whether the client's `data` on channel `c` is (or holds) its n-th write after its NEWKEYS:
+    // its version line, then unencrypted packets (length, padding length, the message's number),
+    // until NEWKEYS (21); then a write at a time, each an answer libssh2 waits for.
+    static bool lose_now(FakeJumpHost::Channel& c, std::string_view data, int n) {
+        if (c.keyed) return ++c.after_keys >= n;
+        c.handshake.append(data);
+        const std::string_view s = c.handshake;
+        const auto line = s.find("\r\n");
+        if (line == std::string_view::npos) return false;
+        std::size_t at = line + 2;
+        while (at + 6 <= s.size()) {
+            std::uint32_t length = 0;
+            for (std::size_t i = 0; i < 4; ++i) length = (length << 8) | static_cast<unsigned char>(s[at + i]);
+            if (at + 4 + length > s.size()) return false;
+            const auto type = static_cast<unsigned char>(s[at + 5]);
+            at += 4 + length;
+            if (type == 21) {
+                c.keyed = true;
+                if (at < s.size()) ++c.after_keys; // more came with it
+                return c.after_keys >= n;
+            }
+        }
         return false;
     }
     void refill(FakeJumpHost::Channel& c) const {

@@ -86,6 +86,7 @@ add_executable(grab_tests
     test_live_files.cpp
     test_live_proxy.cpp
     test_jump.cpp
+    test_jump_hosts.cpp
     test_live_jump.cpp
     test_guard.cpp
     test_notices.cpp

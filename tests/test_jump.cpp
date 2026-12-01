@@ -1,9 +1,10 @@
 // Jump hosts (JUMPHOSTS.md chunk 0): the checked loopback pair, the pump against an in-memory jump
 // host (bytes both ways, ends, backpressure, libssh2's one send at a time, more than 64 tunnels,
-// keepalives, a lost jump host, quitting at each stage), the registry's one login and its kept
-// refusal, the failure texts, the server's pin checked before anything is dialled, grab's own
-// Connection through the pump to `rclone serve sftp`, and real libssh2 against `rclone serve sftp`
-// as a jump host that refuses the channel. Nothing leaves 127.0.0.1.
+// keepalives, a lost jump host, quitting at each stage), the registry's one login per server behind
+// a jump host (decision 7) and its kept refusal, the failure texts, the server's pin checked before
+// anything is dialled, grab's own Connection through the pump to `rclone serve sftp` (a jump host
+// lost during its login or under an SFTP request), and real libssh2 against `rclone serve sftp` as
+// a jump host that refuses the channel. Nothing leaves 127.0.0.1.
 
 #include "conn_budget.hpp"
 #include "engine.hpp"
@@ -80,7 +81,7 @@ ssh::Jump fake_jump(const std::string& name = "Main") {
     t.host = "jump.invalid";
     t.port = 22;
     t.user = "u";
-    return ssh::Jump{.name = name, .target = t};
+    return ssh::Jump{.name = name, .target = t, .server = {}};
 }
 
 jump::Options fake_options(const std::shared_ptr<test::FakeJumpHost>& host) {
@@ -138,6 +139,16 @@ bool eventually(const std::function<bool()>& done, milliseconds most) {
 void close_end(std::uintptr_t s) {
     jump::forget(s);
     ssh::close_tracked_socket(s);
+}
+
+// The channels the fake jump host opened, in the order they were opened (one login carries the
+// connections to one server, decision 7: they are told apart by order, not by port).
+std::vector<jump::ChannelId> opened(const std::shared_ptr<test::FakeJumpHost>& host) {
+    std::vector<jump::ChannelId> out;
+    host->with([&](test::FakeJumpHost& h) {
+        for (const auto& [id, ch] : h.channels) out.push_back(id);
+    });
+    return out;
 }
 
 std::string random_bytes(std::size_t n) {
@@ -257,8 +268,55 @@ TEST_CASE("jump: a channel refused, a login failing and a lost login are said in
           "the jump host Main closed the connection before the login (too many connections to Main?)");
     const auto unreachable = login(ssh::Error(budget::Failure::other, "can't reach jump.invalid:22: no answer"));
     CHECK(std::string(unreachable.what()) == "the jump host Main: can't reach jump.invalid:22: no answer");
+    // A refused connection in words, as a proxy's is (3.13); a direct server's text keeps the code.
+    const auto down = login(ssh::Error(budget::Failure::other,
+                                       std::format("can't reach 65.21.224.123:39909: connection failed ({})", WSAECONNREFUSED)));
+    CHECK(down.kind == budget::Failure::other);
+    CHECK(std::string(down.what()) ==
+          "the jump host Main: can't reach 65.21.224.123:39909: connection refused (is it running?)");
     CHECK(std::string(login(ssh::closing_error()).what()) == ssh::closing_text);
     CHECK(jump::lost_text(j) == "the connection to the jump host Main was lost");
+    // With the server going through it named (a Target made for a saved server has it).
+    auto boxed = j;
+    boxed.server = "Box";
+    CHECK(std::string(jump::login_failed(boxed, ssh::Error(budget::Failure::fatal, "x's host key isn't trusted yet",
+                                                           std::nullopt, ssh::LoginStep::host_key))
+                          .what()) == "[Box] goes through Main, whose host key isn't trusted yet: trust Main first (Trust "
+                                      "on Main's card, or grab server trust Main)");
+    CHECK(jump::untrusted_text("Main", "") == "the jump host Main's host key isn't trusted yet: trust Main first (Trust "
+                                              "on Main's card, or grab server trust Main)");
+}
+
+TEST_CASE("jump: a jump host that refuses the connection says so in words, a direct server's text unchanged") {
+    // grab's own client against 127.0.0.1:1, where nothing listens: refused at once.
+    const auto known_hosts = std::filesystem::temp_directory_path() / "grab-test-jump-refused-known_hosts";
+    REQUIRE(util::write_file_atomic(known_hosts, "[127.0.0.1]:1 ssh-ed25519 "
+                                                 "AAAAC3NzaC1lZDI1NTE5AAAAIB6Bsa4oXG6xHsftTM6N3ppyaddx/DT22OmQ7A6jE8Tq\n"));
+    auto opts = jump::options();
+    opts.log_in = nullptr; // grab's own client
+    JumpOptions o(std::move(opts));
+    ssh::Target jt;
+    jt.host = "127.0.0.1";
+    jt.port = 1;
+    jt.user = "u";
+    jt.agent = true;
+    jt.known_hosts = known_hosts;
+    jt.connect_timeout = 5s;
+    std::string what;
+    try {
+        close_end(jump::tunnel(ssh::Jump{.name = "Main", .target = jt, .server = "Box"}, "10.0.0.5", 22, 5s));
+    } catch (const ssh::Error& e) {
+        what = e.what();
+        CHECK(e.kind == budget::Failure::other);
+    }
+    CHECK(what == "the jump host Main: can't reach 127.0.0.1:1: connection refused (is it running?)");
+    try {
+        ssh::Connection c(jt);
+        FAIL("connected");
+    } catch (const ssh::Error& e) {
+        CHECK(std::string(e.what()) == std::format("can't reach 127.0.0.1:1: connection failed ({})", WSAECONNREFUSED));
+    }
+    std::filesystem::remove(known_hosts);
 }
 
 // ---- the pump ----------------------------------------------------------------------------------
@@ -289,11 +347,11 @@ TEST_CASE("jump: bytes go both ways through the pump, and each side's end reache
     close_end(c);
 
     // The other way: the Connection closes, and the channel gets its last bytes, the EOF, a close.
-    const auto c2 = jump::tunnel(j, "server.invalid", 2222, 5s);
+    const auto c2 = jump::tunnel(j, "server.invalid", 22, 5s);
     send_all(c2, "last words");
     close_end(c2);
-    CHECK(eventually([&] { return host->channel_to(2222).value_or(test::FakeJumpHost::Channel{}).freed; }, 2s));
-    const auto ch2 = host->channel_to(2222).value_or(test::FakeJumpHost::Channel{});
+    CHECK(eventually([&] { return host->channel_to(22, 1).value_or(test::FakeJumpHost::Channel{}).freed; }, 2s));
+    const auto ch2 = host->channel_to(22, 1).value_or(test::FakeJumpHost::Channel{});
     CHECK(ch2.written == "last words");
     CHECK(ch2.eof_got);
     host->with([](test::FakeJumpHost& h) {
@@ -310,8 +368,8 @@ TEST_CASE("jump: a stalled reader holds only its window while another tunnel kee
     host->window = std::size_t{256} * 1024;
     JumpOptions o(fake_options(host));
     const auto j = fake_jump();
-    const auto stalled = jump::tunnel(j, "server.invalid", 1, 5s);
-    const auto moving = jump::tunnel(j, "server.invalid", 2, 5s);
+    const auto stalled = jump::tunnel(j, "server.invalid", 1, 5s); // the first channel to port 1
+    const auto moving = jump::tunnel(j, "server.invalid", 1, 5s);
     std::uint64_t got = 0;
     const auto started = Clock::now();
     std::vector<char> buffer(1 << 20);
@@ -340,12 +398,12 @@ TEST_CASE("jump: bytes for one channel that come while the pump reads another ar
     JumpOptions o(fake_options(host));
     const auto j = fake_jump();
     const auto first = jump::tunnel(j, "server.invalid", 1, 5s);  // gets bytes while the second is read
-    const auto second = jump::tunnel(j, "server.invalid", 2, 5s);
-    host->with([](test::FakeJumpHost& h) {
-        for (auto& [id, ch] : h.channels) {
-            if (ch.port == 1) h.interleave_to = id;
-            if (ch.port == 2) ch.inbox = "for the second";
-        }
+    const auto second = jump::tunnel(j, "server.invalid", 1, 5s);
+    const auto ids = opened(host);
+    REQUIRE(ids.size() == 2);
+    host->with([&](test::FakeJumpHost& h) {
+        h.interleave_to = ids[0];
+        h.channels.at(ids[1]).inbox = "for the second";
     });
     host->poke();
     CHECK(read_for(second, 14, 2s) == "for the second");
@@ -366,8 +424,8 @@ TEST_CASE("jump: a write caught half-sent is made again first, with no other sen
     host->window = std::size_t{64} * 1024;
     JumpOptions o(fake_options(host));
     const auto j = fake_jump();
-    const auto up = jump::tunnel(j, "server.invalid", 1, 5s);
-    const auto down = jump::tunnel(j, "server.invalid", 2, 5s);
+    const auto up = jump::tunnel(j, "server.invalid", 1, 5s); // the first channel to port 1
+    const auto down = jump::tunnel(j, "server.invalid", 1, 5s);
     const std::string data = random_bytes(std::size_t{1} << 20);
     std::jthread writer([&] { send_all(up, data); });
     std::atomic<std::uint64_t> downloaded{0};
@@ -410,7 +468,9 @@ TEST_CASE("jump: a write held half-sent on a channel the server closes meanwhile
     JumpOptions o(fake_options(host));
     const auto j = fake_jump();
     const auto closing = jump::tunnel(j, "server.invalid", 1, 5s);
-    const auto other = jump::tunnel(j, "server.invalid", 2, 5s);
+    const auto other = jump::tunnel(j, "server.invalid", 1, 5s);
+    const auto ids = opened(host);
+    REQUIRE(ids.size() == 2);
     const std::string data = random_bytes(std::size_t{1} << 20);
     std::jthread writer([&] { send_all(closing, data); });
     REQUIRE(eventually([&] {
@@ -419,11 +479,9 @@ TEST_CASE("jump: a write held half-sent on a channel the server closes meanwhile
         return holds >= 1;
     }, 5s));
     // While the write waits half-sent: the server closes that channel, and bytes come for the other.
-    host->with([](test::FakeJumpHost& h) {
-        for (auto& [id, ch] : h.channels) {
-            if (ch.port == 1) ch.eof = true;
-            if (ch.port == 2) ch.inbox = "still here";
-        }
+    host->with([&](test::FakeJumpHost& h) {
+        h.channels.at(ids[0]).eof = true;
+        h.channels.at(ids[1]).inbox = "still here";
     });
     host->poke();
     CHECK(read_for(other, 10, 3s) == "still here");
@@ -441,7 +499,7 @@ TEST_CASE("jump: more than 64 tunnels go through one pump at once") {
     const auto j = fake_jump();
     constexpr int count = 70;
     std::vector<std::uintptr_t> ends;
-    for (int i = 0; i < count; ++i) ends.push_back(jump::tunnel(j, "server.invalid", 1000 + i, 5s));
+    for (int i = 0; i < count; ++i) ends.push_back(jump::tunnel(j, "server.invalid", 1000, 5s));
     // Each sends its own bytes at once; each gets them back.
     for (int i = 0; i < count; ++i) send_all(ends[static_cast<std::size_t>(i)], std::format("tunnel {:03}", i));
     int right = 0;
@@ -460,13 +518,11 @@ TEST_CASE("jump: a lost jump host ends every tunnel, told apart from a channel t
     JumpOptions o(fake_options(host));
     const auto j = fake_jump();
     const auto closed = jump::tunnel(j, "server.invalid", 1, 5s);
-    const auto a = jump::tunnel(j, "server.invalid", 2, 5s);
-    const auto b = jump::tunnel(j, "server.invalid", 3, 5s);
-    host->with([](test::FakeJumpHost& h) {
-        for (auto& [id, ch] : h.channels) {
-            if (ch.port == 1) ch.eof = true;
-        }
-    });
+    const auto a = jump::tunnel(j, "server.invalid", 1, 5s);
+    const auto b = jump::tunnel(j, "server.invalid", 1, 5s);
+    const auto ids = opened(host);
+    REQUIRE(ids.size() == 3);
+    host->with([&](test::FakeJumpHost& h) { h.channels.at(ids[0]).eof = true; });
     host->poke();
     CHECK(reads_end(closed, 2s));
     CHECK(jump::ended(closed) != jump::Ended::lost);
@@ -486,7 +542,7 @@ TEST_CASE("jump: a lost jump host ends every tunnel, told apart from a channel t
     {
         std::vector<std::jthread> threads;
         for (std::size_t i = 0; i < again.size(); ++i) {
-            threads.emplace_back([&, i] { again[i] = jump::tunnel(j, "server.invalid", 10 + static_cast<int>(i), 5s); });
+            threads.emplace_back([&, i] { again[i] = jump::tunnel(j, "server.invalid", 1, 5s); });
         }
     }
     host->with([](test::FakeJumpHost& h) { CHECK(h.logins == 2); });
@@ -550,12 +606,8 @@ TEST_CASE("jump: bytes an open or a free left in the session reach their channel
     const auto first = jump::tunnel(j, "server.invalid", 1, 5s);
     // The first's server answers; its bytes came in with what the second's open read for its own
     // answer, and nothing more comes from the jump host to wake the pump.
-    host->with([](test::FakeJumpHost& h) {
-        for (auto& [id, ch] : h.channels) {
-            if (ch.port == 1) ch.buffered = "late reply";
-        }
-    });
-    const auto second = jump::tunnel(j, "server.invalid", 2, 5s);
+    host->with([](test::FakeJumpHost& h) { h.channels.begin()->second.buffered = "late reply"; });
+    const auto second = jump::tunnel(j, "server.invalid", 1, 5s);
     const auto asked = Clock::now();
     CHECK(read_for(first, 10, 2s) == "late reply");
     CHECK(Clock::now() - asked < 200ms);
@@ -633,23 +685,23 @@ TEST_CASE("jump: an open whose requester gave up is driven to its end and its ch
     // A refusal: its text and kind, the login kept for the next.
     host->with([](test::FakeJumpHost& h) { h.refuse = "Channel open failure (connect failed)"; });
     try {
-        (void)jump::tunnel(j, "10.0.0.5", 23, 2s);
+        (void)jump::tunnel(j, "10.0.0.5", 22, 2s);
         FAIL("opened");
     } catch (const ssh::Error& e) {
         CHECK(e.kind == budget::Failure::other);
-        CHECK(std::string(e.what()).starts_with("Main couldn't reach 10.0.0.5:23"));
+        CHECK(std::string(e.what()).starts_with("Main couldn't reach 10.0.0.5:22"));
     }
     // An open libssh2 stopped waiting for: only that open failed; the login carries the next.
     host->with([](test::FakeJumpHost& h) { h.refuse = std::string(jump::open_not_answered); });
     try {
-        (void)jump::tunnel(j, "192.0.2.1", 22, 2s);
+        (void)jump::tunnel(j, "10.0.0.5", 22, 2s);
         FAIL("opened");
     } catch (const ssh::Error& e) {
         CHECK(e.kind == budget::Failure::other);
-        CHECK(std::string(e.what()) == "Main didn't answer grab's request to connect onward to 192.0.2.1:22");
+        CHECK(std::string(e.what()) == "Main didn't answer grab's request to connect onward to 10.0.0.5:22");
     }
     host->with([](test::FakeJumpHost& h) { h.refuse.clear(); });
-    close_end(jump::tunnel(j, "10.0.0.5", 24, 2s));
+    close_end(jump::tunnel(j, "10.0.0.5", 22, 2s));
     host->with([](test::FakeJumpHost& h) { CHECK(h.logins == 1); });
 }
 
@@ -720,6 +772,116 @@ TEST_CASE("jump: requests during the login wait for that one login; a refused lo
     const auto after = jump::tunnel(j, "server.invalid", 22, 5s);
     host->with([](test::FakeJumpHost& h) { CHECK(h.logins == 6); });
     close_end(after);
+}
+
+TEST_CASE("jump: one login per server behind the jump host; an open that never answers holds up no other server's") {
+    auto host = std::make_shared<test::FakeJumpHost>();
+    host->open_never_port = 22; // 192.0.2.1:22, a filtered address: the jump host's TCP tries for minutes
+    JumpOptions o(fake_options(host));
+    const auto j = fake_jump();
+    std::string stuck_with = "opened";
+    std::jthread stuck([&] {
+        try {
+            close_end(jump::tunnel(j, "192.0.2.1", 22, 1500ms));
+        } catch (const ssh::Error& e) {
+            stuck_with = e.what();
+        }
+    });
+    REQUIRE(eventually([] { return jump::logins() == 1; }, 2s));
+    std::this_thread::sleep_for(100ms); // its open under way, never ending
+    // Another server's connections: a login of their own (decision 7), shared by both, at once.
+    const auto asked = Clock::now();
+    const auto a = jump::tunnel(j, "10.0.0.5", 2222, 1s);
+    const auto b = jump::tunnel(j, "10.0.0.5", 2222, 1s);
+    CHECK(Clock::now() - asked < 800ms);
+    CHECK(jump::logins() == 2);
+    CHECK(jump::running() == 2);
+    host->with([](test::FakeJumpHost& h) {
+        CHECK(h.logins == 2);
+        CHECK(h.opens_done == 2);
+    });
+    close_end(a);
+    close_end(b);
+    stuck.join();
+    CHECK(stuck_with == "Main didn't reach 192.0.2.1:22 within 1.5 s");
+}
+
+TEST_CASE("jump: a refused login of the jump host is kept for every server behind it, said for the one asking") {
+    auto host = std::make_shared<test::FakeJumpHost>();
+    JumpOptions o(fake_options(host));
+    auto box = fake_jump();
+    box.server = "Box";
+    auto lab = fake_jump();
+    lab.server = "Lab";
+    host->with([](test::FakeJumpHost& h) {
+        h.login_errors = {ssh::Error(budget::Failure::fatal, "jump.invalid's host key isn't trusted yet", std::nullopt,
+                                     ssh::LoginStep::host_key)};
+    });
+    const auto said = [](const ssh::Jump& j, std::string_view host_name) {
+        try {
+            close_end(jump::tunnel(j, host_name, 22, 2s));
+            return std::string("opened");
+        } catch (const ssh::Error& e) {
+            CHECK(e.kind == budget::Failure::fatal);
+            return std::string(e.what());
+        }
+    };
+    const std::string first = "trust Main first (Trust on Main's card, or grab server trust Main)";
+    CHECK(said(box, "10.0.0.5") == "[Box] goes through Main, whose host key isn't trusted yet: " + first);
+    // Another server behind it: no login of its own while the refusal is kept (a bastion's fail2ban).
+    CHECK(said(lab, "10.0.0.6") == "[Lab] goes through Main, whose host key isn't trusted yet: " + first);
+    host->with([](test::FakeJumpHost& h) { CHECK(h.logins == 1); });
+    // A Test, Trust or save of either: tried again, for every server.
+    jump::forget_failure(box.target);
+    CHECK(said(lab, "10.0.0.6") == "opened");
+    host->with([](test::FakeJumpHost& h) { CHECK(h.logins == 2); });
+}
+
+TEST_CASE("jump: servers that start during one refused login of the jump host share its outcome, not a login each") {
+    auto host = std::make_shared<test::FakeJumpHost>();
+    host->login_delay = 300ms;
+    JumpOptions o(fake_options(host));
+    host->with([](test::FakeJumpHost& h) {
+        h.login_errors = {ssh::Error(budget::Failure::fatal, "jump.invalid refused the login: it refused the password",
+                                     std::nullopt, ssh::LoginStep::login)};
+    });
+    const std::vector<std::string> servers = {"10.0.0.5", "10.0.0.6", "10.0.0.7"};
+    std::vector<std::string> said(servers.size());
+    {
+        // Several downloads resumed at startup, or All servers: every server at the same moment.
+        std::vector<std::jthread> threads;
+        for (std::size_t i = 0; i < servers.size(); ++i) {
+            threads.emplace_back([&, i] {
+                try {
+                    close_end(jump::tunnel(fake_jump(), servers[i], 22, 5s));
+                    said[i] = "opened";
+                } catch (const ssh::Error& e) {
+                    said[i] = e.what();
+                }
+            });
+        }
+    }
+    for (const auto& s : said) CHECK(s == "the jump host Main refused the login (u): it refused the password");
+    host->with([](test::FakeJumpHost& h) { CHECK(h.logins == 1); });
+
+    // A login that works: each server then has its own (decision 7), made once that first one is up.
+    jump::forget_failure(fake_jump().target);
+    {
+        std::vector<std::jthread> threads;
+        for (std::size_t i = 0; i < servers.size(); ++i) {
+            threads.emplace_back([&, i] {
+                try {
+                    close_end(jump::tunnel(fake_jump(), servers[i], 22, 5s));
+                    said[i] = "opened";
+                } catch (const ssh::Error& e) {
+                    said[i] = e.what();
+                }
+            });
+        }
+    }
+    for (const auto& s : said) CHECK(s == "opened");
+    host->with([](test::FakeJumpHost& h) { CHECK(h.logins == 4); });
+    CHECK(jump::logins() == 3);
 }
 
 TEST_CASE("jump: a jump host is one login per settings: another login, another pump") {
@@ -866,12 +1028,12 @@ TEST_CASE("jump: a Target's jump host is held by pointer and compared by value; 
     jt.host = "65.21.224.123";
     jt.port = 39909;
     jt.user = "dragon";
-    a.jump = ssh::JumpRef(ssh::Jump{.name = "Main", .target = jt});
+    a.jump = ssh::JumpRef(ssh::Jump{.name = "Main", .target = jt, .server = {}});
     CHECK_FALSE(a == b);
-    b.jump = ssh::JumpRef(ssh::Jump{.name = "Main", .target = jt}); // another pointer, the same value
+    b.jump = ssh::JumpRef(ssh::Jump{.name = "Main", .target = jt, .server = {}}); // another pointer, the same value
     CHECK(a == b);
     jt.port = 22;
-    b.jump = ssh::JumpRef(ssh::Jump{.name = "Main", .target = jt});
+    b.jump = ssh::JumpRef(ssh::Jump{.name = "Main", .target = jt, .server = {}});
     CHECK_FALSE(a == b);
     CHECK(ssh::routed(a));
     CHECK(ssh::route_said(a) == "through the jump host Main (dragon@65.21.224.123:39909)");
@@ -1066,6 +1228,69 @@ TEST_CASE("jump: Trust's scan, a key login, SFTP and a read through the pump, to
     });
 }
 
+TEST_CASE("jump: a jump host lost during the server's own login, or under an SFTP request, is said as lost") {
+    ServeSftp sftp_server("grab-test-jump-lost");
+    if (!sftp_server.here()) {
+        MESSAGE(test::no_test_rclone << ", or no ssh-keygen.exe; skipped");
+        return;
+    }
+    auto host = std::make_shared<test::FakeJumpHost>();
+    host->relay_to_localhost();
+    host->lose_after_newkeys = 2; // the server's handshake done, its login's first request under way
+    JumpOptions o(fake_options(host));
+    auto t = sftp_server.target();
+    t.jump = ssh::JumpRef(fake_jump());
+    try {
+        ssh::Connection c(t);
+        FAIL("logged in");
+    } catch (const ssh::Error& e) {
+        // Never a login refused, which previews would keep (Pool::acquire_remembered).
+        CHECK(e.kind == budget::Failure::other);
+        CHECK(std::string(e.what()) == "the connection to the jump host Main was lost");
+    }
+    // Lost at the login's first request: the handshake (with its request for the login service)
+    // was over.
+    host->with([](test::FakeJumpHost& h) {
+        REQUIRE(h.channels.size() == 1);
+        CHECK(h.channels.begin()->second.after_keys == 2);
+    });
+    // Under an SFTP request: the request says the jump host's loss, never the generic failure.
+    jump::stop_all();
+    host->with([](test::FakeJumpHost& h) {
+        h.lose_after_newkeys = 0;
+        h.lost = false;
+    });
+    const auto session = ssh::open_session(t, "Behind");
+    const auto listed = sftp::list(session->sftp(), ".");
+    REQUIRE_MESSAGE(listed, sftp::describe(listed.error()));
+    host->with([](test::FakeJumpHost& h) { h.lost = true; });
+    host->poke();
+    REQUIRE(eventually([] { return jump::running() == 0; }, 3s));
+    std::string what;
+    try {
+        const auto again = sftp::list(session->sftp(), ".");
+        what = again ? std::string("listed") : sftp::describe(again.error());
+    } catch (const sftp::Broken& e) {
+        what = e.what();
+    }
+    CHECK(what == "the connection to the jump host Main was lost");
+
+    // Before SFTP has started: its channel's open says the jump host's loss too.
+    REQUIRE(eventually([] { return jump::logins() == 0; }, 3s));
+    host->with([](test::FakeJumpHost& h) { h.lost = false; });
+    ssh::Connection c(t);
+    host->with([](test::FakeJumpHost& h) { h.lost = true; });
+    host->poke();
+    REQUIRE(eventually([] { return jump::running() == 0; }, 3s));
+    try {
+        (void)c.open_sftp();
+        FAIL("SFTP started");
+    } catch (const ssh::Error& e) {
+        CHECK(e.kind == budget::Failure::other);
+        CHECK(std::string(e.what()) == "the connection to the jump host Main was lost");
+    }
+}
+
 TEST_CASE("jump: real libssh2 against rclone serve sftp as the jump host: a key login, then its refusal of the channel") {
     ServeSftp bastion("grab-test-jump-bastion");
     if (!bastion.here()) {
@@ -1076,7 +1301,7 @@ TEST_CASE("jump: real libssh2 against rclone serve sftp as the jump host: a key 
     opts.log_in = nullptr; // grab's own client
     opts.linger = 30s;
     JumpOptions o(std::move(opts));
-    const ssh::Jump j{.name = "Fake", .target = bastion.target()};
+    const ssh::Jump j{.name = "Fake", .target = bastion.target(), .server = {}};
     const auto asked = Clock::now();
     std::string what;
     auto kind = budget::Failure::other;

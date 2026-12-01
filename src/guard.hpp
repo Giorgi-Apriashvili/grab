@@ -18,7 +18,12 @@
 // decision 4 uses again, or grab's copy for older grabs, decision 6); route() says which. A kept
 // one saved for another login, two kept ones, or one that isn't a proxy grab can use refuse the
 // server, as do rclone's proxies in common_flags, folder_flags and the inherited RCLONE_SFTP_*
-// variables (grab doesn't read them there). Pure functions.
+// variables (grab doesn't read them there).
+//
+// Jump hosts (JUMPHOSTS.md 3.9): grab's own copy of a server's jump host for older grabs, an ssh
+// command kept as rclone.ssh in grab's store (jump_copy), is no reason beside the server's `jump`
+// line, which is the route; without one it refuses the server. Any other rclone.ssh refuses it as
+// before, and so does the copy itself in grab 0.21-0.28, which knew no `jump`. Pure functions.
 
 #include "config.hpp"
 #include "passwords.hpp"
@@ -85,6 +90,11 @@ struct Sources {
     std::vector<std::string> common_flags;
     std::vector<std::string> folder_flags;
     std::vector<std::string> ssh_options; // ssh.exe's: -o ProxyCommand, -o ProxyJump, -J (first wins)
+    // For grab's own copy of the jump host among `extras` (own_jump_copy): the server's login, and
+    // its `jump` line (blank: none). Without a login the copy is an ssh command like any other, as
+    // grab 0.21-0.28 read it.
+    std::optional<passwords::Binding> login;
+    std::string jump;
 };
 
 // Each guard setting a server has, by key, as rclone (or ssh.exe) went by it: where it is set, and
@@ -104,8 +114,8 @@ using Settings = std::map<std::string, Found, std::less<>>;
 [[nodiscard]] std::vector<std::pair<std::string, std::string>> store_extras(const passwords::Store& store,
                                                                            std::string_view server,
                                                                            const passwords::Binding& login);
-// The Sources of a server: its section (`settings`, `connection`'s rclone.<key> lines), `extras`
-// and this process's environment.
+// The Sources of a server: its section (`settings`, `connection`'s rclone.<key> lines, its login and
+// `jump` line), `extras` and this process's environment.
 [[nodiscard]] Sources sources(const RemoteSettings& settings, const server_conf::Connection& connection,
                               std::vector<std::pair<std::string, std::string>> extras);
 
@@ -156,6 +166,28 @@ struct RouteProblem {
 void add_route_problem(Settings& settings, const RouteProblem& problem);
 // text() of that problem alone.
 [[nodiscard]] std::string route_text(std::string_view server, const RouteProblem& problem);
+
+// ---- the copy of a jump host for older grabs (JUMPHOSTS.md 3.9) ----------------------------------
+
+// The store's key of the copy (rclone's `ssh` option, as the import kept one), bound to the server's
+// login, and the reason's key when it is left without a `jump` line.
+inline constexpr std::string_view jump_copy_key = "rclone.ssh";
+inline constexpr std::string_view jump_copy_reason = "jump_copy";
+
+// The copy for server login `server` going through the jump host `jump_host` (its own login):
+// grab 0.21-0.28 refuse any rclone.ssh, and 0.20.x hands such a server to rclone, which runs it as
+// its ssh command with "-s sftp" after it. So, when the jump host connects directly from any
+// address (`direct`: no proxy, no bind), the route as ssh.exe takes it:
+//   ssh -J dragon@65.21.224.123:39909 -p 22 giorgi@10.0.0.5
+// and otherwise one ssh.exe refuses before it connects ("Cannot specify -J with ProxyCommand"), as
+// -J would go around the jump host's proxy or bind:
+//   ssh -o ProxyCommand=none -J dragon@65.21.224.123:39909 -p 22 giorgi@10.0.0.5
+// Never one that connects directly. Words holding a space or a quote are quoted as rclone reads
+// the setting (a space-separated list, CSV quotes).
+[[nodiscard]] std::string jump_copy(const passwords::Binding& jump_host, bool direct, const passwords::Binding& server);
+// Whether `value` is such a copy (either form, any jump host) for login `server`; nullopt: for any
+// login (an Edit rewrites or removes the copy whatever login it is bound to).
+[[nodiscard]] bool own_jump_copy(std::string_view value, const std::optional<passwords::Binding>& server);
 
 // "needs fstat in place of stat (rclone.use_fstat)", "has a SOCKS proxy where grab doesn't read
 // one (common_flags' --sftp-socks-proxy)".

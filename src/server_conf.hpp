@@ -12,6 +12,8 @@
 //   key_file = C:\Users\a\.ssh\id_ed25519   the key for `key`; beside `agent`, which agent key
 //   proxy = socks5://alice@127.0.0.1:9050   the proxy grab reaches the server through (PROXIES.md;
 //                                 http://host:port too; none: directly); its password is in the store
+//   jump = Main                   the saved server grab logs in to first and reaches this one
+//                                 through (JUMPHOSTS.md; none: directly or through `proxy`, never both)
 //   shell_type, md5sum_command, sha1sum_command, path_override   what Test (or rclone) found there
 //   rclone.<key> = value          a non-secret rclone sftp setting (rclone_key_allowed) the import
 //                                 kept; rclone is gone, so only the guard and the notices read it
@@ -53,6 +55,10 @@ struct Connection {
     // The `proxy` line (kind none: directly). Never its password: grab.conf doesn't hold it (the
     // store's proxy_password does, passwords.hpp), and lines() never writes one.
     proxy::Proxy proxy;
+    // The `jump` line (JUMPHOSTS.md 3.9): the name of another saved server, as written; blank: none.
+    // Whether it names one, and one grab connects to, is checked where every section is known
+    // (engine::jump_context).
+    std::string jump;
     std::optional<std::string> shell_type;
     std::optional<std::string> md5sum_command;
     std::optional<std::string> sha1sum_command;
@@ -62,10 +68,10 @@ struct Connection {
 };
 
 // The keys above, in the order grab writes them.
-inline constexpr std::array<std::string_view, 10> keys = {"host",       "port",           "user",
-                                                          "auth",       "key_file",       "proxy",
-                                                          "shell_type", "md5sum_command", "sha1sum_command",
-                                                          "path_override"};
+inline constexpr std::array<std::string_view, 11> keys = {"host",           "port",       "user",
+                                                          "auth",           "key_file",   "proxy",
+                                                          "jump",           "shell_type", "md5sum_command",
+                                                          "sha1sum_command", "path_override"};
 
 // What an rclone setting's key starts with in a grab.conf section.
 inline constexpr std::string_view rclone_prefix = "rclone.";
@@ -106,8 +112,15 @@ inline constexpr std::string_view rclone_prefix = "rclone.";
 // One search folder: no ',' (search_roots is a list of them).
 [[nodiscard]] std::optional<std::string> check_search_root(std::string_view root);
 // The whole of `c` (all of the above but the key file's existence), "[name] host: ..." for each
-// problem; empty when fine.
+// problem; empty when fine. A `jump` line is checked as far as the section alone tells (JUMPHOSTS.md
+// 3.9): not this server itself, not beside a proxy, not to an address with a zone.
 [[nodiscard]] std::vector<std::string> check(std::string_view name, const Connection& c);
+// Those refusals of a `jump` line in grab's words (JUMPHOSTS.md 3.13), for server `name`: "[Box]
+// jump = Box: a server can't be its own jump host", "[Box] has both a proxy and a jump host: ...",
+// "[Box] host fe80::1%eth0: an address with a zone can't be reached through a jump host".
+[[nodiscard]] std::string jump_itself_text(std::string_view name, std::string_view jump);
+[[nodiscard]] std::string jump_and_proxy_text(std::string_view name);
+[[nodiscard]] std::string jump_zone_text(std::string_view name, std::string_view host);
 
 // Whether two server names are one to Windows: equal ignoring case as rclone names their
 // variables (Go's upper case) or as Windows compares file names (their file lists).

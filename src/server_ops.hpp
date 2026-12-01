@@ -85,6 +85,12 @@ struct ServerInfo {
     // grab won't use is in `guard`). From the line alone when the store can't be read.
     proxy::Proxy proxy;
     guard::ProxyFrom proxy_from = guard::ProxyFrom::none;
+    // Its jump host (JUMPHOSTS.md 3.9, 3.11): the `jump` line as written ("" none; one grab can't
+    // follow is said in `unusable`), the servers whose `jump` line names this one, in grab.conf's
+    // order, and whether it is used only as a jump host (`jump_only`).
+    std::string jump;
+    std::vector<std::string> jump_for;
+    bool jump_only = false;
 };
 
 [[nodiscard]] bool is_default_server(const GrabConfig& cfg, std::string_view name);
@@ -110,7 +116,10 @@ struct HostKeys {
 // How server `name`'s host-key fetch (Trust, Add, Edit) connects: its bind and connect_timeout as
 // every connection takes them (engine::connect_settings with [grab]'s defaults, which refuses a
 // bind left in an old key; engine::connect_time), and its proxy with the proxy's password
-// (guard::route); [grab]'s connect time alone for a server grab.conf doesn't have yet (Add's form
+// (guard::route), or its jump host (its `jump` line: JUMPHOSTS.md 3.4), whose own Target as its
+// connections take it carries each handshake, once that jump host is one grab connects to and is
+// trusted ("[Box] goes through Main, whose host key isn't trusted yet: trust Main first ...");
+// [grab]'s connect time alone for a server grab.conf doesn't have yet (Add's form
 // gives its own). Refused, before anything connects, for a server the
 // guard keeps grab off (guard::text says why and how to clear it; phase 9 step 6): a key pinned
 // for a server grab won't use gains nothing, and the fetch would connect past its route; also
@@ -125,8 +134,10 @@ struct HostKeys {
 enum class Purpose { trust, edit };
 [[nodiscard]] std::expected<ssh::Reach, std::string> reach_for(const Env& env, std::string_view name,
                                                                Purpose purpose = Purpose::trust);
-// The host-key fetch of an Add or an Edit that gives the proxy (`wanted.proxy`; unset:
-// reach_for's Purpose::edit): through that proxy (none: directly), with its password as typed,
+// The host-key fetch of an Add or an Edit that gives the proxy or the jump host (`wanted.proxy`,
+// `wanted.jump`; unset: reach_for's Purpose::edit), through the jump host the save leaves (the one
+// given, else the section's `jump` line; never beside a proxy or a bind), else through that proxy
+// (none: directly), with its password as typed,
 // else, for a server grab.conf has, the one saved for that very proxy and user (update_server
 // keeps it), and the connect time as engine::connect_time gives it. The form's own connection keys
 // (`wanted.connect`) take the section's place for the bind and the time. The guard as
@@ -153,13 +164,14 @@ enum class Purpose { trust, edit };
 [[nodiscard]] std::optional<std::string> name_taken(const Env& env, const std::string& name);
 
 // Why the details of `s` can't be saved (server_conf's checks: host, user, port, the key file
-// there, the proxy, search folders; G5, G28), "field: why" for the first problem; nullopt when
-// fine. The proxy's host, port and user are checked each on its own, as the window's form has
+// there, the proxy, the jump host as far as `s` alone tells: not itself, not beside a proxy, a bind
+// or an address with a zone; search folders; G5, G28), "field: why" for the first problem; nullopt
+// when fine. The proxy's host, port and user are checked each on its own, as the window's form has
 // them, then as grab.conf's `proxy` line is (server_conf::check_proxy); a SOCKS5 user can't hold
 // ':' (rclone's user:password form), as `grab server` asks.
 struct Problem {
     // "host", "port", "user", "keyFile", "proxy" (the proxy's host, or the proxy as a whole),
-    // "proxyPort", "proxyUser", "proxySecret", "roots", "bind", "connectTimeout", "ioTimeout"
+    // "proxyPort", "proxyUser", "proxySecret", "jump", "roots", "bind", "connectTimeout", "ioTimeout"
     std::string field;
     std::string why;
 };
@@ -177,10 +189,15 @@ struct Problem {
 // default when there is none. A proxy (s.proxy) goes into the section's `proxy` line, its password
 // into the store bound to the proxy's own user@host:port, and a copy of it in rclone's form
 // (rclone.socks_proxy or rclone.http_proxy, bound to the server's login), which grab 0.21-0.25
-// refuse the server for rather than connect directly past it (PROXIES.md decision 6). If writing
-// grab.conf fails, the store goes back to what it was, so the name stays free. Pins an older grab's
-// Remove left under its name (the window's Quick access, pins.hpp) go: a new server starts with
-// none. Returns a note, or "".
+// refuse the server for rather than connect directly past it (PROXIES.md decision 6). A jump host
+// (s.jump, a saved server grab connects to, one with no jump host of its own: JUMPHOSTS.md 3.9)
+// goes into the `jump` line as that server's name is spelled, and grab's copy of it for older grabs
+// (guard::jump_copy) into the store as rclone.ssh, bound to the server's login; servers whose `jump`
+// line already names the new one (a jump host removed and added again) get theirs rewritten.
+// `jump_only` as s.jump_only says; such a server never becomes the default. If writing grab.conf
+// fails, the store goes back to what it was, so the name stays free. Pins an older grab's Remove
+// left under its name (the window's Quick access, pins.hpp) go: a new server starts with none.
+// Returns a note, or "".
 [[nodiscard]] std::expected<std::string, std::string> add_server(const Env& env, const servers::NewServer& s,
                                                                  const std::optional<std::string>& secret,
                                                                  const HostKeys& keys);
@@ -233,17 +250,26 @@ struct ProxyOffer {
 // its `proxy` line (one grab can't read stops the save), else the one proxy the store keeps for
 // it in rclone's form, which moves into the line (with its password into the store's
 // proxy_password). The proxy password stays bound to the proxy, whatever the server's login does;
-// the copy for older grabs (add_server) is kept in step, bound to the new login. Returns a note,
-// or "".
+// the copy for older grabs (add_server) is kept in step, bound to the new login.
+// The jump host (JUMPHOSTS.md 3.9): `wanted.jump` replaces it ("" none), unset keeps the section's
+// `jump` line (read whatever else of the section can't be; saved in the jump host's own spelling
+// when it names a saved server ignoring case); grab's copy of it (rclone.ssh) is
+// written, rewritten or removed in step with the line, bound to the new login (an rclone.ssh the
+// import kept is left as it is: it goes on refusing the server). A server others go through can't
+// get a jump host itself, and their copies follow its login and route. `wanted.jump_only` set
+// writes `jump_only = true` or removes the line; a default_remote naming a server made jump-only
+// moves to the next server, as Remove moves it. Returns a note, or "".
 [[nodiscard]] std::expected<std::string, std::string> update_server(const Env& env, const servers::NewServer& wanted,
                                                                     const std::optional<std::string>& secret,
                                                                     const std::optional<HostKeys>& keys);
 
-// Pins `keys` for an existing server, in place of those it had (review G87).
+// Pins `keys` for an existing server, in place of those it had (review G87). A refused login of it as
+// a jump host, or of its jump host, that the jump-host registry keeps is tried again.
 [[nodiscard]] std::expected<void, std::string> trust_server(const Env& env, std::string_view name,
                                                             const HostKeys& keys);
 
-// Removes the grab.conf section (a default_remote pointing at it moves to the next server), then
+// Removes the grab.conf section (a default_remote pointing at it moves to the next server that
+// isn't jump-only, else is blanked), then
 // its saved passwords, its host and port's keys unless another grab.conf section, or a remote of
 // an explicit rclone_config whose known_hosts_file is grab's, is at that address (review G87;
 // grab's old rclone.conf doesn't count), its file list, learned connection limit and timings
@@ -274,8 +300,11 @@ struct TestResult {
     std::string grab_search; // grab_ok: how searches go there ("with find (GNU find)", "by listing folders (...)")
     std::string checksums;   // grab_ok: "checksums: md5sum", or why verification can't run there
     // The proxy the login went through (never its password; kind none: directly or nothing
-    // dialled), for the window's test line.
+    // dialled), for the window's test line; or the jump host's name (JUMPHOSTS.md 3.11).
     proxy::Proxy proxy;
+    std::string jump;
+    // A server used only as a jump host (jump_only): its Test only logged in.
+    bool login_only = false;
     // What the login agreed with the server (decision 3): key exchange, host key, cipher, MAC.
     ssh::Agreed agreed;
     [[nodiscard]] bool ok() const { return grab_ok.value_or(false); }
@@ -301,6 +330,11 @@ struct TestResult {
 // or when every key read is pinned there already. A known_hosts that can't be read holds none.
 [[nodiscard]] std::string fetch_note(const std::filesystem::path& known_hosts, std::string_view host, int port,
                                      const HostKeys& keys, const proxy::Proxy& through);
+// The same for a fetch that went as `through` says (reach_for), through a jump host too (JUMPHOSTS.md
+// 3.4): "Read through the jump host Main. Main could connect grab to another machine and show its
+// key here; if you can, compare these fingerprints with the server's owner."
+[[nodiscard]] std::string fetch_note(const std::filesystem::path& known_hosts, std::string_view host, int port,
+                                     const HostKeys& keys, const ssh::Reach& through);
 
 // The window's one-time notice after an import (the names rclone_import::take_banner gives):
 // whose connection details moved from rclone.conf into grab.conf, then what each of them still
@@ -315,14 +349,18 @@ struct TestResult {
 // client and its home folder listed over SFTP, what the server's shell and sum commands are
 // (ssh::learn_commands, saved in grab.conf when grab.conf doesn't have them yet), the find check,
 // which says how its searches go, and the hash check, which says whether downloads can be verified
-// there (ssh_hash.hpp). A server the guard keeps grab off or one with a bind left in an old key
-// (`unusable`), or an unpinned one (engine::check_pinned), fails at once, nothing dialled.
+// there (ssh_hash.hpp). A server the guard keeps grab off, one with a `jump` line grab can't follow
+// or a bind left in an old key (`unusable`), or an unpinned one or one whose jump host isn't pinned
+// (engine::check_pinned, check_jump_pinned), fails at once, nothing dialled. A server used only as a
+// jump host (jump_only) only logs in (`login_only`). A refused login of the jump host (or of this
+// server as one) that the jump-host registry keeps is tried again (jump::forget_failure).
 [[nodiscard]] std::expected<TestResult, std::string> test_connection(const Env& env, std::string_view name,
                                                                      std::stop_token stop = {});
 
 // A test's result as `grab server add | edit | test` print it, one line:
 //   grab: OK, home folder listed, searches with find (GNU find), checksums: md5sum, agreed:
 //     curve25519-sha256 ssh-ed25519 chacha20-poly1305@openssh.com
+//   grab: OK, logged in (used only as a jump host), agreed: ...
 //   grab: FAILED: <why>
 //   not usable: [Box] connects through an ssh command (rclone.ssh in grab's store), which grab can't, ...
 [[nodiscard]] std::vector<std::string> test_lines(const TestResult& t);

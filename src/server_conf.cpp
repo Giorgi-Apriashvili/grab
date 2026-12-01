@@ -104,6 +104,7 @@ std::expected<std::optional<Connection>, std::string> parse(const ini::Section& 
         if (!parsed) return util::failf("[{}] proxy: {}", name, parsed.error());
         c.proxy = std::move(*parsed);
     }
+    c.jump = nonblank(section, "jump").value_or("");
     c.shell_type = nonblank(section, "shell_type");
     c.md5sum_command = nonblank(section, "md5sum_command");
     c.sha1sum_command = nonblank(section, "sha1sum_command");
@@ -131,6 +132,7 @@ std::vector<std::pair<std::string, std::string>> lines(const Connection& c) {
     };
     add("key_file", c.key_file);
     if (c.proxy.kind != proxy::Kind::none) out.emplace_back("proxy", proxy::text(c.proxy)); // never its password
+    if (!c.jump.empty()) out.emplace_back("jump", c.jump);
     add("shell_type", c.shell_type);
     add("md5sum_command", c.md5sum_command);
     add("sha1sum_command", c.sha1sum_command);
@@ -239,6 +241,14 @@ std::vector<std::string> check(std::string_view name, const Connection& c) {
     if (c.proxy.kind != proxy::Kind::none && c.host.contains('%')) {
         out.push_back(std::format("[{}] host {}: an address with a zone can't go through a proxy", name, c.host));
     }
+    if (!c.jump.empty()) {
+        add("jump", check_value(c.jump));
+        // Refused, never ignored (JUMPHOSTS.md 3.9): the server would connect another way.
+        if (same_ignoring_case(c.jump, name)) out.push_back(jump_itself_text(name, c.jump));
+        if (c.proxy.kind != proxy::Kind::none) out.push_back(jump_and_proxy_text(name));
+        // The jump host looks the name up: a zone means nothing there.
+        if (c.host.contains('%')) out.push_back(jump_zone_text(name, c.host));
+    }
     add("shell_type", c.shell_type ? check_value(*c.shell_type) : std::nullopt);
     add("md5sum_command", c.md5sum_command ? check_value(*c.md5sum_command) : std::nullopt);
     add("sha1sum_command", c.sha1sum_command ? check_value(*c.sha1sum_command) : std::nullopt);
@@ -249,6 +259,20 @@ std::vector<std::string> check(std::string_view name, const Connection& c) {
         else add(line, check_value(value));
     }
     return out;
+}
+
+std::string jump_itself_text(std::string_view name, std::string_view jump) {
+    return std::format("[{}] jump = {}: a server can't be its own jump host", name, jump);
+}
+
+std::string jump_and_proxy_text(std::string_view name) {
+    return std::format("[{}] has both a proxy and a jump host: choose one in Edit (a jump host's own proxy carries the "
+                       "first step)",
+                       name);
+}
+
+std::string jump_zone_text(std::string_view name, std::string_view host) {
+    return std::format("[{}] host {}: an address with a zone can't be reached through a jump host", name, host);
 }
 
 bool same_ignoring_case(std::string_view a, std::string_view b) {

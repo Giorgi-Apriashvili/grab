@@ -92,7 +92,7 @@ std::optional<Route> route_from_env(const char* also = nullptr) {
     if (!j) return std::nullopt;
     auto s = target_at(*target_where, j->user);
     if (!s) return std::nullopt;
-    Route r{.jump = ssh::Jump{.name = "Main", .target = *j}, .server = *s};
+    Route r{.jump = ssh::Jump{.name = "Main", .target = *j, .server = {}}, .server = *s};
     r.rejoin();
     return r;
 }
@@ -731,9 +731,10 @@ TEST_CASE("jump: live, point 9: the time to connect and the CPU at full speed, t
                     (cpu_seconds() - cpu) / read.took * 100));
 }
 
-TEST_CASE("jump: live, point 10: channel opens go one at a time: two in a row, and one to a filtered address holding up "
-          "the next (GRAB_TEST_JUMP_OPENS)") {
-    // At most at once: 1 (bare tunnels hold no login).
+TEST_CASE("jump: live, point 10: channel opens go one at a time on a login: two at once; one to a filtered address goes "
+          "through a login of its own and holds up no other server's (GRAB_TEST_JUMP_OPENS)") {
+    // At most at once: 2 (two jump-host logins: the server's and the filtered address's, decision 7;
+    // bare tunnels hold no login on the server).
     auto r = route_from_env("GRAB_TEST_JUMP_OPENS");
     if (!r) {
         MESSAGE(skipped, " / GRAB_TEST_JUMP_OPENS not set");
@@ -757,25 +758,67 @@ TEST_CASE("jump: live, point 10: channel opens go one at a time: two in a row, a
     close_bare(a);
     close_bare(b);
     // The open to a filtered address waits for the jump host's own answer (its TCP connect gives
-    // up after about 2 minutes on Linux): that open fails, the login stays (one login in all).
+    // up after about 2 minutes on Linux) on a login of its own (decision 7): it gives up after its
+    // 20 s, and the server's opens never wait for it.
     const int tried = jump::logins_tried();
     std::string filtered;
     std::jthread stuck([&] {
         const auto asked = Clock::now();
-        filtered = outcome([&] { close_bare(jump::tunnel(j, "192.0.2.1", 22, 150s)); });
+        filtered = outcome([&] { close_bare(jump::tunnel(j, "192.0.2.1", 22, 20s)); });
         filtered += std::format(" after {:.1f} s", seconds(Clock::now() - asked));
     });
-    std::this_thread::sleep_for(1s);
+    std::this_thread::sleep_for(2s);
     started = Clock::now();
     const auto next = outcome([&] { close_bare(jump::tunnel(j, r->server.host, r->server.port, 150s)); });
-    say(std::format("an open behind one to 192.0.2.1:22: {} after {:.1f} s", next, seconds(Clock::now() - started)));
+    const double waited = seconds(Clock::now() - started);
+    say(std::format("an open to the server while one to 192.0.2.1:22 hangs: {} after {:.1f} s", next, waited));
     stuck.join();
     say("the open to 192.0.2.1:22: " + filtered);
     say(std::format("jump-host logins meanwhile: {}", jump::logins_tried() - tried));
     CHECK(next == "worked");
+    CHECK(waited < 5.0);
     CHECK(filtered.find("192.0.2.1:22") != std::string::npos);
     CHECK(filtered.find("was lost") == std::string::npos);
-    CHECK(jump::logins_tried() == tried);
+    CHECK(jump::logins_tried() == tried + 1); // the filtered address's own, nothing more
+}
+
+TEST_CASE("jump: live, point 13: a server's login and a command through the jump host while another server's open hangs "
+          "(GRAB_TEST_JUMP_ISOLATED)") {
+    // At most at once: 3 (two jump-host logins, decision 7, and the server's own login).
+    auto r = route_from_env("GRAB_TEST_JUMP_ISOLATED");
+    if (!r) {
+        MESSAGE(skipped, " / GRAB_TEST_JUMP_ISOLATED not set");
+        return;
+    }
+    const StopAll stop;
+    r->jump.server = "MainVia";
+    r->rejoin();
+    const auto& j = *r->server.jump;
+    std::string filtered;
+    std::jthread stuck([&] {
+        filtered = outcome([&] {
+            const auto s = jump::tunnel(ssh::Jump{.name = j.name, .target = j.target, .server = "Dead"}, "192.0.2.1", 22, 30s);
+            jump::forget(s);
+            ssh::close_tracked_socket(s);
+        });
+    });
+    std::this_thread::sleep_for(2s);
+    const auto started = Clock::now();
+    std::string ran = "not run";
+    const auto logged_in = outcome([&] {
+        ssh::Connection c(r->server);
+        say(std::format("logged in through the jump host in {:.1f} s while the other open hangs",
+                        seconds(Clock::now() - started)));
+        ran = c.run("echo through").out;
+    });
+    const double took = seconds(Clock::now() - started);
+    say(std::format("the server's login and command: {} ({}) in {:.1f} s", logged_in, util::trim(ran), took));
+    stuck.join();
+    say("the open to 192.0.2.1:22: " + filtered);
+    CHECK(logged_in == "worked");
+    CHECK(util::trim(ran) == "through");
+    CHECK(took < 10.0);
+    CHECK(filtered.find("192.0.2.1:22") != std::string::npos);
 }
 
 TEST_CASE("jump: live, point 11: a small send buffer on the jump host's socket: an upload beside a download, no stall "

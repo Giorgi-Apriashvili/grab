@@ -207,9 +207,11 @@ bool digits(std::string_view v) {
 }
 
 // N13: ssh_options, with what to write instead of its ConnectTimeout, and a jump route it holds
-// (decision 4: grab connects directly, as the server's downloads always did). Its bind with no
-// `bind` key is the refusal, not this.
-void ssh_notice(const Builder& b, const RemoteSettings& r, bool bind_refused) {
+// (decision 4: grab connects directly, as the server's downloads always did; a -J or ProxyJump
+// stays direct too, and says how to choose a jump host in Edit: JUMPHOSTS.md decision 6; `jump`, the
+// server's own jump line, is the route instead when it has one). Its bind with no `bind` key is the
+// refusal, not this.
+void ssh_notice(const Builder& b, const RemoteSettings& r, bool bind_refused, std::string_view jump) {
     const std::string& s = r.name;
     const auto& args = r.ssh_options;
     bool ignored = false;
@@ -245,12 +247,25 @@ void ssh_notice(const Builder& b, const RemoteSettings& r, bool bind_refused) {
     guard::Sources sources;
     sources.ssh_options = args;
     const auto routes = guard::evaluate(sources);
-    for (const auto* key : {"ProxyCommand", "ProxyJump"}) {
+    for (const std::string_view key : {"ProxyCommand", "ProxyJump"}) {
         const auto it = routes.find(key);
         if (it == routes.end() || !it->second.blocks) continue;
-        text += std::format(" {}'s searches went through its {}; grab now connects to {} directly for them too, as {}'s "
-                            "downloads always did. Deleting the ssh_options line silences this note.",
-                            s, it->second.setting, s, s);
+        if (key == "ProxyJump" && !jump.empty()) {
+            text += std::format(" {}'s searches went through its {}; grab ignores it, as {} goes through its jump "
+                                "host {} (its jump line). Deleting the ssh_options line silences this note.",
+                                s, it->second.setting, s, jump);
+        } else if (key == "ProxyJump") {
+            // grab has jump hosts of its own now (JUMPHOSTS.md decision 6): the route stays direct
+            // until one is chosen, and the note says how (its new text shows it once more).
+            text += std::format(" {}'s searches went through its {}; grab connects to {} directly. To go through a jump "
+                                "host, add it as a server and choose it in {}'s Edit (Connect: Another server). "
+                                "Deleting the ssh_options line silences this note.",
+                                s, it->second.setting, s, s);
+        } else {
+            text += std::format(" {}'s searches went through its {}; grab now connects to {} directly for them too, as "
+                                "{}'s downloads always did. Deleting the ssh_options line silences this note.",
+                                s, it->second.setting, s, s);
+        }
         break;
     }
     b.add("ignored:ssh_options", "", std::move(text));
@@ -392,7 +407,7 @@ std::vector<Notice> settings_notices(const ini::Document& doc, const GrabConfig&
         }
         common_notice(b, r, refused_bind && old->key == "common_flags");
         batch_notice(b, r, refused_bind && old->key == "folder_flags");
-        ssh_notice(b, r, refused_bind && old->key == "ssh_options");
+        ssh_notice(b, r, refused_bind && old->key == "ssh_options", details ? std::string_view(details->jump) : "");
         if (!details) continue; // no details yet: nothing to guard
         rclone_notices(b, r, kept);
         rclone_notices(b, r, details->rclone);

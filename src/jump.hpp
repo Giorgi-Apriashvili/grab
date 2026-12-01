@@ -1,8 +1,9 @@
 #pragma once
 
 // Jump hosts (JUMPHOSTS.md): a server reached through another SSH server, in grab's own client.
-// One login on the jump host per program (decision 3) carries every connection to the servers
-// behind it. A pump thread owns that login's libssh2 session and copies bytes between each
+// One login on the jump host per server behind it (decisions 3 and 7) carries every connection of
+// the program to that server; a server that never answers holds up only its own connections. A
+// pump thread owns that login's libssh2 session and copies bytes between each
 // connection's direct-tcpip channel (RFC 4254 7.2) and one end of a checked loopback socket pair
 // (3.2); the server's Connection gets the other end, a real socket, so nothing above connect_tcp
 // changes and close_all_connections cuts it as any other. The jump host forwards encrypted bytes
@@ -146,6 +147,10 @@ inline constexpr std::string_view open_not_answered = "Channel open not answered
 [[nodiscard]] ssh::Error login_failed(const ssh::Jump& jump, const ssh::Error& error);
 // "the connection to the jump host Main was lost".
 [[nodiscard]] std::string lost_text(const ssh::Jump& jump);
+// The jump host's host key not trusted yet (3.13), for the server going through it: "[Box] goes
+// through Main, whose host key isn't trusted yet: trust Main first (Trust on Main's card, or grab
+// server trust Main)"; with no server named, "the jump host Main's host key isn't trusted yet: ...".
+[[nodiscard]] std::string untrusted_text(std::string_view jump, std::string_view server);
 // Why host:port can't be asked of the jump host at all (an address with a zone, an empty name or
 // one with spaces or control characters, a port out of range), checked before anything is made;
 // nothing when it can be.
@@ -154,14 +159,18 @@ inline constexpr std::string_view open_not_answered = "Channel open not answered
 // ---- tunnels -----------------------------------------------------------------------------------
 
 // A connected socket to host:port through `jump` (a pair's conn_end): the program's one login on
-// the jump host (made by the first request, which those coming meanwhile wait for; kept after
-// the last tunnel for the linger) opens a direct-tcpip channel to host:port, one open at a time,
-// and its pump copies the pair's pump_end to and from it. `connect_timeout` covers the onward hop, from
-// the moment the jump host's login is ready until the channel is open (0: no limit). Throws
-// ssh::Error (3.6, 3.13): the jump host's own login failing (a fatal one kept until
-// forget_failure: every request gets it without a new login), the channel refused, not answered
-// in time, the login lost (a request on a login that was up before it is tried once more on a
-// new one), closing_error once the program is closing. An address with a zone is refused.
+// the jump host for host:port (decision 7; made by the first request, which those coming meanwhile
+// wait for; kept after the last tunnel for the linger) opens a direct-tcpip channel to host:port,
+// one open at a time, and its pump copies the pair's pump_end to and from it. An open to another
+// server goes through a login of its own, so one that never answers holds up no other server's;
+// that login waits for the outcome of another server's first login still under way, so servers
+// starting together try a refused login once. `connect_timeout` covers the onward hop, from the
+// moment the jump host's login is ready until the channel is open (0: no limit). Throws ssh::Error
+// (3.6, 3.13): the jump host's own login failing (a fatal one kept until forget_failure: every
+// request, for any server behind it, gets it without a new login; an untrusted host key named for
+// `jump.server`), the channel refused, not answered in time, the login lost (a request on a login
+// that was up before it is tried once more on a new one), closing_error once the program is
+// closing. An address with a zone is refused.
 [[nodiscard]] std::uintptr_t tunnel(const ssh::Jump& jump, std::string_view host, int port,
                                     std::chrono::milliseconds connect_timeout);
 

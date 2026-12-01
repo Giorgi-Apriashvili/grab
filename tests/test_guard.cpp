@@ -246,6 +246,80 @@ TEST_CASE("guard: a server's sources from its section, the store's extras for it
           std::vector<std::string>{"subsystem @ rclone.subsystem", "use_fstat @ common_flags' --sftp-use-fstat"});
 }
 
+TEST_CASE("guard: grab's copy of a jump host for older grabs, as 0.20's rclone would run it and 0.21-0.28 refuse it") {
+    const passwords::Binding main{.user = "dragon", .host = "65.21.224.123", .port = 39909};
+    const passwords::Binding box{.user = "giorgi", .host = "10.0.0.5", .port = 22};
+    const std::string direct = guard::jump_copy(main, true, box);
+    CHECK(direct == "ssh -J dragon@65.21.224.123:39909 -p 22 giorgi@10.0.0.5");
+    // A jump host with a proxy or a bind: ssh.exe stops before it connects ("Cannot specify -J
+    // with ProxyCommand", OpenSSH_for_Windows_9.5p2), never going around them.
+    const std::string refused = guard::jump_copy(main, false, box);
+    CHECK(refused == "ssh -o ProxyCommand=none -J dragon@65.21.224.123:39909 -p 22 giorgi@10.0.0.5");
+    // IPv6 in brackets as ssh -J reads them; words with a space or a quote quoted as rclone splits.
+    CHECK(guard::jump_copy({.user = "a b", .host = "2001:db8::1", .port = 22}, true,
+                           {.user = "x\"y", .host = "fe80::5", .port = 2222}) ==
+          "ssh -J \"a b@[2001:db8::1]:22\" -p 2222 \"x\"\"y@fe80::5\"");
+    CHECK(guard::own_jump_copy("ssh -J \"a b@[2001:db8::1]:22\" -p 2222 \"x\"\"y@fe80::5\"",
+                               passwords::Binding{.user = "x\"y", .host = "fe80::5", .port = 2222}));
+    // Recognised by its form for this server's login, either form, any jump host.
+    CHECK(guard::own_jump_copy(direct, box));
+    CHECK(guard::own_jump_copy(refused, box));
+    CHECK(guard::own_jump_copy(direct, std::nullopt));
+    CHECK_FALSE(guard::own_jump_copy(direct, passwords::Binding{.user = "giorgi", .host = "10.0.0.6", .port = 22}));
+    CHECK_FALSE(guard::own_jump_copy(direct, passwords::Binding{.user = "giorgi", .host = "10.0.0.5", .port = 2222}));
+    for (const auto* other : {"ssh -o ServerAliveInterval=20 giorgi@10.0.0.5", "ssh -J a@b:22 -p 22 giorgi@10.0.0.5 extra",
+                              "plink -J a@b:22 -p 22 giorgi@10.0.0.5", "ssh -J a@b:22 -p x giorgi@10.0.0.5",
+                              "ssh -J \"a@b:22 -p 22 giorgi@10.0.0.5", ""}) {
+        CAPTURE(other);
+        CHECK_FALSE(guard::own_jump_copy(other, std::nullopt));
+    }
+
+    // grab 0.21-0.28's guard (unchanged since 49a09b3: any rclone.ssh in the store for the login is
+    // a route it can't take) refuses the server for the copy: no login given to the guard, no rule.
+    guard::Sources older;
+    older.extras = {{"ssh", direct}};
+    const auto by_older = guard::reasons(guard::evaluate(older));
+    REQUIRE(by_older.size() == 1);
+    CHECK(by_older[0].key == "ssh");
+    CHECK(by_older[0].kind == guard::Kind::route);
+    CHECK(guard::text("Box", by_older).starts_with("[Box] connects through an ssh command (rclone.ssh in grab's store), "
+                                                   "which grab can't, so it doesn't connect to Box rather than go around it"));
+
+    // This grab: with the `jump` line the copy is no reason (the line is the route) ...
+    guard::Sources s;
+    s.extras = {{"ssh", refused}};
+    s.login = box;
+    s.jump = "Main";
+    CHECK(guard::reasons(guard::evaluate(s)).empty());
+    // ... without one, it refuses rather than let the server connect another way.
+    s.jump.clear();
+    const auto left = guard::reasons(guard::evaluate(s));
+    REQUIRE(left.size() == 1);
+    CHECK(left[0].key == guard::jump_copy_reason);
+    CHECK(guard::text("Box", left) == "[Box] has a jump host kept in grab's store but no jump line in grab.conf, so grab "
+                                      "doesn't connect to Box rather than go around it: Edit Box and choose its jump "
+                                      "host, or Directly");
+    // An ssh command the import kept refuses as before, jump line or not; and so does a copy made
+    // for another login (a hand edit of host, user or port hides it from this login).
+    s.jump = "Main";
+    s.extras = {{"ssh", "ssh -o ServerAliveInterval=20 giorgi@10.0.0.5"}};
+    CHECK(keys_of(guard::reasons(guard::evaluate(s))) == std::vector<std::string>{"ssh @ rclone.ssh in grab's store"});
+    s.extras = {{"ssh", guard::jump_copy(main, true, {.user = "giorgi", .host = "10.0.0.6", .port = 22})}};
+    CHECK(keys_of(guard::reasons(guard::evaluate(s))) == std::vector<std::string>{"ssh @ rclone.ssh in grab's store"});
+    // guard::sources takes the login and the jump line from the section.
+    RemoteSettings settings;
+    settings.name = "Box";
+    server_conf::Connection c;
+    c.host = "10.0.0.5";
+    c.user = "giorgi";
+    c.port = 22;
+    c.jump = "Main";
+    const auto from_section = guard::sources(settings, c, {{"ssh", direct}});
+    CHECK(from_section.login == box);
+    CHECK(from_section.jump == "Main");
+    CHECK(guard::reasons(guard::evaluate(from_section)).empty());
+}
+
 namespace {
 
 server_conf::Connection login_of(std::string host, std::string user = "u", int port = 23) {

@@ -149,6 +149,41 @@ TEST_CASE("server_conf: a proxy line grab can't use refuses the server, never ig
           std::vector<std::string>{"[Box] host fe80::1%eth0: an address with a zone can't go through a proxy"});
 }
 
+TEST_CASE("server_conf: a section's jump line, written after proxy; what the section alone refuses (JUMPHOSTS.md 3.9)") {
+    const auto read = parse_section("[Box]\nshell_type = unix\njump =  Main \nhost = 10.0.0.5\nuser = giorgi\nauth = agent\n",
+                                    "Box");
+    REQUIRE_MESSAGE(read.has_value(), read.error_or(""));
+    REQUIRE(read->has_value());
+    const Connection& c = **read;
+    CHECK(c.jump == "Main");
+    const auto lines = server_conf::lines(c);
+    REQUIRE(lines.size() == 6);
+    CHECK(lines[4] == std::pair<std::string, std::string>{"jump", "Main"});
+    CHECK(lines[5] == std::pair<std::string, std::string>{"shell_type", "unix"});
+    CHECK(std::ranges::find(server_conf::keys, "jump") - server_conf::keys.begin() == 6);
+    std::string text = "[Box]\n";
+    for (const auto& [key, value] : lines) text = servers::set_value(text, "Box", key, value).value();
+    CHECK(parse_section(text, "Box") == read);
+    // Blank: none, and nothing written.
+    const auto blank = parse_section("[Box]\nhost = h\nuser = u\nauth = agent\njump =\n", "Box");
+    REQUIRE(blank.has_value());
+    CHECK(blank->value_or(Connection{}).jump.empty());
+    CHECK(server_conf::lines(blank->value_or(Connection{})).size() == 4);
+
+    // Refused, never ignored: itself (as names match: ignoring case), beside a proxy, a zone.
+    const auto error = [](std::string_view more) {
+        return parse_section(std::format("[Box]\nhost = 10.0.0.5\nuser = u\nauth = agent\n{}", more), "Box").error_or("");
+    };
+    CHECK(error("jump = box\n") == "[Box] jump = box: a server can't be its own jump host");
+    CHECK(error("jump = Main\nproxy = socks5://127.0.0.1:9050\n") ==
+          "[Box] has both a proxy and a jump host: choose one in Edit (a jump host's own proxy carries the first step)");
+    CHECK(parse_section("[Box]\nhost = fe80::1%eth0\nuser = u\nauth = agent\njump = Main\n", "Box").error_or("") ==
+          "[Box] host fe80::1%eth0: an address with a zone can't be reached through a jump host");
+    Connection both = c;
+    both.proxy = proxy::Proxy{.kind = proxy::Kind::http, .host = "proxy.example", .port = 3128, .user = {}, .password = {}};
+    CHECK(server_conf::check("Box", both) == std::vector<std::string>{server_conf::jump_and_proxy_text("Box")});
+}
+
 TEST_CASE("server_conf: clear messages for sections with a host but odd details") {
     const auto error = [](std::string_view text) { return parse_section(text).error_or(""); };
     CHECK(error("[s]\nhost = h\nuser = u\n").find("no login method: add auth = agent, key, password or stored_key") !=

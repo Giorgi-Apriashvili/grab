@@ -2,21 +2,28 @@
 #include "config.hpp"
 #include "engine.hpp"
 #include "file_list.hpp"
+#include "guard.hpp"
 #include "gui_state.hpp"
 #include "passwords.hpp"
 #include "proxy.hpp"
 #include "scoped_env.hpp"
 #include "server_conf.hpp"
+#include "ssh.hpp"
+#include "ssh_pool.hpp"
 #include "ssh_target.hpp"
 #include "util.hpp"
 
 #include <doctest/doctest.h>
 
 #include <chrono>
+#include <cstdio>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -500,6 +507,188 @@ TEST_CASE("a server's target goes through its proxy: the line with its saved pas
     std::filesystem::remove(grab_known_hosts_path());
     std::filesystem::remove_all(store.parent_path());
     std::filesystem::remove_all(dir);
+}
+
+namespace {
+
+// A scratch configuration for the jump-host cases: grab.conf, its store, grab's known_hosts.
+struct JumpScratch {
+    std::filesystem::path dir = std::filesystem::temp_directory_path() / "grab-test-jump-engine";
+    std::filesystem::path conf = dir / "grab.conf";
+    std::filesystem::path store = passwords::path_in(state_dir(conf));
+    JumpScratch() {
+        clean();
+        std::filesystem::create_directories(dir);
+        std::filesystem::create_directories(store.parent_path());
+        std::filesystem::create_directories(grab_known_hosts_path().parent_path());
+    }
+    ~JumpScratch() {
+        try {
+            clean();
+        } catch (...) { // only std::bad_alloc, which a destructor must not throw
+            std::fputs("grab_tests: a temp folder was left behind\n", stderr);
+        }
+    }
+    JumpScratch(const JumpScratch&) = delete;
+    JumpScratch& operator=(const JumpScratch&) = delete;
+    void clean() const {
+        std::error_code ec;
+        std::filesystem::remove(grab_known_hosts_path(), ec);
+        std::filesystem::remove_all(store.parent_path(), ec);
+        std::filesystem::remove_all(dir, ec);
+    }
+    void write(const std::string& text) const { std::ofstream(conf, std::ios::binary | std::ios::trunc) << text; }
+    static void pins(std::string_view text) {
+        std::ofstream(grab_known_hosts_path(), std::ios::binary | std::ios::trunc) << text;
+    }
+    [[nodiscard]] std::expected<engine::Context, std::string> load(const std::string& name) const {
+        return engine::load_context(conf, name, false);
+    }
+    // Why grab doesn't connect to `name`, as every connection and the load say it.
+    [[nodiscard]] std::string refused(const std::string& name) const {
+        auto ctx = load(name);
+        if (!ctx) return ctx.error();
+        const auto target = engine::ssh_target(*ctx);
+        CHECK_FALSE(target.has_value());
+        CHECK_FALSE(ctx->jump);
+        return target.error_or("");
+    }
+};
+
+constexpr std::string_view both_pinned = "jump.invalid ssh-ed25519 FAKEKEY\n[box.invalid]:23 ssh-ed25519 FAKEKEY\n";
+
+std::string main_and_box(const std::string& main_extra, const std::string& box_extra) {
+    return std::format("[grab]\ndefault_remote = Box\n\n[Main]\nhost = jump.invalid\nuser = dragon\nauth = password\n{}\n"
+                       "[Box]\nhost = box.invalid\nport = 23\nuser = giorgi\nauth = agent\n{}",
+                       main_extra, box_extra);
+}
+
+} // namespace
+
+TEST_CASE("jump hosts: a server's target carries its jump host's own, from the same grab.conf (JUMPHOSTS.md 3.1, 3.9)") {
+    const JumpScratch s;
+    JumpScratch::pins(both_pinned);
+    // Named as section names match; the jump host's own login, store, bind and times.
+    s.write(main_and_box("bind = 127.0.0.1\nconnect_timeout = 7s\n", "jump = main\nio_timeout = 9s\n"));
+    const passwords::Binding main_login{.user = "dragon", .host = "jump.invalid", .port = 22};
+    REQUIRE(passwords::save(s.store, {{"Main", {{"password", passwords::Secret{.binding = main_login, .value = "fake-main-pw"}}}}}));
+    const auto ctx = s.load("Box");
+    REQUIRE_MESSAGE(ctx.has_value(), ctx.error_or(""));
+    REQUIRE(ctx->jump);
+    CHECK(ctx->jump_refused.empty());
+    CHECK(ctx->jump->settings.name == "Main");
+    const auto t = engine::ssh_target(*ctx);
+    REQUIRE_MESSAGE(t.has_value(), t.error_or(""));
+    REQUIRE(t->jump);
+    CHECK(t->jump->name == "Main");
+    CHECK(t->jump->server == "Box");
+    const ssh::Target& jt = t->jump->target;
+    CHECK(jt.host == "jump.invalid");
+    CHECK(jt.user == "dragon");
+    CHECK(jt.password == "fake-main-pw");
+    CHECK(jt.bind == "127.0.0.1");
+    CHECK(jt.bind_from == "bind in [Main]");
+    CHECK(jt.connect_timeout == std::chrono::seconds(7));
+    CHECK_FALSE(jt.jump);
+    // The server's own: no bind (the first hop's), its io_timeout, 30 s for the onward hop.
+    CHECK(t->host == "box.invalid");
+    CHECK(t->bind.empty());
+    CHECK(t->timeout == std::chrono::seconds(9));
+    CHECK(t->connect_timeout == std::chrono::seconds(30));
+    CHECK(engine::route_text(*t) == ", through the jump host Main (dragon@jump.invalid:22)");
+    // The command's flags: --contimeout and --timeout for both hops, --bind for the first.
+    ConnectOptions given;
+    given.connect_timeout = std::chrono::milliseconds(1500);
+    given.io_timeout = std::chrono::seconds(4);
+    given.bind = "127.0.0.2";
+    const auto flagged = engine::ssh_target(*ctx, given);
+    REQUIRE_MESSAGE(flagged.has_value(), flagged.error_or(""));
+    CHECK(flagged->connect_timeout == std::chrono::milliseconds(1500));
+    CHECK(flagged->timeout == std::chrono::seconds(4));
+    CHECK(flagged->bind.empty());
+    CHECK(flagged->jump->target.connect_timeout == std::chrono::milliseconds(1500));
+    CHECK(flagged->jump->target.timeout == std::chrono::seconds(4));
+    CHECK(flagged->jump->target.bind == "127.0.0.2");
+    CHECK(flagged->jump->target.bind_from == "--bind");
+
+    // A server's pool is made again when its jump host's settings change.
+    ssh::Pools pools;
+    const auto pool = pools.get("Box", *t, 2);
+    CHECK(pools.get("Box", *t, 2) == pool);
+    s.write(main_and_box("bind = 127.0.0.1\nconnect_timeout = 8s\n", "jump = main\nio_timeout = 9s\n"));
+    const auto changed = engine::ssh_target(s.load("Box").value());
+    REQUIRE_MESSAGE(changed.has_value(), changed.error_or(""));
+    CHECK_FALSE(*changed == *t);
+    CHECK(pools.get("Box", *changed, 2) != pool);
+
+    // The jump host is trusted first, before anything dials (3.4).
+    const std::string untrusted = "[Box] goes through Main, whose host key isn't trusted yet: trust Main first (Trust on "
+                                  "Main's card, or grab server trust Main)";
+    JumpScratch::pins("[box.invalid]:23 ssh-ed25519 FAKEKEY\n");
+    CHECK(engine::ssh_target(*ctx).error_or("") == untrusted);
+    JumpScratch::pins("");
+    CHECK(engine::ssh_target(*ctx).error_or("") == untrusted);
+    JumpScratch::pins("jump.invalid ssh-ed25519 FAKEKEY\n");
+    CHECK(engine::ssh_target(*ctx).error_or("").starts_with("Box: host key not trusted: use Trust"));
+}
+
+TEST_CASE("jump hosts: a jump line grab can't follow refuses the server with its reason, never goes another way") {
+    const JumpScratch s;
+    JumpScratch::pins(both_pinned);
+    const auto box_login = passwords::Binding{.user = "giorgi", .host = "box.invalid", .port = 23};
+    // No such server; and, with grab's copy of a jump host kept for it, one that has gone since.
+    s.write(main_and_box("", "jump = Mian\n"));
+    CHECK(s.refused("Box") ==
+          "[Box] jump = Mian: there's no server called Mian: Edit Box and choose its jump host, or Directly");
+    const std::string copy = guard::jump_copy({.user = "dragon", .host = "jump.invalid", .port = 22}, true, box_login);
+    REQUIRE(passwords::save(s.store, {{"Box", {{"rclone.ssh", passwords::Secret{.binding = box_login, .value = copy}}}}}));
+    CHECK(s.refused("Box") == "[Box] jump = Mian: there's no server called Mian any more: Edit Box and choose another way");
+    REQUIRE(passwords::save(s.store, {}));
+    // A chain (one hop, decision 2).
+    s.write(main_and_box("", "jump = Lab\n") + "\n[Lab]\nhost = lab.invalid\nuser = u\nauth = agent\njump = Main\n");
+    CHECK(s.refused("Box") == "[Box] jump = Lab: Lab goes through Main itself, and grab takes one jump host: choose Main "
+                              "for Box, or connect Lab directly");
+    // A loop of two: the chain's advice would be Box itself.
+    s.write(main_and_box("jump = Box\n", "jump = Main\n"));
+    CHECK(s.refused("Box") == "[Box] jump = Main: Main goes back through Box: connect Main directly");
+    // A bind of its own: the first hop is the jump host's.
+    s.write(main_and_box("", "jump = Main\nbind = 127.0.0.1\n"));
+    CHECK(s.refused("Box") == "[Box] bind: Box's connections leave this PC through Main: set bind on Main instead");
+    // A proxy grab's store keeps for it, beside the jump line.
+    s.write(main_and_box("", "jump = Main\n"));
+    REQUIRE(passwords::save(s.store, {{"Box", {{"rclone.socks_proxy", passwords::Secret{.binding = box_login, .value = "127.0.0.1:9050"}}}}}));
+    CHECK(s.refused("Box") == "[Box] has both a proxy and a jump host: choose one in Edit (a jump host's own proxy "
+                              "carries the first step)");
+    REQUIRE(passwords::save(s.store, {}));
+    // A jump host grab doesn't connect to itself, said with its reason.
+    s.write(main_and_box("rclone.use_fstat = true\n", "jump = Main\n"));
+    CHECK(s.refused("Box") == "[Box] goes through Main, which grab doesn't connect to: [Main] needs fstat in place of stat "
+                              "(rclone.use_fstat), which grab can't, so it doesn't connect to Main: delete the "
+                              "rclone.use_fstat line in [Main] (grab config)");
+    // One without details (a 0.19 leftover), or with details grab can't read.
+    s.write("[Main]\nsearch_roots = /x\n\n[Box]\nhost = box.invalid\nport = 23\nuser = giorgi\nauth = agent\njump = Main\n");
+    CHECK(s.refused("Box").starts_with("[Box] goes through Main, which grab doesn't connect to: [Main] has no connection "
+                                       "details (host, port, user, auth) in grab.conf"));
+    s.write(main_and_box("port = x\n", "jump = Main\n"));
+    CHECK(s.refused("Box") == "[Box] goes through Main, which grab doesn't connect to: [Main] port must be a number from "
+                              "1 to 65535, got 'x'");
+    // Itself, a proxy line beside it, an address with a zone: the section isn't read at all.
+    s.write(main_and_box("", "jump = Box\n"));
+    CHECK(s.load("Box").error_or("").ends_with("[Box] jump = Box: a server can't be its own jump host"));
+    // grab's copy kept for its login with the jump line deleted by hand: refused (3.9).
+    s.write(main_and_box("", ""));
+    REQUIRE(passwords::save(s.store, {{"Box", {{"rclone.ssh", passwords::Secret{.binding = box_login, .value = copy}}}}}));
+    CHECK(s.refused("Box") == "[Box] has a jump host kept in grab's store but no jump line in grab.conf, so grab doesn't "
+                              "connect to Box rather than go around it: Edit Box and choose its jump host, or Directly");
+    // ... and no reason beside its line: Box goes through Main.
+    s.write(main_and_box("", "jump = Main\n"));
+    REQUIRE(passwords::save(
+        s.store, {{"Box", {{"rclone.ssh", passwords::Secret{.binding = box_login, .value = copy}}}},
+                  {"Main", {{"password", passwords::Secret{.binding = {.user = "dragon", .host = "jump.invalid", .port = 22},
+                                                           .value = "fake-main-pw"}}}}}));
+    const auto through = engine::ssh_target(s.load("Box").value());
+    REQUIRE_MESSAGE(through.has_value(), through.error_or(""));
+    CHECK(through->jump->name == "Main");
 }
 
 TEST_CASE("engine = rclone and GRAB_ENGINE=rclone change nothing: every server goes through grab's own client") {

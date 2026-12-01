@@ -6,6 +6,7 @@
 #include "cli.hpp"
 #include "config.hpp"
 #include "guard.hpp"
+#include "ini.hpp"
 #include "local_name.hpp"
 #include "process.hpp"
 #include "remote.hpp"
@@ -24,6 +25,7 @@
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -49,14 +51,35 @@ struct Context {
     // What keeps grab off the server (guard.hpp), from its settings, grab's store and the
     // environment, read when the context was made.
     guard::Settings guard;
+    // Its jump host (JUMPHOSTS.md 3.1, 3.9), for a section with a `jump` line: the jump host's own
+    // Context, made from the same grab.conf read, which its connections log in to first; or, when
+    // grab can't follow the line, why grab doesn't connect to the server at all (jump_refused,
+    // "[Box] jump = Mian: there's no server called Mian: ..."). Neither without a `jump` line.
+    std::shared_ptr<const Context> jump;
+    std::string jump_refused;
 };
 
 // The Context of `settings`, a server of `config` whose grab.conf section holds `connection`, in
 // the configuration at `grab_conf` (whose state_dir keeps its passwords). The guard reads grab's
 // store (one decryption) for the server's rclone extras; a server it has a reason for is refused
-// wherever grab would connect to it (ssh_target), as there is nothing left to send it to.
+// wherever grab would connect to it (ssh_target), as there is nothing left to send it to. A `jump`
+// line's jump host comes from `doc`, grab.conf as the caller read it (nullptr: read from
+// grab_conf now), through jump_context; the server's own section mustn't set what the jump host
+// does instead (a bind: the first hop's; a proxy grab's store keeps for it).
 [[nodiscard]] Context make_context(GrabConfig config, RemoteSettings settings, server_conf::Connection connection,
-                                   const std::filesystem::path& grab_conf);
+                                   const std::filesystem::path& grab_conf, const ini::Document* doc = nullptr);
+
+// The jump host called `jump` of server `server` (its `jump` line, JUMPHOSTS.md 3.9), as grab.conf
+// (`config`, `doc`) has it: the saved server of that name (as section names match: no two differ
+// only in case), with its own Context and no jump host of its own (one hop, decision 2). Else why
+// grab doesn't connect to `server` (3.13): no such server (`saved`: grab's store keeps the copy of
+// a jump host saved for it, so the server was there and has gone since: "any more"), itself, one
+// that goes through another, one without connection details or with details grab can't read, one
+// grab doesn't connect to ("[Box] goes through Main, which grab doesn't connect to: <why>": its
+// guard, a bind left in an old key).
+[[nodiscard]] std::expected<std::shared_ptr<const Context>, std::string>
+jump_context(const GrabConfig& config, const ini::Document& doc, std::string_view server, std::string_view jump,
+             const std::filesystem::path& grab_conf, bool saved = false);
 
 // grab.conf + the selected server's section. Errors are ready to show. With `import`, first the
 // one-time move of servers from rclone.conf into grab.conf (rclone_import::apply), which takes
@@ -69,6 +92,9 @@ load_context(const std::filesystem::path& config_path, const std::optional<std::
 // (server_conf::pinned, read now). Else "host key not trusted: use Trust", before grab's client
 // dials (Main's fail2ban counts each handshake cut short). ssh_target asks it.
 [[nodiscard]] std::expected<void, std::string> check_pinned(const Context& ctx);
+// The same for `jump_host`, the jump host of server `server` (JUMPHOSTS.md 3.4: trust the jump host
+// first): "[Box] goes through Main, whose host key isn't trusted yet: trust Main first (...)".
+[[nodiscard]] std::expected<void, std::string> check_jump_pinned(const Context& jump_host, std::string_view server);
 
 // What keeps grab off the context's server (guard.hpp): none for most servers.
 [[nodiscard]] std::vector<guard::Reason> grab_blockers(const Context& ctx);
@@ -118,9 +144,13 @@ inline constexpr std::chrono::milliseconds proxy_connect_timeout{120'000};
 // How grab's own SSH client logs in to the context's server: its grab.conf section, with the
 // secrets grab's store keeps for exactly that login and its proxy (ssh::target_for, guard::route),
 // once nothing keeps grab off it (grab_blockers; the error names the setting and how to clear it,
-// guard::text), its connection settings are usable (connect_settings, with the command's own
-// `given`; through a proxy proxy_connect_timeout when neither sets connect_timeout) and
-// check_pinned passes.
+// guard::text; then a `jump` line grab can't follow, Context::jump_refused), its connection
+// settings are usable (connect_settings, with the command's own `given`; through a proxy
+// proxy_connect_timeout when neither sets connect_timeout) and check_pinned passes. Through a jump
+// host (JUMPHOSTS.md 3.1) the jump host's own Target, as ssh_target makes it for the jump host's
+// Context (its store, proxy, bind and times; `given` too: --contimeout and --timeout for both hops,
+// --bind for the first), goes in Target::jump; its pin is checked first ("[Box] goes through Main,
+// whose host key isn't trusted yet: trust Main first ...").
 [[nodiscard]] std::expected<ssh::Target, std::string> ssh_target(const Context& ctx, const ConnectOptions& given = {});
 // The route of `target` for -v, after "Box through grab's own SSH client": "" directly, else
 // ", through the SOCKS5 proxy alice@127.0.0.1:9050 (2 min to connect)", never the password, or

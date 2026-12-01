@@ -173,10 +173,10 @@ constexpr std::array grab_keys{std::string_view("rclone"),          std::string_
                                std::string_view("log_file"),        std::string_view("log_keep")};
 constexpr std::array server_keys{
     std::string_view("rclone_remote"),   std::string_view("search_roots"), std::string_view("find"),
-    std::string_view("max_depth"),       std::string_view("max_connections"), std::string_view("skip_hidden"),
-    std::string_view("engine"),          std::string_view("bind"),         std::string_view("connect_timeout"),
-    std::string_view("io_timeout"),      std::string_view("ssh_options"),  std::string_view("common_flags"),
-    std::string_view("folder_flags"),    std::string_view("file_flags")};
+    std::string_view("max_depth"),       std::string_view("max_connections"), std::string_view("jump_only"),
+    std::string_view("skip_hidden"),     std::string_view("engine"),       std::string_view("bind"),
+    std::string_view("connect_timeout"), std::string_view("io_timeout"),   std::string_view("ssh_options"),
+    std::string_view("common_flags"),    std::string_view("folder_flags"), std::string_view("file_flags")};
 
 bool known_server_key(std::string_view key) {
     return std::ranges::contains(server_keys, key) || std::ranges::contains(server_conf::keys, key) ||
@@ -406,18 +406,41 @@ GrabConfig::select(const std::optional<std::string>& name) const {
 
     if (remotes.empty()) return util::fail("no servers configured yet; add one with `grab server add`");
     if (name) {
-        if (const auto* r = find(*name)) return r;
+        if (const auto* r = find(*name)) {
+            if (r->jump_only) return util::fail(jump_only_text(r->name));
+            return r;
+        }
         return util::failf("remote '{}' is not defined in grab.conf (available: {})", *name,
                            available());
     }
     if (default_remote) {
-        if (const auto* r = find(*default_remote)) return r;
+        if (const auto* r = find(*default_remote)) {
+            if (r->jump_only) {
+                return util::failf("{}: pass -r NAME, or set default_remote to another server", jump_only_text(r->name));
+            }
+            return r;
+        }
         return util::failf("default_remote '{}' is not defined in grab.conf (available: {})",
                            *default_remote, available());
     }
-    if (remotes.size() == 1) return &remotes.front();
+    // Jump-only servers aside (JUMPHOSTS.md decision 5).
+    std::vector<const RemoteSettings*> usable;
+    for (const auto& r : remotes) {
+        if (!r.jump_only) usable.push_back(&r);
+    }
+    if (usable.size() == 1) return usable.front();
+    if (usable.empty()) {
+        return util::fail("every server is used only as a jump host (jump_only): add one to search with `grab server "
+                          "add`, or set jump_only = false in one of them");
+    }
     return util::failf("several remotes are defined ({}); pass -r NAME or set default_remote",
                        available());
+}
+
+std::string jump_only_text(std::string_view name) {
+    return std::format("[{}] is used only as a jump host (jump_only in [{}]), so grab doesn't search, list or download "
+                       "there",
+                       name, name);
 }
 
 std::expected<GrabConfig, std::string> parse_grab_config(const ini::Document& doc) {
@@ -474,6 +497,9 @@ std::expected<GrabConfig, std::string> parse_grab_config(const ini::Document& do
             }
             r.max_connections = *conns;
         }
+        auto jump_only = bool_value(s, "jump_only", false);
+        if (!jump_only) return util::fail(jump_only.error());
+        r.jump_only = *jump_only;
         auto hidden = bool_value(s, "skip_hidden", true);
         if (!hidden) return util::fail(hidden.error());
         r.skip_hidden = *hidden;

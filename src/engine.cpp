@@ -2,6 +2,7 @@
 
 #include "conn_budget.hpp"
 #include "gui_state.hpp"
+#include "jump.hpp"
 #include "listing.hpp"
 #include "local_name.hpp"
 #include "match.hpp"
@@ -27,13 +28,14 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
 namespace grab::engine {
 
 Context make_context(GrabConfig config, RemoteSettings settings, server_conf::Connection connection,
-                     const std::filesystem::path& grab_conf) {
+                     const std::filesystem::path& grab_conf, const ini::Document* doc) {
     Context ctx;
     ctx.remote = server_conf::to_remote(settings.rclone_remote, connection, grab_known_hosts_path());
     ctx.grab_method = resolve_grab_method(settings, ctx.remote);
@@ -48,22 +50,98 @@ Context make_context(GrabConfig config, RemoteSettings settings, server_conf::Co
     // grab won't use (saved for another login, two of them) refuses the server too (PROXIES.md
     // 3.3); one it uses is ssh_target's.
     std::vector<std::pair<std::string, std::string>> extras;
+    const passwords::Binding login{.user = ctx.connection.user, .host = ctx.connection.host, .port = ctx.connection.port};
     const auto store = passwords::load(ctx.passwords);
-    if (store) {
-        const passwords::Binding login{.user = ctx.connection.user, .host = ctx.connection.host, .port = ctx.connection.port};
-        extras = guard::store_extras(*store, ctx.settings.name, login);
-    }
+    if (store) extras = guard::store_extras(*store, ctx.settings.name, login);
+    // grab's copy of a jump host saved for this login (JUMPHOSTS.md 3.9): a jump host was chosen.
+    const bool copy_saved = std::ranges::any_of(
+        extras, [&](const auto& kv) { return kv.first == "ssh" && guard::own_jump_copy(kv.second, login); });
     auto sources = guard::sources(ctx.settings, ctx.connection, std::move(extras));
     ctx.guard = guard::evaluate(sources);
+    bool kept_proxy = false;
     if (!store) {
         guard::add_unreadable_store(ctx.guard);
     } else if (auto route = guard::route(*store, ctx.settings.name, ctx.connection); !route) {
         guard::add_route_problem(ctx.guard, route.error());
     } else {
+        kept_proxy = route->proxy.kind != proxy::Kind::none;
         std::ranges::fill(route->proxy.password, '\0');
     }
     for (auto& [key, value] : sources.extras) std::ranges::fill(value, '\0');
+
+    // Its jump host (JUMPHOSTS.md 3.9): a line grab can't follow refuses the server, never ignored.
+    if (const std::string& jump = ctx.connection.jump; !jump.empty()) {
+        const std::string& name = ctx.settings.name;
+        std::optional<ini::Document> read;
+        if (doc == nullptr) {
+            if (auto parsed = ini::parse_file(grab_conf)) {
+                read = std::move(*parsed);
+                doc = &*read;
+            } else {
+                ctx.jump_refused = std::format("[{}] jump = {}: grab.conf can't be read for it: {}", name, jump, parsed.error());
+            }
+        }
+        if (doc != nullptr) {
+            // The first hop leaves this PC from the jump host: a bind is its, and so is a proxy.
+            if (ctx.settings.bind) {
+                ctx.jump_refused = std::format("[{}] bind: {}'s connections leave this PC through {}: set bind on {} instead",
+                                               name, name, jump, jump);
+            } else if (kept_proxy) {
+                ctx.jump_refused = server_conf::jump_and_proxy_text(name);
+            } else if (auto via = jump_context(ctx.config, *doc, name, jump, grab_conf, copy_saved); !via) {
+                ctx.jump_refused = std::move(via.error());
+            } else {
+                ctx.jump = std::move(*via);
+            }
+        }
+    }
     return ctx;
+}
+
+std::expected<std::shared_ptr<const Context>, std::string>
+jump_context(const GrabConfig& config, const ini::Document& doc, std::string_view server, std::string_view jump,
+             const std::filesystem::path& grab_conf, bool saved) {
+    if (server_conf::same_ignoring_case(jump, server)) return util::fail(server_conf::jump_itself_text(server, jump));
+    // Names match as section names do: written as the section is, else ignoring case (no two
+    // sections may differ only in case, server_conf::check_new_name).
+    const auto as_written = std::ranges::find(config.remotes, jump, &RemoteSettings::name);
+    const auto ignoring_case = std::ranges::find_if(
+        config.remotes, [&](const RemoteSettings& r) { return server_conf::same_ignoring_case(r.name, jump); });
+    const auto found = as_written != config.remotes.end() ? as_written : ignoring_case;
+    if (found == config.remotes.end()) {
+        if (saved) {
+            return util::failf("[{}] jump = {}: there's no server called {} any more: Edit {} and choose another way",
+                               server, jump, jump, server);
+        }
+        return util::failf("[{}] jump = {}: there's no server called {}: Edit {} and choose its jump host, or Directly",
+                           server, jump, jump, server);
+    }
+    const std::string& name = found->name;
+    const auto refused = [&](std::string_view why) {
+        return util::failf("[{}] goes through {}, which grab doesn't connect to: {}", server, name, why);
+    };
+    std::expected<std::optional<server_conf::Connection>, std::string> details = std::nullopt;
+    if (const auto* section = doc.find(name)) details = server_conf::parse(*section);
+    if (!details) return refused(details.error());
+    if (!*details) {
+        return refused(std::format("[{}] has no connection details (host, port, user, auth) in grab.conf: fill them in "
+                                   "with Edit (grab server edit {})",
+                                   name, name));
+    }
+    // One hop (decision 2): the jump host connects directly or through its proxy.
+    if (const std::string& further = (*details)->jump; !further.empty()) {
+        if (server_conf::same_ignoring_case(further, server)) {
+            return util::failf("[{}] jump = {}: {} goes back through {}: connect {} directly", server, name, name, server,
+                               name);
+        }
+        return util::failf("[{}] jump = {}: {} goes through {} itself, and grab takes one jump host: choose {} for {}, "
+                           "or connect {} directly",
+                           server, name, name, further, further, server, name);
+    }
+    auto via = std::make_shared<const Context>(make_context(config, *found, std::move(**details), grab_conf, &doc));
+    if (const auto blocked = grab_blockers(*via); !blocked.empty()) return refused(guard::text(name, blocked));
+    if (auto reach = connect_settings(via->settings, {}, config.defaults); !reach) return refused(reach.error());
+    return via;
 }
 
 std::expected<Context, std::string> load_context(const std::filesystem::path& config_path,
@@ -96,7 +174,7 @@ std::expected<Context, std::string> load_context(const std::filesystem::path& co
                            settings.name, why.empty() ? std::string() : " (" + why + ")", settings.name);
     }
 
-    Context ctx = make_context(std::move(*cfg), std::move(settings), std::move(**connection), config_path);
+    Context ctx = make_context(std::move(*cfg), std::move(settings), std::move(**connection), config_path, &*doc);
     if (applied && !*applied) ctx.import_notes.push_back(applied->error());
     if (applied && *applied) {
         for (const auto& server : (*applied)->imported) ctx.imported.push_back(server.name);
@@ -110,15 +188,33 @@ std::expected<Context, std::string> load_context(const std::filesystem::path& co
     return ctx;
 }
 
-std::expected<void, std::string> check_pinned(const Context& ctx) {
+namespace {
+
+// Whether grab's known_hosts pins the context's [host]:port, read now.
+std::expected<bool, std::string> pinned_now(const Context& ctx) {
     const auto file = ctx.remote.known_hosts_file ? util::path_from_utf8(*ctx.remote.known_hosts_file)
                                                   : grab_known_hosts_path();
     auto text = util::read_file_if_exists(file);
     if (!text) return util::failf("grab's known_hosts can't be read: {}", text.error());
-    if (server_conf::pinned(text->value_or(""), ctx.remote.host, ctx.remote.port)) return {};
+    return server_conf::pinned(text->value_or(""), ctx.remote.host, ctx.remote.port);
+}
+
+} // namespace
+
+std::expected<void, std::string> check_pinned(const Context& ctx) {
+    auto pinned = pinned_now(ctx);
+    if (!pinned) return util::fail(pinned.error());
+    if (*pinned) return {};
     return util::failf("{}: host key not trusted: use Trust (Settings → Trust in grab's window, or `grab server trust "
                        "{}`), which shows the key's fingerprints to compare",
                        ctx.settings.name, ctx.settings.name);
+}
+
+std::expected<void, std::string> check_jump_pinned(const Context& jump_host, std::string_view server) {
+    auto pinned = pinned_now(jump_host);
+    if (!pinned) return util::fail(pinned.error());
+    if (*pinned) return {};
+    return util::fail(jump::untrusted_text(jump_host.settings.name, server));
 }
 
 namespace {
@@ -216,8 +312,14 @@ std::expected<ssh::Target, std::string> ssh_target(const Context& ctx, const Con
     if (const auto blocked = grab_blockers(ctx); !blocked.empty()) {
         return util::fail(guard::text(ctx.settings.name, blocked));
     }
+    // A `jump` line grab can't follow (JUMPHOSTS.md 3.9): never connected to some other way.
+    if (!ctx.jump_refused.empty()) return util::fail(ctx.jump_refused);
     auto reach = connect_settings(ctx.settings, given, ctx.config.defaults);
     if (!reach) return util::fail(reach.error());
+    // The jump host is trusted first (3.4): nothing is dialled for a server behind one that isn't.
+    if (ctx.jump) {
+        if (auto pinned = check_jump_pinned(*ctx.jump, ctx.settings.name); !pinned) return util::fail(pinned.error());
+    }
     if (auto pinned = check_pinned(ctx); !pinned) return util::fail(pinned.error());
     auto store = server_secrets(ctx);
     if (!store) return util::fail(store.error());
@@ -225,7 +327,16 @@ std::expected<ssh::Target, std::string> ssh_target(const Context& ctx, const Con
                                                          : grab_known_hosts_path();
     auto target = ssh::target_for(ctx.settings.name, ctx.connection, *store, known_hosts);
     if (!target) return target;
-    if (reach->bind) {
+    if (ctx.jump) {
+        // The jump host as it connects on its own; the command's --bind is the first hop's.
+        auto via = ssh_target(*ctx.jump, given);
+        if (!via) {
+            return util::failf("[{}] goes through {}, which grab doesn't connect to: {}", ctx.settings.name,
+                               ctx.jump->settings.name, via.error());
+        }
+        target->jump = ssh::JumpRef(
+            ssh::Jump{.name = ctx.jump->settings.name, .target = std::move(*via), .server = ctx.settings.name});
+    } else if (reach->bind) {
         target->bind = *reach->bind;
         target->bind_from = reach->bind_from;
     }

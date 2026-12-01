@@ -235,6 +235,30 @@ TEST_CASE("notices: an algorithm list grab shares something with is ignored, not
     CHECK(refused[0].key == "guard");
 }
 
+TEST_CASE("notices: a kept 0.20 ProxyJump stays direct, and the note says how to choose a jump host (N13, JUMPHOSTS.md decision 6)") {
+    for (const auto& [options, route] : {std::pair{"-J fake-user@fake-jump", "-J"},
+                                         std::pair{"-o ProxyJump=fake-jump", "-o ProxyJump"}}) {
+        const auto n = notices_of(section("Main", std::format("ssh_options = {}\n", options)));
+        REQUIRE(n.size() == 1);
+        CHECK(n[0].key == "ignored:ssh_options");
+        CHECK(n[0].text == std::format("[Main] ssh_options is ignored: grab no longer runs ssh.exe. Main's searches went "
+                                       "through its {}; grab connects to Main directly. To go through a jump host, add "
+                                       "it as a server and choose it in Main's Edit (Connect: Another server). Deleting "
+                                       "the ssh_options line silences this note.",
+                                       route));
+        CHECK(n[0].text.find("fake-") == std::string::npos);
+        // Its text is new, so a note said once before by 0.21-0.28 is said once more.
+        CHECK(n[0].digest == util::sha256_hex(n[0].text));
+    }
+    // One with a jump line goes through that jump host, never directly: the note says so.
+    const auto through = notices_of(section("Main") + section("Box", "jump = Main\nssh_options = -J fake-user@fake-jump\n"));
+    const auto it = std::ranges::find(through, std::string("ignored:ssh_options"), &notices::Notice::key);
+    REQUIRE(it != through.end());
+    CHECK(it->text == "[Box] ssh_options is ignored: grab no longer runs ssh.exe. Box's searches went through its -J; "
+                      "grab ignores it, as Box goes through its jump host Main (its jump line). Deleting the "
+                      "ssh_options line silences this note.");
+}
+
 TEST_CASE("notices: ssh_options is ignored, a jump route connects directly (N13, decision 4)") {
     CHECK(texts_of(notices_of(section("Main", "ssh_options = -o ConnectTimeout=10 -o ServerAliveInterval=30 "
                                               "-o ServerAliveCountMax=3 -C\n"))) ==
@@ -242,9 +266,8 @@ TEST_CASE("notices: ssh_options is ignored, a jump route connects directly (N13,
                                    "connect_timeout = 10s; ServerAliveInterval: grab sends its own keepalives)."});
     CHECK(texts_of(notices_of(section("Main", "connect_timeout = 5s\nssh_options = -o ConnectTimeout=10\n"))) ==
           std::vector<std::string>{"[Main] ssh_options is ignored: grab no longer runs ssh.exe."});
-    for (const auto& [options, route] : {std::pair{"-J fake-user@fake-jump", "-J"},
-                                         std::pair{"-o ProxyJump=fake-jump", "-o ProxyJump"},
-                                         std::pair{"-o \"ProxyCommand fake-proxy %h %p\"", "-o ProxyCommand"}}) {
+    // A ProxyCommand keeps the note it had (a jump host's is above).
+    for (const auto& [options, route] : {std::pair{"-o \"ProxyCommand fake-proxy %h %p\"", "-o ProxyCommand"}}) {
         const auto n = notices_of(section("Main", std::format("ssh_options = {}\n", options)));
         REQUIRE(n.size() == 1);
         CHECK(n[0].key == "ignored:ssh_options");

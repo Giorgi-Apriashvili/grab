@@ -132,6 +132,27 @@ TEST_CASE("remote selection") {
     CHECK_FALSE(bad_default.select(std::nullopt).has_value());
 }
 
+TEST_CASE("jump_only: a server used only as a jump host is never selected, by -r, default_remote or as the only one") {
+    const auto cfg = parse_ok("[Main]\nhost = m\njump_only = true\n[Box]\nhost = b\njump = Main\n");
+    REQUIRE(cfg.remotes.size() == 2);
+    CHECK(cfg.remotes[0].jump_only);
+    CHECK_FALSE(cfg.remotes[1].jump_only);
+    CHECK(cfg.unknown_keys.empty()); // jump_only and jump are grab.conf's own keys
+    // The one server to search is chosen without -r.
+    const auto chosen = cfg.select(std::nullopt);
+    REQUIRE_MESSAGE(chosen.has_value(), chosen.error_or(""));
+    CHECK((*chosen)->name == "Box");
+    const std::string said = "[Main] is used only as a jump host (jump_only in [Main]), so grab doesn't search, list or "
+                             "download there";
+    CHECK(cfg.select(std::string("Main")).error_or("") == said);
+    CHECK(parse_ok("[grab]\ndefault_remote = Main\n[Main]\njump_only = yes\n[Box]\n").select(std::nullopt).error_or("") ==
+          said + ": pass -r NAME, or set default_remote to another server");
+    CHECK(parse_ok("[Main]\njump_only = true\n").select(std::nullopt).error_or("").starts_with(
+        "every server is used only as a jump host"));
+    CHECK(parse_ok("[Main]\njump_only = false\n").select(std::nullopt).has_value());
+    CHECK_FALSE(parse_grab_config(*ini::parse("[Main]\njump_only = sometimes\n")).has_value());
+}
+
 TEST_CASE("rclone.conf sftp remote is read for the ssh step") {
     auto doc = ini::parse("[hetzner]\n"
                           "type = sftp\n"

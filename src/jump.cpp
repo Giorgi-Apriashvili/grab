@@ -60,6 +60,7 @@ constexpr int shut_send = SD_SEND;
 constexpr int shut_both = SD_BOTH;
 int socket_error() { return WSAGetLastError(); }
 bool would_block(int e) { return e == WSAEWOULDBLOCK || e == WSAEINTR; }
+constexpr int connection_refused = WSAECONNREFUSED;
 // WSAPoll, not select: Windows' select takes FD_SETSIZE sockets (64) and FD_SET drops the rest
 // silently, and one jump host can carry more tunnels than that (JUMPHOSTS.md 3.3, 3.15).
 int poll_sockets(std::vector<pollfd_t>& fds, milliseconds most) {
@@ -84,6 +85,7 @@ constexpr int shut_send = SHUT_WR;
 constexpr int shut_both = SHUT_RDWR;
 int socket_error() { return errno; }
 bool would_block(int e) { return e == EAGAIN || e == EWOULDBLOCK || e == EINTR; }
+constexpr int connection_refused = ECONNREFUSED;
 int poll_sockets(std::vector<pollfd_t>& fds, milliseconds most) {
     return ::poll(fds.data(), static_cast<nfds_t>(fds.size()), static_cast<int>(most.count()));
 }
@@ -284,16 +286,20 @@ ssh::Error open_refused(const ssh::Jump& jump, std::string_view host, int port, 
     return {budget::Failure::other, std::format("{} didn't connect grab onward to {}: {}", j, at, refusal)};
 }
 
+std::string untrusted_text(std::string_view jump, std::string_view server) {
+    const std::string first = std::format("trust {} first (Trust on {}'s card, or grab server trust {})", jump, jump, jump);
+    if (server.empty()) return std::format("the jump host {}'s host key isn't trusted yet: {}", jump, first);
+    return std::format("[{}] goes through {}, whose host key isn't trusted yet: {}", server, jump, first);
+}
+
 ssh::Error login_failed(const ssh::Jump& jump, const ssh::Error& error) {
-    const std::string what = error.what();
+    std::string what = error.what();
     if (what == ssh::closing_text) return error;
     const std::string& j = jump.name;
     const std::string trust = std::format("(Trust on {}'s card, or grab server trust {})", j, j);
     if (error.step == ssh::LoginStep::host_key) {
         if (what.find("isn't trusted yet") != std::string::npos) {
-            return {budget::Failure::fatal,
-                    std::format("the jump host {}'s host key isn't trusted yet: trust {} first {}", j, j, trust),
-                    std::nullopt, ssh::LoginStep::host_key};
+            return {budget::Failure::fatal, untrusted_text(j, jump.server), std::nullopt, ssh::LoginStep::host_key};
         }
         if (what.find("has changed") != std::string::npos) {
             return {budget::Failure::fatal,
@@ -317,6 +323,12 @@ ssh::Error login_failed(const ssh::Jump& jump, const ssh::Error& error) {
         return {budget::Failure::other,
                 std::format("the jump host {} closed the connection before the login (too many connections to {}?)", j,
                             j)};
+    }
+    // A refused connection said as a proxy's is (3.13), where a direct server's text keeps the
+    // system's code (ssh.cpp's connect_tcp).
+    const std::string refused = std::format("connection failed ({})", connection_refused);
+    if (what.starts_with("can't reach ") && what.ends_with(refused)) {
+        what.replace(what.size() - refused.size(), refused.size(), "connection refused (is it running?)");
     }
     return {error.kind, std::format("the jump host {}: {}", j, what)};
 }
@@ -645,11 +657,16 @@ private:
     [[maybe_unused]] std::thread::id owner_;
 };
 
+// The jump-host login in the log's server column: "jump host Main for Box" (3.1).
+std::string logged_as(const ssh::Jump& jump) {
+    return jump.server.empty() ? "jump host " + jump.name : std::format("jump host {} for {}", jump.name, jump.server);
+}
+
 // Logs in to the jump host with grab's own client, as on its own: the log says so, never a secret.
 std::unique_ptr<Session> log_in_with_grab(const ssh::Jump& jump) {
     const std::string who = std::format("{}@{}", jump.target.user, proxy::address(jump.target.host, jump.target.port));
     const std::string route = ssh::route_said(jump.target);
-    const std::string server = "jump host " + jump.name;
+    const std::string server = logged_as(jump);
     try {
         ssh::Connection c(jump.target);
         const ssh::Agreed a = c.agreed();
@@ -732,7 +749,9 @@ class Bastion;
 
 struct Registry {
     std::mutex mutex;
-    std::vector<std::shared_ptr<Bastion>> live;  // one per jump-host Target
+    // One per jump-host Target and server behind it (decision 7): a server's connections share one
+    // login, and an open to a server that never answers holds up only that server's.
+    std::vector<std::shared_ptr<Bastion>> live;
     std::vector<std::shared_ptr<Bastion>> ended; // whose threads are to be joined
     Options options;
     std::mutex ends_mutex;
@@ -758,8 +777,9 @@ std::atomic<int> logins_tried_{0};
 
 class Bastion : public std::enable_shared_from_this<Bastion> {
 public:
-    Bastion(ssh::Jump jump, Options options, Pair wake)
-        : jump_(std::move(jump)), options_(std::move(options)), wake_(wake) {
+    // The login of `jump` for the server at host:port behind it (decision 7).
+    Bastion(ssh::Jump jump, std::string_view host, int port, Options options, Pair wake)
+        : jump_(std::move(jump)), onward_host_(host), onward_port_(port), options_(std::move(options)), wake_(wake) {
         set_nonblocking(raw(wake_.conn_end)); // a wake never waits
         set_nonblocking(raw(wake_.pump_end));
     }
@@ -775,6 +795,10 @@ public:
         thread_ = std::thread([self = shared_from_this()] { self->run(); });
     }
     [[nodiscard]] const ssh::Jump& jump() const { return jump_; }
+    // Whether it is the login of `jump` for host:port (decision 7: one per server behind it).
+    [[nodiscard]] bool serves(const ssh::Target& jump, std::string_view host, int port) const {
+        return jump_.target == jump && onward_host_ == host && onward_port_ == port;
+    }
     [[nodiscard]] std::optional<ssh::Error> kept() {
         std::scoped_lock lock(mutex_);
         return kept_;
@@ -783,6 +807,19 @@ public:
     [[nodiscard]] std::optional<ssh::Error> login_failure() {
         std::scoped_lock lock(mutex_);
         return failed_;
+    }
+    // Whether its first login is under way: not up yet, no outcome yet, still taking requests.
+    [[nodiscard]] bool logging_in() {
+        std::scoped_lock lock(mutex_);
+        return accepting_ && !up_ && !failed_;
+    }
+    // Waits for its first login's outcome, looking at the program closing every 250 ms.
+    void await_login() {
+        std::unique_lock lock(mutex_);
+        while (accepting_ && !up_ && !failed_ && !stop_.load()) {
+            if (ssh::connections_closing()) throw ssh::closing_error();
+            changed_.wait_for(lock, milliseconds(250));
+        }
     }
     [[nodiscard]] bool finished() const { return finished_.load(); }
     void join() {
@@ -859,6 +896,8 @@ private:
     }
 
     const ssh::Jump jump_;
+    const std::string onward_host_; // the server behind it, as its requests name it
+    const int onward_port_;
     const Options options_;
     Pair wake_;
     std::thread thread_;
@@ -1423,7 +1462,7 @@ void Bastion::teardown(Ended why) {
     }
     pending_.reset();
     if (why == Ended::lost) {
-        log::write("login", {"jump host " + jump_.name,
+        log::write("login", {logged_as(jump_),
                              std::format("{}@{}", jump_.target.user, proxy::address(jump_.target.host, jump_.target.port)),
                              ssh::route_said(jump_.target), "lost"});
     }
@@ -1455,40 +1494,68 @@ void reap() {
 
 void drop_from_registry(const std::shared_ptr<Bastion>& b);
 
-// The login of `jump` the registry holds now, if any.
-std::shared_ptr<Bastion> find_live(const ssh::Jump& jump) {
+// The login of `jump` for host:port the registry holds now, if any.
+std::shared_ptr<Bastion> find_live(const ssh::Jump& jump, std::string_view host, int port) {
     auto& r = registry();
     std::scoped_lock lock(r.mutex);
-    const auto it = std::ranges::find_if(r.live, [&](const auto& b) { return b->jump().target == jump.target; });
+    const auto it = std::ranges::find_if(r.live, [&](const auto& b) { return b->serves(jump.target, host, port); });
     return it == r.live.end() ? nullptr : *it;
 }
 
-// Hands `request` to the login of `jump`: the one the registry holds, else a new one with the
-// request queued before its thread starts, so a new login never ends (its linger) or fails before
-// its first request is in. Throws a refusal kept, or the login failure a request that came during
-// that login gets (the caller still owns the pair then).
-std::shared_ptr<Bastion> submit_to(const ssh::Jump& jump, const std::shared_ptr<Request>& request) {
+// A refused login of `jump` kept for any server behind it: several servers' requests must not
+// each try it again on a bastion with fail2ban (3.3), one login per server or not (decision 7).
+std::optional<ssh::Error> kept_for(const ssh::Target& jump) {
+    std::vector<std::shared_ptr<Bastion>> all;
+    {
+        auto& r = registry();
+        std::scoped_lock lock(r.mutex);
+        all = r.live;
+    }
+    for (const auto& b : all) {
+        if (b->jump().target != jump) continue;
+        if (auto kept = b->kept()) return kept;
+    }
+    return std::nullopt;
+}
+
+// Hands `request` to the login of `jump` for host:port: the one the registry holds, else a new one
+// with the request queued before its thread starts, so a new login never ends (its linger) or
+// fails before its first request is in. Throws a refusal kept, or the login failure a request that
+// came during that login gets (the caller still owns the pair then).
+std::shared_ptr<Bastion> submit_to(const ssh::Jump& jump, std::string_view host, int port,
+                                   const std::shared_ptr<Request>& request) {
     auto& r = registry();
     for (;;) {
-        if (auto b = find_live(jump)) {
-            if (auto kept = b->kept()) throw *kept;
+        if (auto kept = kept_for(jump.target)) throw *kept;
+        if (auto b = find_live(jump, host, port)) {
             if (b->submit(request)) return b;
             if (auto failed = b->login_failure()) throw *failed;
             drop_from_registry(b); // its linger ended, or its login was lost: a new one
             continue;
         }
         Pair wake = make_pair(); // outside the lock: it waits on sockets
-        std::scoped_lock lock(r.mutex);
-        if (std::ranges::any_of(r.live, [&](const auto& b) { return b->jump().target == jump.target; })) {
-            close_socket(wake.conn_end);
-            close_socket(wake.pump_end);
-            continue;
+        std::shared_ptr<Bastion> first;
+        {
+            std::scoped_lock lock(r.mutex);
+            if (std::ranges::none_of(r.live, [&](const auto& b) { return b->serves(jump.target, host, port); })) {
+                // Another server's first login of this jump host under way: its outcome first, so
+                // that servers starting together try a refused login once, not once each (3.3,
+                // decision 7). Looked at under the lock: two of them never both log in.
+                const auto it = std::ranges::find_if(
+                    r.live, [&](const auto& b) { return b->jump().target == jump.target && b->logging_in(); });
+                if (it == r.live.end()) {
+                    auto b = std::make_shared<Bastion>(jump, host, port, r.options, wake);
+                    if (!b->submit(request)) continue; // never: a new one takes it
+                    r.live.push_back(b);
+                    b->start();
+                    return b;
+                }
+                first = *it;
+            }
         }
-        auto b = std::make_shared<Bastion>(jump, r.options, wake);
-        if (!b->submit(request)) continue; // never: a new one takes it
-        r.live.push_back(b);
-        b->start();
-        return b;
+        close_socket(wake.conn_end);
+        close_socket(wake.pump_end);
+        if (first) first->await_login();
     }
 }
 
@@ -1514,19 +1581,15 @@ void drop_from_registry(const std::shared_ptr<Bastion>& b) {
     r.live.erase(it);
 }
 
-} // namespace
-
 // ---- tunnels -----------------------------------------------------------------------------------
 
-std::uintptr_t tunnel(const ssh::Jump& jump, std::string_view host, int port, milliseconds connect_timeout) {
+std::uintptr_t tunnel_for(const ssh::Jump& jump, std::string_view host, int port, milliseconds connect_timeout) {
     if (ssh::connections_closing()) throw ssh::closing_error();
     if (const auto bad = onward_problem(jump, host, port)) throw ssh::Error(budget::Failure::fatal, *bad);
     reap();
     for (int attempt = 0;; ++attempt) {
         // A refusal kept costs no pair.
-        if (const auto b = find_live(jump)) {
-            if (auto kept = b->kept()) throw *kept;
-        }
+        if (auto kept = kept_for(jump.target)) throw *kept;
         Pair pair = make_pair();
         auto r = std::make_shared<Request>();
         r->conn_end = pair.conn_end;
@@ -1547,7 +1610,7 @@ std::uintptr_t tunnel(const ssh::Jump& jump, std::string_view host, int port, mi
                 std::scoped_lock lock(reg.ends_mutex);
                 reg.ends[pair.conn_end] = r; // ended() asks it until forget()
             }
-            b = submit_to(jump, r); // the pump owns pump_end from here
+            b = submit_to(jump, host, port, r); // the pump owns pump_end from here
         } catch (...) {
             close_socket(pair.pump_end);
             give_up();
@@ -1571,6 +1634,20 @@ std::uintptr_t tunnel(const ssh::Jump& jump, std::string_view host, int port, mi
     }
 }
 
+} // namespace
+
+std::uintptr_t tunnel(const ssh::Jump& jump, std::string_view host, int port, milliseconds connect_timeout) {
+    try {
+        return tunnel_for(jump, host, port, connect_timeout);
+    } catch (const ssh::Error& e) {
+        // A login is shared by every request for host:port: its words name the server asking.
+        if (e.step == ssh::LoginStep::host_key && std::string_view(e.what()).contains("isn't trusted yet")) {
+            throw ssh::Error(e.kind, untrusted_text(jump.name, jump.server), e.proxied, e.step);
+        }
+        throw;
+    }
+}
+
 Ended ended(std::uintptr_t conn_end) {
     auto& r = registry();
     std::scoped_lock lock(r.ends_mutex);
@@ -1587,7 +1664,8 @@ void forget(std::uintptr_t conn_end) {
 void forget_failure(const ssh::Target& jump) {
     auto& r = registry();
     {
-        // A kept refusal's thread has ended or is ending: retire joins it.
+        // A kept refusal's thread has ended or is ending: retire joins it. Whichever server's
+        // request it came with (decision 7), it goes for every one.
         std::scoped_lock lock(r.mutex);
         std::erase_if(r.live, [&](const std::shared_ptr<Bastion>& b) {
             return b->jump().target == jump && b->kept().has_value();

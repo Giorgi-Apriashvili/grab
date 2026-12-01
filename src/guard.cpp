@@ -8,9 +8,11 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cstddef>
 #include <expected>
 #include <format>
+#include <system_error>
 
 namespace grab::guard {
 
@@ -52,6 +54,56 @@ constexpr auto proxy_keys = std::to_array<std::string_view>({"socks_proxy", "htt
 constexpr std::string_view both_proxies = "proxies";
 
 bool proxy_reason(const Reason& r) { return std::ranges::contains(proxy_keys, r.key) || r.key == both_proxies; }
+
+// A route grab takes, set where it doesn't follow it: a proxy, or the copy of a jump host left
+// without its `jump` line. Not "which grab can't", and not an import's setting.
+bool route_grab_takes(const Reason& r) { return proxy_reason(r) || r.key == jump_copy_reason; }
+
+// One word of the copy as rclone splits its `ssh` setting (a space-separated list read as CSV):
+// quoted when it holds a space or a quote, a quote doubled inside.
+std::string copy_word(std::string_view word) {
+    if (!word.contains(' ') && !word.contains('"')) return std::string(word);
+    std::string out = "\"";
+    for (const char c : word) {
+        if (c == '"') out += '"';
+        out += c;
+    }
+    return out + "\"";
+}
+
+// The words of a copy, as copy_word wrote them; nullopt when a quote isn't closed.
+std::optional<std::vector<std::string>> copy_words(std::string_view text) {
+    std::vector<std::string> out;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        if (text[i] == ' ') {
+            ++i;
+            continue;
+        }
+        std::string word;
+        if (text[i] == '"') {
+            ++i;
+            for (;;) {
+                if (i >= text.size()) return std::nullopt;
+                if (text[i] == '"') {
+                    if (i + 1 < text.size() && text[i + 1] == '"') {
+                        word += '"';
+                        i += 2;
+                        continue;
+                    }
+                    ++i;
+                    break;
+                }
+                word += text[i++];
+            }
+            if (i < text.size() && text[i] != ' ') return std::nullopt;
+        } else {
+            while (i < text.size() && text[i] != ' ') word += text[i++];
+        }
+        out.push_back(std::move(word));
+    }
+    return out;
+}
 
 const Option* option(std::string_view key) {
     const auto it = std::ranges::find(options, key, &Option::key);
@@ -199,6 +251,7 @@ std::string clear_proxy_text(std::string_view server, const Reason& r) {
 // How to clear reason `r` for `server`; `kept`: every setting of the server the import kept in
 // grab's store, which one way out clears.
 std::string clear_text(std::string_view server, const Reason& r, const std::vector<std::string>& kept) {
+    if (r.key == jump_copy_reason) return std::format("Edit {} and choose its jump host, or Directly", server);
     if (proxy_reason(r)) {
         if (auto how = clear_proxy_text(server, r); !how.empty()) return how;
     }
@@ -245,13 +298,25 @@ Sources sources(const RemoteSettings& settings, const server_conf::Connection& c
                    .environment = [](const std::string& name) { return util::getenv_utf8(name.c_str()); },
                    .common_flags = settings.common_flags,
                    .folder_flags = settings.folder_flags,
-                   .ssh_options = settings.ssh_options};
+                   .ssh_options = settings.ssh_options,
+                   .login = passwords::Binding{.user = connection.user, .host = connection.host, .port = connection.port},
+                   .jump = connection.jump};
 }
 
 Settings evaluate(const Sources& sources) {
     Settings settings;
     for (const auto& [key, value] : sources.extras) {
         if (std::ranges::contains(proxy_keys, key)) continue; // the server's route (route()), never a reason
+        // grab's own copy of the jump host for older grabs: the `jump` line is the route; without
+        // one the copy refuses the server rather than let it connect another way (JUMPHOSTS.md 3.9).
+        if (key == "ssh" && sources.login && own_jump_copy(value, sources.login)) {
+            if (!sources.jump.empty()) continue;
+            settings[std::string(jump_copy_reason)] = Found{.where = std::format("{} in grab's store", jump_copy_key),
+                                                            .origin = Origin::store,
+                                                            .setting = std::string(jump_copy_key),
+                                                            .blocks = Kind::route};
+            continue;
+        }
         if (const Option* o = option(key)) {
             set(settings, *o, value, Origin::store, "rclone." + key, std::format("rclone.{} in grab's store", key));
         }
@@ -356,8 +421,35 @@ std::string route_text(std::string_view server, const RouteProblem& problem) {
     return text(server, reasons(settings));
 }
 
+std::string jump_copy(const passwords::Binding& jump_host, bool direct, const passwords::Binding& server) {
+    std::vector<std::string> words{"ssh"};
+    if (!direct) words.insert(words.end(), {"-o", "ProxyCommand=none"});
+    words.insert(words.end(), {"-J", copy_word(std::format("{}@{}", jump_host.user, proxy::address(jump_host.host, jump_host.port))),
+                               "-p", std::to_string(server.port), copy_word(std::format("{}@{}", server.user, server.host))});
+    return util::join(words, " ");
+}
+
+bool own_jump_copy(std::string_view value, const std::optional<passwords::Binding>& server) {
+    const auto words = copy_words(util::trim(value));
+    if (!words) return false;
+    std::span<const std::string> w = *words;
+    if (w.empty() || w.front() != "ssh") return false;
+    w = w.subspan(1);
+    if (w.size() >= 2 && w[0] == "-o" && w[1] == "ProxyCommand=none") w = w.subspan(2);
+    if (w.size() != 5 || w[0] != "-J" || !w[1].contains('@') || w[2] != "-p") return false;
+    int port = 0;
+    const auto [end, ec] = std::from_chars(w[3].data(), w[3].data() + w[3].size(), port);
+    if (ec != std::errc{} || end != w[3].data() + w[3].size() || port < 1 || port > 65535) return false;
+    const auto at = w[4].rfind('@');
+    if (at == std::string::npos || at == 0 || at + 1 == w[4].size()) return false;
+    if (!server) return true;
+    return port == server->port && std::string_view(w[4]).substr(0, at) == server->user &&
+           std::string_view(w[4]).substr(at + 1) == server->host;
+}
+
 std::string describe(const Reason& reason) {
     const std::string_view k = reason.key;
+    if (k == jump_copy_reason) return "has a jump host kept in grab's store but no jump line in grab.conf";
     if (proxy_reason(reason)) {
         const std::string_view kind = k == "socks_proxy"  ? "a SOCKS proxy"
                                       : k == "http_proxy" ? "an HTTP proxy"
@@ -391,11 +483,13 @@ std::string text(std::string_view server, std::span<const Reason> reasons) {
     std::vector<std::string> kept;
     for (const auto& r : reasons) {
         said.push_back(describe(r));
-        if (r.origin == Origin::store && !proxy_reason(r)) kept.push_back(r.setting);
+        if (r.origin == Origin::store && !route_grab_takes(r)) kept.push_back(r.setting);
     }
     const bool route = std::ranges::any_of(reasons, [](const Reason& r) { return r.kind == Kind::route; });
-    // grab can do proxies, only not from there; what an unreadable store keeps is unknown.
-    const bool cant = std::ranges::any_of(reasons, [](const Reason& r) { return !proxy_reason(r) && r.key != "store"; });
+    // grab can do proxies and jump hosts, only not from there; what an unreadable store keeps is
+    // unknown.
+    const bool cant =
+        std::ranges::any_of(reasons, [](const Reason& r) { return !route_grab_takes(r) && r.key != "store"; });
     std::string out = std::format("[{}] {}{} doesn't connect to {}{}", server, listed(said),
                                   cant ? ", which grab can't, so it" : ", so grab", server,
                                   route ? " rather than go around it" : "");

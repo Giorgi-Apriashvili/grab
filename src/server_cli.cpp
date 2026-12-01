@@ -60,11 +60,13 @@ std::string through(const proxy::Proxy& p) {
 
 // Scans the server's host keys, shows their fingerprints and asks to trust them. Nothing is
 // written before the yes. `reach`: the server's bind, connect time and proxy
-// (server_ops::reach_for, reach_for_save, which refuse a server grab doesn't connect to); a key
-// read through a proxy that grab's known_hosts doesn't hold yet gets the note to compare it.
+// (server_ops::reach_for, reach_for_save, which refuse a server grab doesn't connect to), or its
+// jump host; a key read through a proxy or a jump host that grab's known_hosts doesn't hold yet
+// gets the note to compare it.
 std::expected<server_ops::HostKeys, std::string> fetch_host_key(const Env& env, const std::string& host, int port,
                                                                 const ssh::Reach& reach) {
-    std::println(stderr, "Fetching the host key of {}:{}{} ...", host, port, through(reach.proxy));
+    std::println(stderr, "Fetching the host key of {}:{}{} ...", host, port,
+                 reach.jump ? " through the jump host " + reach.jump->name : through(reach.proxy));
     auto keys = server_ops::scan_host_keys(host, port, {}, reach);
     if (!keys) return keys;
 
@@ -72,7 +74,7 @@ std::expected<server_ops::HostKeys, std::string> fetch_host_key(const Env& env, 
     for (const auto& f : keys->fingerprints) std::println(stderr, "  {:<8} {}", f.type, f.hash);
     std::println(stderr, "Compare with the fingerprint your provider shows, or run on the server:");
     std::println(stderr, "  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub\n");
-    if (const auto note = server_ops::fetch_note(env.known_hosts, host, port, *keys, reach.proxy); !note.empty()) {
+    if (const auto note = server_ops::fetch_note(env.known_hosts, host, port, *keys, reach); !note.empty()) {
         std::println(stderr, "{}\n", note);
     }
     if (!confirm("Trust this server?")) return util::fail("host key not trusted; nothing was changed");

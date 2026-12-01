@@ -5,6 +5,7 @@
 #include "file_list.hpp"
 #include "gui_state.hpp"
 #include "ini.hpp"
+#include "jump.hpp"
 #include "log.hpp"
 #include "passwords.hpp"
 #include "pins.hpp"
@@ -363,6 +364,162 @@ std::optional<proxy::Proxy> proxy_after(const passwords::Store& store, const ser
     return std::move(current->proxy);
 }
 
+// ---- jump hosts (JUMPHOSTS.md 3.9) ------------------------------------------------------------------
+
+// Server `name`'s `jump` line in `env`'s grab.conf, read whether or not the rest of its section can
+// be: "" when it has none.
+std::string line_jump(const Env& env, std::string_view name) {
+    auto doc = ini::parse(env.grab_text);
+    if (!doc) return {};
+    const auto* section = doc->find(name);
+    if (section == nullptr) return {};
+    return std::string(util::trim(section->get("jump").value_or("")));
+}
+
+// The sections of `doc` whose `jump` line names server `name` (as section names match), in file
+// order.
+std::vector<std::string> going_through(const ini::Document& doc, std::string_view name) {
+    std::vector<std::string> out;
+    for (const auto& s : doc.sections) {
+        if (s.name.empty() || s.name == "grab" || s.name == name) continue;
+        const std::string jump(util::trim(s.get("jump").value_or("")));
+        if (!jump.empty() && server_conf::same_ignoring_case(jump, name)) out.push_back(s.name);
+    }
+    return out;
+}
+
+std::vector<std::string> going_through(const Env& env, std::string_view name) {
+    auto doc = ini::parse(env.grab_text);
+    return doc ? going_through(*doc, name) : std::vector<std::string>{};
+}
+
+// The jump host a save of server `s` gives it (s.jump, not blank): its section's name as spelled (as
+// section names match), or why it can't be (no such server; itself; one that goes through another,
+// as grab takes one jump host; `s` being another server's jump host).
+std::expected<std::string, std::string> saved_jump(const Env& env, const servers::NewServer& s) {
+    const std::string& name = s.name;
+    const std::string jump = s.jump.value_or("");
+    const auto as_written = std::ranges::find(env.cfg.remotes, jump, &RemoteSettings::name);
+    const auto found = as_written != env.cfg.remotes.end()
+                           ? as_written
+                           : std::ranges::find_if(env.cfg.remotes, [&](const RemoteSettings& r) {
+                                 return server_conf::same_ignoring_case(r.name, jump);
+                             });
+    if (found == env.cfg.remotes.end()) return util::failf("jump: there's no server called {}", jump);
+    if (server_conf::same_ignoring_case(found->name, name)) return util::fail("jump: a server can't be its own jump host");
+    if (const auto others = going_through(env, name); !others.empty()) {
+        return util::failf("jump: {} {} through {}, so {} connects directly or through a proxy", util::join(others, ", "),
+                           others.size() == 1 ? "goes" : "go", name, name);
+    }
+    if (const std::string further = line_jump(env, found->name); !further.empty()) {
+        return util::failf("jump: {} goes through {} itself, and grab takes one jump host: choose {}, or connect {} "
+                           "directly",
+                           found->name, further, further, found->name);
+    }
+    return found->name;
+}
+
+// The keys a new `jump_only` line follows, as max_connections' run keys.
+constexpr std::array<std::string_view, 2> jump_only_after{"max_depth", "max_connections"};
+
+// A jump host as its copy for older grabs names it: its name, its connection details (nullopt when
+// they can't be read) and its bind; `whole_route`: its `proxy` is the whole of its route (a save's,
+// which writes what it keeps in the store), else a proxy the store keeps for it counts too.
+struct CopiedJump {
+    std::string name;
+    std::optional<server_conf::Connection> connection;
+    std::optional<std::string> bind;
+    bool whole_route = false;
+};
+
+// Jump host `name` as `env`'s grab.conf has it.
+CopiedJump copied_jump(const Env& env, std::string_view name) {
+    // Named as the load matches it (engine::jump_context): as written, else ignoring case.
+    const auto as_written = std::ranges::find(env.cfg.remotes, name, &RemoteSettings::name);
+    const auto found = as_written != env.cfg.remotes.end()
+                           ? as_written
+                           : std::ranges::find_if(env.cfg.remotes, [&](const RemoteSettings& r) {
+                                 return server_conf::same_ignoring_case(r.name, name);
+                             });
+    CopiedJump out{.name = found != env.cfg.remotes.end() ? found->name : std::string(name),
+                   .connection = std::nullopt,
+                   .bind = std::nullopt,
+                   .whole_route = false};
+    if (auto c = connection_in(env.grab_text, out.name); c && *c) out.connection = std::move(**c);
+    if (found != env.cfg.remotes.end()) out.bind = found->bind;
+    return out;
+}
+
+// grab's copy of `jump` for server login `login` (guard::jump_copy), bound to that login: the form
+// that goes through it when it connects directly from any address (no proxy in its line or, unless
+// that is its whole route, kept for it in `store`, nullptr when that can't be read; no bind); else
+// the one ssh.exe refuses. A jump host whose details can't be read is named alone, in the refused
+// form.
+passwords::Secret copy_of(const CopiedJump& jump, const passwords::Store* store, const passwords::Binding& login) {
+    if (!jump.connection) {
+        return {.binding = login, .value = guard::jump_copy({.user = "", .host = jump.name, .port = 22}, false, login)};
+    }
+    const auto& c = *jump.connection;
+    bool direct = c.proxy.kind == proxy::Kind::none && !jump.bind && (jump.whole_route || store != nullptr);
+    if (direct && !jump.whole_route) {
+        auto route = guard::route(*store, jump.name, c);
+        direct = route && route->proxy.kind == proxy::Kind::none;
+        if (route) std::ranges::fill(route->proxy.password, '\0');
+    }
+    return {.binding = login, .value = guard::jump_copy({.user = c.user, .host = c.host, .port = c.port}, direct, login)};
+}
+
+// Whether server `name`'s copy of a jump host in `store` isn't `want` (nullopt: none). An
+// rclone.ssh that isn't grab's own copy (the import kept it) stays as it is: it goes on refusing the
+// server.
+bool copy_differs(const passwords::Store& store, std::string_view name, const std::optional<passwords::Secret>& want) {
+    const auto* have = passwords::find(store, name, guard::jump_copy_key);
+    if (have != nullptr && !guard::own_jump_copy(have->value, std::nullopt)) return false;
+    if (!want) return have != nullptr;
+    return have == nullptr || !(*have == *want);
+}
+
+// Server `name`'s copy of a jump host in `store` made `want`, as copy_differs tells.
+void set_copy(passwords::Store& store, const std::string& name, const std::optional<passwords::Secret>& want) {
+    if (!copy_differs(store, name, want)) return;
+    if (!want) {
+        auto& values = store[name];
+        values.erase(values.find(guard::jump_copy_key));
+        if (values.empty()) store.erase(name);
+        return;
+    }
+    store[name].insert_or_assign(std::string(guard::jump_copy_key), *want);
+}
+
+// The copies of `jump` for the servers going through it (`servers`, sections of `env`), as `jump` is
+// after a change: each one's rewritten (written for one whose `jump` line was written by hand),
+// bound to its login. Servers whose details can't be read are left alone.
+std::map<std::string, passwords::Secret> dependent_copies(const Env& env, const passwords::Store* store,
+                                                          const CopiedJump& jump, const std::vector<std::string>& servers) {
+    std::map<std::string, passwords::Secret> out;
+    for (const auto& name : servers) {
+        const auto c = connection_in(env.grab_text, name);
+        if (!c || !*c) continue;
+        out.emplace(name, copy_of(jump, store, {.user = (*c)->user, .host = (*c)->host, .port = (*c)->port}));
+    }
+    return out;
+}
+
+// A Test, Trust or save of server `name` (JUMPHOSTS.md 3.3): a refused login of it as a jump host,
+// or of its jump host, that the jump-host registry keeps is tried again by the next request.
+void forget_refused_logins(const Env& env, std::string_view name) {
+    const auto* s = find_server(env.cfg, name);
+    if (s == nullptr) return;
+    auto c = connection_in(env.grab_text, name);
+    if (!c || !*c) return;
+    const auto doc = ini::parse(env.grab_text);
+    const auto ctx = engine::make_context(env.cfg, *s, std::move(**c), env.grab_conf, doc ? &*doc : nullptr);
+    if (const auto target = engine::ssh_target(ctx)) {
+        jump::forget_failure(*target);
+        if (target->jump) jump::forget_failure(target->jump->target);
+    }
+}
+
 } // namespace
 
 std::expected<Env, std::string> load_env(const std::filesystem::path& grab_conf) {
@@ -397,6 +554,14 @@ const RemoteSettings* find_server(const GrabConfig& cfg, std::string_view name) 
 }
 
 namespace {
+
+// The default server once `name` is no longer it: the first other server that isn't jump-only,
+// else none (blank).
+std::string next_default(const GrabConfig& cfg, std::string_view name) {
+    const auto it =
+        std::ranges::find_if(cfg.remotes, [&](const RemoteSettings& r) { return r.name != name && !r.jump_only; });
+    return it == cfg.remotes.end() ? std::string() : it->name;
+}
 
 // A time as grab.conf takes it: "30s", "1500ms", "off".
 std::string time_text(std::chrono::milliseconds t) {
@@ -463,6 +628,7 @@ std::vector<ServerInfo> list_servers(const Env& env) {
     // Read when asked (G209): pinned is what the file holds now.
     const std::string known = util::read_file_if_exists(env.known_hosts).value_or(std::nullopt).value_or("");
     const auto store = passwords::load(env.passwords); // only what is saved is said, never a value
+    const auto doc = ini::parse(env.grab_text);
     for (const auto& s : env.cfg.remotes) {
         ServerInfo info;
         info.name = s.name;
@@ -471,6 +637,8 @@ std::vector<ServerInfo> list_servers(const Env& env) {
         for (const auto& r : s.search_roots) info.search_roots.push_back(r.empty() ? "~" : r);
         info.max_depth = s.max_depth;
         info.max_connections = s.max_connections;
+        info.jump_only = s.jump_only;
+        if (doc) info.jump_for = going_through(*doc, s.name);
         std::vector<std::string> keys;
         if (s.bind) keys.push_back("bind " + *s.bind);
         if (s.connect_timeout) keys.push_back("connect_timeout " + time_text(*s.connect_timeout));
@@ -513,10 +681,15 @@ std::vector<ServerInfo> list_servers(const Env& env) {
             info.search = std::move(resolved.search);
             info.proxy = std::move(resolved.proxy);
             info.proxy_from = resolved.proxy_from;
+            info.jump = conn.jump;
             if (!info.guard.empty()) {
                 info.unusable = guard::text(s.name, info.guard);
-            } else if (auto reach = engine::connect_settings(s, {}, env.cfg.defaults); !reach) {
-                info.unusable = reach.error();
+            } else if (!conn.jump.empty() && doc) {
+                // As every connection checks it (engine::make_context): a line grab can't follow.
+                info.unusable = engine::make_context(env.cfg, s, conn, env.grab_conf, &*doc).jump_refused;
+            }
+            if (info.unusable.empty()) {
+                if (auto reach = engine::connect_settings(s, {}, env.cfg.defaults); !reach) info.unusable = reach.error();
             }
         }
         out.push_back(std::move(info));
@@ -528,6 +701,8 @@ std::vector<ServerInfo> list_servers(const Env& env) {
 
 std::expected<HostKeys, std::string> scan_host_keys(const std::string& host, int port, std::stop_token stop,
                                                     const ssh::Reach& reach) {
+    // A Trust or a save of a server through a jump host tries a refused login of it again (3.3).
+    if (reach.jump) jump::forget_failure(reach.jump->target);
     auto scanned = ssh::scan_host_keys(host, port, std::chrono::seconds(10), std::move(stop), reach);
     if (!scanned) return util::fail(scanned.error());
     HostKeys keys;
@@ -566,9 +741,11 @@ std::vector<guard::Reason> guard_of(const Env& env, std::string_view name, Purpo
         if (const auto store = passwords::load(env.passwords)) {
             if (const auto it = store->find(name); it != store->end()) {
                 for (const auto& [key, saved] : it->second) {
-                    if (key.starts_with(passwords::rclone_prefix)) {
-                        extras.emplace_back(key.substr(passwords::rclone_prefix.size()), saved.value);
-                    }
+                    if (!key.starts_with(passwords::rclone_prefix)) continue;
+                    // grab's own copy of a jump host: the save rewrites or removes it, whatever
+                    // login it is bound to (JUMPHOSTS.md 3.9).
+                    if (key == guard::jump_copy_key && guard::own_jump_copy(saved.value, std::nullopt)) continue;
+                    extras.emplace_back(key.substr(passwords::rclone_prefix.size()), saved.value);
                 }
             }
             // The kept proxies of any login, unless the `proxy` line wins (one grab can't read
@@ -615,7 +792,40 @@ RemoteSettings fetch_settings(const Env& env, std::string_view name, const serve
 
 } // namespace
 
-std::expected<ssh::Reach, std::string> reach_for(const Env& env, std::string_view name, Purpose purpose) {
+namespace {
+
+// How a host-key fetch of server `name` reaches its jump host `jump` (JUMPHOSTS.md 3.4): the jump
+// host's own Target as its connections take it (engine::ssh_target of its Context), once it is a
+// server grab connects to (engine::jump_context) and its key is pinned ("trust Main first").
+std::expected<ssh::JumpRef, std::string> fetch_jump(const Env& env, std::string_view name, std::string_view jump) {
+    auto doc = ini::parse(env.grab_text);
+    if (!doc) return util::fail(doc.error());
+    bool saved = false; // grab's copy of a jump host is kept for it: one was chosen
+    if (const auto store = passwords::load(env.passwords)) {
+        const auto* copy = passwords::find(*store, name, guard::jump_copy_key);
+        saved = copy != nullptr && guard::own_jump_copy(copy->value, std::nullopt);
+    }
+    auto via = engine::jump_context(env.cfg, *doc, name, jump, env.grab_conf, saved);
+    if (!via) return util::fail(via.error());
+    const engine::Context& host = **via;
+    if (auto pinned = engine::check_jump_pinned(host, name); !pinned) return util::fail(pinned.error());
+    auto target = engine::ssh_target(host);
+    if (!target) {
+        return util::failf("[{}] goes through {}, which grab doesn't connect to: {}", name, host.settings.name,
+                           target.error());
+    }
+    return ssh::JumpRef(ssh::Jump{.name = host.settings.name, .target = std::move(*target), .server = std::string(name)});
+}
+
+// "[Box] bind: Box's connections leave this PC through Main: set bind on Main instead".
+std::string jump_bind_text(std::string_view name, std::string_view jump) {
+    return std::format("[{}] bind: {}'s connections leave this PC through {}: set bind on {} instead", name, name, jump,
+                       jump);
+}
+
+// reach_for through the jump host `jump` (none: as the section's proxy says).
+std::expected<ssh::Reach, std::string> reach_of(const Env& env, std::string_view name, Purpose purpose,
+                                                std::string_view jump) {
     // Not even its host key is fetched (phase 9 step 6).
     if (const auto blocked = guard_of(env, name, purpose); !blocked.empty()) {
         return util::fail(guard::text(name, blocked));
@@ -625,12 +835,14 @@ std::expected<ssh::Reach, std::string> reach_for(const Env& env, std::string_vie
     if (!reach) return util::fail(reach.error());
     ssh::Reach out;
     if (s == nullptr) {
+        // A new server (Add): directly, or through the jump host its form gives.
+        if (!jump.empty()) {
+            auto via = fetch_jump(env, name, jump);
+            if (!via) return util::fail(via.error());
+            out.jump = std::move(*via);
+        }
         out.connect_timeout = engine::connect_time(*reach, false);
         return out;
-    }
-    if (reach->bind) {
-        out.bind = *reach->bind;
-        out.bind_from = reach->bind_from;
     }
 
     // Its proxy as its connections take it (guard::route), or as an Edit leaves it; never around
@@ -658,15 +870,66 @@ std::expected<ssh::Reach, std::string> reach_for(const Env& env, std::string_vie
         guard::add_unreadable_store(unreadable);
         return util::fail(guard::text(name, guard::reasons(unreadable)));
     }
+    if (!jump.empty()) {
+        // Through its jump host, which carries each handshake (JUMPHOSTS.md 3.4); never beside a
+        // proxy or a bind of its own (3.8, 3.9).
+        if (out.proxy.kind != proxy::Kind::none) return util::fail(server_conf::jump_and_proxy_text(name));
+        if (reach->bind) return util::fail(jump_bind_text(name, jump));
+        auto via = fetch_jump(env, name, jump);
+        if (!via) return util::fail(via.error());
+        out.jump = std::move(*via);
+        out.connect_timeout = engine::connect_time(*reach, false);
+        return out;
+    }
+    if (reach->bind) {
+        out.bind = *reach->bind;
+        out.bind_from = reach->bind_from;
+    }
     out.connect_timeout = engine::connect_time(*reach, out.proxy.kind != proxy::Kind::none);
     return out;
 }
 
+} // namespace
+
+std::expected<ssh::Reach, std::string> reach_for(const Env& env, std::string_view name, Purpose purpose) {
+    return reach_of(env, name, purpose, line_jump(env, name));
+}
+
 std::expected<ssh::Reach, std::string> reach_for_save(const Env& env, const servers::NewServer& wanted) {
-    if (!wanted.proxy && !wanted.connect) return reach_for(env, wanted.name, Purpose::edit);
+    // The jump host the save leaves (JUMPHOSTS.md 3.9): the one given, else the section's line.
+    const std::string jump = wanted.jump ? *wanted.jump : line_jump(env, wanted.name);
+    if (!jump.empty()) {
+        if (wanted.proxy && wanted.proxy->kind != proxy::Kind::none) {
+            return util::fail(server_conf::jump_and_proxy_text(wanted.name));
+        }
+        if (!wanted.proxy && !wanted.connect) return reach_of(env, wanted.name, Purpose::edit, jump);
+        if (const auto blocked = guard_of(env, wanted.name, Purpose::edit, true); !blocked.empty()) {
+            return util::fail(guard::text(wanted.name, blocked));
+        }
+        auto reach = engine::connect_settings(fetch_settings(env, wanted.name, &wanted), {}, env.cfg.defaults);
+        if (!reach) return util::fail(reach.error());
+        if (reach->bind) return util::fail(jump_bind_text(wanted.name, jump));
+        if (!wanted.proxy && find_server(env.cfg, wanted.name) != nullptr) {
+            // The proxy the save keeps (its line, or one grab's store keeps for it): never beside it.
+            const auto line = line_proxy(env, wanted.name);
+            if (!line) return util::fail(line.error());
+            const auto store = passwords::load(env.passwords);
+            auto kept = store ? proxy_after(*store, wanted, line) : std::optional<proxy::Proxy>(*line);
+            const bool proxied = kept && kept->kind != proxy::Kind::none;
+            if (kept) std::ranges::fill(kept->password, '\0');
+            if (proxied) return util::fail(server_conf::jump_and_proxy_text(wanted.name));
+        }
+        auto via = fetch_jump(env, wanted.name, jump);
+        if (!via) return util::fail(via.error());
+        ssh::Reach out;
+        out.jump = std::move(*via);
+        out.connect_timeout = engine::connect_time(*reach, false);
+        return out;
+    }
+    if (!wanted.proxy && !wanted.connect) return reach_of(env, wanted.name, Purpose::edit, jump);
     if (!wanted.proxy) {
         // The section's route, with the form's bind and time.
-        auto out = reach_for(env, wanted.name, Purpose::edit);
+        auto out = reach_of(env, wanted.name, Purpose::edit, jump);
         if (!out) return out;
         auto reach = engine::connect_settings(fetch_settings(env, wanted.name, &wanted), {}, env.cfg.defaults);
         if (!reach) return util::fail(reach.error());
@@ -796,6 +1059,27 @@ std::optional<Problem> check_server(const servers::NewServer& s) {
                            .why = "the proxy's password is longer than SOCKS5 allows (255 bytes)"};
         }
     }
+    // A jump host (JUMPHOSTS.md 3.9), as far as the form tells: whether it is a saved server grab
+    // can go through is the save's to check (saved_jump), its trust the fetch's.
+    if (s.jump && !s.jump->empty()) {
+        const std::string& j = *s.jump;
+        if (auto why = server_conf::check_value(j)) return Problem{.field = "jump", .why = std::move(*why)};
+        if (server_conf::same_ignoring_case(j, s.name)) {
+            return Problem{.field = "jump", .why = "a server can't be its own jump host"};
+        }
+        if (s.proxy && s.proxy->kind != proxy::Kind::none) {
+            return Problem{.field = "jump",
+                           .why = "choose a proxy or a jump host, not both (a jump host's own proxy carries the first step)"};
+        }
+        if (s.host.contains('%')) {
+            return Problem{.field = "host", .why = "an address with a zone can't be reached through a jump host"};
+        }
+        if (s.connect && s.connect->bind) {
+            return Problem{.field = "bind",
+                           .why = std::format("{}'s connections leave this PC through {}: set bind on {} instead", s.name,
+                                              j, j)};
+        }
+    }
     for (const auto& root : s.search_roots) {
         if (auto why = server_conf::check_search_root(root)) return Problem{.field = "roots", .why = std::move(*why)};
     }
@@ -872,6 +1156,13 @@ std::expected<std::string, std::string> add_server(const Env& loaded, const serv
         c.proxy = *s.proxy;
         c.proxy.password.clear(); // the store's, never grab.conf's
     }
+    // Its jump host, as that server's section spells it (JUMPHOSTS.md 3.9).
+    if (s.jump && !s.jump->empty()) {
+        auto jump = saved_jump(env, s);
+        if (!jump) return util::fail(jump.error());
+        c.jump = std::move(*jump);
+    }
+    if (auto bad = server_conf::check(s.name, c); !bad.empty()) return util::fail(bad.front());
 
     if (auto pinned = pin_host_keys(env.known_hosts, s.host, s.port, keys.lines); !pinned) {
         return util::fail(pinned.error());
@@ -894,6 +1185,15 @@ std::expected<std::string, std::string> add_server(const Env& loaded, const serv
         if (p.user.empty()) p.password.clear(); // sent only with a user
         set_entries(store, s.name, proxy_entries(p, login));
     }
+    // grab's copy of its jump host for older grabs; and the copies of servers left going through a
+    // jump host of this name that was removed, which this one is now.
+    if (!c.jump.empty()) set_copy(store, s.name, copy_of(copied_jump(env, c.jump), &before, login));
+    // (Its store entry starts afresh: its `proxy` line is the whole of its route.)
+    const CopiedJump self{
+        .name = s.name, .connection = c, .bind = s.connect ? s.connect->bind : std::nullopt, .whole_route = true};
+    for (const auto& [name, copy] : dependent_copies(env, &before, self, going_through(env, s.name))) {
+        set_copy(store, name, copy);
+    }
     if (store != before) {
         if (auto saved = passwords::save(env.passwords, store); !saved) return util::fail(saved.error());
     }
@@ -913,8 +1213,10 @@ std::expected<std::string, std::string> add_server(const Env& loaded, const serv
                                                remote_section(remote, s.search_roots, s.max_depth, server_conf::lines(c)));
     std::expected<std::string, std::string> set = text;
     if (s.max_connections) set = servers::set_value(text, s.name, "max_connections", std::to_string(*s.max_connections));
+    if (set && s.jump_only == true) set = servers::set_value(*set, s.name, "jump_only", "true", jump_only_after);
     if (set && s.connect) set = set_connect_keys(*set, s.name, *s.connect, nullptr);
-    if (set && (!env.cfg.default_remote || env.cfg.remotes.empty())) {
+    // A jump-only server is never the default: nothing is searched there (JUMPHOSTS.md decision 5).
+    if (set && s.jump_only != true && (!env.cfg.default_remote || env.cfg.remotes.empty())) {
         set = servers::set_value(*set, "grab", "default_remote", s.name);
     }
     if (!set) return undo(set.error());
@@ -924,6 +1226,8 @@ std::expected<std::string, std::string> add_server(const Env& loaded, const serv
     std::vector<std::string> notes;
     if (!note.empty()) notes.push_back(note);
     if (auto why = forget_pins(env, s.name, true); !why.empty()) notes.push_back(std::move(why));
+    // A refused login kept for it as a jump host, or for its jump host, goes with the save.
+    if (Env after = env; read_grab_conf(after)) forget_refused_logins(after, s.name);
     return util::join(notes, "; ");
 }
 
@@ -1036,6 +1340,21 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
     if (wanted.auth == servers::Auth::password && !typed && (moved || method)) {
         return util::fail("enter the password again: it is only kept for the same user, host and port");
     }
+    // Its jump host (JUMPHOSTS.md 3.9): the one given, as that server's section spells it, else the
+    // `jump` line as written, read whatever else of the section can't be (never dropped by a save).
+    next.jump = line_jump(env, wanted.name);
+    if (wanted.jump) {
+        next.jump.clear();
+        if (!wanted.jump->empty()) {
+            auto jump = saved_jump(env, wanted);
+            if (!jump) return util::fail(jump.error());
+            next.jump = std::move(*jump);
+        }
+    } else if (const auto it = std::ranges::find_if(
+                   env.cfg.remotes, [&](const RemoteSettings& r) { return server_conf::same_ignoring_case(r.name, next.jump); });
+               !next.jump.empty() && it != env.cfg.remotes.end()) {
+        next.jump = it->name; // a line kept as written by hand: saved in the jump host's own spelling
+    }
     if (auto bad = server_conf::check(wanted.name, next); !bad.empty()) return util::fail(bad.front());
 
     if (keys) {
@@ -1055,8 +1374,25 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
     // The proxy's password and the copy for older grabs, kept in step with the line.
     const Values entries = proxy_next ? proxy_entries(*proxy_next, login) : Values{};
     const bool proxy_changes = proxy_next && !(readable && holds_entries(*readable, wanted.name, entries));
+    // grab's copy of its jump host, and those of the servers going through it, which follow its
+    // login, proxy and bind (JUMPHOSTS.md 3.9), kept in step with the lines.
+    const passwords::Store* known = readable ? &*readable : nullptr;
+    const std::optional<passwords::Secret> own_copy =
+        next.jump.empty() ? std::nullopt : std::optional(copy_of(copied_jump(env, next.jump), known, login));
+    // As the save leaves it: its proxy after the save when the save sets the store's (proxy_after),
+    // else whatever the store keeps for it as well.
+    const CopiedJump self{.name = wanted.name,
+                          .connection = next,
+                          .bind = wanted.connect ? wanted.connect->bind : settings->bind,
+                          .whole_route = proxy_next.has_value()};
+    const auto copies = dependent_copies(env, known, self, going_through(env, wanted.name));
+    // (A store that can't be read is loaded below anyway, and the copies written into what it gives.)
+    const bool copies_change = readable && (copy_differs(*readable, wanted.name, own_copy) ||
+                                            std::ranges::any_of(copies, [&](const auto& kv) {
+                                                return copy_differs(*readable, kv.first, kv.second);
+                                            }));
     const bool secret_kind = wanted.auth == servers::Auth::password || wanted.auth == servers::Auth::key;
-    const bool needs_store = method || moved || key_changed || (typed && secret_kind) || proxy_changes;
+    const bool needs_store = method || moved || key_changed || (typed && secret_kind) || proxy_changes || copies_change;
     const bool unreadable = !readable.has_value();
     std::optional<StoreForChange> loaded_store;
     if (needs_store || unreadable) {
@@ -1093,6 +1429,8 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
             store[wanted.name][std::string(key)] = passwords::Secret{.binding = login, .value = *secret};
         }
         if (proxy_next) set_entries(store, wanted.name, entries);
+        set_copy(store, wanted.name, own_copy);
+        for (const auto& [name, copy] : copies) set_copy(store, name, copy);
         if (store != *before) {
             if (auto saved = passwords::save(env.passwords, store); !saved) return util::fail(saved.error());
         }
@@ -1114,6 +1452,14 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
     if (text && (wanted.max_connections || settings->max_connections)) {
         text = servers::set_value(*text, wanted.name, "max_connections",
                                   wanted.max_connections ? std::to_string(*wanted.max_connections) : "");
+    }
+    if (text && wanted.jump_only && *wanted.jump_only != settings->jump_only) {
+        if (*wanted.jump_only) text = servers::set_value(*text, wanted.name, "jump_only", "true", jump_only_after);
+        else text = servers::remove_value(*text, wanted.name, "jump_only");
+        // Nothing is searched on a jump-only server: the default moves on, as Remove moves it.
+        if (text && *wanted.jump_only && env.cfg.default_remote == wanted.name) {
+            text = servers::set_value(*text, "grab", "default_remote", next_default(env.cfg, wanted.name));
+        }
     }
     if (text && wanted.connect) text = set_connect_keys(*text, wanted.name, *wanted.connect, settings);
     if (!text) return undo(text.error());
@@ -1138,6 +1484,8 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
         }
         if (auto why = forget_learned(env, wanted.name); !why.empty()) notes.push_back(std::move(why));
     }
+    // A refused login kept for it as a jump host, or for its jump host, goes with the save.
+    if (Env after = env; read_grab_conf(after)) forget_refused_logins(after, wanted.name);
     return util::join(notes, "; ");
 }
 
@@ -1153,7 +1501,10 @@ std::expected<void, std::string> trust_server(const Env& loaded, std::string_vie
                            name, name);
     }
     auto pinned = pin_host_keys(env.known_hosts, (*c)->host, (*c)->port, keys.lines);
-    if (pinned) log::write("server", {"trusted", std::string(name), std::format("{}:{}", (*c)->host, (*c)->port)});
+    if (pinned) {
+        log::write("server", {"trusted", std::string(name), std::format("{}:{}", (*c)->host, (*c)->port)});
+        forget_refused_logins(env, name);
+    }
     return pinned;
 }
 
@@ -1165,15 +1516,8 @@ std::expected<std::string, std::string> remove_server(const Env& loaded, std::st
     const auto read = connection_in(env.grab_text, name);
     const std::optional<server_conf::Connection> c = read ? *read : std::nullopt; // its address, for its keys
     std::expected<std::string, std::string> text = servers::remove_section(env.grab_text, name);
-    if (env.cfg.default_remote == name) {
-        std::string next;
-        for (const auto& r : env.cfg.remotes) {
-            if (r.name != name) {
-                next = r.name;
-                break;
-            }
-        }
-        text = servers::set_value(*text, "grab", "default_remote", next);
+    if (text && env.cfg.default_remote == name) {
+        text = servers::set_value(*text, "grab", "default_remote", next_default(env.cfg, name));
     }
     if (!text) return util::fail(text.error());
     if (auto written = write_grab_conf(env, *text); !written) return util::fail(written.error());
@@ -1210,7 +1554,9 @@ std::expected<void, std::string> set_default(const Env& loaded, std::string_view
     auto locked = lock_current(loaded);
     if (!locked) return util::fail(locked.error());
     const Env& env = locked->env;
-    if (find_server(env.cfg, name) == nullptr) return util::failf("no server called {} in grab.conf", name);
+    const auto* s = find_server(env.cfg, name);
+    if (s == nullptr) return util::failf("no server called {} in grab.conf", name);
+    if (s->jump_only) return util::fail(jump_only_text(name)); // nothing is searched there
     auto text = servers::set_value(env.grab_text, "grab", "default_remote", name);
     if (!text) return util::fail(text.error());
     auto written = write_grab_conf(env, *text);
@@ -1331,22 +1677,36 @@ std::vector<std::string> pinned_keys(std::string_view host, int port, std::strin
     return out;
 }
 
+// Whether every key in `keys` is pinned for host:port in known_hosts already (one that can't be
+// read holds none).
+bool all_pinned(const std::filesystem::path& known_hosts, std::string_view host, int port, const HostKeys& keys) {
+    const std::string text = util::read_file_if_exists(known_hosts).value_or(std::nullopt).value_or("");
+    const auto pinned = pinned_keys(host, port, text);
+    // A fetched line is "name type key" (ssh::known_host_line).
+    return std::ranges::all_of(keys.lines, [&](const std::string& line) {
+        const auto read = pinned_keys(host, port, line);
+        return !read.empty() && std::ranges::contains(pinned, read.front());
+    });
+}
+
 } // namespace
 
 std::string fetch_note(const std::filesystem::path& known_hosts, std::string_view host, int port, const HostKeys& keys,
                        const proxy::Proxy& through) {
-    if (through.kind == proxy::Kind::none) return {};
-    const std::string text = util::read_file_if_exists(known_hosts).value_or(std::nullopt).value_or("");
-    const auto pinned = pinned_keys(host, port, text);
-    // A fetched line is "name type key" (ssh::known_host_line).
-    const bool known = std::ranges::all_of(keys.lines, [&](const std::string& line) {
-        const auto read = pinned_keys(host, port, line);
-        return !read.empty() && std::ranges::contains(pinned, read.front());
-    });
-    if (known) return {};
+    if (through.kind == proxy::Kind::none || all_pinned(known_hosts, host, port, keys)) return {};
     return std::format("Read through {}. A proxy can show its own key here; if you can, compare these fingerprints "
                        "with the server's owner.",
                        proxy::said(through));
+}
+
+std::string fetch_note(const std::filesystem::path& known_hosts, std::string_view host, int port, const HostKeys& keys,
+                       const ssh::Reach& through) {
+    if (!through.jump) return fetch_note(known_hosts, host, port, keys, through.proxy);
+    if (all_pinned(known_hosts, host, port, keys)) return {};
+    const std::string& j = through.jump->name;
+    return std::format("Read through the jump host {}. {} could connect grab to another machine and show its key here; "
+                       "if you can, compare these fingerprints with the server's owner.",
+                       j, j);
 }
 
 std::string import_banner(const std::vector<std::string>& names, const std::vector<ServerInfo>& servers,
@@ -1442,10 +1802,15 @@ void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path
     };
     auto target = engine::ssh_target(ctx);
     if (!target) return failed(target.error());
-    // The route the test takes, said with its result (the window's "through the ... proxy").
+    // The route the test takes, said with its result (the window's "through the ... proxy", "through
+    // Main").
     result.proxy = target->proxy;
     std::ranges::fill(result.proxy.password, '\0');
     result.proxy.password.clear();
+    if (target->jump) result.jump = target->jump->name;
+    // A Test of a jump host, or of a server through one, tries a refused login of it again (3.3).
+    jump::forget_failure(*target);
+    if (target->jump) jump::forget_failure(target->jump->target);
     ssh::Pool::Options options;
     options.limit = 1;
     options.idle_timer = false;
@@ -1455,6 +1820,13 @@ void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path
         if (!lease) return;
         // What it agreed to (decision 3), for the window's line.
         if (const auto* c = (*lease)->connection()) result.agreed = c->agreed();
+        // A jump-only server's Test only logs in (decision 5): such bastions often allow forwarding
+        // and nothing else.
+        if (ctx.settings.jump_only) {
+            result.login_only = true;
+            result.grab_ok = true;
+            return;
+        }
         // Its login folder listed (phase 7 step 8).
         if (auto listed = sftp::list((*lease)->sftp(), "."); !listed) {
             return failed("its home folder can't be listed: " + sftp::describe(listed.error()));
@@ -1516,11 +1888,17 @@ std::expected<TestResult, std::string> test_connection(const Env& env, std::stri
                            name, name);
     }
 
-    engine::Context ctx = engine::make_context(env.cfg, *s, std::move(**c), env.grab_conf);
+    const auto doc = ini::parse(env.grab_text);
+    engine::Context ctx = engine::make_context(env.cfg, *s, std::move(**c), env.grab_conf, doc ? &*doc : nullptr);
     TestResult result;
-    // A server grab doesn't connect to says why, and nothing is tried (phase 9 steps 6 and 7).
+    // A server grab doesn't connect to says why, and nothing is tried (phase 9 steps 6 and 7), nor
+    // for a `jump` line grab can't follow (JUMPHOSTS.md 3.9).
     if (const auto blocked = engine::grab_blockers(ctx); !blocked.empty()) {
         result.unusable = guard::text(name, blocked);
+        return result;
+    }
+    if (!ctx.jump_refused.empty()) {
+        result.unusable = ctx.jump_refused;
         return result;
     }
     if (auto reach = engine::connect_settings(ctx.settings, {}, ctx.config.defaults); !reach) {
@@ -1528,7 +1906,14 @@ std::expected<TestResult, std::string> test_connection(const Env& env, std::stri
         return result;
     }
     // A server grab has no key for is refused before anything dials (Main's fail2ban counts each
-    // handshake cut short).
+    // handshake cut short); so is one behind a jump host that has none (trusted first, 3.4).
+    if (ctx.jump) {
+        if (auto pinned = engine::check_jump_pinned(*ctx.jump, name); !pinned) {
+            result.grab_ok = false;
+            result.grab_error = pinned.error();
+            return result;
+        }
+    }
     if (auto pinned = engine::check_pinned(ctx); !pinned) {
         result.grab_ok = false;
         result.grab_error = pinned.error();
@@ -1547,7 +1932,7 @@ std::vector<std::string> test_lines(const TestResult& t) {
     if (!t.unusable.empty()) return {"not usable: " + t.unusable};
     if (!t.grab_ok) return {};
     if (!*t.grab_ok) return {"grab: FAILED: " + t.grab_error};
-    std::string how = "grab: OK, home folder listed";
+    std::string how = t.login_only ? "grab: OK, logged in (used only as a jump host)" : "grab: OK, home folder listed";
     if (!t.grab_search.empty()) how += ", searches " + t.grab_search;
     if (!t.checksums.empty()) how += ", " + t.checksums;
     // What the server agreed to (decision 3), as the window's Test says it.

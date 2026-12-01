@@ -96,11 +96,13 @@ struct Target {
     bool operator==(const Target&) const = default;
 };
 
-// A jump host: the saved server's name, for messages ("the jump host Main"), and how grab logs in
-// to it, as it does on its own (its host key, login, proxy, bind and time limits).
+// A jump host: the saved server's name, for messages ("the jump host Main"), how grab logs in to it,
+// as it does on its own (its host key, login, proxy, bind and time limits), and the server that
+// goes through it, for messages that name both ("[Box] goes through Main, ..."; empty: none named).
 struct Jump {
     std::string name;
     Target target;
+    std::string server;
     bool operator==(const Jump&) const = default;
 };
 
@@ -269,6 +271,9 @@ private:
     bool dropped_ = false;
     bool link_lost_ = false; // a socket read saw the server close, or a send or read failed
     bool jumped_ = false;    // the socket is a tunnel's near end (jump::ended knows why it ended)
+    // Through a jump host, what its channels and commands say when that login was lost
+    // (jump::lost_text) rather than the generic failure.
+    std::string jump_lost_;
     // The socket call that just failed: -EAGAIN when it only has to wait, else the link is lost.
     long long socket_failed();
     friend struct SessionAccess;

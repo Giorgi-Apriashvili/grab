@@ -1043,7 +1043,9 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
         const std::string remote = msg->string_of("remote").value_or("");
         if (remote == "*") {
             if (auto cfg = load_grab_config(config_path_)) {
-                for (const auto& r : cfg->remotes) start_refresh(r.name, true);
+                for (const auto& r : cfg->remotes) {
+                    if (!r.jump_only) start_refresh(r.name, true); // nothing is listed there
+                }
             }
         } else if (!remote.empty()) {
             start_refresh(remote, true);
@@ -1255,7 +1257,7 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
             p.server.host = it->host;
             p.server.port = it->port;
             p.keys = std::move(*keys);
-            p.note = server_ops::fetch_note(env->known_hosts, it->host, it->port, p.keys, reach->proxy);
+            p.note = server_ops::fetch_note(env->known_hosts, it->host, it->port, p.keys, *reach);
             post_host_keys(p);
             std::lock_guard lock(settings_mutex_);
             pending_ = std::move(p);
@@ -1558,7 +1560,10 @@ void App::run_search(int id, const std::string& remote, const engine::SearchRequ
         if (all) {
             auto cfg = load_grab_config(config_path_);
             if (!cfg) return fail(cfg.error(), false);
-            for (const auto& r : cfg->remotes) servers.push_back(r.name);
+            // Not one used only as a jump host (JUMPHOSTS.md decision 5).
+            for (const auto& r : cfg->remotes) {
+                if (!r.jump_only) servers.push_back(r.name);
+            }
         } else {
             servers.push_back(remote);
         }
@@ -2754,7 +2759,7 @@ void App::save_server(const Value& msg) {
         if (stop.stop_requested()) return;
         if (!keys) return settings_error(keys.error());
         p.keys = std::move(*keys);
-        p.note = server_ops::fetch_note(env->known_hosts, s.host, s.port, p.keys, reach->proxy);
+        p.note = server_ops::fetch_note(env->known_hosts, s.host, s.port, p.keys, *reach);
         post_host_keys(p);
         std::lock_guard lock(settings_mutex_);
         pending_ = std::move(p);
