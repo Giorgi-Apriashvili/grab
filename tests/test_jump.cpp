@@ -541,8 +541,8 @@ TEST_CASE("jump: a lost jump host ends every tunnel, told apart from a channel t
     std::vector<std::uintptr_t> again(3, jump::no_socket);
     {
         std::vector<std::jthread> threads;
-        for (std::size_t i = 0; i < again.size(); ++i) {
-            threads.emplace_back([&, i] { again[i] = jump::tunnel(j, "server.invalid", 1, 5s); });
+        for (auto& end : again) {
+            threads.emplace_back([&j, &end] { end = jump::tunnel(j, "server.invalid", 1, 5s); });
         }
     }
     host->with([](test::FakeJumpHost& h) { CHECK(h.logins == 2); });
