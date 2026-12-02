@@ -577,6 +577,9 @@ std::expected<Env, std::string> load_env(const std::filesystem::path& grab_conf)
 // ---- lists ---------------------------------------------------------------------------------
 
 bool is_default_server(const GrabConfig& cfg, std::string_view name) {
+    // A server used only as a jump host is never the default (JUMPHOSTS.md decision 5), not even
+    // the only one.
+    if (const auto* r = find_server(cfg, name); r && r->jump_only) return false;
     if (cfg.default_remote) return *cfg.default_remote == name;
     return cfg.remotes.size() == 1 && cfg.remotes.front().name == name;
 }
@@ -1315,6 +1318,10 @@ ProxyOffer edit_proxy(const Env& env, std::string_view name, const std::expected
 }
 
 JumpOffer edit_jump(const Env& env, std::string_view name) {
+    return edit_jump(env, name, passwords::load(env.passwords));
+}
+
+JumpOffer edit_jump(const Env& env, std::string_view name, const std::expected<passwords::Store, std::string>& store) {
     JumpOffer out;
     const auto* self = find_server(env.cfg, name);
     const auto doc = ini::parse(env.grab_text);
@@ -1328,7 +1335,7 @@ JumpOffer edit_jump(const Env& env, std::string_view name) {
     out.jump_only = self != nullptr && self->jump_only;
     // No line, but a jump host was chosen for it (grab's own copy kept, as fetch_jump finds it).
     if (out.jump.empty()) {
-        if (const auto store = passwords::load(env.passwords)) {
+        if (store) {
             const auto* copy = passwords::find(*store, name, guard::jump_copy_key);
             if (copy != nullptr && guard::own_jump_copy(copy->value, std::nullopt)) {
                 out.lost = std::format("[{}] has a jump host kept in grab's store but no jump line in grab.conf: choose "
@@ -1365,6 +1372,18 @@ std::expected<std::string, std::string> check_jump(const Env& env, std::string_v
     // As the host-key fetch through it finds it (3.4): one grab connects to, its key trusted.
     if (auto via = fetch_jump(env, name, *named); !via) return util::fail(via.error());
     return named;
+}
+
+std::optional<Problem> check_jump_field(const Env& env, std::string_view name, std::string_view jump) {
+    if (util::trim(jump).empty()) return Problem{.field = "jump", .why = "choose the server to go through"};
+    auto checked = check_jump(env, name, jump);
+    if (checked) return std::nullopt;
+    std::string why = std::move(checked.error());
+    // Its host key not trusted yet (3.4): what to do there, in the window's words.
+    if (const auto* j = named_server(env.cfg, jump); j != nullptr && why == jump::untrusted_text(j->name, name)) {
+        why = std::format("{}'s host key isn't trusted yet: Trust {} first (Trust… on {}'s card)", j->name, j->name, j->name);
+    }
+    return Problem{.field = "jump", .why = std::move(why)};
 }
 
 bool edit_needs_host_key(const ServerInfo& current, const servers::NewServer& wanted) {
@@ -2042,8 +2061,10 @@ std::expected<TestResult, std::string> test_connection(const Env& env, std::stri
         return result;
     }
     // A server grab has no key for is refused before anything dials (Main's fail2ban counts each
-    // handshake cut short); so is one behind a jump host that has none (trusted first, 3.4).
+    // handshake cut short); so is one behind a jump host that has none (trusted first, 3.4), its
+    // route said with the refusal (the window's "through Main").
     if (ctx.jump) {
+        result.jump = ctx.jump->settings.name;
         if (auto pinned = engine::check_jump_pinned(*ctx.jump, name); !pinned) {
             result.grab_ok = false;
             result.grab_error = pinned.error();

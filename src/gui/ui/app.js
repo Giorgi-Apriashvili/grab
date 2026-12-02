@@ -900,7 +900,7 @@ function previewUrl(h, ahead = false) {
 
 // The viewer goes through the list's images, text files and PDFs, as they were when it opened.
 // `blob`: the image shown, as a blob: URL, let go when it goes.
-const viewer = { open: false, list: [], index: -1, token: 0, returnTo: null, blob: null };
+const viewer = { open: false, list: [], index: -1, token: 0, returnTo: null, blob: null, dims: '' };
 
 function dropViewerBlob() {
   if (viewer.blob) URL.revokeObjectURL(viewer.blob);
@@ -954,6 +954,11 @@ function viewerInfo(h) {
   return [fmtSize(h.size), fmtDate(h.modified)].filter(Boolean).join(' · ');
 }
 
+// The viewer's header line: an image's 'W × H' once it has loaded (`viewer.dims`), then viewerInfo.
+function viewerLine(h) {
+  return [viewer.dims, viewerInfo(h)].filter(Boolean).join(' · ');
+}
+
 function showViewerItem() {
   const h = viewer.list[viewer.index];
   const kind = kindOf(h);
@@ -961,7 +966,8 @@ function showViewerItem() {
   const token = ++viewer.token;
   $('#viewer-name').textContent = bidiVisible(h.name);
   $('#viewer-name').title = bidiVisible(h.path);
-  $('#viewer-info').textContent = viewerInfo(h);
+  viewer.dims = '';
+  $('#viewer-info').textContent = viewerLine(h);
   $('#viewer-pos').textContent = viewer.list.length > 1 ? `${viewer.index + 1} / ${viewer.list.length}` : '';
   $('#viewer-prev').disabled = viewer.index <= 0;
   $('#viewer-next').disabled = viewer.index >= viewer.list.length - 1;
@@ -984,7 +990,8 @@ function showViewerItem() {
     img.onload = () => {
       if (token !== viewer.token) return;
       body.replaceChildren(img);
-      $('#viewer-info').textContent = [`${img.naturalWidth} × ${img.naturalHeight}`, ...info].join(' · ');
+      viewer.dims = `${img.naturalWidth} × ${img.naturalHeight}`;
+      $('#viewer-info').textContent = viewerLine(h);
       fetchAhead();
     };
     // Bytes that aren't a picture the browser can show: a fixed message, never the bytes (G38).
@@ -7572,7 +7579,7 @@ function applyFormats() {
   renderQueue();
   renderTotalSpeed();
   drawSpeedGraph();
-  if (viewer.open && viewer.list[viewer.index]) $('#viewer-info').textContent = viewerInfo(viewer.list[viewer.index]);
+  if (viewer.open && viewer.list[viewer.index]) $('#viewer-info').textContent = viewerLine(viewer.list[viewer.index]);
   renderInterface();
   renderUpdates(); // the last check's date
 }
@@ -7989,8 +7996,8 @@ const settings = {
   servers: [],
   form: null,     // null, or { editing, name, origAuth, ... } while the add/edit form is shown
   auth: 'password',
-  // The form's Connect choice (PROXIES.md 3.5): 'none' (directly), 'socks5', 'http', or null while
-  // an Edit whose proxy grab can't offer (proxyWhy) has to choose.
+  // The form's Connect choice (PROXIES.md 3.5, JUMPHOSTS.md 3.11): 'none' (directly), 'socks5',
+  // 'http', 'jump' (through another server), or null while an Edit has to choose (routeStart).
   proxy: 'none',
   tests: {},      // server name -> serverTested message, or { pending: true }
   busy: false,
@@ -8044,7 +8051,8 @@ const SETTINGS_PAGES = [
 const SETTINGS_FIND = [
   { page: 'servers', id: 'server-list', label: 'Servers',
     words: 'server host address user login password passphrase key file ssh agent sftp port proxy socks http route test trust ' +
-      'fingerprint default remove delete edit search folders depth connections bind agreed methods' },
+      'fingerprint default remove delete edit search folders depth connections bind agreed methods jump host bastion ' +
+      'proxyjump through another' },
   { page: 'servers', id: 'add-server', label: 'Add a server', words: 'new server add host' },
   { page: 'connection', id: 'connect-panel', label: 'Give up connecting after',
     words: 'timeout connect_timeout contimeout time limit seconds slow proxy tor handshake reach unreachable' },
@@ -8847,8 +8855,9 @@ function settingsBack() {
   }
 }
 
-// `route`: the proxy the server's card says it goes through ("the SOCKS5 proxy 127.0.0.1:9050"),
-// for a test still running; a result says the one its login went through (`through`).
+// `route`: the proxy the server's card says it goes through ("the SOCKS5 proxy 127.0.0.1:9050"), or
+// its jump host ("Main"), for a test still running; a result says the one its login went through
+// (`through`). A server used only as a jump host only logs in (`loginOnly`).
 function testLine(t, route = '') {
   if (!t) return '';
   if (t.pending) {
@@ -8860,7 +8869,8 @@ function testLine(t, route = '') {
   const via = t.through ? ` through ${esc(t.through)}` : '';
   // As `grab server test` says it: grab's login listed the home folder.
   if (t.ok) {
-    const how = ' · home folder listed' + (t.grabSearch ? ` · searches ${esc(t.grabSearch)}` : '') +
+    const how = (t.loginOnly ? ' · logged in (used only as a jump host)' : ' · home folder listed') +
+      (t.grabSearch ? ` · searches ${esc(t.grabSearch)}` : '') +
       (t.checksums ? ` · ${esc(t.checksums)}` : '') + agreedText(t.agreed);
     return `<span class="good">✓ Connection OK${via}</span><span class="muted">${how}</span>`;
   }
@@ -8875,12 +8885,17 @@ function agreedText(a) {
 }
 
 // The proxy a server goes through, never its password, and where a kept one comes from:
-// " · through the SOCKS5 proxy alice@127.0.0.1:9050"; '' directly.
+// " · through the SOCKS5 proxy alice@127.0.0.1:9050"; its jump host, " · through Main"
+// (JUMPHOSTS.md 3.11); '' directly.
 function routeText(s) {
-  if (!s.route) return '';
   const kept = s.routeFrom === 'kept'
     ? ' (kept in grab\'s store: from rclone, or a proxy line since removed; Edit writes it into grab.conf)' : '';
-  return ` · through ${esc(s.route)}${kept}`;
+  return (s.route ? ` · through ${esc(s.route)}${kept}` : '') + (s.jump ? ` · through ${esc(s.jump)}` : '');
+}
+
+// What a server is to those that go through it: " · jump host for Box, Lab"; '' for the rest.
+function jumpForText(s) {
+  return s.jumpFor && s.jumpFor.length ? ` · jump host for ${esc(s.jumpFor.join(', '))}` : '';
 }
 
 // How a server logs in, and whether what it needs is saved (never the value): "password
@@ -8905,27 +8920,37 @@ function serverCard(s) {
   }
   // A section without connection details (or with ones grab can't read) is filled in with Edit.
   actions.push(btn('edit', 'Edit'));
-  if (!s.error && !s.isDefault) actions.push(btn('default', 'Make default'));
+  // Never one used only as a jump host: nothing is searched or downloaded there (decision 5).
+  if (!s.error && !s.isDefault && !s.jumpOnly) actions.push(btn('default', 'Make default'));
   actions.push(btn('remove', 'Remove', 'danger'));
 
   const where = s.roots.length ? s.roots.join(', ') : '~';
+  // A jump-only server's searches and downloads aren't said: it has none.
   const meta = s.error
     ? `<span class="bad">${esc(s.error)}</span>`
-    : `${esc(s.user)}@${esc(s.host)}:${s.port}${routeText(s)} · ${loginText(s)}` +
-      ` · searched ${SEARCHED_TEXT[s.search] || SEARCHED_TEXT.probe} in ${esc(where)}, depth ${s.depth}` +
-      ` · up to ${s.maxConnections || s.autoConnections} download connections${s.maxConnections ? '' : ' (automatic)'}` +
+    : `${esc(s.user)}@${esc(s.host)}:${s.port}${routeText(s)}${jumpForText(s)} · ${loginText(s)}` +
+      (s.jumpOnly ? '' : ` · searched ${SEARCHED_TEXT[s.search] || SEARCHED_TEXT.probe} in ${esc(where)}, depth ${s.depth}` +
+        ` · up to ${s.maxConnections || s.autoConnections} download connections${s.maxConnections ? '' : ' (automatic)'}`) +
       (s.connectionKeys ? ` · ${esc(s.connectionKeys)}` : '');
   const status = [];
   if (!s.error && !s.guard) {
     status.push(s.pinned ? '<span class="good">✓ Host key pinned</span>'
       : '<span class="warn">⚠ Host key not trusted yet: grab won\'t connect to this server until you pin its key with Trust….</span>');
+    // Its jump host trusted first (JUMPHOSTS.md 3.4): nothing goes through one that isn't.
+    const via = s.jump ? serverNamed(s.jump) : null;
+    if (via && !via.error && !via.guard && !via.pinned) {
+      status.push(`<span class="warn">⚠ ${esc(via.name)}'s host key isn't trusted yet: Trust ${esc(via.name)} first, ` +
+        `as ${esc(s.name)} goes through it.</span>`);
+    }
   }
-  // Why grab doesn't connect to it at all (a proxy, an ssh command...), and how to change that.
+  // Why grab doesn't connect to it at all (a proxy, an ssh command, a jump host it can't go
+  // through...), and how to change that.
   if (!s.error && s.guard) status.push(`<span class="bad">✗ Not usable: ${esc(s.guard)}</span>`);
-  const test = testLine(settings.tests[s.name], s.route);
+  const test = testLine(settings.tests[s.name], s.route || s.jump);
   return `<div class="server">` +
     `<div class="server-top"><span class="server-name">${esc(s.name)}</span>` +
     `${s.isDefault ? '<span class="badge">default</span>' : ''}` +
+    `${s.jumpOnly ? '<span class="badge">jump host only</span>' : ''}` +
     `<span class="server-actions">${actions.join('')}</span></div>` +
     `<div class="server-meta">${meta}</div>` +
     `<div class="server-status">${status.map((x) => `<span>${x}</span>`).join('')}${test}</div></div>`;
@@ -8986,11 +9011,13 @@ function setAuth(auth) {
   }[auth];
 }
 
-// ---- the route (PROXIES.md 3.5) ----------------------------------------------------------------
-// Connect: Directly, or through a SOCKS5 or HTTP proxy with its host, port, user and password, as
-// `grab server add` asks. An Edit starts from the backend's proxyOffer (what a save that keeps it
-// leaves: its `proxy` line, else one grab's store keeps for it, said where from), never a saved
-// password, only that one is saved; with none offered (proxyWhy) no choice is on until one is made.
+// ---- the route (PROXIES.md 3.5, JUMPHOSTS.md 3.11) ---------------------------------------------
+// Connect: Directly, through a SOCKS5 or HTTP proxy with its host, port, user and password, or
+// through another saved server (the jump host), as `grab server add` asks. An Edit starts from the
+// backend's proxyOffer and jumpOffer (what a save that keeps them leaves: its `proxy` or `jump`
+// line, else a proxy grab's store keeps for it, said where from), never a saved password, only
+// that one is saved; when the save can't keep its route as it is (routeStart) no choice is on until
+// one is made.
 
 const PROXY_KIND = { socks5: 'SOCKS5', http: 'HTTP' };
 
@@ -9004,7 +9031,151 @@ function setProxyKind(kind) {
   for (const b of $('#f-proxy').querySelectorAll('button')) b.setAttribute('aria-checked', String(b.dataset.proxy === kind));
   const via = kind === 'socks5' || kind === 'http';
   for (const el of document.querySelectorAll('[data-proxy-only]')) el.hidden = !via;
+  for (const el of document.querySelectorAll('[data-through-only]')) el.hidden = kind !== 'jump';
   setProxySecretPlaceholder();
+  holdForJump();
+}
+
+// What an Edit of `s` starts Connect from: { kind, why }; kind null, with why, when the save can't
+// keep its route as it is: both a proxy and a jump host (grab takes one), grab's copy of a jump host
+// kept with no jump line (grab refuses it rather than go around one), proxies grab can't offer
+// (proxyWhy), or a jump host where Another server can't be chosen. A new server: directly.
+function routeStart(s) {
+  if (!s) return { kind: 'none', why: '' };
+  const o = s.proxyOffer;
+  const proxied = !!o && o.kind !== 'none';
+  if (proxied && s.jumpOffer) {
+    return { kind: null, why: `${s.name} has both a proxy and a jump host, and grab takes one: choose Directly, SOCKS5 ` +
+      'proxy, HTTP proxy or Another server.' };
+  }
+  if (s.jumpLost && !proxied) {
+    return { kind: null, why: `${s.name} has a jump host kept in grab's store but no jump line in grab.conf: choose ` +
+      'Another server and its jump host, or Directly.' };
+  }
+  if (!o) {
+    return { kind: null, why: `${s.proxyWhy ? `${s.proxyWhy.replace(/\.$/, '')}. ` : ''}Choose Directly, SOCKS5 proxy, ` +
+      'HTTP proxy or Another server.' };
+  }
+  if (s.jumpOffer) {
+    const why = jumpWhyNot();
+    return why ? { kind: null, why } : { kind: 'jump', why: '' };
+  }
+  return { kind: o.kind, why: '' };
+}
+
+// ---- through another server (JUMPHOSTS.md 3.11) ------------------------------------------------
+// Connect's "Another server": the Through list holds the saved servers but this one, in grab.conf's
+// order, one that goes through another itself greyed ("goes through Lab": grab takes one jump host);
+// the choice itself is greyed on the form of a server others go through, and while there is none to
+// go through. With it chosen, Connect from and being a jump host belong to the jump host: their
+// fields are greyed and emptied, what they held put back when another way is chosen.
+
+// The saved server called `name` as the backend matches it: as written, else ignoring case.
+function serverNamed(name) {
+  if (!name) return null;
+  const lower = name.toLowerCase();
+  return settings.servers.find((x) => x.name === name) || settings.servers.find((x) => x.name.toLowerCase() === lower) || null;
+}
+
+// The servers the form's server could go through: { name, via } for each saved one but itself,
+// `via` the one it goes through itself ('' none).
+function jumpChoices() {
+  const f = settings.form;
+  const self = f && f.editing ? f.name.toLowerCase() : null;
+  return settings.servers.filter((x) => x.name.toLowerCase() !== self).map((x) => ({ name: x.name, via: x.jump || '' }));
+}
+
+// Why the form's server can't go through another one ('' when it can): servers go through it (one
+// hop), or there's no saved server to go through.
+function jumpWhyNot() {
+  const f = settings.form;
+  const self = f && f.editing ? serverNamed(f.name) : null;
+  const others = self && self.jumpFor ? self.jumpFor : [];
+  if (others.length) {
+    return `${others.join(', ')} ${others.length === 1 ? 'goes' : 'go'} through ${self.name}, so ${self.name} connects ` +
+      'directly or through a proxy.';
+  }
+  if (!jumpChoices().some((c) => !c.via)) {
+    return 'To go through another server, add that server first: there\'s no saved server to go through yet (one that ' +
+      'connects directly or through a proxy).';
+  }
+  return '';
+}
+
+// Another server greyed, and why, under Connect (not twice: the Edit's own reason may say it).
+function renderJumpChoice() {
+  const why = jumpWhyNot();
+  const b = $('#f-proxy button[data-proxy="jump"]');
+  b.disabled = !!why;
+  const el = $('#jump-why');
+  el.textContent = bidiVisible(why);
+  el.hidden = !why || (settings.form && settings.form.routeWhy === why);
+}
+
+// The Through list, `chosen` selected: a name no saved server has (its jump host removed) shown as
+// it is, greyed, so the save says why; none chosen yet, "Choose a server…".
+function renderJumpList(chosen) {
+  const choices = jumpChoices();
+  const options = [];
+  if (!chosen) options.push('<option value="" disabled selected>Choose a server…</option>');
+  if (chosen && !choices.some((c) => c.name === chosen)) {
+    options.push(`<option value="${esc(chosen)}" disabled selected>${esc(chosen)} (not one to go through)</option>`);
+  }
+  for (const c of choices) {
+    options.push(`<option value="${esc(c.name)}"${c.via ? ' disabled' : ''}${c.name === chosen ? ' selected' : ''}>` +
+      `${esc(c.name)}${c.via ? ` (goes through ${esc(c.via)})` : ''}</option>`);
+  }
+  $('#f-jump').innerHTML = options.join('');
+}
+
+// The jump host chosen ('' none yet).
+function jumpOf() {
+  return settings.proxy === 'jump' ? $('#f-jump').value : '';
+}
+
+// Connect from and "Use only as a jump host" are the jump host's while Another server is chosen
+// (a bind there is refused, JUMPHOSTS.md 3.9; grab takes one jump host): greyed and emptied, what
+// they held kept for another choice.
+function holdForJump() {
+  const f = settings.form;
+  if (!f) return;
+  const on = settings.proxy === 'jump';
+  if (on && !f.held) {
+    f.held = { bind: $('#f-bind').value, jumpOnly: $('#f-jump-only').checked };
+    $('#f-bind').value = '';
+    $('#f-jump-only').checked = false;
+  } else if (!on && f.held) {
+    $('#f-bind').value = f.held.bind;
+    $('#f-jump-only').checked = f.held.jumpOnly;
+    f.held = null;
+  }
+  $('#f-bind').disabled = on;
+  $('#f-jump-only').disabled = on;
+  renderJumpHint();
+}
+
+// The hints that name the jump host and this server: Through's, Connect from's and the jump-only
+// switch's.
+function renderJumpHint() {
+  const f = settings.form;
+  if (!f) return;
+  const on = settings.proxy === 'jump';
+  const j = jumpOf() || 'the jump host';
+  const J = j.charAt(0).toUpperCase() + j.slice(1);
+  const name = (f.editing ? f.name : $('#f-name').value.trim()) || 'this server';
+  $('#jump-hint').textContent = bidiVisible(`grab logs in to ${j} first and connects to ${name} from there: write Host ` +
+    `and Port as ${j} sees them (often a private address). grab never goes around ${j}. ${J} logs in as its own card ` +
+    'says; its proxy, if it has one, carries the first step.');
+  const held = f.held || { bind: '', jumpOnly: false };
+  $('#f-bind').placeholder = on ? `set on ${j}` : 'any address';
+  $('#bind-hint').textContent = bidiVisible(on
+    ? `Through a jump host, connections leave this PC as ${j}'s do: set Connect from on ${j}.` +
+      (held.bind ? ` Saving leaves this server's own (${held.bind}) out.` : '')
+    : 'The address on this PC its connections leave from, such as a VPN\'s (blank: any).');
+  $('#jump-only-hint').textContent = on
+    ? 'A server that goes through another can\'t be a jump host itself (grab takes one jump host).' +
+      (held.jumpOnly ? ' Saving turns this off.' : '')
+    : 'Kept out of Browse, All servers and searches; Test only logs in.';
 }
 
 // The proxy's saved password stays only with the proxy and user it was typed for (as the backend
@@ -9030,15 +9201,15 @@ function setProxySecretPlaceholder() {
     : 'Only if the proxy wants one';
 }
 
-// Under Connect: why an Edit has to choose (no proxy offered), or where an offered one comes from.
+// Under Connect: why an Edit has to choose (routeStart), or where an offered proxy comes from.
 function renderProxyFrom() {
   const f = settings.form;
   const el = $('#proxy-from');
   const o = f && f.proxyOffer;
-  const choose = !!(f && f.editing && !o);
+  const choose = !!(f && f.editing && f.routeWhy);
   let text = '';
   if (choose) {
-    text = `${f.proxyWhy ? `${f.proxyWhy.replace(/\.$/, '')}. ` : ''}Choose Directly, SOCKS5 proxy or HTTP proxy.`;
+    text = f.routeWhy;
   } else if (o && o.from === 'kept') {
     text = `${f.name} goes through ${o.said}, kept in grab's store (from rclone, or a proxy line since removed): ` +
       'Save writes it into grab.conf.';
@@ -9059,8 +9230,12 @@ function openForm(name) {
   settings.form = { editing: !!s, name: s ? s.name : '', origAuth: known ? s.auth : null,
     origHost: known ? s.host : '', origUser: known ? s.user : '', origPort: known ? s.port : 22,
     origKey: known ? (s.keyFile || '') : '', secretSaved: !!known && s.secretSaved === true,
-    // What Connect starts from: a new server connects directly (PROXIES.md decision 2).
-    proxyOffer: s ? s.proxyOffer || null : null, proxyWhy: s ? s.proxyWhy || '' : '' };
+    // What Connect starts from: a new server connects directly (PROXIES.md decision 2); an Edit
+    // from its proxy or jump host (JUMPHOSTS.md 3.11), or nothing, with why (routeWhy).
+    proxyOffer: s ? s.proxyOffer || null : null, proxyWhy: s ? s.proxyWhy || '' : '',
+    jumpOffer: s ? s.jumpOffer || '' : '', routeWhy: '',
+    // Connect from and the jump-only switch as they were before Another server was chosen.
+    held: null };
   $('#form-title').textContent = s ? (known ? `Edit ${s.name}` : `Fill in ${s.name}'s connection details`) : 'Add a server';
   $('#f-name').value = s ? s.name : '';
   $('#f-name').disabled = !!s;
@@ -9078,6 +9253,9 @@ function openForm(name) {
   $('#f-bind').value = s && s.bind ? s.bind : '';
   $('#f-connect-timeout').value = s && s.connectTimeout !== null && s.connectTimeout !== undefined ? String(s.connectTimeout) : '';
   $('#f-io-timeout').value = s && s.ioTimeout !== null && s.ioTimeout !== undefined ? String(s.ioTimeout) : '';
+  $('#f-jump-only').checked = !!(s && s.jumpOnly);
+  $('#f-bind').disabled = false;
+  $('#f-jump-only').disabled = false;
   renderFormConnection();
   setAuth(known ? s.auth : 'password');
   const offer = settings.form.proxyOffer;
@@ -9086,7 +9264,11 @@ function openForm(name) {
   $('#f-proxy-port').value = via ? offer.port : '';
   $('#f-proxy-user').value = via ? offer.user : '';
   $('#f-proxy-secret').value = '';
-  setProxyKind(!s ? 'none' : offer ? offer.kind : null);
+  renderJumpList(settings.form.jumpOffer);
+  const start = routeStart(s);
+  settings.form.routeWhy = start.why;
+  renderJumpChoice();
+  setProxyKind(start.kind);
   renderProxyFrom();
   clearFieldErrors();
   showSettingsBanner('');
@@ -9132,10 +9314,16 @@ function submitForm() {
   clearFieldErrors();
   showSettingsBanner('');
   if (!settings.proxy) {
-    onServerError({ field: 'connect', message: 'choose how grab connects to it: Directly, SOCKS5 proxy or HTTP proxy' });
+    onServerError({ field: 'connect', message: 'choose how grab connects to it: Directly, SOCKS5 proxy, HTTP proxy or ' +
+      'Another server' });
     return;
   }
-  const via = settings.proxy !== 'none';
+  const through = jumpOf();
+  if (settings.proxy === 'jump' && !through) {
+    onServerError({ field: 'jump', message: 'choose the server to go through' });
+    return;
+  }
+  const via = settings.proxy === 'socks5' || settings.proxy === 'http';
   const msg = {
     type: 'serverSave',
     editing: settings.form.editing,
@@ -9156,6 +9344,10 @@ function submitForm() {
     proxyUser: via ? $('#f-proxy-user').value.trim() : '',
     // Blank keeps the saved one while the proxy and its user stay the same.
     proxySecret: via && !$('#f-proxy-secret').disabled ? $('#f-proxy-secret').value : '',
+    // With proxyKind "jump": the saved server to go through (JUMPHOSTS.md 3.11).
+    jump: through,
+    // Used only as a jump host (decision 5): never one that goes through another itself.
+    jumpOnly: settings.proxy !== 'jump' && $('#f-jump-only').checked,
     // The Connection group: blank (null) removes the server's own line.
     bind: $('#f-bind').value.trim(),
     connectTimeout: secondsOf('#f-connect-timeout'),
@@ -9164,7 +9356,8 @@ function submitForm() {
   send(msg);
   $('#f-secret').value = ''; // the backend holds it until the host key is trusted
   $('#f-proxy-secret').value = '';
-  setStatus(via ? `Checking the host key through the ${PROXY_KIND[settings.proxy]} proxy…` : 'Checking the host key…');
+  setStatus(through ? `Checking the host key through ${through}…`
+    : via ? `Checking the host key through the ${PROXY_KIND[settings.proxy]} proxy…` : 'Checking the host key…');
 }
 
 // ---- modal -------------------------------------------------------------------------------
@@ -9260,7 +9453,7 @@ function onServerError(msg) {
     const input = { name: '#f-name', host: '#f-host', port: '#f-port', user: '#f-user', keyFile: '#f-key',
       secret: '#f-secret', depth: '#f-depth', connections: '#f-conns', connect: '#f-proxy button',
       proxy: '#f-proxy-host', proxyPort: '#f-proxy-port', proxyUser: '#f-proxy-user',
-      proxySecret: '#f-proxy-secret', bind: '#f-bind', connectTimeout: '#f-connect-timeout',
+      proxySecret: '#f-proxy-secret', jump: '#f-jump', bind: '#f-bind', connectTimeout: '#f-connect-timeout',
       ioTimeout: '#f-io-timeout' }[msg.field];
     if (input) $(input).focus();
   } else if (settings.open) {
@@ -9291,11 +9484,14 @@ function onSettingsAction(act, name) {
   }
   if (act === 'default') return send({ type: 'serverDefault', name });
   if (act === 'remove') {
-    // Its pins in Quick access go too (PINS.md 3.4).
+    // Its pins in Quick access go too (PINS.md 3.4). Servers that go through it are said first
+    // (JUMPHOSTS.md 3.11): they won't connect until another way is chosen for them.
     const pinned = pinsOf(name).length > 0;
+    const s = settings.servers.find((x) => x.name === name);
+    const warning = s && s.removeWarning ? `<p class="remove-warning">${esc(s.removeWarning)}</p>` : '';
     showModal({
       title: `Remove ${name}?`,
-      html: `<p>grab forgets this server: its section in grab.conf, its saved password, its file list${pinned ? ', its pinned folders' : ''} and ` +
+      html: `${warning}<p>grab forgets this server: its section in grab.conf, its saved password, its file list${pinned ? ', its pinned folders' : ''} and ` +
         'what grab learned about it are deleted, and its host keys too unless another server uses that address. ' +
         'Files you already downloaded stay where they are, and rclone.conf isn\'t changed.</p>',
       ok: 'Remove',
@@ -10026,8 +10222,10 @@ $('#f-port').addEventListener('input', setSecretPlaceholder);
 $('#f-key').addEventListener('input', setSecretPlaceholder);
 $('#f-proxy').addEventListener('click', (ev) => {
   const b = ev.target.closest('button[data-proxy]');
-  if (b) setProxyKind(b.dataset.proxy);
+  if (b && !b.disabled) setProxyKind(b.dataset.proxy);
 });
+$('#f-jump').addEventListener('change', renderJumpHint);
+$('#f-name').addEventListener('input', renderJumpHint);
 for (const id of ['#f-proxy-host', '#f-proxy-port', '#f-proxy-user']) $(id).addEventListener('input', setProxySecretPlaceholder);
 $('#f-key-browse').addEventListener('click', () => send({ type: 'pickFile', current: $('#f-key').value.trim() }));
 $('#modal-ok').addEventListener('click', () => {

@@ -129,6 +129,14 @@ struct GrabConfig {
     // (RemoteSettings::jump_only), which no search, download or list goes to.
     [[nodiscard]] std::expected<const RemoteSettings*, std::string>
     select(const std::optional<std::string>& name) const;
+    // The servers the window lists (its server picker, Browse, All servers, their searches, list
+    // refreshes and Quick access): every one but those used only as a jump host (JUMPHOSTS.md
+    // decision 5), in grab.conf's order.
+    [[nodiscard]] std::vector<const RemoteSettings*> listed() const;
+    // The server the window starts on: `last`, the one it showed last, while it is listed ("*", All
+    // servers, while more than one is), else default_remote while listed, else the first one
+    // listed; "" when none is.
+    [[nodiscard]] std::string window_server(std::string_view last) const;
 };
 
 // "[Main] is used only as a jump host (jump_only in [Main]), so grab doesn't search, list or

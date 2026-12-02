@@ -153,6 +153,44 @@ TEST_CASE("jump_only: a server used only as a jump host is never selected, by -r
     CHECK_FALSE(parse_grab_config(*ini::parse("[Main]\njump_only = sometimes\n")).has_value());
 }
 
+TEST_CASE("jump_only: the window lists every server but those used only as a jump host, and never starts on one") {
+    const auto names = [](const GrabConfig& cfg) {
+        std::vector<std::string> out;
+        for (const auto* r : cfg.listed()) out.push_back(r->name);
+        return out;
+    };
+    // Its picker, Browse, All servers, their searches and refreshes: in grab.conf's order.
+    const auto cfg = parse_ok("[grab]\ndefault_remote = Box\n[Main]\nhost = m\njump_only = true\n[Box]\nhost = b\njump = Main\n"
+                              "[Lab]\nhost = l\njump = Main\n");
+    CHECK(names(cfg) == std::vector<std::string>{"Box", "Lab"});
+    // Where it starts: the one shown last while listed, All servers while more than one is, else the
+    // default, else the first listed.
+    CHECK(cfg.window_server("Lab") == "Lab");
+    CHECK(cfg.window_server("*") == "*");
+    CHECK(cfg.window_server("Main") == "Box");
+    CHECK(cfg.window_server("Gone") == "Box");
+    CHECK(cfg.window_server("") == "Box");
+    // A jump-only default (written by hand) isn't where it starts either.
+    const auto main_default = parse_ok("[grab]\ndefault_remote = Main\n[Main]\njump_only = true\n[Box]\n[Lab]\n");
+    CHECK(main_default.window_server("Main") == "Box");
+    CHECK(main_default.window_server("") == "Box");
+    // One server listed beside the jump host: no All servers.
+    const auto one = parse_ok("[Main]\njump_only = true\n[Box]\njump = Main\n");
+    CHECK(names(one) == std::vector<std::string>{"Box"});
+    CHECK(one.window_server("*") == "Box");
+    // Only a jump host: nothing listed, nowhere to start; no server at all, the same.
+    const auto only = parse_ok("[Main]\njump_only = true\n");
+    CHECK(only.listed().empty());
+    CHECK(only.window_server("Main").empty());
+    CHECK(only.window_server("*").empty());
+    CHECK(parse_ok("[grab]\n").window_server("*").empty());
+    // Without jump-only servers every server is listed, as before.
+    const auto plain = parse_ok("[a]\n[b]\n");
+    CHECK(names(plain) == std::vector<std::string>{"a", "b"});
+    CHECK(plain.window_server("*") == "*");
+    CHECK(plain.window_server("x") == "a");
+}
+
 TEST_CASE("rclone.conf sftp remote is read for the ssh step") {
     auto doc = ini::parse("[hetzner]\n"
                           "type = sftp\n"

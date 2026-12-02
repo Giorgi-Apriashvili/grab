@@ -437,6 +437,24 @@ GrabConfig::select(const std::optional<std::string>& name) const {
                        available());
 }
 
+std::vector<const RemoteSettings*> GrabConfig::listed() const {
+    std::vector<const RemoteSettings*> out;
+    for (const auto& r : remotes) {
+        if (!r.jump_only) out.push_back(&r);
+    }
+    return out;
+}
+
+std::string GrabConfig::window_server(std::string_view last) const {
+    const auto shown = listed();
+    const auto has = [&](std::string_view name) {
+        return std::ranges::any_of(shown, [&](const RemoteSettings* r) { return r->name == name; });
+    };
+    if (has(last) || (last == "*" && shown.size() > 1)) return std::string(last);
+    if (default_remote && has(*default_remote)) return *default_remote;
+    return shown.empty() ? std::string() : shown.front()->name;
+}
+
 std::string jump_only_text(std::string_view name) {
     return std::format("[{}] is used only as a jump host (jump_only in [{}]), so grab doesn't search, list or download "
                        "there",

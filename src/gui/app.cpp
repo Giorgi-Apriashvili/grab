@@ -32,6 +32,7 @@
 #include "remote.hpp"
 #include "resources.hpp"
 #include "schedule.hpp"
+#include "server_ops.hpp"
 #include "space.hpp"
 #include "speed.hpp"
 #include "ssh.hpp"
@@ -1042,10 +1043,9 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
     } else if (type == "refreshLists") {
         const std::string remote = msg->string_of("remote").value_or("");
         if (remote == "*") {
+            // Not one used only as a jump host: nothing is listed there (JUMPHOSTS.md decision 5).
             if (auto cfg = load_grab_config(config_path_)) {
-                for (const auto& r : cfg->remotes) {
-                    if (!r.jump_only) start_refresh(r.name, true); // nothing is listed there
-                }
+                for (const auto* r : cfg->listed()) start_refresh(r->name, true);
             }
         } else if (!remote.empty()) {
             start_refresh(remote, true);
@@ -1292,14 +1292,15 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
 
 namespace {
 
-// The pins as the page takes them (init.pins, "pins"): {server: [{path, name?}]}, of grab.conf's
-// servers only, in its order; none while grab.conf can't be read.
+// The pins as the page takes them (init.pins, "pins"): {server: [{path, name?}]}, of the servers the
+// window lists only (GrabConfig::listed: not one used only as a jump host, whose pins stay in the
+// file), in grab.conf's order; none while grab.conf can't be read.
 Value pins_json(const pins::Pins& all, const std::expected<GrabConfig, std::string>& cfg) {
     Value out = Value::make_object();
     if (!cfg) return out;
-    for (const auto& r : cfg->remotes) {
-        const auto it = all.find(r.name);
-        if (it == all.end() || out.find(r.name) != nullptr) continue;
+    for (const auto* r : cfg->listed()) {
+        const auto it = all.find(r->name);
+        if (it == all.end() || out.find(r->name) != nullptr) continue;
         Value list = Value::make_array();
         for (const pins::Pin& p : it->second) {
             Value e = Value::make_object();
@@ -1307,7 +1308,7 @@ Value pins_json(const pins::Pins& all, const std::expected<GrabConfig, std::stri
             if (!p.name.empty()) e.set("name", str(p.name));
             list.push(std::move(e));
         }
-        out.set(r.name, std::move(list));
+        out.set(r->name, std::move(list));
     }
     return out;
 }
@@ -1467,11 +1468,13 @@ void App::send_init() {
     if (!cfg) {
         init.set("configError", str(cfg.error()));
     } else {
-        for (const auto& r : cfg->remotes) {
+        // Not one used only as a jump host (JUMPHOSTS.md decision 5): the picker, Browse and All
+        // servers never show it, nor start on it.
+        for (const auto* r : cfg->listed()) {
             Value entry = Value::make_object();
-            entry.set("name", str(r.name));
+            entry.set("name", str(r->name));
             // Without the import, which the settings thread runs: this is the UI thread.
-            auto ctx = engine::load_context(config_path_, r.name, false);
+            auto ctx = engine::load_context(config_path_, r->name, false);
             if (ctx) {
                 entry.set("host", str(ctx->remote.host));
                 entry.set("user", str(ctx->remote.user));
@@ -1482,12 +1485,7 @@ void App::send_init() {
             }
             remotes.push(std::move(entry));
         }
-        auto has = [&](const std::string& name) {
-            return std::ranges::any_of(cfg->remotes, [&](const auto& r) { return r.name == name; });
-        };
-        if (has(state_.last_remote) || (state_.last_remote == "*" && cfg->remotes.size() > 1)) selected = state_.last_remote;
-        else if (cfg->default_remote && has(*cfg->default_remote)) selected = *cfg->default_remote;
-        else if (!cfg->remotes.empty()) selected = cfg->remotes.front().name;
+        selected = cfg->window_server(state_.last_remote);
     }
     init.set("remotes", std::move(remotes));
     init.set("remote", str(selected));
@@ -1561,9 +1559,7 @@ void App::run_search(int id, const std::string& remote, const engine::SearchRequ
             auto cfg = load_grab_config(config_path_);
             if (!cfg) return fail(cfg.error(), false);
             // Not one used only as a jump host (JUMPHOSTS.md decision 5).
-            for (const auto& r : cfg->remotes) {
-                if (!r.jump_only) servers.push_back(r.name);
-            }
+            for (const auto* r : cfg->listed()) servers.push_back(r->name);
         } else {
             servers.push_back(remote);
         }
@@ -2591,6 +2587,20 @@ void App::post_servers(const server_ops::Env& env) const {
         }
         v.set("proxyOffer", std::move(o));
         v.set("proxyWhy", str(offer.why));
+        // Its jump host (JUMPHOSTS.md 3.11): the `jump` line as written ("" none; one grab can't
+        // follow is said in "guard"), the servers whose line names this one, and whether it is used
+        // only as a jump host. What Edit starts from (server_ops::edit_jump): the line in the jump
+        // host's own spelling, or "jumpLost" when grab's copy of a jump host is kept with no line
+        // (the Edit has to choose); and what Remove says first when servers go through it.
+        v.set("jump", str(s.jump));
+        Value through = Value::make_array();
+        for (const auto& other : s.jump_for) through.push(str(other));
+        v.set("jumpFor", std::move(through));
+        v.set("jumpOnly", Value::make_bool(s.jump_only));
+        const auto jump = server_ops::edit_jump(env, s.name, store);
+        v.set("jumpOffer", str(jump.jump));
+        v.set("jumpLost", Value::make_bool(!jump.lost.empty()));
+        v.set("removeWarning", str(server_ops::remove_warning(env, s.name)));
         items.push(std::move(v));
     }
     Value msg = Value::make_object();
@@ -2665,9 +2675,15 @@ void App::save_server(const Value& msg) {
     }
     // Shared so the task below stays copyable; wiped whichever way this ends.
     auto secret = std::make_shared<Secret>(msg.string_of("secret").value_or(""));
-    // The route, always given (PROXIES.md decision 5, as `grab server` asks it); its password apart
-    // from `s`, which is copied around.
-    s.proxy = proxy_of(msg);
+    // The route, always given (PROXIES.md decision 5, as `grab server` asks it): directly, a proxy, or
+    // "jump", another saved server as the jump host (JUMPHOSTS.md decision 4; "" none). The proxy's
+    // password apart from `s`, which is copied around.
+    const bool through = msg.string_of("proxyKind") == "jump";
+    const std::string jump = through ? std::string(util::trim(msg.string_of("jump").value_or(""))) : std::string();
+    s.proxy = through ? std::optional(proxy::Proxy{}) : proxy_of(msg);
+    s.jump = jump;
+    // Used only as a jump host (decision 5), always given by the form.
+    s.jump_only = bool_of(msg, "jumpOnly");
     auto proxy_secret = std::make_shared<Secret>(msg.string_of("proxySecret").value_or(""));
     if (!s.proxy || s.proxy->kind == proxy::Kind::none || s.proxy->user.empty()) proxy_secret->wipe(); // sent only with a user
 
@@ -2681,7 +2697,10 @@ void App::save_server(const Value& msg) {
     if (!editing) {
         if (auto why = servers::validate_name(s.name)) return invalid("name", *why);
     }
-    if (!s.proxy) return invalid("connect", "choose how grab connects to it: Directly, SOCKS5 proxy or HTTP proxy");
+    if (!s.proxy) {
+        return invalid("connect", "choose how grab connects to it: Directly, SOCKS5 proxy, HTTP proxy or Another server");
+    }
+    if (through && jump.empty()) return invalid("jump", "choose the server to go through");
     if (s.max_depth < 1 || s.max_depth > 64) return invalid("depth", "a number from 1 to 64");
     if (const int conns = int_of(msg, "connections"); conns != 0) { // 0 or missing: automatic
         if (conns < 1 || conns > 64) return invalid("connections", "a number from 1 to 64, or blank for automatic");
@@ -2745,13 +2764,20 @@ void App::save_server(const Value& msg) {
             if (auto why = server_ops::name_taken(*env, s.name)) return invalid("name", *why);
             if (s.auth == servers::Auth::password && p.secret.empty()) return invalid("secret", "enter the password");
         }
+        // The jump host chosen, as the fetch through it and the save take it (JUMPHOSTS.md 3.11): a
+        // saved server grab connects to, with no jump host of its own, its key trusted first.
+        if (s.jump && !s.jump->empty()) {
+            if (auto problem = server_ops::check_jump_field(*env, s.name, *s.jump)) {
+                return invalid(problem->field.c_str(), problem->why);
+            }
+        }
         if (!need_keys) return apply_pending(std::move(p), stop);
 
-        // The server's bind and connect time, through the proxy the form gives with the password
-        // typed (else, for an Edit, the one saved for that very proxy and user); refused for a
-        // server grab doesn't connect to (an inherited RCLONE_SFTP_SOCKS_PROXY covers a new one
-        // too), before anything dials. An Edit sets an unreadable store aside, so that doesn't
-        // stop its fetch.
+        // The server's bind and connect time, through the jump host the form gives, or through the
+        // proxy it gives with the password typed (else, for an Edit, the one saved for that very
+        // proxy and user); refused for a server grab doesn't connect to (an inherited
+        // RCLONE_SFTP_SOCKS_PROXY covers a new one too), before anything dials. An Edit sets an
+        // unreadable store aside, so that doesn't stop its fetch.
         auto reach = server_ops::reach_for_save(*env, WithProxyPassword(p.server, p.proxy_secret.value()).get());
         if (!reach) return settings_error(reach.error());
         auto keys = server_ops::scan_host_keys(s.host, s.port, stop, *reach);
@@ -2845,8 +2871,11 @@ void App::test_server(const std::string& name, std::stop_token stop) {
         v.set("unusable", str(result->unusable));
         v.set("grabSearch", str(result->grab_search));
         v.set("checksums", str(result->checksums));
-        // The proxy the login went through (never its password): "the SOCKS5 proxy 127.0.0.1:9050".
-        v.set("through", str(proxy::said(result->proxy)));
+        // The route the login went through (never a proxy's password): "the SOCKS5 proxy
+        // 127.0.0.1:9050", or the jump host's name (JUMPHOSTS.md 3.11), also when it refused first.
+        v.set("through", str(!result->jump.empty() ? result->jump : proxy::said(result->proxy)));
+        // A server used only as a jump host (decision 5): its Test only logged in.
+        v.set("loginOnly", Value::make_bool(result->login_only));
         // What the server agreed to (decision 3): its key exchange, host key, cipher and MAC
         // ("" where the cipher carries its own integrity).
         if (!result->agreed.kex.empty()) {

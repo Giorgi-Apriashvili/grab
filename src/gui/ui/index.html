@@ -257,18 +257,28 @@
               <div class="hint" id="secret-hint"></div>
               <div class="field-error" data-for="secret"></div></div>
 
-            <!-- The route (PROXIES.md 3.5): directly, or through a SOCKS5 or HTTP proxy grab never goes
-                 around. An Edit starts from what a save would keep (the backend's proxyOffer). -->
+            <!-- The route (PROXIES.md 3.5, JUMPHOSTS.md 3.11): directly, through a SOCKS5 or HTTP proxy,
+                 or through another saved server (the jump host), none of which grab ever goes around. An
+                 Edit starts from what a save would keep (the backend's proxyOffer and jumpOffer). -->
             <span class="grid-label" id="proxy-label">Connect</span>
             <div>
-              <div class="segmented" id="f-proxy" role="radiogroup" aria-labelledby="proxy-label">
+              <div class="segmented connect-set" id="f-proxy" role="radiogroup" aria-labelledby="proxy-label">
                 <button type="button" data-proxy="none" role="radio">Directly</button>
                 <button type="button" data-proxy="socks5" role="radio">SOCKS5 proxy</button>
                 <button type="button" data-proxy="http" role="radio">HTTP proxy</button>
+                <button type="button" data-proxy="jump" role="radio" aria-describedby="jump-why">Another server</button>
               </div>
+              <div class="hint" id="jump-why" hidden></div>
               <div class="hint proxy-from" id="proxy-from" hidden></div>
               <div class="field-error" data-for="connect"></div>
             </div>
+
+            <!-- Through another server (JUMPHOSTS.md decision 4): one of the saved servers, never this one;
+                 one that goes through another itself is greyed (grab takes one jump host). -->
+            <label for="f-jump" data-through-only>Through</label>
+            <div data-through-only><select id="f-jump" aria-describedby="jump-hint"></select>
+              <div class="hint" id="jump-hint"></div>
+              <div class="field-error" data-for="jump"></div></div>
 
             <label for="f-proxy-host" data-proxy-only>Proxy</label>
             <div class="inline" data-proxy-only>
@@ -311,8 +321,8 @@
             <div class="hint form-group-hint">This server's own. Blank: as in Settings → Connection.</div>
 
             <label for="f-bind">Connect from</label>
-            <div><input id="f-bind" type="text" spellcheck="false" placeholder="any address">
-              <div class="hint">The address on this PC its connections leave from, such as a VPN's (blank: any).</div>
+            <div><input id="f-bind" type="text" spellcheck="false" placeholder="any address" aria-describedby="bind-hint">
+              <div class="hint" id="bind-hint">The address on this PC its connections leave from, such as a VPN's (blank: any).</div>
               <div class="field-error" data-for="bind"></div></div>
 
             <label for="f-connect-timeout">Connecting</label>
@@ -324,6 +334,18 @@
             <div><span class="form-text">Give up if nothing comes for</span> <input id="f-io-timeout" type="text" inputmode="numeric" class="num">
               <span class="hint inline-hint" id="f-io-hint">seconds</span>
               <div class="field-error" data-for="ioTimeout"></div></div>
+
+            <!-- JUMPHOSTS.md decision 5: grab.conf's jump_only. Greyed while this server goes through another
+                 itself (grab takes one jump host). -->
+            <span class="grid-label">Jump host</span>
+            <div>
+              <label class="switch">
+                <input id="f-jump-only" type="checkbox" role="switch" aria-describedby="jump-only-hint">
+                <span class="track" aria-hidden="true"></span>
+                <span>Use only as a jump host</span>
+              </label>
+              <div class="hint" id="jump-only-hint">Kept out of Browse, All servers and searches; Test only logs in.</div>
+            </div>
           </div>
           <div class="form-actions">
             <span class="muted small">Saving first checks the server's host key.</span>

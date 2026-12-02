@@ -310,6 +310,8 @@ TEST_CASE("jump hosts: Trust and an Edit's fetch go through the jump host, trust
     const auto tested = server_ops::test_connection(s.env(), "Box");
     REQUIRE(tested.has_value());
     CHECK(tested->grab_error == untrusted);
+    // Its route said with the refusal (the window's "✗ Connection through Main failed: ...").
+    CHECK(tested->jump == "Main");
     Scratch::pins(std::format("jump.invalid {}\n", key));
     for (const auto purpose : {server_ops::Purpose::trust, server_ops::Purpose::edit}) {
         const auto reach = server_ops::reach_for(s.env(), "Box", purpose);
@@ -450,6 +452,64 @@ TEST_CASE("jump hosts: the jump host answered at the prompt is checked as the sa
     CHECK(server_ops::check_jump(env, "New", "a\tb").error_or("").contains("control"));
 }
 
+// ---- the window (chunk 2) -------------------------------------------------------------------------
+
+TEST_CASE("jump hosts: the window's Save says each problem of the jump host beside its Through list") {
+    Scratch s;
+    s.write(std::string(main_conf) + "\n[Box]\nhost = box.invalid\nport = 23\nuser = giorgi\nauth = agent\njump = Main\n"
+                                     "\n[Bare]\nport = 22\n");
+    const auto env = s.env();
+    const auto why = [&](std::string_view name, std::string_view jump) {
+        const auto p = server_ops::check_jump_field(env, name, jump);
+        if (!p) return std::string("ok");
+        CHECK(p->field == "jump");
+        return p->why;
+    };
+    CHECK(why("New", "") == "choose the server to go through");
+    CHECK(why("New", " ") == "choose the server to go through");
+    CHECK(why("New", "Mian") == "there's no server called Mian");
+    CHECK(why("New", "new") == "a server can't be its own jump host");
+    CHECK(why("New", "Box") == "Box goes through Main itself, and grab takes one jump host: choose Main, or connect Box directly");
+    CHECK(why("Main", "Bare") == "Box goes through Main, so Main connects directly or through a proxy");
+    CHECK(why("New", "Bare").starts_with("[New] goes through Bare, which grab doesn't connect to: [Bare] has no connection details"));
+    // Not trusted yet: what to do, in the window's words (nothing dialled); in any case as written.
+    CHECK(why("New", "Main") == "Main's host key isn't trusted yet: Trust Main first (Trust… on Main's card)");
+    CHECK(why("New", "main") == "Main's host key isn't trusted yet: Trust Main first (Trust… on Main's card)");
+    CHECK(why("Box", "Main") == "Main's host key isn't trusted yet: Trust Main first (Trust… on Main's card)");
+    Scratch::pins(std::format("jump.invalid {}\n", key));
+    CHECK(why("New", "main") == "ok");
+    CHECK(why("Box", "Main") == "ok");
+}
+
+TEST_CASE("jump hosts: the window's list offers each Edit its jump host from one read of grab's store") {
+    Scratch s;
+    s.write(std::string(main_conf) + "\n[Box]\nhost = box.invalid\nport = 23\nuser = giorgi\nauth = agent\njump = main\n"
+                                     "\n[Lab]\nhost = lab.invalid\nport = 23\nuser = giorgi\nauth = agent\n");
+    REQUIRE(passwords::save(s.store(), {{"Lab", {{std::string(guard::jump_copy_key),
+                                                   passwords::Secret{.binding = login("giorgi", "lab.invalid", 23),
+                                                                     .value = "ssh -J dragon@jump.invalid:22 -p 23 "
+                                                                              "giorgi@lab.invalid"}}}}}));
+    const auto env = s.env();
+    const auto store = passwords::load(env.passwords);
+    REQUIRE(store.has_value());
+    // As edit_jump reads it itself: the line in the jump host's spelling, a copy kept with no line.
+    for (const auto& name : {"Box", "Lab", "Main"}) {
+        CAPTURE(name);
+        const auto given = server_ops::edit_jump(env, name, store);
+        const auto own = server_ops::edit_jump(env, name);
+        CHECK(given.jump == own.jump);
+        CHECK(given.lost == own.lost);
+        CHECK(given.servers == own.servers);
+        CHECK(given.why_not == own.why_not);
+    }
+    CHECK(server_ops::edit_jump(env, "Box", store).jump == "Main");
+    CHECK(server_ops::edit_jump(env, "Lab", store).lost.starts_with("[Lab] has a jump host kept in grab's store"));
+    // The store as given: one that couldn't be read keeps nothing to say.
+    const std::expected<passwords::Store, std::string> unread(std::unexpect, "fake: can't be read");
+    CHECK(server_ops::edit_jump(env, "Lab", unread).lost.empty());
+    CHECK(server_ops::edit_jump(env, "Lab", passwords::Store{}).lost.empty());
+}
+
 TEST_CASE("jump hosts: grab server list's and test's words for the route, the jump host and Remove's warning") {
     Scratch s;
     s.write(std::string(main_conf) + "\n[Box]\nhost = 10.0.0.5\nuser = giorgi\nauth = agent\njump = Main\n"
@@ -562,6 +622,25 @@ TEST_CASE("jump hosts: an Edit of a section only its jump line refuses saves fro
         CHECK(section.contains("\nmd5sum_command = md5sum\n"));
         CHECK(section.contains("\npath_override = /srv\n"));
     }
+}
+
+TEST_CASE("jump hosts: a server used only as a jump host is never listed as the default, not even the only one") {
+    Scratch s;
+    s.write("[J]\nhost = j.invalid\nuser = u\nauth = agent\njump_only = true\n");
+    auto list = server_ops::list_servers(s.env());
+    REQUIRE(list.size() == 1);
+    CHECK_FALSE(list[0].is_default);
+    CHECK(list[0].jump_only);
+    s.write("[grab]\ndefault_remote = J\n\n[J]\nhost = j.invalid\nuser = u\nauth = agent\njump_only = true\n\n"
+            "[B]\nhost = b.invalid\nuser = u\nauth = agent\njump = J\n");
+    list = server_ops::list_servers(s.env());
+    REQUIRE(list.size() == 2);
+    CHECK_FALSE(list[0].is_default);
+    CHECK_FALSE(list[1].is_default);
+    s.write("[A]\nhost = a.invalid\nuser = u\nauth = agent\n");
+    list = server_ops::list_servers(s.env());
+    REQUIRE(list.size() == 1);
+    CHECK(list[0].is_default);
 }
 
 TEST_CASE("jump hosts: a jump-only server's Test only logs in, and its line says so") {

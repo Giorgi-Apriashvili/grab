@@ -2757,7 +2757,7 @@ try {
     closeForm();
     check('route: a server refused for its proxies says why as refusals do, offers no Trust, and its Edit has to choose',
       [statusOf('two'), !!card('two').querySelector('[data-act="trust"]'), !!card('two').querySelector('[data-act="edit"]'), twoForm],
-      [`✗ Not usable: ${twoWhy}`, false, true, [[], false, `${twoWhy}. Choose Directly, SOCKS5 proxy or HTTP proxy.`, true]]);
+      [`✗ Not usable: ${twoWhy}`, false, true, [[], false, `${twoWhy}. Choose Directly, SOCKS5 proxy, HTTP proxy or Another server.`, true]]);
 
     settings.tests = { px: { pending: true }, plain: { pending: true } };
     renderServers();
@@ -2785,7 +2785,7 @@ try {
       [['none'], false, true]);
     check('form: Connect is a radio group named by its label', [$('#f-proxy').getAttribute('role'), $(`#${$('#f-proxy').getAttribute('aria-labelledby')}`).textContent,
       [...$('#f-proxy').querySelectorAll('button')].map((x) => [x.getAttribute('role'), x.textContent])],
-    ['radiogroup', 'Connect', [['radio', 'Directly'], ['radio', 'SOCKS5 proxy'], ['radio', 'HTTP proxy']]]);
+    ['radiogroup', 'Connect', [['radio', 'Directly'], ['radio', 'SOCKS5 proxy'], ['radio', 'HTTP proxy'], ['radio', 'Another server']]]);
     $('#f-name').value = 'np';
     $('#f-host').value = 'x.example';
     $('#f-user').value = 'u';
@@ -2883,7 +2883,7 @@ try {
     submitForm();
     check('edit: Save with no Connect chosen is refused beside it, nothing sent',
       [sent.length, $('.field-error[data-for="connect"]').textContent, document.activeElement === $('#f-proxy button')],
-      [0, 'choose how grab connects to it: Directly, SOCKS5 proxy or HTTP proxy', true]);
+      [0, 'choose how grab connects to it: Directly, SOCKS5 proxy, HTTP proxy or Another server', true]);
     $('#f-proxy button[data-proxy="none"]').click();
     submitForm();
     check('edit: once chosen it goes', routeOf(lastSave()), ['none', '', 0, '', '']);
@@ -2905,6 +2905,272 @@ try {
     onHostKeys(keysMsg({ kind: 'trust', name: 'px' }));
     check('trust: directly, or every key pinned already: no note', !!$('#modal-body .proxy-note'), false);
     closeModal(false);
+
+    settings.servers = serversWas;
+    settings.tests = {};
+    settings.form = null;
+    renderServers();
+    document.activeElement.blur();
+    $('#settings-view').hidden = viewWas;
+    settings.open = openWas;
+    setStatus('');
+    sent.length = 0;
+  }
+
+  // ---- Settings → a server's route through another server (JUMPHOSTS.md 3.11, chunk 2) ----------
+  // The cards say the jump host a server goes through, the servers a jump host carries and a
+  // jump-only one; a test says its jump host and a jump-only server's login only; the form's
+  // fourth Connect choice with its Through list (not itself, one that goes through another greyed),
+  // its hint, "Connect from" and the jump-only switch greyed while it's chosen (what they held put
+  // back), Another server greyed on a jump host's own form and with nothing to go through, the jump
+  // host's errors beside the list, Edit's start from what a save keeps (or a choice to make), the
+  // jump-only switch sent, Remove's warning for a jump host, Trust's note read through one.
+  {
+    const viewWas = $('#settings-view').hidden;
+    const openWas = settings.open;
+    const serversWas = settings.servers;
+    $('#settings-view').hidden = false; // shown, so its fields take focus
+    settings.open = true;
+    const direct = { kind: 'none', host: '', port: 0, user: '', said: '', from: '', passwordSaved: false };
+    const srv = (over) => ({ name: 'x', isDefault: false, roots: [], depth: 4, maxConnections: null, autoConnections: 12,
+      error: '', host: 'x.example', user: 'u', port: 22, auth: 'agent', keyFile: '', search: 'find', pinned: true, guard: '',
+      connectionKeys: '', bind: '', connectTimeout: null, ioTimeout: null, secretSaved: null, route: '', routeFrom: '',
+      proxyOffer: direct, proxyWhy: '', jump: '', jumpFor: [], jumpOnly: false, jumpOffer: '', jumpLost: false,
+      removeWarning: '', ...over });
+    const mainWarning = 'Box and Lab go through Main. After removing Main they won\'t connect until you choose another way ' +
+      'for them in Edit.';
+    const fixture = () => [
+      srv({ name: 'Main', isDefault: true, host: '65.21.224.123', port: 39909, user: 'dragon', jumpFor: ['Box', 'Lab'],
+        removeWarning: mainWarning }),
+      srv({ name: 'Box', host: '10.0.0.5', user: 'giorgi', jump: 'Main', jumpOffer: 'Main' }),
+      srv({ name: 'Lab', host: '10.0.0.6', jump: 'Main', jumpOffer: 'Main', bind: '', connectionKeys: '' }),
+      srv({ name: 'Pi', host: 'pi.example', bind: '10.0.0.2', connectionKeys: 'bind 10.0.0.2' }),
+    ];
+    settings.servers = fixture();
+    settings.tests = {};
+    settings.form = null;
+    renderServers();
+    const card = (name) => [...document.querySelectorAll('#server-list .server')].find((c) => c.querySelector('.server-name').textContent === name);
+    const meta = (name) => card(name).querySelector('.server-meta').textContent;
+    const statusOf = (name) => card(name).querySelector('.server-status').textContent;
+    const badges = (name) => [...card(name).querySelectorAll('.badge')].map((b) => b.textContent);
+    const acts = (name) => [...card(name).querySelectorAll('button[data-act]')].map((b) => b.dataset.act);
+    const kindOn = () => [...$('#f-proxy').querySelectorAll('button')].filter((x) => x.getAttribute('aria-checked') === 'true').map((x) => x.dataset.proxy);
+    const throughShown = () => [...document.querySelectorAll('[data-through-only]')].map((el) => !el.hidden);
+    const options = () => [...$('#f-jump').options].map((o) => [o.value, o.textContent, o.disabled]);
+    const pick = (v) => { $('#f-jump').value = v; $('#f-jump').dispatchEvent(new Event('change', { bubbles: true })); };
+    const type = (id, v) => { $(id).value = v; $(id).dispatchEvent(new Event('input', { bubbles: true })); };
+    const lastSave = () => { const m = sent.filter((x) => x.type === 'serverSave'); return m[m.length - 1]; };
+    const jumpBtn = () => $('#f-proxy button[data-proxy="jump"]');
+    const token = (name) => {
+      const probe = document.createElement('span');
+      probe.style.color = `var(--${name})`;
+      document.body.append(probe);
+      const c = getComputedStyle(probe).color;
+      probe.remove();
+      return c;
+    };
+
+    // The cards.
+    check('jump: a card says the jump host it goes through after the login\'s address',
+      [meta('Box').startsWith('giorgi@10.0.0.5:22 · through Main · ssh-agent · searched '), meta('Pi').includes('through')], [true, false]);
+    check('jump: a jump host\'s card says whom it carries; the rest say nothing of it',
+      [meta('Main').startsWith('dragon@65.21.224.123:39909 · jump host for Box, Lab · ssh-agent · searched '),
+        meta('Box').includes('jump host'), meta('Pi').includes('jump host')], [true, false, false]);
+    settings.servers[0].jumpOnly = true;
+    settings.servers[0].isDefault = false;
+    renderServers();
+    check('jump: a jump-only server says so beside its name, and says no searches, downloads or Make default',
+      [badges('Main'), meta('Main'), acts('Main'), acts('Pi').includes('default')],
+      [['jump host only'], 'dragon@65.21.224.123:39909 · jump host for Box, Lab · ssh-agent', ['test', 'edit', 'remove'], true]);
+    settings.servers[0].jumpOnly = false;
+    settings.servers[0].pinned = false;
+    renderServers();
+    check('jump: behind a jump host not trusted yet, the card says to trust it first; its own card the usual line',
+      [statusOf('Box'), statusOf('Main').startsWith('⚠ Host key not trusted yet'), card('Box').querySelectorAll('.warn').length],
+      ['✓ Host key pinned⚠ Main\'s host key isn\'t trusted yet: Trust Main first, as Box goes through it.', true, 1]);
+    settings.servers[0].pinned = true;
+    const refused = '[Box] goes through Main, which grab doesn\'t connect to: [Main] has no connection details';
+    settings.servers[1].guard = refused;
+    renderServers();
+    check('jump: a jump host grab can\'t go through: Not usable, naming the hop, no Trust',
+      [statusOf('Box'), acts('Box').includes('trust')], [`✗ Not usable: ${refused}`, false]);
+    settings.servers = fixture();
+
+    // The test line.
+    settings.tests = { Box: { pending: true } };
+    renderServers();
+    const testedLine = (over) => ({ type: 'serverTested', ok: true, grabOk: true, grabError: '', unusable: '', grabSearch: 'with find',
+      checksums: 'checksums: md5sum', through: '', loginOnly: false, ...over });
+    const pending = statusOf('Box');
+    settings.tests = {
+      Box: testedLine({ name: 'Box', through: 'Main' }),
+      Lab: testedLine({ name: 'Lab', ok: false, grabOk: false, grabSearch: '', checksums: '', through: 'Main',
+        grabError: 'Main couldn\'t reach 10.0.0.6:22 (is the server up, and is that its address as Main sees it?)' }),
+      Pi: testedLine({ name: 'Pi', ok: false, grabOk: false, grabSearch: '', checksums: '', through: 'Main',
+        grabError: 'the jump host Main: can\'t reach 65.21.224.123:39909: connection refused (is it running?)' }),
+      Main: testedLine({ name: 'Main', grabSearch: '', checksums: '', loginOnly: true,
+        agreed: { kex: 'curve25519-sha256', hostKey: 'ssh-ed25519', cipher: 'chacha20-poly1305@openssh.com', mac: '' } }),
+    };
+    renderServers();
+    check('jump: Test says its jump host under way, OK through it, a failure naming the hop, a jump-only login only',
+      [pending, statusOf('Box'), statusOf('Lab'), statusOf('Pi'), statusOf('Main')],
+      ['✓ Host key pinnedTesting the connection through Main…',
+        '✓ Host key pinned✓ Connection OK through Main · home folder listed · searches with find · checksums: md5sum',
+        '✓ Host key pinned✗ Connection through Main failed: Main couldn\'t reach 10.0.0.6:22 (is the server up, and is that its address as Main sees it?)',
+        '✓ Host key pinned✗ Connection through Main failed: the jump host Main: can\'t reach 65.21.224.123:39909: connection refused (is it running?)',
+        '✓ Host key pinned✓ Connection OK · logged in (used only as a jump host) · agreed: curve25519-sha256 · ssh-ed25519 · chacha20-poly1305@openssh.com']);
+    settings.tests = {};
+    renderServers();
+
+    // Add: the fourth choice and its list.
+    openForm(null);
+    check('jump form: a new server starts directly, Through hidden; Another server a radio of Connect, named and described',
+      [kindOn(), throughShown(), jumpBtn().getAttribute('role'), jumpBtn().textContent, jumpBtn().disabled, jumpBtn().tabIndex,
+        jumpBtn().getAttribute('aria-describedby'), $('label[for="f-jump"]').textContent, $('#f-jump').getAttribute('aria-describedby')],
+      [['none'], [false, false], 'radio', 'Another server', false, 0, 'jump-why', 'Through', 'jump-hint']);
+    $('#f-name').value = 'Nw';
+    $('#f-host').value = '10.0.0.9';
+    $('#f-user').value = 'u';
+    $('#f-auth button[data-auth="agent"]').click();
+    type('#f-bind', '10.0.0.2');
+    $('#f-jump-only').checked = true;
+    jumpBtn().click();
+    check('jump form: Another server shows Through: the saved servers in order, one that goes through another greyed, none chosen yet',
+      [kindOn(), throughShown(), options(), $('#f-jump').value],
+      [['jump'], [true, true], [['', 'Choose a server…', true], ['Main', 'Main', false], ['Box', 'Box (goes through Main)', true],
+        ['Lab', 'Lab (goes through Main)', true], ['Pi', 'Pi', false]], '']);
+    check('jump form: Connect from and the jump-only switch are the jump host\'s: greyed, emptied, why said',
+      [$('#f-bind').disabled, $('#f-bind').value, $('#f-bind').placeholder, $('#bind-hint').textContent,
+        $('#f-jump-only').disabled, $('#f-jump-only').checked, $('#jump-only-hint').textContent],
+      [true, '', 'set on the jump host',
+        'Through a jump host, connections leave this PC as the jump host\'s do: set Connect from on the jump host. Saving leaves ' +
+        'this server\'s own (10.0.0.2) out.', true, false,
+        'A server that goes through another can\'t be a jump host itself (grab takes one jump host). Saving turns this off.']);
+    sent.length = 0;
+    submitForm();
+    check('jump form: Save with no server chosen is refused beside the list, which takes the focus; nothing sent',
+      [sent.length, $('.field-error[data-for="jump"]').textContent, document.activeElement === $('#f-jump')],
+      [0, 'choose the server to go through', true]);
+    clearFieldErrors();
+    pick('Main');
+    check('jump form: the hint names the jump host and this server', [$('#jump-hint').textContent, $('#f-bind').placeholder],
+      ['grab logs in to Main first and connects to Nw from there: write Host and Port as Main sees them (often a private ' +
+        'address). grab never goes around Main. Main logs in as its own card says; its proxy, if it has one, carries the first step.',
+        'set on Main']);
+    type('#f-name', 'Nw2');
+    check('jump form: the hint follows the name typed', $('#jump-hint').textContent.includes('connects to Nw2 from there'), true);
+    submitForm();
+    const saved = lastSave();
+    check('jump form: Save sends the jump host, no proxy, no bind and not jump-only; the status says the fetch goes through it',
+      [saved.proxyKind, saved.jump, saved.proxyHost, saved.proxyPort, saved.proxyUser, saved.proxySecret, saved.bind, saved.jumpOnly,
+        settings.status],
+      ['jump', 'Main', '', 0, '', '', '', false, 'Checking the host key through Main…']);
+    setStatus('');
+    $('#f-proxy button[data-proxy="none"]').click();
+    check('jump form: another way puts back what Connect from and the switch held, and hides Through',
+      [throughShown(), $('#f-bind').disabled, $('#f-bind').value, $('#f-bind').placeholder, $('#f-jump-only').disabled,
+        $('#f-jump-only').checked, $('#jump-only-hint').textContent],
+      [[false, false], false, '10.0.0.2', 'any address', false, true, 'Kept out of Browse, All servers and searches; Test only logs in.']);
+    submitForm();
+    check('jump form: directly: no jump host goes, the bind and the switch do', [lastSave().proxyKind, lastSave().jump, lastSave().bind,
+      lastSave().jumpOnly], ['none', '', '10.0.0.2', true]);
+    setStatus('');
+    jumpBtn().click();
+    check('jump form: chosen again, the list keeps Main', [$('#f-jump').value, $('#f-bind').value], ['Main', '']);
+    // The backend's words for the jump host beside the list (an untrusted one, as check_jump_field says it).
+    const untrusted = 'Main\'s host key isn\'t trusted yet: Trust Main first (Trust… on Main\'s card)';
+    onServerError({ type: 'serverError', field: 'jump', message: untrusted });
+    check('jump form: the backend\'s problem with the jump host beside the list, which takes the focus',
+      [$('.field-error[data-for="jump"]').textContent, document.activeElement === $('#f-jump')], [untrusted, true]);
+    clearFieldErrors();
+    closeForm();
+
+    // Edit: from what a save keeps.
+    openForm('Box');
+    check('edit jump: a server through a jump host starts there, its own name not in the list',
+      [kindOn(), $('#f-jump').value, options().map((o) => o[0]), $('#proxy-from').hidden, $('#jump-why').hidden],
+      [['jump'], 'Main', ['Main', 'Lab', 'Pi'], true, true]);
+    sent.length = 0;
+    submitForm();
+    check('edit jump: Save with nothing changed keeps it', [lastSave().editing, lastSave().name, lastSave().proxyKind, lastSave().jump],
+      [true, 'Box', 'jump', 'Main']);
+    setStatus('');
+    closeForm();
+    openForm('Main');
+    check('edit jump: on a jump host\'s own form Another server is greyed, and why; the switch is there',
+      [jumpBtn().disabled, $('#jump-why').hidden, $('#jump-why').textContent, kindOn(), $('#f-jump-only').disabled],
+      [true, false, 'Box, Lab go through Main, so Main connects directly or through a proxy.', ['none'], false]);
+    jumpBtn().click();
+    check('edit jump: a greyed Another server can\'t be chosen', kindOn(), ['none']);
+    $('#f-jump-only').checked = true;
+    sent.length = 0;
+    submitForm();
+    check('edit jump: the jump-only switch goes with the save', [lastSave().proxyKind, lastSave().jumpOnly], ['none', true]);
+    setStatus('');
+    closeForm();
+    // An Edit with a route the save can't keep as it is has to choose.
+    settings.servers.push(
+      srv({ name: 'Bad', proxyOffer: { kind: 'socks5', host: '127.0.0.1', port: 9050, user: '', said: 'the SOCKS5 proxy 127.0.0.1:9050',
+        from: 'line', passwordSaved: false }, route: 'the SOCKS5 proxy 127.0.0.1:9050', routeFrom: 'line', jump: 'Main', jumpOffer: 'Main' }),
+      srv({ name: 'Lost', jumpLost: true }),
+      srv({ name: 'Gone', jump: 'Old', jumpOffer: 'Old' }));
+    const mustChoose = [];
+    for (const name of ['Bad', 'Lost']) {
+      openForm(name);
+      mustChoose.push([kindOn(), $('#proxy-from').hidden, $('#proxy-from').textContent,
+        getComputedStyle($('#proxy-from')).color === token('warn')]);
+      closeForm();
+    }
+    check('edit jump: both a proxy and a jump host, or grab\'s copy kept with no line: no choice on, why in the warning colour',
+      mustChoose,
+      [[[], false, 'Bad has both a proxy and a jump host, and grab takes one: choose Directly, SOCKS5 proxy, HTTP proxy or Another server.', true],
+        [[], false, 'Lost has a jump host kept in grab\'s store but no jump line in grab.conf: choose Another server and its jump host, or ' +
+          'Directly.', true]]);
+    openForm('Gone');
+    check('edit jump: a jump host that isn\'t a saved server any more is shown greyed, so the save says why',
+      [kindOn(), $('#f-jump').value, options()[0]], [['jump'], 'Old', ['Old', 'Old (not one to go through)', true]]);
+    sent.length = 0;
+    submitForm();
+    check('edit jump: ... and goes to the backend to say it', lastSave().jump, 'Old');
+    setStatus('');
+    closeForm();
+    // Nothing to go through: the first server, or only ones that go through another.
+    settings.servers = [];
+    openForm(null);
+    const first = [jumpBtn().disabled, $('#jump-why').hidden, $('#jump-why').textContent];
+    closeForm();
+    settings.servers = [srv({ name: 'Box', jump: 'Main', jumpOffer: 'Main' })];
+    openForm(null);
+    check('jump form: with no saved server to go through, Another server is greyed and says so',
+      [first, jumpBtn().disabled],
+      [[true, false, 'To go through another server, add that server first: there\'s no saved server to go through yet (one that ' +
+        'connects directly or through a proxy).'], true]);
+    closeForm();
+    settings.servers = fixture();
+    renderServers();
+
+    // Remove: a jump host's dialog says first who goes through it.
+    onSettingsAction('remove', 'Main');
+    const warn = $('#modal-body .remove-warning');
+    check('jump remove: Remove of a jump host says first who goes through it, in the warning colour, Cancel focused',
+      [$('#modal-title').textContent, warn && warn.textContent, $('#modal-body').firstElementChild === warn,
+        warn && getComputedStyle(warn).borderLeftColor === token('warn'), document.activeElement === $('#modal-cancel')],
+      ['Remove Main?', mainWarning, true, true, true]);
+    closeModal(false);
+    onSettingsAction('remove', 'Pi');
+    check('jump remove: nothing goes through Pi: no warning', !!$('#modal-body .remove-warning'), false);
+    closeModal(false);
+    check('jump remove: cancelled, nothing sent', sent.filter((m) => m.type === 'serverRemove').length, 0);
+
+    // Trust: keys read through a jump host, one not pinned yet.
+    const note = 'Read through the jump host Main. Main could connect grab to another machine and show its key here; if you can, ' +
+      'compare these fingerprints with the server\'s owner.';
+    onHostKeys({ type: 'hostKeys', kind: 'add', name: 'Nw', host: '10.0.0.9', port: 22, fingerprints: [{ type: 'ED25519', hash: 'SHA256:fake' }],
+      lines: [], note });
+    check('jump trust: the note read through the jump host after the fingerprints', $('#modal-body .proxy-note').textContent, note);
+    closeModal(false);
+    sent.length = 0;
 
     settings.servers = serversWas;
     settings.tests = {};
@@ -4985,6 +5251,47 @@ try {
     viewer.open = false;
     $('#viewer').hidden = true;
     $('#viewer-body').replaceChildren();
+
+    // An image's preview, once loaded: 'W × H' first in the header, which a change of formats
+    // keeps, and the next one fetched ahead (app.js used a removed `info` there).
+    {
+      const RealImage = window.Image;
+      const fetchWas = window.fetch;
+      const made = [];
+      const fetched = [];
+      window.Image = function () { const i = new RealImage(); made.push(i); return i; };
+      window.fetch = (u) => { fetched.push(String(u)); return Promise.reject(new Error('page test')); };
+      try {
+        const pics = [{ name: 'pic.png', path: '/p/pic.png', size: 2048, remote: 'Main' }, { name: 'next.png', path: '/p/next.png', size: 10, remote: 'Main' }];
+        viewer.list = pics;
+        viewer.index = 0;
+        viewer.open = true;
+        showViewerItem();
+        const img = made.at(-1);
+        Object.defineProperty(img, 'naturalWidth', { value: 96 });
+        Object.defineProperty(img, 'naturalHeight', { value: 64 });
+        img.onload();
+        check('viewer: a loaded image: W × H, then size, in the header; shown; the next fetched ahead',
+          [$('#viewer-info').textContent, $('#viewer-body').firstChild === img, fetched.some((u) => u.includes('next.png') && u.endsWith('ahead'))],
+          [`96 × 64 · ${fmtSize(2048)}`, true, true]);
+        applyFormats();
+        check('viewer: ... and a change of formats keeps W × H', $('#viewer-info').textContent, `96 × 64 · ${fmtSize(2048)}`);
+        viewer.index = 1;
+        showViewerItem();
+        check('viewer: the next image, not loaded yet: no W × H of the last', $('#viewer-info').textContent, fmtSize(10));
+      } finally {
+        window.Image = RealImage;
+        window.fetch = fetchWas;
+        viewer.token += 1;
+        viewer.open = false;
+        viewer.list = [];
+        viewer.index = -1;
+        viewer.dims = '';
+        dropViewerBlob();
+        $('#viewer').hidden = true;
+        $('#viewer-body').replaceChildren();
+      }
+    }
 
     // The overlay never stays.
     quiet();

@@ -244,6 +244,10 @@ struct JumpOffer {
     bool jump_only = false; // its `jump_only` now
 };
 [[nodiscard]] JumpOffer edit_jump(const Env& env, std::string_view name);
+// The same with grab's store as passwords::load read it, for one load to serve many servers (the
+// window's server list).
+[[nodiscard]] JumpOffer edit_jump(const Env& env, std::string_view name,
+                                  const std::expected<passwords::Store, std::string>& store);
 // Saved server `jump` as server `name` would go through it: its name as its section spells it, or
 // why not, as the save and the host-key fetch would refuse it: no such server, itself, one that
 // goes through another itself (grab takes one jump host), servers going through `name`, one grab
@@ -251,6 +255,11 @@ struct JumpOffer {
 // host key isn't trusted yet ("... trust Main first ...").
 [[nodiscard]] std::expected<std::string, std::string> check_jump(const Env& env, std::string_view name,
                                                                  std::string_view jump);
+// The same for the window's Save (JUMPHOSTS.md 3.11), said beside the form's Through list (field
+// "jump"): check_jump's reasons, "choose the server to go through" for none, and a jump host whose
+// key isn't trusted yet as "Main's host key isn't trusted yet: Trust Main first (Trust… on Main's
+// card)"; nullopt when grab can go through it.
+[[nodiscard]] std::optional<Problem> check_jump_field(const Env& env, std::string_view name, std::string_view jump);
 // Whether an edit from `current` to `wanted` must fetch and confirm the host key again: the
 // address changed, no key is pinned yet, or the section had no details to compare with.
 [[nodiscard]] bool edit_needs_host_key(const ServerInfo& current, const servers::NewServer& wanted);

@@ -813,6 +813,7 @@ html.split-drag, html.split-drag * { cursor: row-resize !important; }
 .switch input:checked + .track { background: var(--accent); border-color: var(--accent); }
 .switch input:checked + .track::after { transform: translateX(13px); }
 .switch input:focus-visible + .track { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent); }
+.switch:has(input:disabled) { opacity: 0.5; cursor: default; }
 .limited { color: var(--accent); }
 
 /* the Downloads table (DOWNLOADS-UI.md 5) ------------------------------------------------- */
@@ -1288,6 +1289,7 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
 .grid > label, .grid-label { padding-top: 6px; color: var(--muted); }
 .grid input[type=text], .grid input[type=password], .grid textarea { width: 100%; }
 .grid input.num { width: 72px; }
+.grid input:disabled { opacity: 0.55; } /* greyed: Edit's name, Connect from through a jump host */
 .inline { display: flex; gap: 8px; align-items: start; }
 .inline .grow { flex: 1; min-width: 0; }
 .inner-label { padding-top: 6px; color: var(--muted); }
@@ -1296,6 +1298,10 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
 .inline-hint { margin-left: 8px; }
 .field-error { font-size: 12px; color: var(--danger); }
 .field-error:empty { display: none; }
+/* Connect's four choices (JUMPHOSTS.md 3.11) in one row of the least window's form, and the Through
+   list of saved servers under it. */
+.connect-set button { padding: 0 9px; }
+#f-jump { width: 100%; max-width: 360px; }
 .form-actions { display: flex; align-items: center; gap: 8px; margin-top: 16px; }
 
 /* right-click menu ---------------------------------------------------------------------- */
@@ -1412,8 +1418,9 @@ html.dropping .viewer-pdf { pointer-events: none; } /* a drag over the PDF reach
 .fingerprints td { padding: 5px 8px; border-top: 1px solid var(--line); vertical-align: top; }
 .fingerprints td:first-child { width: 80px; color: var(--muted); white-space: nowrap; }
 .fingerprints code { word-break: break-all; font-size: 12.5px; }
-/* Trust's keys read through a proxy, one not pinned yet: compare them (PROXIES.md, "Host keys unchanged"). */
-.proxy-note {
+/* Trust's keys read through a proxy or a jump host, one not pinned yet: compare them (PROXIES.md, "Host
+   keys unchanged"; JUMPHOSTS.md 3.4); Remove of a jump host: who goes through it (3.11). */
+.proxy-note, .remove-warning {
   padding: 6px 10px;
   border-left: 3px solid var(--warn);
   background: color-mix(in srgb, var(--warn) 10%, transparent);
