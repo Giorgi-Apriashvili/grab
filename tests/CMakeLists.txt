@@ -36,6 +36,7 @@ add_executable(grab_tests
     test_server_ops.cpp
     test_server_prompt.cpp
     test_fetch.cpp
+    test_learned_limit.cpp
     test_folder.cpp
     test_queue_view.cpp
     test_open_file.cpp

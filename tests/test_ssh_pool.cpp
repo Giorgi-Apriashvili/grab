@@ -977,6 +977,99 @@ TEST_CASE("ssh pool: a limit confirmed lowers the pool's own at once; a caller w
     CHECK(pool.open() == 2);
 }
 
+TEST_CASE("ssh pool: a try at one more works once one more is open; turned away alone it goes back at once, with one refusal (LIMITS.md 3.4)") {
+    SUBCASE("worked") {
+        Logins logins;
+        auto o = options(3);
+        o.retry_refused = {};
+        ssh::Pool pool(logins.connect(), o);
+        auto a = pool.acquire();
+        auto b = pool.acquire();
+        REQUIRE((a && b));
+        CHECK(pool.probing() == budget::Probe::none);
+        pool.probe(2);
+        CHECK(pool.probing() == budget::Probe::trying);
+        auto c = pool.acquire();
+        REQUIRE(c);
+        CHECK(pool.probing() == budget::Probe::worked);
+        CHECK(pool.limit() == 3);
+    }
+    SUBCASE("turned away") {
+        Logins logins;
+        Hands hands;
+        auto o = options(3);
+        o.clock = hands.clock();
+        o.retry_refused = {};
+        ssh::Pool pool(logins.connect(), o);
+        Heard heard;
+        pool.on_refusal(heard.hook());
+        auto a = pool.acquire();
+        auto b = pool.acquire();
+        REQUIRE((a && b));
+        logins.cap = 2; // the server still takes 2
+        pool.probe(2);
+        CHECK_THROWS_AS((void)pool.acquire(), ssh::Error);
+        REQUIRE(heard.count() == 1); // no candidate first
+        CHECK(heard.last().verdict.lesson == budget::Lesson::try_failed);
+        CHECK(heard.last().verdict.lowered);
+        CHECK(heard.last().verdict.limit == 2);
+        CHECK(pool.limit() == 2);
+        CHECK(pool.probing() == budget::Probe::failed);
+    }
+    SUBCASE("one more open already as it starts") {
+        Logins logins;
+        ssh::Pool pool(logins.connect(), options(4));
+        auto a = pool.acquire();
+        auto b = pool.acquire();
+        auto c = pool.acquire();
+        REQUIRE((a && b && c));
+        pool.probe(2);
+        CHECK(pool.probing() == budget::Probe::worked);
+    }
+}
+
+TEST_CASE("ssh pool: its usage says when the whole limit was logged in, and counts the refusals (full use, LIMITS.md 3.4)") {
+    Logins logins;
+    auto o = options(3);
+    o.retry_refused = {};
+    ssh::Pool pool(logins.connect(), o);
+    const auto start = pool.usage();
+    CHECK(start == ssh::Pool::Usage{.refusals = 0, .full = 0});
+    {
+        auto a = pool.acquire();
+        auto b = pool.acquire();
+        REQUIRE((a && b));
+        // Two of three: not full.
+        CHECK_FALSE(pool.usage().full_since(start));
+    }
+    // Both idle now, taken again (no login): still two of three.
+    auto a = pool.acquire();
+    auto b = pool.acquire();
+    REQUIRE((a && b));
+    CHECK_FALSE(pool.usage().full_since(start));
+    auto c = pool.acquire();
+    REQUIRE(c);
+    CHECK(pool.usage().full_since(start));
+    CHECK(pool.usage().full == 1);
+    // A connection taken again from idle with all three logged in counts too.
+    c.reset(); // back to the pool, idle
+    auto again = pool.acquire();
+    REQUIRE(again);
+    CHECK(pool.usage().full == 2);
+    // A refusal since: not full use, however full it was.
+    const auto before = pool.usage();
+    pool.set_limit(4);
+    logins.cap = 3;
+    CHECK_THROWS_AS((void)pool.acquire(), ssh::Error);
+    CHECK(pool.usage().refusals == before.refusals + 1);
+    pool.set_limit(3);
+    again.reset();
+    auto last = pool.acquire();
+    REQUIRE(last);
+    CHECK(pool.usage().full > before.full);
+    CHECK_FALSE(pool.usage().full_since(before));
+}
+
 TEST_CASE("ssh pool: every refusal is reported once, for acquire, acquire_new, acquire_remembered and interactive retries") {
     const std::array waits{1ms, 1ms, 1ms};
     for (int kind = 0; kind < 3; ++kind) {

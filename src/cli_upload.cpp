@@ -2,9 +2,12 @@
 
 #include "config.hpp"
 #include "conn_budget.hpp"
+#include "engine.hpp"
+#include "fetch.hpp"
 #include "folder.hpp"
 #include "folder_job.hpp"
 #include "gui_state.hpp"
+#include "learned_limit.hpp"
 #include "local_name.hpp"
 #include "local_walk.hpp"
 #include "log.hpp"
@@ -1097,19 +1100,25 @@ int upload_with_grab(const engine::Context& ctx, const Options& opts) {
     const std::string& server = ctx.settings.name;
     const auto config = opts.config.value_or(default_grab_config_path());
     const auto gui = window_settings(state_dir(config) / "gui.json");
-    // The connection limits learned from refusals, by the window or an earlier command, as a
+    // The command's --bind, --contimeout and --timeout apply to grab's connections.
+    auto target = engine::ssh_target(ctx, opts.connect);
+    if (!target) {
+        std::println(stderr, "grab: error: {}", target.error());
+        return exit_config;
+    }
+    // The connection limit learned from refusals, and a try at one more when one is due, as a
     // download's (download_with_grab); what this run learns is saved there too.
-    const auto limits_file = learned_limits_path(config);
-    const auto limits = load_learned_limits(limits_file, gui.server_limits);
-    fetch::Connections connections([&](const std::string& name, int budget) {
-        if (auto saved = save_learned_limit(limits_file, name, budget, gui.server_limits); !saved) {
-            line.message("grab: " + saved.error());
-        }
-    });
-    std::optional<int> learned;
-    if (const auto it = limits.find(server); it != limits.end()) learned = it->second;
-    const int default_budget = budget::default_budget(ctx.remote.host);
-    const int budget = budget::effective_budget(ctx.settings.max_connections, default_budget, learned);
+    learned::Run run({.file = learned_limits_path(config),
+                      .server = server,
+                      .under = learned::under(ctx),
+                      .written = ctx.settings.max_connections.has_value(),
+                      .now = learned::now(),
+                      .may_try = true,
+                      .dry_run = opts.dry_run},
+                     gui.server_limits);
+    for (const auto& why : run.take_errors()) std::println(stderr, "grab: {}", why);
+    fetch::Connections connections;
+    const int budget = run.budget();
     connections.configure(server, budget);
     // --limit, else the speed schedule set in grab's window, also mid-upload: its upload speeds (↑).
     rate::RateLimiter limiter;
@@ -1123,23 +1132,24 @@ int upload_with_grab(const engine::Context& ctx, const Options& opts) {
         std::println(stderr, "grab: uploads are checked against the server's checksum afterwards{}",
                      opts.verify ? "" : " (the window's setting; --no-verify skips it)");
     }
-    // The command's --bind, --contimeout and --timeout apply to grab's connections.
-    auto target = engine::ssh_target(ctx, opts.connect);
-    if (!target) {
-        std::println(stderr, "grab: error: {}", target.error());
-        return exit_config;
-    }
     ssh::Pools pools;
     // What the server's pool is turned away (LIMITS.md 3.3), as a download's run takes it.
     const ssh::Pools::Hooked hooked(pools, [&](const std::string& name, const ssh::Report& report) {
         connections.refused(name, report.verdict);
-        if (report.verdict.lowered || opts.verbose) line.message("grab: " + budget::told(name, report.refusal, report.verdict));
+        if (name == server) run.refused(report.verdict, learned::now());
+        if ((report.verdict.lowered && report.verdict.lesson == budget::Lesson::confirmed) || opts.verbose) {
+            line.message("grab: " + budget::told(name, report.refusal, report.verdict));
+        }
+        if (report.verdict.lasting) line.message("grab: " + budget::still_text(name, report.refusal.open));
+        for (const auto& why : run.take_errors()) line.message("grab: " + why);
     });
     StopOnCtrlC ctrl_c;
     UploadSetup s;
     s.server = server;
     s.ctx = &ctx;
     s.pool = pools.get(server, *target, budget);
+    if (run.trying()) s.pool->probe(*run.trying());
+    const auto pool_before = s.pool->usage();
     s.connections = &connections;
     s.budget = budget;
     s.records_dir = state_dir(config) / "uploads";
@@ -1159,19 +1169,20 @@ int upload_with_grab(const engine::Context& ctx, const Options& opts) {
     s.stop = ctrl_c.token();
     if (opts.verbose) {
         s.trace = [&line](const std::vector<std::string>& argv) { line.message("+ " + quote::display_cmdline(argv)); };
-        std::println(stderr, "grab: up to {} connections to {}", budget, server);
+        std::println(stderr, "grab: {}", run.start_text());
         std::println(stderr, "grab: {} through grab's own SSH client{}: {}", server, engine::route_text(*target),
                      engine::times_text(*target, s.retries));
     }
     const int code = run_upload(opts, *locals, s);
-    // A clean run raises a learned limit by one, so a drop that wasn't the server's real limit
-    // wears off (review G10), as downloads do.
-    if (learned && code == 0 && !opts.dry_run && connections.refusals(server) == 0) {
-        if (auto saved = save_learned_limit(limits_file, server, budget::raised(*learned, default_budget), gui.server_limits);
-            !saved) {
-            std::println(stderr, "grab: {}", saved.error());
-        }
+    // The run's end, as a download's: a try's verdict or its claim given back, and full use (the
+    // pool with its whole limit logged in too) with nothing turned away for the next run's try
+    // (LIMITS.md 3.4).
+    const bool full = code == 0 && connections.full_uses(server) > 0 && connections.refusals(server) == 0 &&
+                      s.pool->usage().full_since(pool_before);
+    for (const auto& text : run.finish(s.pool->probing(), full, learned::now())) {
+        if (opts.verbose) std::println(stderr, "grab: {}", text);
     }
+    for (const auto& why : run.take_errors()) std::println(stderr, "grab: {}", why);
     return code;
 }
 

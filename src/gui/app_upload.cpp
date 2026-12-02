@@ -162,7 +162,7 @@ void App::run_check(UploadCheck& c, const std::vector<std::filesystem::path>& pa
         k.why = target.error(); // it names the server
         return post_check(c, "refused");
     }
-    connections_.configure(k.server, connection_budget(k.server, ctx->remote.host, ctx->settings.max_connections));
+    connections_.configure(k.server, connection_budget(k.server, *ctx));
     const auto pool = pools_.get(k.server, *target, connections_.budget(k.server));
     upload::look_server(k, pool, connections_, stop);
     if (stop.stop_requested()) return;
@@ -355,7 +355,7 @@ void App::run_upload_file(const std::shared_ptr<Item>& item, const std::stop_tok
     auto ctx = engine::load_context(config_path_, item->remote);
     if (!ctx) return set(Status::failed, ctx.error());
     connections_.configure(item->remote,
-                           connection_budget(item->remote, ctx->remote.host, ctx->settings.max_connections));
+                           connection_budget(item->remote, *ctx));
     auto target = engine::ssh_target(*ctx);
     if (!target) return set(Status::failed, target.error());
     // The cleaner removing what an earlier run left there (its partial upload too): after it.
@@ -497,7 +497,7 @@ void App::run_upload_folder(const std::shared_ptr<Item>& item, const std::stop_t
     auto ctx = engine::load_context(config_path_, item->remote);
     if (!ctx) return fail(ctx.error());
     connections_.configure(item->remote,
-                           connection_budget(item->remote, ctx->remote.host, ctx->settings.max_connections));
+                           connection_budget(item->remote, *ctx));
     auto target = engine::ssh_target(*ctx);
     if (!target) return fail(target.error());
 
@@ -766,7 +766,7 @@ void App::clean_pass(const std::string& server, const std::stop_token& stop) {
             if (auto t = engine::ssh_target(*ctx)) target = std::move(*t);
         }
         if (target) {
-            connections_.configure(server, connection_budget(server, ctx->remote.host, ctx->settings.max_connections));
+            connections_.configure(server, connection_budget(server, *ctx));
             const auto pool = pools_.get(server, *target, connections_.budget(server));
             // A seat of the server's budget, as a listing's: transfers using all of it make room
             // at once instead of when a range ends (review, chunk 3).

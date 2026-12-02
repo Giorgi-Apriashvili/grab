@@ -147,4 +147,12 @@ struct JumpRefused {
 // (G209: pinned is what the file holds, read when asked).
 [[nodiscard]] bool pinned(std::string_view known_hosts, std::string_view host, int port);
 
+// The route digest a learned connection limit is kept with (budget::route_digest, LIMITS.md 3.2):
+// the login (user@host:port) and the route grab.conf writes for it: the `proxy` line's kind and
+// host:port, the `jump` line's server, else directly. A proxy grab's store keeps for the login (an
+// import's) counts as directly: a learned limit follows the section's lines.
+[[nodiscard]] std::string limit_route(std::string_view user, std::string_view host, int port, const proxy::Proxy& proxy,
+                                      std::string_view jump);
+[[nodiscard]] std::string limit_route(const Connection& c);
+
 } // namespace grab::server_conf

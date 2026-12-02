@@ -285,6 +285,23 @@ public:
     // limit the rule confirmed lowers it the same way, by itself.
     void set_limit(int limit);
     [[nodiscard]] int limit() const;
+    // A try at one more (LIMITS.md 3.4) on a pool whose limit is `from` + 1 now: it has worked once
+    // from + 1 are logged in at once, and a refusal alone with `from` open sends the limit back to
+    // `from` at once (budget::Rule::probe). probing() says how it stands.
+    void probe(int from);
+    [[nodiscard]] budget::Probe probing() const;
+    // What the pool saw, for full use (LIMITS.md 3.4): logins turned away (each reported refusal),
+    // and how often a connection was handed out with every one of its limit logged in. Compared
+    // with the same taken earlier, it says whether the server took the whole limit meanwhile, and
+    // without a refusal.
+    struct Usage {
+        std::uint64_t refusals = 0;
+        std::uint64_t full = 0;
+        // Whether the pool reached its whole limit since `before` (its usage then) with no refusal.
+        [[nodiscard]] bool full_since(const Usage& before) const { return refusals == before.refusals && full > before.full; }
+        bool operator==(const Usage&) const = default;
+    };
+    [[nodiscard]] Usage usage() const;
     // Connections logged in: borrowed or idle (what a refusal's `open` counts).
     [[nodiscard]] int logged_in() const;
     // The rule's clock now (Options::clock, else Clock::now): the callers' long waits on refusals
@@ -350,6 +367,11 @@ private:
     [[nodiscard]] int open_locked() const { return leased_ + logging_in_ + static_cast<int>(idle_.size()); }
     // Logged in: in use or idle (the rule's `open`).
     [[nodiscard]] int logged_in_locked() const { return leased_ + static_cast<int>(idle_.size()); }
+    // A connection handed out (leased_ counted already): full use's count when the whole limit is
+    // logged in. Under the lock.
+    void handed_out_locked() {
+        if (logged_in_locked() >= options_.limit) ++usage_.full;
+    }
     [[nodiscard]] Clock::time_point now() const { return options_.clock ? options_.clock() : Clock::now(); }
     // A caller's logins at once now: 1 while the rule has the pool log in one at a time. Under the lock.
     [[nodiscard]] int at_once(int caller) const { return rule_.one_at_a_time(now()) ? 1 : caller; }
@@ -395,6 +417,7 @@ private:
     int connecting_ = 0;
     std::uint64_t connects_ = 0;
     std::uint64_t drops_ = 0;
+    Usage usage_;
     std::string hello_;
     OnRefusal on_refusal_;
     Asked<FindCheck> find_asked_;
@@ -435,7 +458,8 @@ public:
     using OnRefusal = std::function<void(const std::string& server, const Report& report)>;
     // The program's hook for every pool here, made before or after (any thread); returns the one it
     // replaces. Each pool also writes every refusal to grab's log ("connections": what it taught,
-    // the evidence and the error).
+    // the evidence and the error), and once the line that logins have been turned away beside
+    // working connections for 5 minutes (budget::Verdict::lasting).
     OnRefusal on_refusal(OnRefusal hook);
     // on_refusal for as long as it lives (a command's run, whose connections the hook uses); then
     // the hook before is back.
@@ -455,6 +479,8 @@ public:
     [[nodiscard]] std::shared_ptr<Pool> get(const std::string& server, const Target& target, int limit);
     // Whether get would hand out the pool it has for the server (one for this very target).
     [[nodiscard]] bool has(const std::string& server, const Target& target);
+    // The usage of the server's pool now (Pool::usage; none yet: nothing seen).
+    [[nodiscard]] Pool::Usage usage(const std::string& server);
     // The server's pool (if any) drops its find check's answer, so its next search loads the one
     // saved since (the window's server Test asked again) instead of keeping the old one for a week.
     void forget_find_check(const std::string& server);

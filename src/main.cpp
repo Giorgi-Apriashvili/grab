@@ -12,6 +12,7 @@
 #include "gui_state.hpp"
 #include "ini.hpp"
 #include "jump.hpp"
+#include "learned_limit.hpp"
 #include "log.hpp"
 #include "match.hpp"
 #include "notices.hpp"
@@ -245,10 +246,11 @@ std::expected<engine::GrabSide, std::string> grab_side(const engine::Context& ct
     // Read quietly: the download says so when gui.json can't be used.
     const auto gui = read_gui_state(limits_file.parent_path() / "gui.json");
     const auto old_limits = gui && *gui ? (*gui)->server_limits : std::map<std::string, int>{};
-    const auto limits = load_learned_limits(limits_file, old_limits);
-    const auto learned = limits.find(ctx.settings.name);
-    const int budget = budget::effective_budget(ctx.settings.max_connections, budget::default_budget(ctx.remote.host),
-                                                learned == limits.end() ? std::nullopt : std::optional(learned->second));
+    // The learned limit while it applies: learned under the server's ceiling and route as they are
+    // now (LIMITS.md 3.2); the download's run drops one that doesn't.
+    const auto under = learned::under(ctx);
+    const auto learned = budget::applies(load_limit_entry(limits_file, ctx.settings.name, old_limits), under);
+    const int budget = learned ? learned->limit : under.ceiling;
     engine::GrabSide side;
     side.pool = pools.get(ctx.settings.name, *target, budget);
     side.walk_seat = [budget] { return std::min(budget, 8); };
@@ -390,17 +392,22 @@ int run(const Options& opts) {
     // limit learned is said and saved, so the download after it starts from it; with -v, every
     // refusal is said. The download's own hook takes over while it runs.
     const auto limits_file = learned_limits_path(opts.config.value_or(default_grab_config_path()));
+    const auto under = learned::under(*ctx);
     const ssh::Pools::Hooked hooked(pools, [&](const std::string& name, const ssh::Report& report) {
-        if (report.verdict.lowered || opts.verbose) {
-            std::println(stderr, "grab: {}", budget::told(name, report.refusal, report.verdict));
-        }
-        if (!report.verdict.lowered) return;
+        const bool learned_now = report.verdict.lowered && report.verdict.lesson == budget::Lesson::confirmed;
+        if (learned_now || opts.verbose) std::println(stderr, "grab: {}", budget::told(name, report.refusal, report.verdict));
+        if (report.verdict.lasting) std::println(stderr, "grab: {}", budget::still_text(name, report.refusal.open));
+        if (!learned_now) return;
         // gui.json's limits from grab 0.17 and older, while limits.json doesn't exist yet (grab_side).
         const auto gui = read_gui_state(limits_file.parent_path() / "gui.json");
         const auto old_limits = gui && *gui ? (*gui)->server_limits : std::map<std::string, int>{};
-        if (auto saved = save_learned_limit(limits_file, name, report.verdict.limit, old_limits); !saved) {
-            std::println(stderr, "grab: {}", saved.error());
-        }
+        // Merged with what the file holds then (LIMITS.md 3.5): never above a lower number saved meanwhile.
+        const int limit = report.verdict.limit;
+        const auto saved = change_limit_entry(
+            limits_file, name,
+            [&](const std::optional<budget::Learned>& e) { return budget::lowered(e, limit, under, learned::now()); },
+            old_limits);
+        if (!saved) std::println(stderr, "grab: {}", saved.error());
     });
     auto found = search(*ctx, req, opts, trace, pools);
     if (!found) {

@@ -27,7 +27,8 @@ Usage:
   grab [-s|--file | -f|--folder] TARGET [DEST] [options]
   grab upload LOCAL... [-r SERVER] REMOTE_DIR [options]
   grab config [-c PATH]
-  grab server [list | add [NAME] | edit NAME | test NAME | trust NAME | remove NAME]
+  grab server [list | add [NAME] | edit NAME | test NAME | trust NAME | remove NAME |
+               forget-limit NAME]
   grab update [--check]
   grab --init | --help | --version
 
@@ -75,6 +76,9 @@ Commands:
                        host key
   server remove NAME   delete a server from grab.conf, its saved password and host keys; the
                        servers going through it are named first (refused until edited)
+  server forget-limit NAME
+                       forget the connection limit grab learned for a server from its
+                       refusals, so the next run uses its max_connections (or automatic) again
   upload LOCAL... REMOTE_DIR
                        send files and folders to the server folder REMOTE_DIR (see above)
   update               install the latest GitHub release over this copy (Windows), after
@@ -435,9 +439,11 @@ std::expected<CliResult, std::string> parse_args(std::span<const std::string> ar
     if (result.action == CliAction::server) {
         if (mode) return util::fail("`grab server` takes no -s/-f");
         const std::string sub = positionals.empty() ? "list" : positionals[0];
-        const bool needs_name = sub == "edit" || sub == "test" || sub == "trust" || sub == "remove";
+        const bool needs_name =
+            sub == "edit" || sub == "test" || sub == "trust" || sub == "remove" || sub == "forget-limit";
         if (sub != "list" && sub != "add" && !needs_name) {
-            return util::failf("unknown `grab server` command '{}' (list, add, edit, test, trust, remove)", sub);
+            return util::failf("unknown `grab server` command '{}' (list, add, edit, test, trust, remove, forget-limit)",
+                               sub);
         }
         if (needs_name && positionals.size() != 2) return util::failf("usage: grab server {} NAME", sub);
         if (positionals.size() > 2 || (sub == "list" && positionals.size() > 1)) {

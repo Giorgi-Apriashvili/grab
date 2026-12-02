@@ -4,6 +4,7 @@
 // JSON, so it lives in grab_core and is unit-tested.
 
 #include "auto_retry.hpp"
+#include "conn_budget.hpp"
 #include "json.hpp"
 #include "schedule.hpp"
 #include "util.hpp"
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -340,17 +342,36 @@ inline constexpr int uploads_version = 1;
 // isn't a JSON object, so that the defaults never replace it unseen (review G213).
 [[nodiscard]] std::expected<std::optional<GuiState>, std::string> read_gui_state(const std::filesystem::path& p);
 // The connection limits grab learned per server from refusals, shared by the window and the
-// command (review G195): state_dir's "limits.json", {"server": n, "find checks": {...}} (see
-// save_find_check). `before`: what gui.json held as "serverLimits" (grab 0.17 and older), used
-// while the file doesn't exist yet.
+// command (review G195): state_dir's "limits.json", {"server": n, "find checks": {...}, "limit
+// details": {"server": {...}}} (see save_find_check and load_limit_entries). `before`: what
+// gui.json held as "serverLimits" (grab 0.17 and older), used while the file doesn't exist yet.
 [[nodiscard]] std::filesystem::path learned_limits_path(const std::filesystem::path& grab_conf);
+// The plain numbers, by server, whatever they were learned under.
 [[nodiscard]] std::map<std::string, int> load_learned_limits(const std::filesystem::path& file,
                                                              const std::map<std::string, int>& before = {});
-// Sets one server's learned limit, or drops it (nullopt), under the settings lock and from the
-// file as it is then: both programs write it.
+// Sets one server's learned limit as a plain number (taken as learned under the ceiling and route
+// of now, budget::Learned::adopted), or drops it (nullopt) with what is kept beside it, under the
+// settings lock and from the file as it is then: both programs write it.
 [[nodiscard]] std::expected<void, std::string> save_learned_limit(const std::filesystem::path& file,
                                                                   const std::string& server, std::optional<int> limit,
                                                                   const std::map<std::string, int>& before = {});
+// Each server's learned limit with what limits.json keeps beside it (LIMITS.md 3.5): the plain
+// number as grab 0.21-0.28 read it, and under "limit details" (a key no server name can be) the
+// ceiling and route it was learned under, when, and the times of the tries at one more. A number
+// without details, or with damaged ones, is adopted (budget::Learned::adopted); details without a
+// number are ignored.
+[[nodiscard]] std::map<std::string, budget::Learned> load_limit_entries(const std::filesystem::path& file,
+                                                                        const std::map<std::string, int>& before = {});
+[[nodiscard]] std::optional<budget::Learned> load_limit_entry(const std::filesystem::path& file, const std::string& server,
+                                                              const std::map<std::string, int>& before = {});
+// Changes one server's entry under the settings lock, from the file as it is then (the merges of
+// budget::lowered and the rest): `change` gets the entry (nullopt: none) and returns what to keep
+// (nullopt: none). Written only when that differs; the other servers' entries and the find checks
+// stay. Gives what the file holds for the server then.
+using LimitChange = std::function<std::optional<budget::Learned>(const std::optional<budget::Learned>&)>;
+[[nodiscard]] std::expected<std::optional<budget::Learned>, std::string>
+change_limit_entry(const std::filesystem::path& file, const std::string& server, const LimitChange& change,
+                   const std::map<std::string, int>& before = {});
 
 // A server's answer to grab's find check (ssh_find.hpp), which limits.json keeps beside the
 // limits under "find checks", per login ("user@host:port"), so that neither program asks it

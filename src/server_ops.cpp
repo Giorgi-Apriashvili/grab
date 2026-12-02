@@ -1756,6 +1756,29 @@ std::string host_key_text(const ServerInfo& s) {
                              : std::format("host key not trusted (grab server trust {})", s.name);
 }
 
+budget::Under limit_under(const ServerInfo& s) {
+    return budget::Under{.ceiling = budget::ceiling(s.max_connections, s.default_connections),
+                         .route = server_conf::limit_route(s.user, s.host, s.port,
+                                                           s.proxy_from == guard::ProxyFrom::line ? s.proxy : proxy::Proxy{},
+                                                           s.jump)};
+}
+
+std::optional<budget::Learned> learned_limit(const Env& env, const ServerInfo& s) {
+    if (!s.error.empty()) return std::nullopt;
+    return budget::applies(load_limit_entry(learned_limits_path(env.grab_conf), s.name), limit_under(s));
+}
+
+std::expected<bool, std::string> forget_limit(const Env& env, const std::string& name) {
+    bool had = false;
+    auto dropped = change_limit_entry(learned_limits_path(env.grab_conf), name,
+                                      [&](const std::optional<budget::Learned>& e) -> std::optional<budget::Learned> {
+                                          had = e.has_value();
+                                          return std::nullopt;
+                                      });
+    if (!dropped) return util::fail(dropped.error());
+    return had;
+}
+
 std::string route_text(const ServerInfo& s) {
     std::vector<std::string> parts;
     if (s.proxy.kind != proxy::Kind::none && s.proxy_from == guard::ProxyFrom::kept) {

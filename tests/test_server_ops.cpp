@@ -5,11 +5,13 @@
 
 #include "browse.hpp"
 #include "config.hpp"
+#include "conn_budget.hpp"
 #include "engine.hpp"
 #include "file_list.hpp"
 #include "guard.hpp"
 #include "gui_state.hpp"
 #include "ini.hpp"
+#include "learned_limit.hpp"
 #include "notices.hpp"
 #include "passwords.hpp"
 #include "pins.hpp"
@@ -819,6 +821,53 @@ TEST_CASE("trust pins only: grab.conf and the store stay as they are") {
     CHECK(s.read("grab.conf") == grab_conf);
     CHECK(s.store_bytes() == sealed);
     CHECK_FALSE(server_ops::trust_server(s.env(), "nope", box_keys).has_value());
+}
+
+TEST_CASE("a learned connection limit as grab server list and test show it: under the server's ceiling and route, as a command's run keeps it; forget-limit drops it (LIMITS.md 3.2, 3.9)") {
+    Scratch s;
+    s.write("grab.conf", grab_conf + "max_connections = 3\n\n[px]\nhost = h.example.com\nuser = me\nauth = agent\n"
+                                     "proxy = socks5://127.0.0.1:1080\n");
+    const auto env = s.env();
+    const auto all = server_ops::list_servers(env);
+    const auto agent = std::ranges::find(all, "agent", &server_ops::ServerInfo::name);
+    const auto px = std::ranges::find(all, "px", &server_ops::ServerInfo::name);
+    REQUIRE(agent != all.end());
+    REQUIRE(px != all.end());
+    const auto under = server_ops::limit_under(*agent);
+    CHECK(under.ceiling == 3);
+    CHECK(under.route == budget::route_digest("me@h.example.com:22\ndirectly"));
+    CHECK(server_ops::limit_under(*px).route == budget::route_digest("me@h.example.com:22\nSOCKS5 127.0.0.1:1080"));
+    CHECK(server_ops::limit_under(*px).ceiling == 12);
+    // The same a command's run and the window keep it with (learned::under of the server's Context).
+    for (const auto* name : {"agent", "px"}) {
+        CAPTURE(name);
+        const auto ctx = engine::load_context(s.conf, std::string(name), false);
+        REQUIRE_MESSAGE(ctx.has_value(), ctx.error_or(""));
+        const auto listed = std::ranges::find(all, name, &server_ops::ServerInfo::name);
+        CHECK(learned::under(*ctx) == server_ops::limit_under(*listed));
+    }
+    const auto limits = learned_limits_path(s.conf);
+    CHECK_FALSE(server_ops::learned_limit(env, *agent));
+    REQUIRE(save_learned_limit(limits, "agent", 2)); // as grab 0.28 left it: taken as learned under 3
+    REQUIRE(server_ops::learned_limit(env, *agent));
+    CHECK(server_ops::learned_limit(env, *agent).value_or(budget::Learned{}).limit == 2);
+    // Learned under another route (the proxy's): not shown, as a run wouldn't use it.
+    auto put = [&](const budget::Under& u) {
+        REQUIRE(change_limit_entry(limits, "agent", [&](const std::optional<budget::Learned>&) {
+            return budget::Learned{
+                .limit = 2, .adopted = false, .under = u, .since = 1, .full = 0, .probe_after = 0, .probe_every = 0};
+        }));
+    };
+    put(server_ops::limit_under(*px));
+    CHECK_FALSE(server_ops::learned_limit(env, *agent));
+    put(under);
+    CHECK(server_ops::learned_limit(env, *agent).value_or(budget::Learned{}).limit == 2);
+    // forget-limit: gone, whatever it was learned under; said when there was nothing.
+    const auto forgot = server_ops::forget_limit(env, "agent");
+    REQUIRE(forgot);
+    CHECK(*forgot);
+    CHECK_FALSE(load_limit_entry(limits, "agent"));
+    CHECK_FALSE(server_ops::forget_limit(env, "agent").value_or(true));
 }
 
 TEST_CASE("remove: the section, the default moved on, its password, its keys, list, learned limit and timings (G87, G122)") {

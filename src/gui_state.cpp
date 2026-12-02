@@ -3,6 +3,7 @@
 #include "activity.hpp"
 #include "auto_retry.hpp"
 #include "config.hpp"
+#include "conn_budget.hpp"
 #include "json.hpp"
 #include "local_name.hpp"
 #include "upload_existing.hpp"
@@ -751,14 +752,60 @@ std::filesystem::path learned_limits_path(const std::filesystem::path& grab_conf
 
 namespace {
 
-// limits.json's key for the find checks; a server's limit can't take it (a number there).
+// limits.json's keys for the find checks and the limits' details; a server's limit can't take
+// either (a number there, and server names have no spaces).
 constexpr std::string_view find_checks_key = "find checks";
+constexpr std::string_view details_key = "limit details";
 
-// What limits.json holds: the learned limits by server and the find checks by login.
+// What limits.json holds: the learned limits by server (each with its details, or adopted) and
+// the find checks by login.
 struct Learned {
-    std::map<std::string, int> limits;
+    std::map<std::string, budget::Learned> limits;
     std::map<std::string, SavedFindCheck, std::less<>> find_checks;
 };
+
+// gui.json's old numbers (grab 0.17 and older), adopted as a plain number of limits.json is.
+std::map<std::string, budget::Learned> adopted(const std::map<std::string, int>& numbers) {
+    std::map<std::string, budget::Learned> out;
+    for (const auto& [server, n] : numbers) {
+        out[server] = budget::Learned{.limit = n,
+                                      .adopted = true,
+                                      .under = {},
+                                      .since = 0,
+                                      .full = 0,
+                                      .probe_after = 0,
+                                      .probe_every = 0};
+    }
+    return out;
+}
+
+// One server's details into `l`; false when any is missing or damaged (the number is then adopted).
+bool read_details(const json::Value& d, budget::Learned& l) {
+    if (d.kind != json::Value::Kind::object) return false;
+    auto whole = [&](std::string_view key, double lo, double hi) -> std::optional<std::int64_t> {
+        const auto* v = d.find(key);
+        if (v == nullptr || v->kind != json::Value::Kind::number || v->number < lo || v->number > hi ||
+            v->number != std::floor(v->number)) {
+            return std::nullopt;
+        }
+        return static_cast<std::int64_t>(v->number);
+    };
+    constexpr double most = 9'007'199'254'740'991.0; // what a JSON number holds exactly
+    const auto under = whole("under", 1, 1000);
+    auto route = d.string_of("route");
+    const auto since = whole("since", 0, most);
+    const auto full = whole("full", 0, most);
+    const auto probe_after = whole("probe_after", 0, most);
+    const auto probe_every = whole("probe_every", 0, most);
+    if (!under || !route || route->empty() || !since || !full || !probe_after || !probe_every) return false;
+    l.adopted = false;
+    l.under = budget::Under{.ceiling = static_cast<int>(*under), .route = std::move(*route)};
+    l.since = *since;
+    l.full = *full;
+    l.probe_after = *probe_after;
+    l.probe_every = *probe_every;
+    return true;
+}
 
 // The file as it is; nullopt when there is no file. A damaged one counts as empty: these are
 // only hints, learned again (a limit from the next refusal, a find check by asking).
@@ -771,8 +818,24 @@ std::optional<Learned> read_learned(const std::filesystem::path& file) {
     if (!doc || doc->kind != json::Value::Kind::object) return out;
     for (std::size_t i = 0; i < doc->keys.size(); ++i) {
         const auto& v = doc->items[i];
-        if (v.kind == json::Value::Kind::number && v.number >= 1 && v.number <= 1000 && doc->keys[i] != find_checks_key) {
-            out.limits[doc->keys[i]] = static_cast<int>(v.number);
+        if (v.kind == json::Value::Kind::number && v.number >= 1 && v.number <= 1000 && doc->keys[i] != find_checks_key &&
+            doc->keys[i] != details_key) {
+            out.limits[doc->keys[i]] = budget::Learned{.limit = static_cast<int>(v.number),
+                                                       .adopted = true,
+                                                       .under = {},
+                                                       .since = 0,
+                                                       .full = 0,
+                                                       .probe_after = 0,
+                                                       .probe_every = 0};
+        }
+    }
+    // Details only beside a number: alone they say nothing grab can use.
+    if (const auto* details = doc->find(details_key); details && details->kind == json::Value::Kind::object) {
+        for (std::size_t i = 0; i < details->keys.size(); ++i) {
+            const auto it = out.limits.find(details->keys[i]);
+            if (it == out.limits.end()) continue;
+            budget::Learned l = it->second;
+            if (read_details(details->items[i], l)) it->second = std::move(l);
         }
     }
     if (const auto* checks = doc->find(find_checks_key); checks && checks->kind == json::Value::Kind::object) {
@@ -794,8 +857,19 @@ std::optional<Learned> read_learned(const std::filesystem::path& file) {
 
 std::expected<void, std::string> write_learned(const std::filesystem::path& file, const Learned& learned) {
     json::Value v = json::Value::make_object();
-    for (const auto& [name, n] : learned.limits) {
-        if (name != find_checks_key) v.set(name, json::Value::make_number(n));
+    json::Value details = json::Value::make_object();
+    for (const auto& [name, l] : learned.limits) {
+        if (name == find_checks_key || name == details_key) continue;
+        v.set(name, json::Value::make_number(l.limit));
+        if (l.adopted) continue;
+        json::Value d = json::Value::make_object();
+        d.set("under", json::Value::make_number(l.under.ceiling));
+        d.set("route", json::Value::make_string(l.under.route));
+        d.set("since", json::Value::make_number(static_cast<double>(l.since)));
+        d.set("full", json::Value::make_number(static_cast<double>(l.full)));
+        d.set("probe_after", json::Value::make_number(static_cast<double>(l.probe_after)));
+        d.set("probe_every", json::Value::make_number(static_cast<double>(l.probe_every)));
+        details.set(name, std::move(d));
     }
     if (!learned.find_checks.empty()) {
         json::Value checks = json::Value::make_object();
@@ -808,6 +882,7 @@ std::expected<void, std::string> write_learned(const std::filesystem::path& file
         }
         v.set(std::string(find_checks_key), std::move(checks));
     }
+    if (!details.keys.empty()) v.set(std::string(details_key), std::move(details));
     return util::write_file_atomic(file, json::stringify(v));
 }
 
@@ -816,17 +891,51 @@ std::expected<void, std::string> write_learned(const std::filesystem::path& file
 std::map<std::string, int> load_learned_limits(const std::filesystem::path& file,
                                                const std::map<std::string, int>& before) {
     auto learned = read_learned(file);
-    return learned ? std::move(learned->limits) : before;
+    if (!learned) return before;
+    std::map<std::string, int> out;
+    for (const auto& [server, l] : learned->limits) out[server] = l.limit;
+    return out;
 }
 
 std::expected<void, std::string> save_learned_limit(const std::filesystem::path& file, const std::string& server,
                                                     std::optional<int> limit, const std::map<std::string, int>& before) {
     auto lock = lock_settings();
     if (!lock) return util::fail(lock.error());
-    auto learned = read_learned(file).value_or(Learned{.limits = before, .find_checks = {}});
-    if (limit) learned.limits[server] = *limit;
+    auto learned = read_learned(file).value_or(Learned{.limits = adopted(before), .find_checks = {}});
+    if (limit) learned.limits.insert_or_assign(server, adopted({{server, *limit}}).at(server));
     else learned.limits.erase(server);
     return write_learned(file, learned);
+}
+
+std::map<std::string, budget::Learned> load_limit_entries(const std::filesystem::path& file,
+                                                          const std::map<std::string, int>& before) {
+    auto learned = read_learned(file);
+    return learned ? std::move(learned->limits) : adopted(before);
+}
+
+std::optional<budget::Learned> load_limit_entry(const std::filesystem::path& file, const std::string& server,
+                                                const std::map<std::string, int>& before) {
+    auto all = load_limit_entries(file, before);
+    const auto it = all.find(server);
+    if (it == all.end()) return std::nullopt;
+    return std::move(it->second);
+}
+
+std::expected<std::optional<budget::Learned>, std::string> change_limit_entry(const std::filesystem::path& file,
+                                                                              const std::string& server,
+                                                                              const LimitChange& change,
+                                                                              const std::map<std::string, int>& before) {
+    auto lock = lock_settings();
+    if (!lock) return util::fail(lock.error());
+    auto learned = read_learned(file).value_or(Learned{.limits = adopted(before), .find_checks = {}});
+    std::optional<budget::Learned> was;
+    if (const auto it = learned.limits.find(server); it != learned.limits.end()) was = it->second;
+    auto now = change(was);
+    if (now == was) return now; // nothing to write
+    if (now) learned.limits.insert_or_assign(server, *now);
+    else learned.limits.erase(server);
+    if (auto written = write_learned(file, learned); !written) return util::fail(written.error());
+    return now;
 }
 
 std::optional<SavedFindCheck> load_find_check(const std::filesystem::path& file, std::string_view login) {
@@ -842,7 +951,7 @@ std::expected<void, std::string> save_find_check(const std::filesystem::path& fi
                                                  const std::map<std::string, int>& before) {
     auto lock = lock_settings();
     if (!lock) return util::fail(lock.error());
-    auto learned = read_learned(file).value_or(Learned{.limits = before, .find_checks = {}});
+    auto learned = read_learned(file).value_or(Learned{.limits = adopted(before), .find_checks = {}});
     auto changed = std::erase_if(learned.find_checks, [&](const auto& kept) { return kept.second.checked < drop_before; });
     if (check) {
         learned.find_checks.insert_or_assign(std::string(login), *check);

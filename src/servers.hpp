@@ -30,7 +30,10 @@ struct NewServer {
     std::string key_file;                  // Auth::key
     std::vector<std::string> search_roots; // blank = login home
     int max_depth = 4;
-    std::optional<int> max_connections; // grab-gui downloads; nullopt = automatic
+    // The most connections grab opens to the server, the window's and a command's alike (each
+    // program its own): the ceiling, under which a limit learned from refusals applies
+    // (LIMITS.md 3.2); nullopt = automatic (budget::default_budget).
+    std::optional<int> max_connections;
     // The proxy (PROXIES.md): nullopt keeps the server's as it is (an edit from a form that doesn't
     // ask; a new server connects directly), kind none is directly. Its password, when one is typed,
     // in proxy->password (memory only): empty keeps the one saved for the same proxy and user, if

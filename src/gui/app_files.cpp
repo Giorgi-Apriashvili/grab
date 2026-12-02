@@ -336,7 +336,7 @@ std::expected<App::FilesServer, std::string> App::files_server(const std::string
     if (!ctx) return util::fail(ctx.error());
     auto target = engine::ssh_target(*ctx);
     if (!target) return util::fail(target.error()); // it names the server
-    connections_.configure(server, connection_budget(server, ctx->remote.host, ctx->settings.max_connections));
+    connections_.configure(server, connection_budget(server, *ctx));
     return FilesServer{.where = server_files::Where{.server = server,
                                                     .pool = pools_.get(server, *target, connections_.budget(server)),
                                                     .connections = &connections_,

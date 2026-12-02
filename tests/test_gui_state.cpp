@@ -1,4 +1,5 @@
 #include "auto_retry.hpp"
+#include "conn_budget.hpp"
 #include "gui_state.hpp"
 #include "json.hpp"
 #include "util.hpp"
@@ -6,6 +7,7 @@
 #include <doctest/doctest.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -789,6 +791,121 @@ TEST_CASE("learned connection limits are one file for the window and the command
     GuiState s;
     s.server_limits = {{"Box", 3}};
     CHECK(gui_state_to_json(s).find("serverLimits") == std::string::npos);
+    std::filesystem::remove_all(dir);
+}
+
+namespace {
+
+// The entry, or one no check expects where there is none (a REQUIRE before says which).
+budget::Learned or_none(const std::optional<budget::Learned>& l) {
+    return l.value_or(budget::Learned{
+        .limit = 0, .adopted = false, .under = {}, .since = -1, .full = -1, .probe_after = -1, .probe_every = -1});
+}
+
+} // namespace
+
+TEST_CASE("limits.json keeps each learned limit's details beside its number; an old file's numbers are adopted (LIMITS.md 3.5)") {
+    const auto dir = std::filesystem::temp_directory_path() / "grab-test-limit-details";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto file = dir / "limits.json";
+    const budget::Under box{.ceiling = 14, .route = "3f9a1c2e"};
+    const budget::Learned learned{.limit = 4,
+                                  .adopted = false,
+                                  .under = box,
+                                  .since = 1'764'681'600,
+                                  .full = 1'764'684'000,
+                                  .probe_after = 1'764'685'200,
+                                  .probe_every = 3600};
+    auto set = [&](const std::string& server, const std::optional<budget::Learned>& to) {
+        return change_limit_entry(file, server, [&](const std::optional<budget::Learned>&) { return to; });
+    };
+    // Details written beside the plain number, which grab 0.21-0.28 keep reading.
+    REQUIRE(set("Box", learned));
+    CHECK(load_limit_entry(file, "Box") == learned);
+    CHECK(load_learned_limits(file) == std::map<std::string, int>{{"Box", 4}});
+    const auto text = util::read_file(file).value_or(std::string());
+    CHECK(text.contains(R"("Box":4)"));
+    CHECK(text.contains(R"("limit details":{"Box":{"under":14,"route":"3f9a1c2e","since":1764681600,"full":1764684000,"probe_after":1764685200,"probe_every":3600}})"));
+    // "limit details" is never read as a server, nor is a server called that.
+    REQUIRE(save_learned_limit(file, "limit details", 3));
+    CHECK(load_limit_entries(file).size() == 1);
+    CHECK(load_learned_limits(file) == std::map<std::string, int>{{"Box", 4}});
+
+    // A file the old writer saved (numbers only): adopted, due for a try at once.
+    REQUIRE(util::write_file_atomic(file, R"({"Capped":1,"find checks":{}})"));
+    const auto old = load_limit_entry(file, "Capped");
+    REQUIRE(old);
+    CHECK(or_none(old).adopted);
+    CHECK(or_none(old).limit == 1);
+    CHECK(or_none(old).probe_after == 0);
+    // gui.json's old serverLimits the same way, while there is no file.
+    std::filesystem::remove(file);
+    const auto from_gui = load_limit_entry(file, "Main", {{"Main", 2}});
+    REQUIRE(from_gui);
+    CHECK(or_none(from_gui).adopted);
+    CHECK(or_none(from_gui).limit == 2);
+    // ...and the first save keeps them, as before.
+    REQUIRE(change_limit_entry(file, "Box", [&](const std::optional<budget::Learned>&) { return learned; }, {{"Main", 2}}));
+    CHECK(or_none(load_limit_entry(file, "Main")).adopted);
+    CHECK(load_limit_entry(file, "Box") == learned);
+
+    // Damaged details are ignored (the number is adopted); details without a number say nothing.
+    REQUIRE(util::write_file_atomic(
+        file, R"({"Box":4,"Main":2,"limit details":{"Box":{"under":"14","route":"3f9a1c2e","since":1,"full":0,"probe_after":0,"probe_every":0},"Main":{"under":12,"route":"x","since":1.5,"full":0,"probe_after":0,"probe_every":0},"Gone":{"under":12,"route":"x","since":1,"full":0,"probe_after":0,"probe_every":0}}})"));
+    const auto all = load_limit_entries(file);
+    CHECK(all.size() == 2);
+    CHECK(all.at("Box").adopted);
+    CHECK(all.at("Main").adopted);
+    CHECK_FALSE(all.contains("Gone"));
+
+    // Forget drops both the number and its details.
+    REQUIRE(set("Box", learned));
+    REQUIRE(save_learned_limit(file, "Box", std::nullopt));
+    CHECK_FALSE(load_limit_entry(file, "Box"));
+    CHECK_FALSE(util::read_file(file).value_or(std::string()).contains("3f9a1c2e"));
+    // A plain number set by hand (the window's carry-over from gui.json) has no details.
+    REQUIRE(set("Box", learned));
+    REQUIRE(save_learned_limit(file, "Box", 6));
+    CHECK(or_none(load_limit_entry(file, "Box")).adopted);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("limits.json: a change is made under the lock from the file as it is then, written only when it changes, beside the find checks") {
+    const auto dir = std::filesystem::temp_directory_path() / "grab-test-limit-merge";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto file = dir / "limits.json";
+    const budget::Under under{.ceiling = 12, .route = "8fe38440"};
+    constexpr std::int64_t now = 1'800'000'000;
+    // Nothing to write: no file made.
+    auto same = change_limit_entry(file, "Main", [](const std::optional<budget::Learned>& e) { return e; });
+    REQUIRE(same);
+    CHECK_FALSE(*same);
+    CHECK_FALSE(std::filesystem::exists(file));
+    // A command that read 4 an hour ago and learned 3 since saves over the window's 2: the lower stays.
+    const SavedFindCheck works{.works = true, .answer = "GNU find", .checked = 1'800'000'000};
+    REQUIRE(save_find_check(file, "dragon@65.21.224.123:39909", works, 0));
+    REQUIRE(change_limit_entry(file, "Main", [&](const std::optional<budget::Learned>& e) {
+        return budget::lowered(e, 2, under, now);
+    }));
+    const auto kept = change_limit_entry(file, "Main", [&](const std::optional<budget::Learned>& e) {
+        return budget::lowered(e, 3, under, now + 60);
+    });
+    REQUIRE(kept);
+    REQUIRE(*kept);
+    CHECK(or_none(*kept).limit == 2);
+    CHECK(or_none(load_limit_entry(file, "Main")).limit == 2);
+    // The find checks stay beside, and their own saves keep the details.
+    CHECK(load_find_check(file, "dragon@65.21.224.123:39909") == works);
+    REQUIRE(save_find_check(file, "u1@u1.example:23", works, 0));
+    CHECK(load_limit_entry(file, "Main") == *kept);
+    // A try's verdict after a Forget is dropped.
+    REQUIRE(save_learned_limit(file, "Main", std::nullopt));
+    REQUIRE(change_limit_entry(file, "Main", [&](const std::optional<budget::Learned>& e) {
+        return budget::probe_worked(e, 2, under, now);
+    }));
+    CHECK_FALSE(load_limit_entry(file, "Main"));
     std::filesystem::remove_all(dir);
 }
 

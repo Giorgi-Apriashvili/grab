@@ -82,6 +82,10 @@ inline constexpr std::chrono::minutes refused_give_up{5};
 // to keep every stream busy, within [floor, max_chunk]. A download passes min_split_grab (a chunk
 // costs a round trip), so a folder's 20 MiB file spreads over its connections too.
 [[nodiscard]] std::uint64_t chunk_size_for(std::uint64_t size, int streams, std::uint64_t floor = min_chunk);
+// The streams a transfer with `remaining` bytes to go could keep busy, were the server's budget
+// higher (full use, LIMITS.md 3.4): one per two of a split's smallest pieces (min_split_grab), 1
+// up to the 16 a transfer runs at most.
+[[nodiscard]] int streams_wanted(std::uint64_t remaining);
 
 // A byte range of the file and how much of it, from its start, is on disk.
 struct Range {
@@ -238,6 +242,12 @@ public:
     // How many refusals this server has had so far: a download that ends with the same number it
     // started with had none.
     [[nodiscard]] std::uint64_t refusals(const std::string& server);
+    // How many connections `id` (joined) could use now: a download's streams, were the budget
+    // higher; forgotten when it leaves.
+    void wants(const std::string& server, int id, int connections);
+    // How often the server's connections were all seen in use with someone wanting more (full use,
+    // LIMITS.md 3.4): a run that ends with a higher number than it started with had full use.
+    [[nodiscard]] std::uint64_t full_uses(const std::string& server);
     [[nodiscard]] int active(const std::string& server, int id);
     [[nodiscard]] int budget(const std::string& server);
     // `id`'s fair part of the server's budget now.
@@ -248,10 +258,15 @@ public:
 private:
     std::atomic<int> next_id_{0};
     budget::ServerPool& pool(const std::string& server); // caller holds mutex_
+    // Counts full use (full_uses) when the server's connections are all taken and someone waits for
+    // one or could use more than it has. Caller holds mutex_.
+    void note_full(const std::string& server, const budget::ServerPool& p);
     std::mutex mutex_;
     std::condition_variable_any changed_;
     std::map<std::string, budget::ServerPool> pools_;
     std::map<std::string, std::uint64_t> refusals_;
+    std::map<std::string, std::uint64_t> full_uses_;
+    std::map<std::string, std::map<int, int>> wants_; // server -> user -> connections it could use
     struct Urgent {
         int depth = 0;
         std::chrono::steady_clock::time_point until; // max: while it is urgent

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <format>
 #include <optional>
 #include <string>
@@ -17,10 +18,118 @@ bool is_storage_box(std::string_view host) {
 
 int default_budget(std::string_view host) { return is_storage_box(host) ? 14 : 12; }
 
+int ceiling(std::optional<int> configured, int default_value) {
+    return std::max(configured && *configured >= 1 ? *configured : default_value, 1);
+}
+
 int effective_budget(std::optional<int> configured, int default_value, std::optional<int> learned) {
-    int b = configured && *configured >= 1 ? *configured : default_value;
+    int b = ceiling(configured, default_value);
     if (learned && *learned >= 1) b = std::min(b, *learned);
     return std::max(b, 1);
+}
+
+std::string route_digest(std::string_view text) {
+    // FNV-1a (32 bits): short, the same on every build, and no secret goes in (user@host:port and
+    // the route's kind and address).
+    std::uint32_t h = 2166136261U;
+    for (const char c : text) {
+        h ^= static_cast<unsigned char>(c);
+        h *= 16777619U;
+    }
+    return std::format("{:08x}", h);
+}
+
+std::optional<Learned> applies(const std::optional<Learned>& entry, const Under& under) {
+    if (!entry || entry->limit < 1 || entry->limit >= under.ceiling) return std::nullopt;
+    if (entry->adopted) {
+        Learned l = *entry;
+        l.under = under; // taken as learned under the ceiling and route of now (3.2's upgrade)
+        return l;
+    }
+    if (entry->under != under) return std::nullopt;
+    return entry;
+}
+
+std::optional<Learned> adopt(const std::optional<Learned>& entry, const Under& under) {
+    if (!entry || !entry->adopted) return entry; // another program wrote its details meanwhile
+    auto base = applies(entry, under);
+    if (base) base->adopted = false;
+    return base;
+}
+
+bool probe_due(const Learned& learned, std::int64_t now) {
+    return learned.limit < learned.under.ceiling && now >= learned.probe_after;
+}
+
+std::optional<Learned> lowered(const std::optional<Learned>& entry, int limit, const Under& under, std::int64_t now) {
+    if (const auto base = applies(entry, under); base && base->limit <= limit) return entry; // as low already
+    limit = std::max(limit, 1);
+    if (limit >= under.ceiling) return std::nullopt;
+    return Learned{.limit = limit,
+                   .adopted = false,
+                   .under = under,
+                   .since = now,
+                   .full = 0,
+                   .probe_after = now + probe_first.count(),
+                   .probe_every = 0};
+}
+
+std::optional<Learned> used_fully(const std::optional<Learned>& entry, const Under& under, std::int64_t now) {
+    auto base = applies(entry, under);
+    if (!base) return std::nullopt;
+    if (!base->adopted && base->full >= now) return entry; // never back
+    base->adopted = false;
+    base->full = now;
+    return base;
+}
+
+std::optional<Learned> probe_claim(const std::optional<Learned>& entry, int from, const Under& under, std::int64_t now) {
+    auto base = applies(entry, under);
+    if (!base || base->limit != from || !probe_due(*base, now)) return std::nullopt;
+    base->adopted = false;
+    base->probe_after = now + (base->probe_every > 0 ? base->probe_every : probe_first.count());
+    base->full = 0;
+    return base;
+}
+
+std::optional<Learned> probe_worked(const std::optional<Learned>& entry, int from, const Under& under,
+                                    std::int64_t now) {
+    const auto base = applies(entry, under);
+    if (!base) return std::nullopt;
+    if (base->limit != from) return entry;
+    if (from + 1 >= under.ceiling) return std::nullopt; // back at the ceiling: nothing left to learn
+    return Learned{.limit = from + 1,
+                   .adopted = false,
+                   .under = under,
+                   .since = now,
+                   .full = 0,
+                   .probe_after = now,
+                   .probe_every = 0};
+}
+
+std::optional<Learned> probe_failed(const std::optional<Learned>& entry, int from, const Under& under,
+                                    std::int64_t now) {
+    auto base = applies(entry, under);
+    if (!base) return std::nullopt;
+    if (base->limit != from) return entry;
+    const std::int64_t wait =
+        base->probe_every > 0 ? std::min(base->probe_every * 2, probe_longest.count()) : probe_first.count();
+    base->adopted = false;
+    base->probe_every = wait;
+    base->probe_after = std::max(base->probe_after, now + wait);
+    base->full = 0;
+    return base;
+}
+
+std::optional<Learned> probe_unused(const std::optional<Learned>& entry, const Learned& before, const Learned& claimed,
+                                    const Under& under) {
+    auto base = applies(entry, under);
+    if (!base) return std::nullopt;
+    // Another program's verdict or claim since, or a Forget: not this claim's any more.
+    if (base->limit != claimed.limit || base->probe_after != claimed.probe_after) return entry;
+    base->probe_after = before.probe_after;
+    base->full = std::max(base->full, before.full);
+    return base;
 }
 
 bool gate_words(std::string_view said) {
@@ -57,6 +166,8 @@ std::string told(std::string_view server, const Refusal& refusal, const Verdict&
     case Lesson::candidate:
         return std::format("{} turned away a connection with {} open: if the next one is turned away too, grab uses {}{}",
                            server, refusal.open, refusal.open, again);
+    case Lesson::try_failed:
+        return std::format("{} still takes {} connection{}", server, verdict.limit, verdict.limit == 1 ? "" : "s");
     case Lesson::confirmed:
         if (verdict.lowered) {
             return std::format("{} turned away a connection with {} open, twice: using {} from now on", server,
@@ -81,10 +192,22 @@ std::string evidence(const Refusal& refusal) {
     return out;
 }
 
+std::string still_text(std::string_view server, int open) {
+    return std::format("{} still drops new connections; {} {} open and working. If {} limits connections, write "
+                       "max_connections = {} for it",
+                       server, open, open == 1 ? "is" : "are", server, open);
+}
+
 Verdict Rule::refused(const Refusal& refusal, Clock::time_point started, int limit, Clock::time_point now) {
     limit = std::max(limit, 1);
     if (candidate_ && now - candidate_->at >= candidate_holds) candidate_.reset();
-    Verdict v{.lesson = Lesson::nothing_open, .limit = limit, .lowered = false, .pause = {}, .one_at_a_time = false};
+    if (!refusing_since_) refusing_since_ = now;
+    Verdict v{.lesson = Lesson::nothing_open,
+              .limit = limit,
+              .lowered = false,
+              .pause = {},
+              .one_at_a_time = false,
+              .lasting = false};
     // 1. A login gate, never a cap: its words from any server; an OpenSSH server dropping a connection
     // before its hello (decision 6: OpenSSH holds back only logins in progress and penalised addresses
     // there, never open sessions). Neither is the proxy's or the jump host's own answer.
@@ -95,6 +218,15 @@ Verdict Rule::refused(const Refusal& refusal, Clock::time_point started, int lim
         v.lesson = Lesson::crowd; // 2. MaxStartups counts logins in progress: the next one, alone, decides
     } else if (refusal.open < 1) {
         v.lesson = Lesson::nothing_open; // 3. full of something else's connections (G10)
+    } else if (probe_ == Probe::trying && refusal.open >= probe_from_) {
+        // 5. A try at one more turned away alone with the old limit open: the limit below it is
+        // known to work, so the limit goes back to it at once, with no second refusal. With fewer
+        // open it says nothing of one more: a candidate, as any other.
+        v.lesson = Lesson::try_failed;
+        v.limit = std::min(limit, probe_from_);
+        v.lowered = v.limit < limit;
+        probe_ = Probe::failed;
+        candidate_.reset();
     } else if (candidate_ && refusal.open <= candidate_->open) {
         // 4. The second alone with no more open: the limit drops to the number the first had open
         // (decision 2), the same however many refusals arrive at once (6: never below 1).
@@ -120,7 +252,15 @@ Verdict Rule::refused(const Refusal& refusal, Clock::time_point started, int lim
         streak_ = 0;
         pause_until_.reset();
         paused_at_.reset();
+        refusing_since_.reset(); // a new limit: its own refusals start their own count
+        still_said_ = false;
     } else if (refusal.open > 0) {
+        // Turned away this long beside working connections, none of the logins working since: a cap
+        // or a gate grab can't tell apart, said once (LIMITS.md 3.10).
+        if (!still_said_ && now - *refusing_since_ >= still_after) {
+            v.lasting = true;
+            still_said_ = true;
+        }
         // Data goes on over the open connections meanwhile: without a pause, a gate or a penalty
         // that lasts minutes would be asked once or more a second (3.1). One step per round: a
         // login that started before the pause now was set is of the round that set it (a crowd
@@ -141,12 +281,24 @@ Verdict Rule::refused(const Refusal& refusal, Clock::time_point started, int lim
     return v;
 }
 
-void Rule::worked() {
+void Rule::worked(int open) {
     candidate_.reset();
     streak_ = 0;
     pause_until_.reset();
     paused_at_.reset();
+    refusing_since_.reset();
+    still_said_ = false;
     if (single_left_ > 0) --single_left_;
+    opened(open);
+}
+
+void Rule::probe(int from) {
+    probe_from_ = std::max(from, 1);
+    probe_ = Probe::trying;
+}
+
+void Rule::opened(int open) {
+    if (probe_ == Probe::trying && open > probe_from_) probe_ = Probe::worked;
 }
 
 bool Rule::one_at_a_time(Clock::time_point now) const {
@@ -158,18 +310,15 @@ std::optional<int> Rule::candidate(Clock::time_point now) const {
     return candidate_->open;
 }
 
-std::optional<int> raised(int learned, int default_value) {
-    if (learned + 1 >= default_value) return std::nullopt;
-    return learned + 1;
-}
-
 const ServerPool::User* ServerPool::find(int id) const {
     auto it = std::ranges::find(users_, id, &User::id);
     return it == users_.end() ? nullptr : &*it;
 }
 
 void ServerPool::add_user(int id, int weight) {
-    if (find(id) == nullptr) users_.push_back(User{.id = id, .active = 0, .waiting = 0, .weight = std::max(weight, 1)});
+    if (find(id) == nullptr) {
+        users_.push_back(User{.id = id, .active = 0, .waiting = 0, .weight = std::max(weight, 1)});
+    }
 }
 
 void ServerPool::set_weight(int id, int weight) {
@@ -237,6 +386,10 @@ bool ServerPool::free_for(int id) const {
 void ServerPool::waiting(int id, int delta) {
     auto it = std::ranges::find(users_, id, &User::id);
     if (it != users_.end()) it->waiting = std::max(0, it->waiting + delta);
+}
+
+bool ServerPool::waited_for() const {
+    return std::ranges::any_of(users_, [](const User& u) { return u.waiting > 0; });
 }
 
 bool ServerPool::others_present(int id) const {

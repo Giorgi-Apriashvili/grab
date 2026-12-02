@@ -163,6 +163,7 @@ std::optional<Pool::Lease> Pool::acquire(std::stop_token stop, Retry retry_refus
             std::unique_ptr<Session> session = std::move(idle_.back().session);
             idle_.pop_back();
             ++leased_;
+            handed_out_locked();
             return Lease(this, std::move(session), true);
         }
         // Nobody waits here holding a seat (fetch::Connections) while the pool holds its logins
@@ -229,6 +230,7 @@ std::optional<Pool::Lease> Pool::acquire_remembered(std::stop_token stop, Retry 
             std::unique_ptr<Session> session = std::move(idle_.back().session);
             idle_.pop_back();
             ++leased_;
+            handed_out_locked();
             return Lease(this, std::move(session), true);
         }
         if (const LoginFailure* f = failed()) throw Error(f->kind, f->what);
@@ -320,6 +322,7 @@ void Pool::report(const Error& e, const Try& t) {
                                     .hello = hello_,
                                     .said = e.said};
         r.verdict = rule_.refused(r.refusal, t.started, options_.limit, now());
+        ++usage_.refusals;
         if (r.verdict.lowered) {
             // The pool follows at once; idle connections over it close, and callers waiting for
             // room above it are told "not now" (held_back).
@@ -404,7 +407,8 @@ std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, cons
         // pool, same target.
         login_failure_.reset();
         login_works_ = true;
-        rule_.worked();
+        rule_.worked(logged_in_locked());
+        handed_out_locked();
         if (!hello.empty()) hello_ = std::move(hello);
     }
     changed_.notify_all();
@@ -455,6 +459,22 @@ void Pool::set_limit(int limit) {
 int Pool::limit() const {
     std::lock_guard lock(mutex_);
     return options_.limit;
+}
+
+void Pool::probe(int from) {
+    std::scoped_lock lock(mutex_);
+    rule_.probe(from);
+    rule_.opened(logged_in_locked()); // one more open already (an earlier user's): it worked as it started
+}
+
+budget::Probe Pool::probing() const {
+    std::scoped_lock lock(mutex_);
+    return rule_.probing();
+}
+
+Pool::Usage Pool::usage() const {
+    std::scoped_lock lock(mutex_);
+    return usage_;
 }
 
 int Pool::logged_in() const {
@@ -647,10 +667,12 @@ std::shared_ptr<Pool> Pools::get(const std::string& server, const Target& target
                              : r.verdict.lesson == budget::Lesson::crowd        ? "crowd"
                              : r.verdict.lesson == budget::Lesson::nothing_open ? "nothing open"
                              : r.verdict.lesson == budget::Lesson::candidate    ? "candidate"
+                             : r.verdict.lesson == budget::Lesson::try_failed   ? "try failed"
                              : r.verdict.lowered                                ? "learned"
                                                                                 : "confirmed";
         log::write("connections", {*name, std::format("turned away: {}", lesson), budget::told(*name, r.refusal, r.verdict),
                                    budget::evidence(r.refusal), r.what});
+        if (r.verdict.lasting) log::write("connections", {*name, "still turned away", budget::still_text(*name, r.refusal.open)});
         OnRefusal h;
         {
             std::scoped_lock held(hook->mutex);
@@ -666,6 +688,12 @@ bool Pools::has(const std::string& server, const Target& target) {
     std::scoped_lock lock(mutex_);
     const auto it = pools_.find(server);
     return it != pools_.end() && it->second.target == target;
+}
+
+Pool::Usage Pools::usage(const std::string& server) {
+    std::scoped_lock lock(mutex_);
+    const auto it = pools_.find(server);
+    return it != pools_.end() && it->second.pool ? it->second.pool->usage() : Pool::Usage{.refusals = 0, .full = 0};
 }
 
 void Pools::forget_find_check(const std::string& server) {

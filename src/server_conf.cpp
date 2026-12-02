@@ -1,5 +1,7 @@
 #include "server_conf.hpp"
 
+#include "conn_budget.hpp"
+#include "proxy.hpp"
 #include "rclone_encoding.hpp"
 #include "servers.hpp"
 #include "util.hpp"
@@ -347,5 +349,15 @@ bool pinned(std::string_view known_hosts, std::string_view host, int port) {
     }
     return false;
 }
+
+std::string limit_route(std::string_view user, std::string_view host, int port, const proxy::Proxy& proxy,
+                        std::string_view jump) {
+    std::string route = "directly";
+    if (!jump.empty()) route = std::format("jump {}", jump);
+    else if (proxy.kind != proxy::Kind::none) route = std::format("{} {}", proxy::kind_name(proxy.kind), proxy::address(proxy.host, proxy.port));
+    return budget::route_digest(std::format("{}@{}:{}\n{}", user, host, port, route));
+}
+
+std::string limit_route(const Connection& c) { return limit_route(c.user, c.host, c.port, c.proxy, c.jump); }
 
 } // namespace grab::server_conf

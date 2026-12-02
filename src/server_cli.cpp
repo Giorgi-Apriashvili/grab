@@ -1,8 +1,10 @@
 #include "server_cli.hpp"
 
 #include "config.hpp"
+#include "conn_budget.hpp"
 #include "guard.hpp"
 #include "gui_state.hpp"
+#include "learned_limit.hpp"
 #include "notices.hpp"
 #include "proxy.hpp"
 #include "server_conf.hpp"
@@ -119,10 +121,13 @@ int server_list(const Env& env) {
         const std::string route = server_ops::route_text(s);
         // What it is to the servers that go through it (JUMPHOSTS.md 3.12).
         const std::string jump_host = server_ops::jump_host_text(s);
-        std::println("{} {:<14} {}@{}:{}  {}, {}, {}{}{}{}", mark, s.name, s.user, s.host, s.port,
+        // A connection limit grab learned, only while it applies (LIMITS.md 3.9).
+        const auto learned = server_ops::learned_limit(env, s);
+        std::println("{} {:<14} {}@{}:{}  {}, {}, {}{}{}{}{}", mark, s.name, s.user, s.host, s.port,
                      server_ops::login_text(s), search, server_ops::host_key_text(s),
                      s.connection_keys.empty() ? std::string() : ", " + s.connection_keys,
-                     route.empty() ? std::string() : ", " + route, jump_host.empty() ? std::string() : ", " + jump_host);
+                     route.empty() ? std::string() : ", " + route, jump_host.empty() ? std::string() : ", " + jump_host,
+                     learned ? learned::list_text(*learned) : std::string());
         if (!s.unusable.empty()) std::println("  {:<14} not usable: {}", "", s.unusable);
     }
     return exit_ok;
@@ -407,6 +412,10 @@ int server_test(const Env& env, const std::string& name, const std::vector<std::
     std::println(stderr, "Testing {} ({}@{}:{}){}{} ...", name, s->user, s->host, s->port,
                  route.empty() ? std::string() : " " + route, s->jump_only ? ", used only as a jump host: the login" : "");
     const int rc = print_test(env, name);
+    // A connection limit grab learned, only while it applies (LIMITS.md 3.9).
+    if (const auto learned = server_ops::learned_limit(env, *s)) {
+        std::println(stderr, "  {}", learned::test_text(name, *learned, s->max_connections.has_value()));
+    }
     for (const auto& text : again) std::println(stderr, "  note: {}", text);
     if (rc == exit_ok) std::println(stderr, "\n{} works.", name);
     else std::println(stderr, "\n{} has a problem: see above (grab server edit {} changes it).", name, name);
@@ -445,6 +454,20 @@ int server_trust(const Env& env, const std::string& name) {
     std::println(stderr, "Pinned the host key of {} in place of any it had; grab now refuses a server that presents "
                          "another.",
                  name);
+    return exit_ok;
+}
+
+// `grab server forget-limit NAME` (LIMITS.md 3.2): the next run starts from the server's ceiling.
+int server_forget_limit(const Env& env, const std::string& name) {
+    const auto s = server_named(env, name);
+    if (!s) return exit_not_found;
+    auto forgot = server_ops::forget_limit(env, name);
+    if (!forgot) {
+        error(forgot.error());
+        return exit_config;
+    }
+    std::println(stderr, "{}", learned::forgot_text(name, budget::ceiling(s->max_connections, s->default_connections),
+                                                    *forgot));
     return exit_ok;
 }
 
@@ -506,6 +529,7 @@ int run_server_command(const Options& opts) {
     if (sub == "test") return server_test(*env, arg, again);
     if (sub == "trust") return server_trust(*env, arg);
     if (sub == "remove") return server_remove(*env, arg);
+    if (sub == "forget-limit") return server_forget_limit(*env, arg);
     error(std::format("unknown `grab server` command '{}'", sub));
     return exit_usage;
 }

@@ -41,7 +41,10 @@ struct RemoteSettings {
     std::vector<std::string> search_roots; // normalized; "" = login home; may be empty
     FindMethod find = FindMethod::auto_detect;
     int max_depth = 4;
-    std::optional<int> max_connections; // grab-gui downloads; nullopt = automatic
+    // The most connections grab opens to the server, the window's and a command's alike (each
+    // program its own): the ceiling, under which a limit learned from refusals applies
+    // (LIMITS.md 3.2); nullopt = automatic (budget::default_budget).
+    std::optional<int> max_connections;
     // `jump_only = true` (JUMPHOSTS.md decision 5): used only as other servers' jump host, so kept out
     // of searches, downloads, Browse, All servers, default_remote and -r (select); its Test only
     // logs in.

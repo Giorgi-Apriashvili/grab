@@ -25,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -315,6 +316,23 @@ TEST_CASE("upload: a file over several connections, each byte at its offset, und
     CHECK(after.at("dir /up") == "./../f.bin/other.txt");
     after["dir /up"] = before.at("dir /up");
     CHECK(after == before);
+}
+
+TEST_CASE("upload: full use: one held to fewer connections than it could use says so; one with work for fewer doesn't (LIMITS.md 3.4)") {
+    Server srv;
+    Dir dir("full-use");
+    for (const auto& [size, budget, full] : {std::tuple{8u << 20, 1, true}, std::tuple{1u << 20, 4, false}}) {
+        CAPTURE(budget);
+        const fs::path local = local_file(dir, test::pattern(size));
+        auto pool = srv.fake.pool(budget);
+        fetch::Connections connections;
+        connections.configure("Fake", budget);
+        auto u = upload_of(local, pool, dir);
+        u.existing = upload::Existing::replace;
+        const auto r = upload::run(u, connections, {}, {});
+        REQUIRE_MESSAGE(r.outcome == upload::Outcome::done, r.error);
+        CHECK((connections.full_uses("Fake") > 0) == full);
+    }
 }
 
 TEST_CASE("upload: a small file, an empty one and the WRITE size the server's limits give") {

@@ -7,6 +7,7 @@
 #include "fetch.hpp"
 #include "folder_job.hpp"
 #include "gui_state.hpp"
+#include "learned_limit.hpp"
 #include "local_name.hpp"
 #include "log.hpp"
 #include "process.hpp"
@@ -500,26 +501,43 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
     const std::string& server = ctx.settings.name;
     const auto config = opts.config.value_or(default_grab_config_path());
     const auto gui = window_settings(state_dir(config) / "gui.json");
-    // The connection limits learned from refusals, by the window or an earlier command; what this
-    // run learns is saved there too (review G195).
-    const auto limits_file = learned_limits_path(config);
-    const auto limits = load_learned_limits(limits_file, gui.server_limits);
-    fetch::Connections connections([&](const std::string& name, int budget) {
-        if (auto saved = save_learned_limit(limits_file, name, budget, gui.server_limits); !saved) {
-            line.message("grab: " + saved.error());
-        }
-    });
+    DownloadTally tally;
+    // The command's --bind, --contimeout and --timeout apply to grab's connections.
+    auto target = engine::ssh_target(ctx, opts.connect);
+    if (!target) {
+        std::println(stderr, "grab: {}", target.error());
+        tally.code = exit_download_failed;
+        tally.failed = paths;
+        return tally;
+    }
+    // The connection limit learned from refusals, by the window or an earlier command, and a try
+    // at one more when one is due (LIMITS.md 3.4); what this run learns is saved there too (review
+    // G195), merged with what the file holds then. No try on a pool the search before was turned
+    // away on: it may still pause its logins, or log in one at a time.
+    learned::Run run({.file = learned_limits_path(config),
+                      .server = server,
+                      .under = learned::under(ctx),
+                      .written = ctx.settings.max_connections.has_value(),
+                      .now = learned::now(),
+                      .may_try = pools.usage(server).refusals == 0,
+                      .dry_run = opts.dry_run},
+                     gui.server_limits);
+    fetch::Connections connections;
     // What the server's pool is turned away (LIMITS.md 3.3): the connections count it and follow a
-    // limit learned (saved above); said once when a limit is learned, and each time with -v. The
+    // limit learned, which the run saves; said once when a limit is learned, and each time with -v
+    // (a try turned away too); once after 5 minutes of refusals beside working connections. The
     // hook before (the search's) is back when the run ends.
     const ssh::Pools::Hooked hooked(pools, [&](const std::string& name, const ssh::Report& report) {
         connections.refused(name, report.verdict);
-        if (report.verdict.lowered || opts.verbose) line.message("grab: " + budget::told(name, report.refusal, report.verdict));
+        if (name == server) run.refused(report.verdict, learned::now());
+        if ((report.verdict.lowered && report.verdict.lesson == budget::Lesson::confirmed) || opts.verbose) {
+            line.message("grab: " + budget::told(name, report.refusal, report.verdict));
+        }
+        if (report.verdict.lasting) line.message("grab: " + budget::still_text(name, report.refusal.open));
+        for (const auto& why : run.take_errors()) line.message("grab: " + why);
     });
-    std::optional<int> learned;
-    if (const auto it = limits.find(server); it != limits.end()) learned = it->second;
-    const int default_budget = budget::default_budget(ctx.remote.host);
-    const int budget = budget::effective_budget(ctx.settings.max_connections, default_budget, learned);
+    for (const auto& why : run.take_errors()) std::println(stderr, "grab: {}", why);
+    const int budget = run.budget();
     connections.configure(server, budget);
     rate::RateLimiter limiter;
     if (opts.limit) limiter.set_rate(*opts.limit);
@@ -553,26 +571,30 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
     s.said = &logged;
     if (opts.verbose) {
         s.trace = [&line](const std::vector<std::string>& argv) { line.message("+ " + quote::display_cmdline(argv)); };
-        std::println(stderr, "grab: up to {} connections to {}", budget, server);
+        std::println(stderr, "grab: {}", run.start_text());
     }
 
-    DownloadTally tally;
-    // The command's --bind, --contimeout and --timeout apply to grab's connections.
-    auto target = engine::ssh_target(ctx, opts.connect);
-    if (!target) {
-        std::println(stderr, "grab: {}", target.error());
-        tally.code = exit_download_failed;
-        tally.failed = paths;
-        return tally;
-    }
     // The route and the times once per command: a search or file list before this said them on
     // the pool it made (main.cpp's grab_side).
     const bool said = pools.has(server, *target);
     s.pool = pools.get(server, *target, budget);
+    if (run.trying()) s.pool->probe(*run.trying());
+    const auto pool_before = s.pool->usage();
     if (opts.verbose && !said) {
         std::println(stderr, "grab: {} through grab's own SSH client{}: {}", server, engine::route_text(*target),
                      engine::times_text(*target, engine::retries(ctx)));
     }
+    // The run's end, however it ends: a try's verdict, or its claim given back; and full use (every
+    // connection in use with more wanted, the pool with its whole limit logged in, nothing turned
+    // away) for the next run's try (LIMITS.md 3.4).
+    auto end_run = [&] {
+        const bool full = tally.done > 0 && connections.full_uses(server) > 0 && connections.refusals(server) == 0 &&
+                          s.pool->usage().full_since(pool_before);
+        for (const auto& text : run.finish(s.pool->probing(), full, learned::now())) {
+            if (opts.verbose) std::println(stderr, "grab: {}", text);
+        }
+        for (const auto& why : run.take_errors()) std::println(stderr, "grab: {}", why);
+    };
     const std::size_t total = paths.size();
     const auto targets = existing::pick_targets(dest, paths, opts.mode == Mode::folder, s.mapping);
     // A picked file's size and time (nanoseconds), when the pick list had them.
@@ -602,6 +624,7 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
             if (!answer) {
                 tally.code = answer.error();
                 tally.failed = paths;
+                end_run();
                 return tally;
             }
             for (const auto& path : listed) answered[path] = answer->choice;
@@ -624,6 +647,7 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
             std::println(stderr, "grab: error: {}", space::shortage(space::drive_of(dest), needed, *free));
             tally.code = exit_download_failed;
             tally.failed = paths;
+            end_run();
             return tally;
         }
     }
@@ -674,14 +698,7 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
             break;
         }
     }
-    // Downloads that ended without a refusal: a learned limit goes up by one, so a drop that
-    // wasn't the server's real limit wears off (review G10).
-    if (learned && tally.done > 0 && connections.refusals(server) == 0) {
-        if (auto saved = save_learned_limit(limits_file, server, budget::raised(*learned, default_budget), gui.server_limits);
-            !saved) {
-            std::println(stderr, "grab: {}", saved.error());
-        }
-    }
+    end_run();
     return tally;
 }
 

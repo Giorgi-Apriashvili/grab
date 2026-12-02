@@ -43,6 +43,10 @@ std::uint64_t chunk_size_for(std::uint64_t size, int streams, std::uint64_t floo
     return std::clamp(per_stream, std::min(floor, max_chunk), max_chunk);
 }
 
+int streams_wanted(std::uint64_t remaining) {
+    return static_cast<int>(std::clamp<std::uint64_t>(remaining / (2 * min_split_grab), 1, 16));
+}
+
 std::uint64_t limited_read(std::uint64_t rate, int streams) {
     return std::clamp<std::uint64_t>(rate / 8 / static_cast<std::uint64_t>(std::max(streams, 1)),
                                      std::uint64_t{32} * 1024, sftp::max_read);
@@ -270,6 +274,15 @@ budget::ServerPool& Connections::pool(const std::string& server) {
     return pools_.try_emplace(server, 8).first->second;
 }
 
+void Connections::note_full(const std::string& server, const budget::ServerPool& p) {
+    if (p.total_active() < p.budget()) return;
+    bool more = p.waited_for();
+    if (const auto it = wants_.find(server); !more && it != wants_.end()) {
+        more = std::ranges::any_of(it->second, [&](const auto& w) { return w.second > p.active(w.first); });
+    }
+    if (more) ++full_uses_[server];
+}
+
 void Connections::configure(const std::string& server, int budget) {
     std::lock_guard lock(mutex_);
     pool(server).set_budget(budget);
@@ -291,6 +304,7 @@ void Connections::set_weight(const std::string& server, int id, int weight) {
 void Connections::leave(const std::string& server, int id) {
     std::lock_guard lock(mutex_);
     pool(server).remove_user(id);
+    if (const auto it = wants_.find(server); it != wants_.end()) it->second.erase(id);
     changed_.notify_all(); // shares grow for the others
 }
 
@@ -310,11 +324,13 @@ bool Connections::acquire(const std::string& server, int id, std::stop_token sto
         if (p.may_start(id, now, staggered)) {
             done_waiting();
             p.started(id, now);
+            note_full(server, p);
             return true;
         }
         if (!counted) {
             p.waiting(id, +1);
             counted = true;
+            note_full(server, p);
         }
         // Wake for the stagger gap, a released connection, or a share change.
         const auto until = std::max(p.next_start(now), now + std::chrono::milliseconds(20));
@@ -327,6 +343,7 @@ bool Connections::try_acquire(const std::string& server, int id) {
     auto& p = pool(server);
     if (!p.free_for(id)) return false;
     p.started(id, budget::ServerPool::Clock::now());
+    note_full(server, p);
     return true;
 }
 
@@ -345,6 +362,7 @@ int Connections::reserve(const std::string& server, int id, std::stop_token stop
             p.started(id, now); // the walk's pool paces its own logins
             ++got;
         }
+        note_full(server, p);
         if (got >= wanted || now >= deadline || stop.stop_requested()) break;
         if (!counted) {
             p.waiting(id, +1);
@@ -432,6 +450,18 @@ std::uint64_t Connections::refusals(const std::string& server) {
     std::lock_guard lock(mutex_);
     const auto it = refusals_.find(server);
     return it == refusals_.end() ? 0 : it->second;
+}
+
+void Connections::wants(const std::string& server, int id, int connections) {
+    std::scoped_lock lock(mutex_);
+    wants_[server][id] = connections;
+    note_full(server, pool(server));
+}
+
+std::uint64_t Connections::full_uses(const std::string& server) {
+    std::scoped_lock lock(mutex_);
+    const auto it = full_uses_.find(server);
+    return it == full_uses_.end() ? 0 : it->second;
 }
 
 int Connections::active(const std::string& server, int id) {
@@ -1228,6 +1258,9 @@ Result run(const Download& d, Connections& connections, const std::function<void
     // decides how many actually run at once.
     const std::size_t stream_count =
         state.complete() ? 0 : std::clamp<std::size_t>(static_cast<std::size_t>(connections.budget(d.server)), 1, 16);
+    // What more it could use, for full use (LIMITS.md 3.4); a folder's files share the folder's
+    // place, whose workers waiting say it.
+    if (!d.joined && stream_count > 0) connections.wants(d.server, d.id, streams_wanted(state.size - state.bytes_done()));
     std::atomic<std::size_t> running{stream_count};
     std::vector<std::jthread> streams;
     streams.reserve(stream_count);

@@ -8,6 +8,7 @@
 // or writes an rclone.conf (RCLONE-REPLACEMENT.md, phase 7).
 
 #include "config.hpp"
+#include "conn_budget.hpp"
 #include "guard.hpp"
 #include "passwords.hpp"
 #include "proxy.hpp"
@@ -363,6 +364,16 @@ struct TestResult {
 // with " (jump host only)" for a jump-only one; "jump host only" for one nothing goes through yet;
 // "" for the rest.
 [[nodiscard]] std::string jump_host_text(const ServerInfo& s);
+// What `s`'s learned connection limit is kept with now (budget::Under, LIMITS.md 3.2): its ceiling
+// and the route its grab.conf lines write (server_conf::limit_route: a proxy grab's store keeps
+// counts as directly, as for a command's run).
+[[nodiscard]] budget::Under limit_under(const ServerInfo& s);
+// The learned connection limit that applies to `s` now: limits.json's entry for it, learned under
+// limit_under(s); nullopt when none does.
+[[nodiscard]] std::optional<budget::Learned> learned_limit(const Env& env, const ServerInfo& s);
+// `grab server forget-limit NAME`: drops what grab learned of the server's connections, the number
+// and what is kept beside it, whatever it was learned under (LIMITS.md 3.2). Whether there was one.
+[[nodiscard]] std::expected<bool, std::string> forget_limit(const Env& env, const std::string& name);
 // The route a test of `s` (one of `all`, list_servers') takes, as `grab server test` and the test
 // after Add and Edit say it: "through the jump host Main (dragon@65.21.224.123:39909)" (the jump
 // host's name alone when `all` has no details of it), "through the SOCKS5 proxy

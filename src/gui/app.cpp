@@ -13,6 +13,7 @@
 #include "gui_state.hpp"
 #include "ini.hpp"
 #include "jump.hpp"
+#include "learned_limit.hpp"
 #include "listing.hpp"
 #include "local_name.hpp"
 #include "log.hpp"
@@ -246,7 +247,6 @@ App::App(Host host, std::filesystem::path config_path, std::filesystem::path sta
         [this](const std::string& server, const ssh::Report& report) { connections_.refused(server, report.verdict); });
     // Learned connection limits are in limits.json, shared with the command (G195); what gui.json
     // held before moves there once.
-    learned_ = load_learned_limits(limits_path_, state_.server_limits);
     if (std::error_code ec; !state_.server_limits.empty() && !std::filesystem::exists(limits_path_, ec)) {
         const auto& [server, n] = *state_.server_limits.begin();
         report_save("the learned connection limits", save_learned_limit(limits_path_, server, n, state_.server_limits),
@@ -785,7 +785,7 @@ void App::forget_server(const std::string& server) {
     pools_.forget(server);
     {
         std::lock_guard lock(mutex_);
-        learned_.erase(server);
+        unders_.erase(server);
         // What uploads left there: the name may now lead to another account or host, where
         // nothing is grab's to remove.
         std::erase_if(leftovers_, [&](const SavedLeftover& l) { return l.server == server; });
@@ -824,7 +824,7 @@ preview::Fetched App::preview_answer(const preview::Previews::Job& job, PreviewH
     // downloads, Browse and verification, logs in once.
     auto target = engine::ssh_target(*ctx);
     if (!target) return fail(preview::failed(502, std::format("Can't preview from {}: {}", remote, target.error())));
-    connections_.configure(remote, connection_budget(remote, ctx->remote.host, ctx->settings.max_connections));
+    connections_.configure(remote, connection_budget(remote, *ctx));
     hold.pool = pools_.get(remote, *target, connections_.budget(remote));
     const auto name = remote_basename(path);
     Activity loading(*this, std::format("Opening {} on {}…", name, remote), std::string(), preview_jobs_.ahead(job));
@@ -908,7 +908,7 @@ void App::run_play(const PlayJob& job, const std::stop_token& stop) {
     if (!ctx) return fail(ctx.error());
     auto target = engine::ssh_target(*ctx);
     if (!target) return fail(std::format("Can't play {}: {}", name, target.error()));
-    connections_.configure(remote, connection_budget(remote, ctx->remote.host, ctx->settings.max_connections));
+    connections_.configure(remote, connection_budget(remote, *ctx));
     const bool box = budget::is_storage_box(ctx->remote.host);
     play::Server::File file{.server = remote,
                             .pool = pools_.get(remote, *target, connections_.budget(remote)),
@@ -1942,7 +1942,7 @@ std::expected<engine::GrabSide, std::string> App::grab_side(const engine::Contex
                                                             std::optional<fetch::Listing>& seat, std::stop_token stop) {
     auto target = engine::ssh_target(ctx);
     if (!target) return util::fail(target.error());
-    connections_.configure(server, connection_budget(server, ctx.remote.host, ctx.settings.max_connections));
+    connections_.configure(server, connection_budget(server, ctx));
     engine::GrabSide side;
     side.pool = pools_.get(server, *target, connections_.budget(server));
     // The find check as a command or an earlier run left it, beside the learned limits.
@@ -2835,7 +2835,7 @@ void App::apply_pending(Pending p, std::stop_token stop) {
     if (p.server.max_connections) {
         {
             std::lock_guard lock(mutex_);
-            learned_.erase(p.server.name);
+            unders_.erase(p.server.name);
         }
         report_save("the learned connection limits", save_learned_limit(limits_path_, p.server.name, std::nullopt),
                     limits_unsaved_);
@@ -4240,6 +4240,8 @@ void App::run_item(const std::shared_ptr<Item>& item, std::stop_token app_stop) 
             item->asked_taken = {};
         }
         const auto refusals_before = connections_.refusals(item->remote);
+        const auto full_before = connections_.full_uses(item->remote);
+        const auto pool_before = pools_.usage(item->remote);
         if (item->mode == Mode::file) run_upload_file(item, item_stop);
         else run_upload_folder(item, item_stop);
         bool done = false;
@@ -4254,7 +4256,7 @@ void App::run_item(const std::shared_ptr<Item>& item, std::stop_token app_stop) 
             item->current.clear();
             item->phase = Phase::none;
         }
-        if (done) download_went_well(item->remote, refusals_before);
+        if (done) download_went_well(item->remote, refusals_before, full_before, pool_before);
         if (cancelled) discard_upload(item);
         upload_ended(*item);
         return;
@@ -4269,6 +4271,8 @@ void App::run_item(const std::shared_ptr<Item>& item, std::stop_token app_stop) 
         return;
     }
     const auto refusals_before = connections_.refusals(item->remote);
+    const auto full_before = connections_.full_uses(item->remote);
+    const auto pool_before = pools_.usage(item->remote);
     if (item->mode == Mode::file) run_file(item, item_stop);
     else run_folder(item, item_stop);
     bool done = false;
@@ -4276,7 +4280,7 @@ void App::run_item(const std::shared_ptr<Item>& item, std::stop_token app_stop) 
         std::lock_guard lock(mutex_);
         done = item->status == Status::done;
     }
-    if (done) download_went_well(item->remote, refusals_before);
+    if (done) download_went_well(item->remote, refusals_before, full_before, pool_before);
 
     // A stopped download ends paused or cancelled, as asked; closing the app leaves it paused.
     std::lock_guard lock(mutex_);
@@ -4291,40 +4295,57 @@ void App::run_item(const std::shared_ptr<Item>& item, std::stop_token app_stop) 
     }
 }
 
-int App::connection_budget(const std::string& remote, const std::string& host, std::optional<int> configured) {
-    auto limits = load_learned_limits(limits_path_); // the command may have learned since
-    std::optional<int> learned;
-    const int default_value = budget::default_budget(host);
+int App::connection_budget(const std::string& remote, const engine::Context& ctx) {
+    // The command may have learned since; one learned under another ceiling or route doesn't apply.
+    const auto under = learned::under(ctx);
+    const auto learned = budget::applies(load_limit_entry(limits_path_, remote), under);
     {
         std::lock_guard lock(mutex_);
-        learned_ = std::move(limits);
-        defaults_[remote] = default_value;
-        if (auto it = learned_.find(remote); it != learned_.end()) learned = it->second;
+        unders_[remote] = under;
     }
-    return budget::effective_budget(configured, default_value, learned);
+    // An adopted number (an older grab's) is tied to this ceiling and route at its first use, so a
+    // change of either drops it later, also one made by hand in grab.conf (3.2).
+    if (learned && learned->adopted) {
+        const auto saved = change_limit_entry(limits_path_, remote, [&](const std::optional<budget::Learned>& e) {
+            return budget::adopt(e, under);
+        });
+        report_save("the learned connection limits", saved.transform([](const auto&) {}), limits_unsaved_);
+    }
+    return learned ? learned->limit : under.ceiling;
 }
 
 void App::on_budget_learned(const std::string& server, int budget) {
+    std::optional<budget::Under> under;
     {
         std::lock_guard lock(mutex_);
-        learned_[server] = budget;
+        if (const auto it = unders_.find(server); it != unders_.end()) under = it->second;
     }
-    report_save("the learned connection limits", save_learned_limit(limits_path_, server, budget), limits_unsaved_);
+    if (!under) return; // its budget was never worked out here: nothing to keep a limit with
+    // Merged with what the file holds then (LIMITS.md 3.5): never above a lower number saved meanwhile.
+    const auto saved = change_limit_entry(limits_path_, server, [&](const std::optional<budget::Learned>& e) {
+        return budget::lowered(e, budget, *under, learned::now());
+    });
+    report_save("the learned connection limits", saved.transform([](const auto&) {}), limits_unsaved_);
 }
 
-void App::download_went_well(const std::string& server, std::uint64_t refusals_before) {
-    if (connections_.refusals(server) != refusals_before) return;
-    std::optional<int> raised;
+void App::download_went_well(const std::string& server, std::uint64_t refusals_before, std::uint64_t full_before,
+                             const ssh::Pool::Usage& pool_before) {
+    // Its seats all taken with more wanted, and its pool with every connection of the limit logged
+    // in, nothing turned away there meanwhile (not even another user's login).
+    if (connections_.refusals(server) != refusals_before || connections_.full_uses(server) == full_before ||
+        !pools_.usage(server).full_since(pool_before)) {
+        return;
+    }
+    std::optional<budget::Under> under;
     {
         std::lock_guard lock(mutex_);
-        const auto it = learned_.find(server);
-        const auto def = defaults_.find(server);
-        if (it == learned_.end() || def == defaults_.end()) return;
-        raised = budget::raised(it->second, def->second);
-        if (raised) it->second = *raised;
-        else learned_.erase(it);
+        if (const auto it = unders_.find(server); it != unders_.end()) under = it->second;
     }
-    report_save("the learned connection limits", save_learned_limit(limits_path_, server, raised), limits_unsaved_);
+    if (!under) return;
+    const auto saved = change_limit_entry(limits_path_, server, [&](const std::optional<budget::Learned>& e) {
+        return budget::applies(e, *under) ? budget::used_fully(e, *under, learned::now()) : e;
+    });
+    report_save("the learned connection limits", saved.transform([](const auto&) {}), limits_unsaved_);
 }
 
 void App::run_file(const std::shared_ptr<Item>& item, const std::stop_token& item_stop) {
@@ -4337,7 +4358,7 @@ void App::run_file(const std::shared_ptr<Item>& item, const std::stop_token& ite
     auto ctx = engine::load_context(config_path_, item->remote);
     if (!ctx) return set(Status::failed, ctx.error());
     connections_.configure(item->remote,
-                           connection_budget(item->remote, ctx->remote.host, ctx->settings.max_connections));
+                           connection_budget(item->remote, *ctx));
 
     fetch::Download d;
     d.source = fetch::Source{.rclone_remote = ctx->settings.rclone_remote, .path = item->path};
@@ -4641,7 +4662,7 @@ void App::run_folder(const std::shared_ptr<Item>& item, const std::stop_token& i
     auto ctx = engine::load_context(config_path_, item->remote);
     if (!ctx) return fail(ctx.error());
     connections_.configure(item->remote,
-                           connection_budget(item->remote, ctx->remote.host, ctx->settings.max_connections));
+                           connection_budget(item->remote, *ctx));
 
     folder::Job job;
     job.ctx = &*ctx;

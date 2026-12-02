@@ -25,6 +25,7 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -404,6 +405,25 @@ TEST_CASE("grab engine: turned-away logins are waited out, counted once, and low
         CHECK(r.error == "Fake refused the login: it refused the password");
         CHECK(fake.logins == 1);
     }
+}
+
+TEST_CASE("grab engine: full use: a download held to fewer streams than it could use says so; one with work for fewer doesn't (LIMITS.md 3.4)") {
+    Fake fake;
+    fake.files["/data/big.bin"] = test::pattern(8u << 20);
+    fake.files["/data/small.bin"] = test::pattern(1u << 20);
+    Dir dir("full-use");
+    for (const auto& [name, budget, full] : {std::tuple{"big.bin", 1, true}, std::tuple{"small.bin", 4, false}}) {
+        CAPTURE(name);
+        auto pool = fake.pool(budget);
+        fetch::Connections connections;
+        connections.configure("Fake", budget);
+        const auto r = fetch::run(download(dir.path / name, pool, std::string("/data/") + name), connections, {}, {});
+        REQUIRE_MESSAGE(r.outcome == fetch::Outcome::done, r.error);
+        CHECK((connections.full_uses("Fake") > 0) == full);
+    }
+    CHECK(fetch::streams_wanted(0) == 1);
+    CHECK(fetch::streams_wanted(5u << 20) == 2);
+    CHECK(fetch::streams_wanted(std::uint64_t{1} << 40) == 16);
 }
 
 TEST_CASE("grab engine: a connection whose SFTP doesn't start is dropped, and the download goes on with others") {

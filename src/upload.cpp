@@ -1174,6 +1174,10 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
 
     const std::size_t stream_count =
         state.complete() ? 0 : std::clamp<std::size_t>(static_cast<std::size_t>(connections.budget(u.server)), 1, 16);
+    // What more it could use, for full use (LIMITS.md 3.4), as a download says it.
+    if (!u.joined && stream_count > 0) {
+        connections.wants(u.server, u.id, fetch::streams_wanted(state.size - state.bytes_done()));
+    }
     std::atomic<std::size_t> running{stream_count};
     std::vector<std::jthread> streams;
     streams.reserve(stream_count);

@@ -10,6 +10,7 @@
 #include <thread>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,10 +34,9 @@ TEST_CASE("connection budgets: known limits, overrides, learned values") {
     CHECK(budget::effective_budget(3, 12, 1) == 1); // the TODO case: written 3, the server takes 1
     CHECK(budget::effective_budget(3, 12, 9) == 3); // a learned limit above the ceiling is ignored
     CHECK(budget::effective_budget(0, 12, 5) == 5); // no written number: automatic
-    // A learned value creeps back up after clean downloads, and is dropped at the default (G10).
-    CHECK(budget::raised(9, 14) == 10);
-    CHECK_FALSE(budget::raised(13, 14).has_value());
-    CHECK_FALSE(budget::raised(20, 14).has_value());
+    CHECK(budget::ceiling(std::nullopt, 14) == 14);
+    CHECK(budget::ceiling(3, 14) == 3);
+    CHECK(budget::ceiling(0, 12) == 12);
 }
 
 TEST_CASE("a server pool shares its budget fairly and staggers starts") {
@@ -336,10 +336,12 @@ TEST_CASE("connection limits: one at a time after a crowd, back after 4 logins t
 
 TEST_CASE("connection limits: what a refusal did, in words") {
     auto r = turned_away(4);
-    budget::Verdict v{.lesson = budget::Lesson::confirmed, .limit = 4, .lowered = true, .pause = {}, .one_at_a_time = false};
+    budget::Verdict v{
+        .lesson = budget::Lesson::confirmed, .limit = 4, .lowered = true, .pause = {}, .one_at_a_time = false, .lasting = false};
     CHECK(budget::told("Box", r, v) == "Box turned away a connection with 4 open, twice: using 4 from now on");
     r.said = "Not allowed at this time";
-    v = budget::Verdict{.lesson = budget::Lesson::gate, .limit = 12, .lowered = false, .pause = 4s, .one_at_a_time = true};
+    v = budget::Verdict{
+        .lesson = budget::Lesson::gate, .limit = 12, .lowered = false, .pause = 4s, .one_at_a_time = true, .lasting = false};
     CHECK(budget::told("Main", r, v) ==
           "Main turned a login away (\"Not allowed at this time\": busy, or holding back this PC for a while); trying again in 4 s");
     r.said.clear();
@@ -352,6 +354,279 @@ TEST_CASE("connection limits: what a refusal did, in words") {
     r.before_hello = true;
     r.hello = "SSH-2.0-OpenSSH_10.6";
     CHECK(budget::evidence(r) == "4 open · 3 others connecting · the server · before its hello · SSH-2.0-OpenSSH_10.6");
+}
+
+TEST_CASE("connection limits: a try at one more goes back at once when turned away alone; a gate, a crowd or nothing open don't end it (LIMITS.md 3.3 rule 5, 3.4)") {
+    const auto t0 = RuleClock::time_point{} + 1h;
+    budget::Rule rule;
+    rule.probe(4);
+    CHECK(rule.probing() == budget::Probe::trying);
+    // A login gate's words: nothing learned, the try goes on.
+    auto gate = turned_away(4);
+    gate.said = "Not allowed at this time";
+    auto v = rule.refused(gate, t0, 5, t0);
+    CHECK(v.lesson == budget::Lesson::gate);
+    CHECK(v.limit == 5);
+    CHECK_FALSE(v.lowered);
+    CHECK(rule.probing() == budget::Probe::trying);
+    // A crowd, and nothing open: the same.
+    auto crowd = turned_away(4);
+    crowd.others = 1;
+    v = rule.refused(crowd, t0 + 10s, 5, t0 + 10s);
+    CHECK(v.lesson == budget::Lesson::crowd);
+    CHECK(rule.probing() == budget::Probe::trying);
+    v = rule.refused(turned_away(0), t0 + 20s, 5, t0 + 20s);
+    CHECK(v.lesson == budget::Lesson::nothing_open);
+    CHECK(rule.probing() == budget::Probe::trying);
+    // Alone with fewer than the old limit open: nothing about one more, a candidate as any, and the
+    // try goes on (its candidate dropped by the next refusal of the try itself).
+    v = rule.refused(turned_away(2), t0 + 25s, 5, t0 + 25s);
+    CHECK(v.lesson == budget::Lesson::candidate);
+    CHECK(v.limit == 5);
+    CHECK_FALSE(v.lowered);
+    CHECK(rule.probing() == budget::Probe::trying);
+    // Alone with the old limit open: back to it at once, no candidate first, no pause.
+    v = rule.refused(turned_away(4), t0 + 30s, 5, t0 + 30s);
+    CHECK(v.lesson == budget::Lesson::try_failed);
+    CHECK(v.limit == 4);
+    CHECK(v.lowered);
+    CHECK(v.pause == 0ms);
+    CHECK(rule.probing() == budget::Probe::failed);
+    CHECK_FALSE(rule.candidate(t0 + 30s).has_value());
+    CHECK(budget::told("Box", turned_away(4), v) == "Box still takes 4 connections");
+    // After it the rules are as before: alone again is a candidate, not a drop.
+    v = rule.refused(turned_away(3), t0 + 40s, 4, t0 + 40s);
+    CHECK(v.lesson == budget::Lesson::candidate);
+    CHECK(v.limit == 4);
+
+    // It works once one more than it started from is open.
+    budget::Rule works;
+    works.probe(4);
+    works.worked(4);
+    CHECK(works.probing() == budget::Probe::trying);
+    works.worked(5);
+    CHECK(works.probing() == budget::Probe::worked);
+    // A refusal after that is no try's: a candidate, as any.
+    v = works.refused(turned_away(5), t0, 5, t0);
+    CHECK(v.lesson == budget::Lesson::candidate);
+    // One more open already as it starts (an earlier user's connections): it has worked.
+    budget::Rule open;
+    open.probe(4);
+    open.opened(5);
+    CHECK(open.probing() == budget::Probe::worked);
+}
+
+TEST_CASE("connection limits: logins turned away beside working connections for 5 minutes, none working since, are said once (LIMITS.md 3.10)") {
+    const auto t0 = RuleClock::time_point{} + 1h;
+    auto gate = turned_away(4);
+    gate.said = "Not allowed at this time";
+    budget::Rule rule;
+    for (int minute = 0; minute < 5; ++minute) {
+        CAPTURE(minute);
+        const auto t = t0 + std::chrono::minutes(minute);
+        CHECK_FALSE(rule.refused(gate, t, 12, t).lasting);
+    }
+    CHECK(rule.refused(gate, t0 + 5min, 12, t0 + 5min).lasting);
+    CHECK_FALSE(rule.refused(gate, t0 + 6min, 12, t0 + 6min).lasting); // once
+    // A login that works starts the count again.
+    rule.worked(5);
+    CHECK_FALSE(rule.refused(gate, t0 + 7min, 12, t0 + 7min).lasting);
+    CHECK_FALSE(rule.refused(gate, t0 + 11min, 12, t0 + 11min).lasting);
+    CHECK(rule.refused(gate, t0 + 12min, 12, t0 + 12min).lasting);
+    // With nothing open it is fetch's own give-up, not this line.
+    budget::Rule none;
+    CHECK_FALSE(none.refused(turned_away(0), t0, 12, t0).lasting);
+    CHECK_FALSE(none.refused(turned_away(0), t0 + 6min, 12, t0 + 6min).lasting);
+    CHECK(budget::still_text("Main", 4) ==
+          "Main still drops new connections; 4 are open and working. If Main limits connections, write max_connections = 4 "
+          "for it");
+    CHECK(budget::still_text("Main", 1).contains("; 1 is open and working."));
+}
+
+TEST_CASE("full use: every connection of the budget taken while someone wants more (LIMITS.md 3.4)") {
+    fetch::Connections c;
+    c.configure("S", 2);
+    c.join("S", 1);
+    REQUIRE(c.acquire("S", 1, {}, false));
+    c.wants("S", 1, 4);
+    CHECK(c.full_uses("S") == 0); // one of two taken
+    REQUIRE(c.acquire("S", 1, {}, false));
+    CHECK(c.full_uses("S") == 1); // both, and it could use 4
+    c.wants("S", 1, 2);
+    CHECK(c.full_uses("S") == 1); // no more than it has
+    // Another user waits for one.
+    c.join("S", 2);
+    {
+        std::jthread waiter([&c](const std::stop_token& stop) { (void)c.acquire("S", 2, stop, false); });
+        const auto until = std::chrono::steady_clock::now() + 5s;
+        while (c.full_uses("S") < 2 && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(5ms);
+        CHECK(c.full_uses("S") == 2);
+    } // stopped
+    c.leave("S", 2);
+    // One free: none, whatever it could use; and what a user that left could use is forgotten.
+    c.release("S", 1);
+    c.wants("S", 1, 4);
+    CHECK(c.full_uses("S") == 2);
+    c.leave("S", 1);
+    c.join("S", 3);
+    REQUIRE(c.acquire("S", 3, {}, false));
+    REQUIRE(c.acquire("S", 3, {}, false));
+    CHECK(c.full_uses("S") == 2);
+}
+
+namespace {
+
+constexpr std::int64_t now_s = 1'800'000'000;
+budget::Under box_under() { return budget::Under{.ceiling = 14, .route = "aaaa0001"}; }
+
+// The entry, or one no check expects where there is none (a REQUIRE before says which).
+budget::Learned or_none(const std::optional<budget::Learned>& l) {
+    return l.value_or(budget::Learned{
+        .limit = 0, .adopted = false, .under = {}, .since = -1, .full = -1, .probe_after = -1, .probe_every = -1});
+}
+
+budget::Learned learned_at(int limit, const budget::Under& under = box_under()) {
+    return budget::Learned{.limit = limit,
+                           .adopted = false,
+                           .under = under,
+                           .since = now_s - 3600,
+                           .full = 0,
+                           .probe_after = now_s + 600,
+                           .probe_every = 0};
+}
+
+budget::Learned adopted_number(int limit) {
+    return budget::Learned{
+        .limit = limit, .adopted = true, .under = {}, .since = 0, .full = 0, .probe_after = 0, .probe_every = 0};
+}
+
+} // namespace
+
+TEST_CASE("learned limits: one applies under the ceiling and route it was learned under; an old plain number under those of now (LIMITS.md 3.2)") {
+    CHECK(budget::applies(learned_at(4), box_under()) == learned_at(4));
+    CHECK_FALSE(budget::applies(learned_at(4), budget::Under{.ceiling = 14, .route = "bbbb0002"})); // another route
+    CHECK_FALSE(budget::applies(learned_at(4), budget::Under{.ceiling = 6, .route = box_under().route})); // another ceiling
+    CHECK_FALSE(budget::applies(learned_at(14), box_under())); // not below the ceiling
+    CHECK_FALSE(budget::applies(std::nullopt, box_under()));
+    // A plain number grab 0.28 or gui.json saved: under the ceiling and route of now, due at once.
+    const auto adopted = budget::applies(adopted_number(3), box_under());
+    REQUIRE(adopted);
+    CHECK(or_none(adopted).adopted);
+    CHECK(or_none(adopted).under == box_under());
+    CHECK(budget::probe_due(*adopted, now_s));
+    CHECK_FALSE(budget::applies(adopted_number(20), box_under()));
+    CHECK_FALSE(budget::probe_due(learned_at(4), now_s));
+    CHECK(budget::probe_due(learned_at(4), now_s + 600));
+    // The route digest: 8 hex digits, the same in every build (limits.json keeps it), another for
+    // another login or route.
+    CHECK(budget::route_digest("dragon@65.21.224.123:39909\ndirectly") == "8fe38440");
+    CHECK(budget::route_digest("dragon@main.invalid:39909\nSOCKS5 127.0.0.1:1080") == "b544a372");
+    CHECK(budget::route_digest("dragon@65.21.224.123:39909\njump Main") != "8fe38440");
+    CHECK(budget::route_digest("dragon@65.21.224.123:22\ndirectly") != "8fe38440");
+}
+
+TEST_CASE("learned limits: every save is a merge with the file's entry as it is then (LIMITS.md 3.5)") {
+    const budget::Under other{.ceiling = 14, .route = "bbbb0002"};
+    SUBCASE("a lowering keeps the lower number; a new one is tried an hour later") {
+        const auto fresh = budget::lowered(std::nullopt, 4, box_under(), now_s);
+        REQUIRE(fresh);
+        CHECK(*fresh == budget::Learned{.limit = 4,
+                                        .adopted = false,
+                                        .under = box_under(),
+                                        .since = now_s,
+                                        .full = 0,
+                                        .probe_after = now_s + 3600,
+                                        .probe_every = 0});
+        CHECK(budget::lowered(learned_at(3), 5, box_under(), now_s) == learned_at(3)); // lower already
+        CHECK(budget::lowered(learned_at(3), 3, box_under(), now_s) == learned_at(3)); // the same: kept as it was
+        CHECK(or_none(budget::lowered(learned_at(5), 3, box_under(), now_s)).limit == 3);
+        CHECK(budget::lowered(adopted_number(3), 5, box_under(), now_s) == adopted_number(3));
+        // One learned under another route is replaced by the saver's.
+        const auto replaced = budget::lowered(learned_at(2, other), 5, box_under(), now_s);
+        REQUIRE(replaced);
+        CHECK(or_none(replaced).limit == 5);
+        CHECK(or_none(replaced).under == box_under());
+        CHECK_FALSE(budget::lowered(std::nullopt, 14, box_under(), now_s)); // nothing below the ceiling
+    }
+    SUBCASE("full use only moves on") {
+        auto used = budget::used_fully(learned_at(4), box_under(), now_s);
+        REQUIRE(used);
+        CHECK(or_none(used).full == now_s);
+        CHECK(or_none(budget::used_fully(used, box_under(), now_s - 100)).full == now_s); // never back
+        CHECK(or_none(budget::used_fully(used, box_under(), now_s + 100)).full == now_s + 100);
+        const auto adopted = budget::used_fully(adopted_number(3), box_under(), now_s);
+        REQUIRE(adopted);
+        CHECK_FALSE(or_none(adopted).adopted); // its details written now
+        CHECK(or_none(adopted).under == box_under());
+        CHECK(or_none(adopted).probe_after == 0); // still due at once
+        CHECK_FALSE(budget::used_fully(learned_at(4, other), box_under(), now_s)); // another route: dropped
+        CHECK_FALSE(budget::used_fully(std::nullopt, box_under(), now_s));
+    }
+    SUBCASE("a try's claim, only while the file holds its number and one is due") {
+        auto due = learned_at(4);
+        due.probe_after = now_s - 1;
+        due.full = now_s - 50;
+        const auto claim = budget::probe_claim(due, 4, box_under(), now_s);
+        REQUIRE(claim);
+        CHECK(or_none(claim).probe_after == now_s + 3600);
+        CHECK(or_none(claim).full == 0);
+        CHECK_FALSE(budget::probe_claim(claim, 4, box_under(), now_s)); // claimed already: not due
+        CHECK_FALSE(budget::probe_claim(due, 3, box_under(), now_s));    // the file holds another number
+        due.probe_every = 7200;
+        CHECK(or_none(budget::probe_claim(due, 4, box_under(), now_s)).probe_after == now_s + 7200);
+        CHECK_FALSE(budget::probe_claim(learned_at(4), 4, box_under(), now_s)); // not due yet
+        CHECK(or_none(budget::probe_claim(adopted_number(4), 4, box_under(), now_s)).under == box_under());
+    }
+    SUBCASE("a try that worked: one more, only over the number it started from; at the ceiling the entry goes") {
+        const auto worked = budget::probe_worked(learned_at(4), 4, box_under(), now_s);
+        REQUIRE(worked);
+        CHECK(*worked == budget::Learned{.limit = 5,
+                                         .adopted = false,
+                                         .under = box_under(),
+                                         .since = now_s,
+                                         .full = 0,
+                                         .probe_after = now_s,
+                                         .probe_every = 0});
+        CHECK(budget::probe_due(*worked, now_s)); // the next at once
+        CHECK(budget::probe_worked(learned_at(3), 4, box_under(), now_s) == learned_at(3)); // learned lower meanwhile
+        CHECK_FALSE(budget::probe_worked(std::nullopt, 4, box_under(), now_s));             // after a Forget
+        CHECK_FALSE(budget::probe_worked(learned_at(13), 13, box_under(), now_s));          // 14: the ceiling
+    }
+    SUBCASE("a try turned away: an hour, then doubling, a week at most; only over its number") {
+        auto failed = budget::probe_failed(learned_at(4), 4, box_under(), now_s);
+        REQUIRE(failed);
+        CHECK(or_none(failed).limit == 4);
+        CHECK(or_none(failed).probe_every == 3600);
+        CHECK(or_none(failed).probe_after == now_s + 3600);
+        failed = budget::probe_failed(failed, 4, box_under(), now_s + 3600);
+        CHECK(or_none(failed).probe_every == 7200);
+        CHECK(or_none(failed).probe_after == now_s + 3600 + 7200);
+        for (int i = 0; i < 10; ++i) failed = budget::probe_failed(failed, 4, box_under(), now_s);
+        CHECK(or_none(failed).probe_every == 7 * 24 * 3600);
+        // Probe times never go back: a verdict from a run that started earlier keeps the later one.
+        auto ahead = learned_at(4);
+        ahead.probe_after = now_s + 999'999;
+        CHECK(or_none(budget::probe_failed(ahead, 4, box_under(), now_s)).probe_after == now_s + 999'999);
+        CHECK(budget::probe_failed(learned_at(3), 4, box_under(), now_s) == learned_at(3));
+        CHECK_FALSE(budget::probe_failed(std::nullopt, 4, box_under(), now_s)); // a verdict after a Forget: dropped
+    }
+    SUBCASE("a try never used gives its claim back, while the file still holds it") {
+        auto before = learned_at(4);
+        before.probe_after = now_s - 10;
+        before.full = now_s - 20;
+        const auto claimed = or_none(budget::probe_claim(before, 4, box_under(), now_s));
+        const auto back = budget::probe_unused(claimed, before, claimed, box_under());
+        REQUIRE(back);
+        CHECK(or_none(back).probe_after == now_s - 10);
+        CHECK(or_none(back).full == now_s - 20);
+        auto newer = claimed;
+        newer.full = now_s + 5; // full use saved since by another run
+        CHECK(or_none(budget::probe_unused(newer, before, claimed, box_under())).full == now_s + 5);
+        auto other_claim = claimed;
+        other_claim.probe_after += 1; // another program's claim since
+        CHECK(budget::probe_unused(other_claim, before, claimed, box_under()) == other_claim);
+        CHECK_FALSE(budget::probe_unused(std::nullopt, before, claimed, box_under()));
+    }
 }
 
 TEST_CASE("a lone download over a lowered budget keeps its working streams; one that someone waits for gives one up") {

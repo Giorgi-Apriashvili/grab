@@ -195,12 +195,12 @@ TEST_CASE("a switch refuses a value: --verify=false no longer turns verification
     CHECK(parse_args(args({"movie.mkv", "--all"}))->opts.all);
 }
 
-TEST_CASE("grab server: list, add [NAME], and edit, test, trust and remove with a NAME (phase 7)") {
+TEST_CASE("grab server: list, add [NAME], and edit, test, trust, remove and forget-limit with a NAME (phase 7)") {
     auto bare = parse_args(args({"server"}));
     REQUIRE(bare.has_value());
     CHECK(bare->action == CliAction::server);
     CHECK(bare->opts.server_args == std::vector<std::string>{"list"});
-    for (const char* sub : {"edit", "test", "trust", "remove"}) {
+    for (const char* sub : {"edit", "test", "trust", "remove", "forget-limit"}) {
         CAPTURE(sub);
         auto named = parse_args(args({"server", sub, "Box.Guest"}));
         REQUIRE(named.has_value());
@@ -214,8 +214,9 @@ TEST_CASE("grab server: list, add [NAME], and edit, test, trust and remove with 
     CHECK(add->opts.server_args == std::vector<std::string>{"add"});
     auto unknown = parse_args(args({"server", "rename", "a"}));
     REQUIRE_FALSE(unknown.has_value());
-    CHECK(unknown.error().find("(list, add, edit, test, trust, remove)") != std::string::npos);
-    CHECK(usage().find("grab server [list | add [NAME] | edit NAME | test NAME | trust NAME | remove NAME]") !=
+    CHECK(unknown.error().find("(list, add, edit, test, trust, remove, forget-limit)") != std::string::npos);
+    CHECK(usage().find("grab server [list | add [NAME] | edit NAME | test NAME | trust NAME | remove NAME |\n"
+                       "               forget-limit NAME]") !=
           std::string::npos);
     CHECK(usage().find("rclone.conf with") == std::string::npos);
     // After `--`, a server's NAME too.
