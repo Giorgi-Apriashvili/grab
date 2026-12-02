@@ -1812,7 +1812,9 @@ jump = Main
   does: "Main doesn't let grab connect onward to 10.0.0.5:22 (forwarding is off for this login
   there: AllowTcpForwarding, PermitOpen or the key's restrictions; SFTP-only servers can't be jump
   hosts)", or "Main can't be a jump host: it doesn't forward connections (SFTP-only servers
-  can't)". The Test line names the jump host ("✓ Connection OK through Main", "✗ Connection
+  can't)". A Hetzner Storage Box is such a server: it logs grab in, then refuses to connect onward
+  (the first message), so it can be a server behind a jump host but never a jump host itself. The
+  Test line names the jump host ("✓ Connection OK through Main", "✗ Connection
   through Main failed: ..."). After that, the server's own login and files say what they say for
   any server.
 - **Time:** each step keeps its own. The jump host logs in with its own `connect_timeout` and
