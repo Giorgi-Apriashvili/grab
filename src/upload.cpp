@@ -1,6 +1,7 @@
 #include "upload.hpp"
 
 #include "existing.hpp"
+#include "fetch.hpp"
 #include "json.hpp"
 #include "rclone_encoding.hpp"
 #include "sftp.hpp"
@@ -506,7 +507,7 @@ std::unexpected<Trouble> trouble(budget::Failure kind, std::string why) {
 template <class T, class Step>
 std::expected<T, Trouble> on_connection(const Upload& u, fetch::Connections& connections, const std::stop_token& stop,
                                         bool again, Step&& step) {
-    const auto from = Clock::now();
+    std::optional<Clock::time_point> refused_from; // fetch::refused_too_long's
     int tries = 0; // logins failed in a row, not refused
     for (int attempt = 0;; ++attempt) {
         if (!connections.acquire(u.server, u.id, stop, false)) return trouble(budget::Failure::other, "stopped");
@@ -530,13 +531,13 @@ std::expected<T, Trouble> on_connection(const Upload& u, fetch::Connections& con
             }
             break;
         }
+        // The pool reports what was turned away (fetch::Connections::refused); the wait is ours.
         const bool refused = !r && !stop.stop_requested() && r.error().kind == budget::Failure::refused;
-        if (refused) connections.refused(u.server);
         connections.release(u.server, u.id);
         if (r || stop.stop_requested()) return r;
         auto pause = std::min(std::chrono::seconds(1 << std::min(attempt, 4)), std::chrono::seconds(15));
         if (refused) {
-            if (Clock::now() - from >= fetch::refused_give_up) return r;
+            if (fetch::refused_too_long(*u.pool, refused_from)) return r;
         } else if (login_failed && r.error().kind == budget::Failure::other && ++tries <= u.retries) {
             pause = transfer::backoff(tries);
         } else {
@@ -721,7 +722,8 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
         return busy[r] && sent_to[r] > at ? sent_to[r] - at : 0;
     };
     // While the server refuses this upload's connections and nothing is acknowledged, as a
-    // download's (fetch.cpp): one stream at a time asks, 1, 2, 4, 8, then 15 s apart.
+    // download's (fetch.cpp): one stream at a time asks, 1, 2, 4, 8, then 15 s apart, unless the
+    // program has connections of its own logged in there.
     std::optional<Clock::time_point> refused_since;
     int refused_streak = 0;
     Clock::time_point hold_until{};
@@ -769,7 +771,6 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
 
     struct Attempt {
         std::uint64_t got = 0;      // bytes of the range acknowledged in a row
-        bool worked = false;        // counted as working in the pool, from its first acknowledgement
         bool yielded = false;
         bool gave_way = false;
         bool cut = false;
@@ -791,10 +792,6 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
             r.done = done;
             refused_since.reset();
             refused_streak = 0;
-            if (!a.worked) {
-                a.worked = true;
-                connections.working(u.server, u.id);
-            }
         }
         return r.remaining() > 0;
     };
@@ -1038,9 +1035,21 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
             decltype(uncarry)& f;
             ~Uncarry() { f(); }
         } uncarry_at_end{uncarry};
+        // Turned away (or "not now"): the stream waits a second before it asks again, as a
+        // download's does.
+        Clock::time_point rest_until{};
         for (;;) {
+            if (rest_until > Clock::now()) {
+                std::unique_lock lock(m);
+                wake.wait_until(lock, token, rest_until, [] { return false; });
+                if (token.stop_requested()) return;
+            }
             int h = holding.load();
-            const int cap = u.streams_cap ? u.streams_cap() : std::numeric_limits<int>::max();
+            // Nor more than the server's budget: after a limit learned below it, the streams over it
+            // would only take turns at its connections, each splitting a working stream's range on the
+            // way, and the connections would idle between the short ranges (LIMITS.md 3.3).
+            const int cap = std::min(u.streams_cap ? u.streams_cap() : std::numeric_limits<int>::max(),
+                                     connections.budget(u.server));
             while (h < cap && !holding.compare_exchange_weak(h, h + 1)) {
             }
             if (h >= cap) {
@@ -1104,8 +1113,7 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
                 }
             }
             const bool refused = a.failure == budget::Failure::refused && !token.stop_requested();
-            if (refused) connections.refused(u.server);
-            if (!a.yielded) connections.release(u.server, u.id, 1, a.worked);
+            if (!a.yielded) connections.release(u.server, u.id);
             if (!a.gave_way) --holding;
 
             std::lock_guard lock(m);
@@ -1130,8 +1138,7 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
             if (state.ranges[i].remaining() == 0) continue;
             if (refused) {
                 const auto now = Clock::now();
-                if (!refused_since) refused_since = now;
-                if (now - *refused_since >= fetch::refused_give_up) {
+                if (fetch::refused_too_long(*u.pool, refused_since)) {
                     if (out.error.empty()) {
                         out.error = "the server keeps refusing connections: " + a.error;
                         out.connection = true;
@@ -1139,8 +1146,18 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
                     inner.request_stop();
                     return;
                 }
-                hold_until = now + std::min(std::chrono::seconds(1 << std::min(refused_streak++, 4)), std::chrono::seconds(15));
-                not_before[i] = now + std::chrono::seconds(1);
+                if (u.pool->logged_in() > 0) {
+                    // The program's connections there work, and the pool holds its new logins back
+                    // itself (LIMITS.md 3.3): this stream rests, while its range and the others' next
+                    // ones go on at once over those connections (a hold or a range waiting out the
+                    // second would leave them idle).
+                    refused_since.reset();
+                    rest_until = now + std::chrono::seconds(1);
+                } else {
+                    hold_until = now + std::min(std::chrono::seconds(1 << std::min(refused_streak++, 4)), std::chrono::seconds(15));
+                    not_before[i] = now + std::chrono::seconds(1);
+                    rest_until = not_before[i];
+                }
                 continue;
             }
             if (++tries[i] > u.retries) {

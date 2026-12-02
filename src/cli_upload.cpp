@@ -1102,7 +1102,6 @@ int upload_with_grab(const engine::Context& ctx, const Options& opts) {
     const auto limits_file = learned_limits_path(config);
     const auto limits = load_learned_limits(limits_file, gui.server_limits);
     fetch::Connections connections([&](const std::string& name, int budget) {
-        line.message(std::format("grab: {} refused a connection; using {} from now on", name, budget));
         if (auto saved = save_learned_limit(limits_file, name, budget, gui.server_limits); !saved) {
             line.message("grab: " + saved.error());
         }
@@ -1131,6 +1130,11 @@ int upload_with_grab(const engine::Context& ctx, const Options& opts) {
         return exit_config;
     }
     ssh::Pools pools;
+    // What the server's pool is turned away (LIMITS.md 3.3), as a download's run takes it.
+    const ssh::Pools::Hooked hooked(pools, [&](const std::string& name, const ssh::Report& report) {
+        connections.refused(name, report.verdict);
+        if (report.verdict.lowered || opts.verbose) line.message("grab: " + budget::told(name, report.refusal, report.verdict));
+    });
     StopOnCtrlC ctrl_c;
     UploadSetup s;
     s.server = server;

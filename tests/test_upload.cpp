@@ -580,6 +580,74 @@ TEST_CASE("upload: [grab] retries: a login that fails is tried again that many t
     }
 }
 
+TEST_CASE("upload: a server that takes 2 connections: learned once, its working connections kept, no seat left (LIMITS.md 3.3)") {
+    Server srv;
+    Dir dir("capped");
+    const std::string content = test::pattern(24u << 20);
+    const fs::path local = local_file(dir, content);
+    srv.fake.cap_open = 2;
+    std::atomic<int> learned_count{0};
+    std::atomic<int> learned_budget{0};
+    fetch::Connections connections([&](const std::string&, int budget) {
+        ++learned_count;
+        learned_budget = budget;
+    });
+    // The rule's pauses ten times as fast; each refusal reported as a program's ssh::Pools hook does.
+    const auto start = ssh::Pool::Clock::now();
+    auto pool = srv.fake.pool(8, 30s, [start] { return start + (ssh::Pool::Clock::now() - start) * 10; });
+    std::atomic<int> reported{0};
+    pool->on_refusal([&](const ssh::Report& r) {
+        ++reported;
+        connections.refused("Fake", r.verdict);
+    });
+    connections.configure("Fake", 8);
+    rate::RateLimiter limiter;
+    limiter.set_rate(6u << 20); // 4 s: well past the learning
+    auto u = upload_of(local, pool, dir);
+    u.limiter = &limiter;
+    const auto r = upload::run(u, connections, {}, {});
+    REQUIRE_MESSAGE(r.outcome == upload::Outcome::done, r.error);
+    CHECK(srv.file("/up/f.bin") == content);
+    CHECK(learned_count == 1);
+    CHECK(learned_budget == 2);
+    CHECK(pool->limit() == 2);
+    CHECK(connections.budget("Fake") == 2);
+    CHECK(reported >= 2);
+    CHECK(connections.refusals("Fake") == static_cast<std::uint64_t>(reported.load())); // once each
+    CHECK(srv.fake.most_open <= 2);
+    CHECK(connections.active("Fake", 1) == 0);
+}
+
+TEST_CASE("upload: behind a login gate that lets one connection in, held by another user, an upload waits for it, not 5 minutes and out") {
+    Server srv;
+    Dir dir("gate");
+    const std::string content = test::pattern((1u << 20) + 7);
+    const fs::path local = local_file(dir, content);
+    srv.fake.cap_open = 1;
+    srv.fake.turned_away_said = "Not allowed at this time";
+    // The pool's clock a thousand times as fast: fetch::refused_give_up's 5 minutes pass in 0.3 s.
+    const auto start = ssh::Pool::Clock::now();
+    auto pool = srv.fake.pool(4, 30s, [start] { return start + (ssh::Pool::Clock::now() - start) * 1000; });
+    fetch::Connections connections;
+    pool->on_refusal([&](const ssh::Report& r) { connections.refused("Fake", r.verdict); });
+    connections.configure("Fake", 4);
+    // Another user of the server (Browse, a transfer) holds the one connection for 2.5 s: the
+    // upload's first step is turned away by the gate meanwhile, with seats free.
+    auto held = pool->acquire();
+    REQUIRE(held.has_value());
+    std::jthread holding([&held] {
+        std::this_thread::sleep_for(2500ms);
+        held.reset();
+    });
+    const auto r = upload::run(upload_of(local, pool, dir), connections, {}, {});
+    REQUIRE_MESSAGE(r.outcome == upload::Outcome::done, r.error);
+    CHECK(srv.file("/up/f.bin") == content);
+    CHECK(connections.refusals("Fake") >= 2); // turned away more than one 5-minute span apart
+    CHECK(pool->limit() == 4);                // a gate is never a cap
+    CHECK(connections.budget("Fake") == 4);
+    CHECK(srv.fake.most_open == 1);
+}
+
 TEST_CASE("upload: [grab] retries: a range whose connection breaks is sent again over a new login while tries are left") {
     Server srv;
     Dir dir("retries-range");

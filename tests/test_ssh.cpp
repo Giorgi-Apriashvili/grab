@@ -355,6 +355,120 @@ TEST_CASE("ssh: a handshake the two sides can't agree on is fatal with its own t
     std::filesystem::remove(known_hosts);
 }
 
+TEST_CASE("ssh: a server's words before it turns grab away are kept, also when its close is a reset (LIMITS.md 3.3, 8)") {
+    const auto known_hosts = std::filesystem::temp_directory_path() / "grab-test-gate-known_hosts";
+    struct Remove {
+        std::filesystem::path file;
+        ~Remove() {
+            std::error_code ec;
+            std::filesystem::remove(file, ec);
+        }
+    } remove{known_hosts};
+    auto failure = [&](OneShotServer& server) -> ssh::Error {
+        ssh::Target t;
+        t.host = "127.0.0.1";
+        t.port = server.port;
+        t.user = "u";
+        t.agent = true;
+        t.known_hosts = known_hosts;
+        t.connect_timeout = std::chrono::seconds(5);
+        t.timeout = std::chrono::seconds(5);
+        std::ofstream(known_hosts, std::ios::binary | std::ios::trunc)
+            << ssh::known_host_line("127.0.0.1", server.port, key_of(ed25519_key)) << "\n";
+        try {
+            ssh::Connection c(t);
+        } catch (const ssh::Error& e) {
+            return e;
+        }
+        return {budget::Failure::other, "logged in"}; // none of these servers lets it: the checks fail
+    };
+    // OpenSSH's gate writes its words and closes without reading grab's hello: a reset, which drops
+    // what grab received and hadn't read yet. Read one byte at a time, as libssh2 reads a hello, the
+    // words were lost nearly every time (section 8); taken in one read they arrive whole.
+    int whole = 0;
+    for (int round = 0; round < 20; ++round) {
+        OneShotServer gate("", Shot::words_then_reset);
+        const auto e = failure(gate);
+        CHECK(e.kind == budget::Failure::refused);
+        CHECK(e.before_hello);
+        if (e.said == "Not allowed at this time") ++whole;
+    }
+    CHECK(whole == 20);
+    // The same words and a clean close.
+    OneShotServer polite("", Shot::words_then_close);
+    const auto said = failure(polite);
+    CHECK(said.kind == budget::Failure::refused);
+    CHECK(said.said == "Not allowed at this time");
+    CHECK(said.before_hello);
+    CHECK(std::string_view(said.what()) ==
+          "SSH handshake with 127.0.0.1 failed: it said \"Not allowed at this time\" and closed the connection");
+    // A reset without a word: before the hello, nothing said.
+    OneShotServer silent("", Shot::reset_silently);
+    const auto dropped = failure(silent);
+    CHECK(dropped.kind == budget::Failure::refused);
+    CHECK(dropped.said.empty());
+    CHECK(dropped.before_hello);
+    // A close after the hello is past it.
+    OneShotServer closing("", Shot::banner_then_close);
+    const auto late = failure(closing);
+    CHECK(late.kind == budget::Failure::refused);
+    CHECK(late.said.empty());
+    CHECK_FALSE(late.before_hello);
+    // The hello and the key exchange's first packet in the first piece read: libssh2 gets the
+    // KEXINIT after the hello, in order, and finds no key exchange in common (fatal) rather than
+    // waiting for one that was taken with the hello.
+    OneShotServer old(kexinit_packet("diffie-hellman-group1-sha1", "ssh-ed25519", "aes128-ctr", "hmac-sha2-256"));
+    const auto disagreed = failure(old);
+    CHECK(disagreed.kind == budget::Failure::fatal);
+    CHECK_FALSE(disagreed.before_hello);
+    CHECK(disagreed.said.empty());
+    // A hello behind a CR, which libssh2 skips and takes: a hello for grab too, not words.
+    OneShotServer odd(kexinit_packet("diffie-hellman-group1-sha1", "ssh-ed25519", "aes128-ctr", "hmac-sha2-256"),
+                      Shot::talk, "\rSSH-2.0-FakeServer\r\n");
+    const auto behind_cr = failure(odd);
+    CHECK(behind_cr.kind == budget::Failure::fatal);
+    CHECK_FALSE(behind_cr.before_hello);
+    CHECK(behind_cr.said.empty());
+}
+
+TEST_CASE("ssh pools: a refusal at a pool Pools made reaches the program's hook once, with the server's name") {
+    const auto known_hosts = std::filesystem::temp_directory_path() / "grab-test-pools-hook-known_hosts";
+    struct Remove {
+        std::filesystem::path file;
+        ~Remove() {
+            std::error_code ec;
+            std::filesystem::remove(file, ec);
+        }
+    } remove{known_hosts};
+    OneShotServer gate("", Shot::reset_silently);
+    ssh::Target t;
+    t.host = "127.0.0.1";
+    t.port = gate.port;
+    t.user = "u";
+    t.agent = true;
+    t.known_hosts = known_hosts;
+    t.connect_timeout = std::chrono::seconds(5);
+    t.timeout = std::chrono::seconds(5);
+    std::ofstream(known_hosts, std::ios::binary | std::ios::trunc)
+        << ssh::known_host_line("127.0.0.1", gate.port, key_of(ed25519_key)) << "\n";
+    ssh::Pools pools;
+    std::vector<std::pair<std::string, budget::Lesson>> heard;
+    pools.on_refusal([&heard](const std::string& server, const ssh::Report& r) {
+        heard.emplace_back(server, r.verdict.lesson);
+    });
+    const auto pool = pools.get("Gate", t, 2);
+    bool refused = false;
+    try {
+        (void)pool->acquire();
+    } catch (const ssh::Error& e) {
+        refused = e.kind == budget::Failure::refused && !e.not_now;
+    }
+    CHECK(refused);
+    REQUIRE(heard.size() == 1);
+    CHECK(heard[0].first == "Gate");
+    CHECK(heard[0].second == budget::Lesson::nothing_open);
+}
+
 TEST_CASE("ssh: closing grab ends a login stuck in the handshake at once, and every connection after it") {
     const auto known_hosts = std::filesystem::temp_directory_path() / "grab-test-closing-known_hosts";
     OneShotServer silent("", Shot::silent);

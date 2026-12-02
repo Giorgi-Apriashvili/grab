@@ -1101,7 +1101,26 @@ TEST_CASE("jump: through the pump, the closed-before-the-banner rule names the j
                   std::format("Main connected onward, then the connection closed before 127.0.0.1 said anything: "
                               "is the server up on port {}?",
                               dropping.port));
+            // The server's drop before its hello, never the jump host's (LIMITS.md 3.3, 3.7).
+            CHECK(e.from == budget::From::server);
+            CHECK(e.before_hello);
         }
+    }
+    {
+        // No room for another channel on the jump host: its own answer, a cap of that route only
+        // beside an open connection (Pool::beside_working), never the server's words or gate.
+        host->with([](test::FakeJumpHost& h) { h.refuse = "Channel open failure (resource shortage)"; });
+        test::OneShotServer unreached("", test::Shot::hang_up);
+        try {
+            ssh::Connection c(target_on(unreached.port));
+            FAIL("connected");
+        } catch (const ssh::Error& e) {
+            CHECK(e.kind == budget::Failure::refused);
+            CHECK(e.proxied == budget::Failure::other);
+            CHECK(e.from == budget::From::jump_host);
+            CHECK(std::string(e.what()) == "Main has no room for another forwarded connection right now");
+        }
+        host->with([](test::FakeJumpHost& h) { h.refuse.clear(); });
     }
     {
         // The jump host's login goes in the middle of the server's handshake.

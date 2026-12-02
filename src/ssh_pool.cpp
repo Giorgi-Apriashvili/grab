@@ -11,11 +11,13 @@
 #include <exception>
 #include <format>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace grab::ssh {
 
@@ -89,7 +91,9 @@ std::unique_ptr<Session> open_session(const Target& target, std::string_view ser
             agreed = std::format("{} · {} · {}{}", a.kex, a.host_key, a.cipher, a.mac.empty() ? "" : " · " + a.mac);
             took = c->login_time();
         }
-        log::write("login", {server, who, route, std::format("ok in {:.1f} s", static_cast<double>(took.count()) / 1000), agreed});
+        // The server's hello too: what each server says is on record (LIMITS.md 3.3).
+        log::write("login", {server, who, route, std::format("ok in {:.1f} s", static_cast<double>(took.count()) / 1000), agreed,
+                             session->hello()});
         return session;
     } catch (const Error& e) {
         const char* kind = e.kind == budget::Failure::refused ? "refused"
@@ -124,11 +128,35 @@ Pool::~Pool() {
     if (timer_.joinable()) timer_.join();
 }
 
+namespace {
+
+// A pool's "not now" (Error::not_now).
+Error not_now(const std::string& why) {
+    Error e(budget::Failure::refused, why);
+    e.not_now = true;
+    return e;
+}
+
+} // namespace
+
+std::optional<std::string> Pool::held_back(std::uint64_t drops) const {
+    // Only with connections open: with none, the callers' own waits stay as they were.
+    if (logged_in_locked() > 0 && rule_.paused(now())) {
+        return "the server turned a connection away a moment ago: grab waits a little before its next login there";
+    }
+    if (drops != drops_ && open_locked() >= options_.limit) {
+        return "the server takes no more connections now: grab just learned its limit";
+    }
+    return std::nullopt;
+}
+
 std::optional<Pool::Lease> Pool::acquire(std::stop_token stop, Retry retry_refused, int logins_at_once) {
     const std::span<const std::chrono::milliseconds> pauses = retry_refused.value_or(options_.retry_refused);
-    const int at_once = logins_at_once > 0 ? logins_at_once : options_.logins_at_once;
+    const int caller = logins_at_once > 0 ? logins_at_once : options_.logins_at_once;
     std::unique_lock lock(mutex_);
-    auto room = [this, at_once] { return open_locked() < options_.limit && logging_in_ < at_once; };
+    auto room = [this, caller] { return open_locked() < options_.limit && logging_in_ < at_once(caller); };
+    const std::uint64_t drops = drops_;
+    std::size_t waited = 0; // the caller's pauses spent while the pool held its logins back
     for (;;) {
         if (stop.stop_requested()) return std::nullopt;
         if (!idle_.empty()) {
@@ -137,22 +165,37 @@ std::optional<Pool::Lease> Pool::acquire(std::stop_token stop, Retry retry_refus
             ++leased_;
             return Lease(this, std::move(session), true);
         }
+        // Nobody waits here holding a seat (fetch::Connections) while the pool holds its logins
+        // back: a waiter's seat would keep others out or make working streams step aside for it.
+        if (const auto why = held_back(drops)) {
+            if (waited >= pauses.size()) throw not_now(*why);
+            changed_.wait_for(lock, stop, pauses[waited++], [&] { return !idle_.empty() || !held_back(drops); });
+            continue;
+        }
         if (room()) break;
-        changed_.wait(lock, stop, [&] { return !idle_.empty() || room(); });
+        changed_.wait(lock, stop, [&] { return !idle_.empty() || room() || held_back(drops).has_value(); });
     }
     return log_in(lock, stop, pauses);
 }
 
 std::optional<Pool::Lease> Pool::acquire_new(std::stop_token stop, Retry retry_refused) {
     const std::span<const std::chrono::milliseconds> pauses = retry_refused.value_or(options_.retry_refused);
+    const int caller = options_.logins_at_once;
     std::unique_lock lock(mutex_);
-    auto room = [this] { return open_locked() < options_.limit && logging_in_ < options_.logins_at_once; };
+    auto room = [this, caller] { return open_locked() < options_.limit && logging_in_ < at_once(caller); };
     // Closing an idle connection makes room under the limit, not among the logins at once.
-    auto closable = [this] {
-        return !idle_.empty() && open_locked() >= options_.limit && logging_in_ < options_.logins_at_once;
+    auto closable = [this, caller] {
+        return !idle_.empty() && open_locked() >= options_.limit && logging_in_ < at_once(caller);
     };
+    const std::uint64_t drops = drops_;
+    std::size_t waited = 0; // as acquire's
     for (;;) {
         if (stop.stop_requested()) return std::nullopt;
+        if (const auto why = held_back(drops)) {
+            if (waited >= pauses.size()) throw not_now(*why);
+            changed_.wait_for(lock, stop, pauses[waited++], [&] { return !held_back(drops); });
+            continue;
+        }
         if (room()) break;
         if (closable()) {
             std::unique_ptr<Session> drop = std::move(idle_.front().session);
@@ -162,7 +205,7 @@ std::optional<Pool::Lease> Pool::acquire_new(std::stop_token stop, Retry retry_r
             lock.lock();
             continue;
         }
-        changed_.wait(lock, stop, [&] { return room() || closable(); });
+        changed_.wait(lock, stop, [&] { return room() || closable() || held_back(drops).has_value(); });
     }
     return log_in(lock, stop, pauses);
 }
@@ -210,7 +253,10 @@ std::optional<Pool::Lease> Pool::acquire_remembered(std::stop_token stop, Retry 
     try {
         lease = acquire(std::move(stop), retry_refused, logins_at_once);
     } catch (const Error& e) {
-        outcome(LoginFailure{.kind = e.kind, .what = e.what(), .since = Clock::now()}, false);
+        // "Not now" made no login: nothing failed to keep.
+        outcome(e.not_now ? std::nullopt
+                          : std::optional(LoginFailure{.kind = e.kind, .what = e.what(), .since = Clock::now()}),
+                false);
         throw;
     } catch (...) {
         outcome(std::nullopt, false);
@@ -228,6 +274,70 @@ void Pool::forget_login_failure() {
     changed_.notify_all();
 }
 
+void Pool::on_refusal(OnRefusal hook) {
+    std::scoped_lock lock(mutex_);
+    on_refusal_ = std::move(hook);
+}
+
+std::optional<Pool::Try> Pool::begin_try(const std::stop_token& stop, bool again) {
+    std::unique_lock lock(mutex_);
+    // One at a time covers a login's own tries again too: one started before the crowd turned
+    // others away waits for theirs to end.
+    if (!changed_.wait(lock, stop, [this] { return connecting_ == 0 || !rule_.one_at_a_time(now()); })) {
+        return std::nullopt;
+    }
+    // A try again isn't made while the pool holds its logins back: the pause after a refusal with
+    // connections open, or this login over a limit just lowered (acquire looked before the first).
+    if (again && ((logged_in_locked() > 0 && rule_.paused(now())) || open_locked() > options_.limit)) {
+        return Try{.started = {}, .others = 0, .mark = 0, .held = true};
+    }
+    Try t{.started = now(), .others = connecting_, .mark = connects_, .held = false};
+    ++connecting_;
+    ++connects_;
+    return t;
+}
+
+void Pool::end_try(Try& t) {
+    {
+        std::scoped_lock lock(mutex_);
+        --connecting_;
+        // Those under way as it started, and every one started after it.
+        t.others += static_cast<int>(connects_ - t.mark - 1);
+    }
+    changed_.notify_all();
+}
+
+void Pool::report(const Error& e, const Try& t) {
+    std::vector<std::unique_ptr<Session>> drop; // closed outside the lock: a disconnect talks to the server
+    Report r;
+    OnRefusal hook;
+    {
+        std::scoped_lock lock(mutex_);
+        r.refusal = budget::Refusal{.open = logged_in_locked(),
+                                    .others = t.others,
+                                    .from = e.from,
+                                    .before_hello = e.before_hello,
+                                    .hello = hello_,
+                                    .said = e.said};
+        r.verdict = rule_.refused(r.refusal, t.started, options_.limit, now());
+        if (r.verdict.lowered) {
+            // The pool follows at once; idle connections over it close, and callers waiting for
+            // room above it are told "not now" (held_back).
+            options_.limit = r.verdict.limit;
+            ++drops_;
+            while (logged_in_locked() > options_.limit && !idle_.empty()) {
+                drop.push_back(std::move(idle_.front().session));
+                idle_.pop_front();
+            }
+        }
+        hook = on_refusal_;
+    }
+    changed_.notify_all();
+    drop.clear();
+    r.what = e.what();
+    if (hook) hook(r);
+}
+
 std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, const std::stop_token& stop,
                                         std::span<const std::chrono::milliseconds> pauses) {
     // A new login, outside the lock: it takes a second or more.
@@ -236,35 +346,55 @@ std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, cons
     std::unique_ptr<Session> session;
     std::exception_ptr failed;
     bool capped = false; // turned away through a proxy beside a working connection: a cap
-    for (std::size_t attempt = 0;; ++attempt) {
-        try {
-            session = connect_();
+    for (std::size_t attempt = 0;;) {
+        auto t = begin_try(stop, attempt > 0);
+        if (!t) { // stopped
+            failed = nullptr;
             break;
-        } catch (const Error& e) {
-            // Turned away through a proxy (PROXIES.md 3.4): a cap only beside a working
-            // connection to the server, else what it is alone (a proxy that doesn't allow the
-            // server, a server that is down: ssh -D closes without a word for a closed port or an
-            // unknown name), neither tried again nor taken for a limit to learn.
-            if (e.kind == budget::Failure::refused && e.proxied && !capped) {
-                capped = beside_working(stop);
-                if (stop.stop_requested()) break;
-                if (!capped) {
-                    failed = std::make_exception_ptr(Error(*e.proxied, e.what()));
-                    break;
+        }
+        // Held back, no login made: the caller's next pause, or the refusal once they run out.
+        if (!t->held) {
+            try {
+                session = connect_();
+                end_try(*t);
+                failed = nullptr;
+                break;
+            } catch (const Error& e) {
+                end_try(*t);
+                failed = std::current_exception();
+                // Turned away through a proxy (PROXIES.md 3.4): a cap only beside a working
+                // connection to the server, else what it is alone (a proxy that doesn't allow the
+                // server, a server that is down: ssh -D closes without a word for a closed port or
+                // an unknown name), neither tried again nor taken for a limit to learn.
+                if (e.kind == budget::Failure::refused && e.proxied && !capped) {
+                    capped = beside_working(stop);
+                    if (stop.stop_requested()) {
+                        failed = nullptr;
+                        break;
+                    }
+                    if (!capped) {
+                        failed = std::make_exception_ptr(Error(*e.proxied, e.what()));
+                        break;
+                    }
                 }
-            }
-            if (e.kind != budget::Failure::refused || attempt >= pauses.size()) {
+                if (e.kind == budget::Failure::refused) report(e, *t); // once per refusal, retries too
+                if (e.kind != budget::Failure::refused) break;
+            } catch (...) {
+                end_try(*t);
                 failed = std::current_exception();
                 break;
             }
-        } catch (...) {
-            failed = std::current_exception();
+        }
+        if (attempt >= pauses.size()) break;
+        std::unique_lock pause(mutex_);
+        changed_.wait_for(pause, stop, pauses[attempt++], [] { return false; });
+        if (stop.stop_requested()) {
+            failed = nullptr;
             break;
         }
-        std::unique_lock pause(mutex_);
-        changed_.wait_for(pause, stop, pauses[attempt], [] { return false; });
-        if (stop.stop_requested()) break;
     }
+    std::string hello;
+    if (session) hello = session->hello();
     lock.lock();
     --logging_in_;
     if (session) {
@@ -274,6 +404,8 @@ std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, cons
         // pool, same target.
         login_failure_.reset();
         login_works_ = true;
+        rule_.worked();
+        if (!hello.empty()) hello_ = std::move(hello);
     }
     changed_.notify_all();
     if (failed) std::rethrow_exception(failed);
@@ -323,6 +455,11 @@ void Pool::set_limit(int limit) {
 int Pool::limit() const {
     std::lock_guard lock(mutex_);
     return options_.limit;
+}
+
+int Pool::logged_in() const {
+    std::scoped_lock lock(mutex_);
+    return logged_in_locked();
 }
 
 int Pool::open() const {
@@ -489,6 +626,11 @@ Pool::Options Pools::download_options(int limit) {
     return o;
 }
 
+Pools::OnRefusal Pools::on_refusal(OnRefusal hook) {
+    std::scoped_lock lock(hook_->mutex);
+    return std::exchange(hook_->hook, std::move(hook));
+}
+
 std::shared_ptr<Pool> Pools::get(const std::string& server, const Target& target, int limit) {
     std::lock_guard lock(mutex_);
     auto it = pools_.find(server);
@@ -499,7 +641,24 @@ std::shared_ptr<Pool> Pools::get(const std::string& server, const Target& target
     auto options = download_options(limit);
     options.hashes_at_once = hashes_at_once_for(target.host);
     auto pool = std::make_shared<Pool>([target, server] { return open_session(target, server); }, std::move(options));
-    pools_[server] = Entry{target, pool};
+    // Each refusal once in the log, by the pool where it happened, then to the program's hook.
+    pool->on_refusal([hook = hook_, name = std::make_shared<const std::string>(server)](const Report& r) {
+        const char* lesson = r.verdict.lesson == budget::Lesson::gate           ? "gate"
+                             : r.verdict.lesson == budget::Lesson::crowd        ? "crowd"
+                             : r.verdict.lesson == budget::Lesson::nothing_open ? "nothing open"
+                             : r.verdict.lesson == budget::Lesson::candidate    ? "candidate"
+                             : r.verdict.lowered                                ? "learned"
+                                                                                : "confirmed";
+        log::write("connections", {*name, std::format("turned away: {}", lesson), budget::told(*name, r.refusal, r.verdict),
+                                   budget::evidence(r.refusal), r.what});
+        OnRefusal h;
+        {
+            std::scoped_lock held(hook->mutex);
+            h = hook->hook;
+        }
+        if (h) h(*name, r);
+    });
+    pools_[server] = Entry{.target = target, .pool = pool};
     return pool;
 }
 

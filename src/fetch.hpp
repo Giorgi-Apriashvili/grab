@@ -72,6 +72,11 @@ inline constexpr std::chrono::seconds urgent_hold{2};
 // A server that refuses every connection this long, with no data meanwhile, fails the download:
 // it is full with something else's connections (review G9).
 inline constexpr std::chrono::minutes refused_give_up{5};
+// Whether logins turned away (or "not now") have gone on for refused_give_up: from the first
+// (`since`, set by the first call) on the pool's clock. Started again while the program has
+// connections of its own logged in to the server: those work, so it is a cap or a login gate
+// holding new ones back, not a server full of others', and the caller waits on (LIMITS.md 3.10).
+[[nodiscard]] bool refused_too_long(const ssh::Pool& pool, std::optional<std::chrono::steady_clock::time_point>& since);
 
 // Chunk size for a file of `size` bytes fetched over up to `streams` connections: enough chunks
 // to keep every stream busy, within [floor, max_chunk]. A download passes min_split_grab (a chunk
@@ -182,7 +187,8 @@ bool move_partial(const std::filesystem::path& from, const std::filesystem::path
 // The connection pools of all servers, shared by every running download. Thread-safe.
 class Connections {
 public:
-    // Called (from a download thread) when a server's budget was lowered after a refusal.
+    // Called (from the thread that logged in) when a server's pool confirmed a lower limit
+    // (refused): the budget it learned.
     using OnLearned = std::function<void(const std::string& server, int budget)>;
     explicit Connections(OnLearned on_learned = {}) : on_learned_(std::move(on_learned)) {}
 
@@ -208,10 +214,7 @@ public:
     // to hand connections back first.
     int reserve(const std::string& server, int id, std::stop_token stop, int at_most = 1 << 20,
                 std::chrono::milliseconds settle = std::chrono::milliseconds(0));
-    // `worked`: the connection got data (see working), and stops counting as working too.
-    void release(const std::string& server, int id, int count = 1, bool worked = false);
-    // `count` connections of `id` got their first data: the server takes grab's connections.
-    void working(const std::string& server, int id, int count = 1);
+    void release(const std::string& server, int id, int count = 1);
     // When `id` holds more connections than its share while another download waits for its own
     // (e.g. one just joined), gives one up and returns true; the caller then stops that stream
     // and must not release it again.
@@ -227,8 +230,11 @@ public:
     void urgent(const std::string& server, int id, int depth);
     // READs a download's connection may keep in flight now: `normal`, or Play's depth (above).
     [[nodiscard]] int read_depth(const std::string& server, int normal);
-    // A connection of this server was refused; call while it still counts as open.
-    void refused(const std::string& server);
+    // A login to the server was turned away, as its ssh::Pool reported it (the program's
+    // ssh::Pools::on_refusal; never by the downloads themselves, so nothing counts twice): counted,
+    // and a limit the pool confirmed (`verdict.lowered`) lowers the budget (running streams above it
+    // finish normally) and goes to on_learned.
+    void refused(const std::string& server, const budget::Verdict& verdict);
     // How many refusals this server has had so far: a download that ends with the same number it
     // started with had none.
     [[nodiscard]] std::uint64_t refusals(const std::string& server);

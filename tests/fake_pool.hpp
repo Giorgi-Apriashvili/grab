@@ -9,6 +9,7 @@
 #include "ssh.hpp"
 #include "ssh_pool.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -45,6 +46,13 @@ struct FakePool {
     std::map<int, int> breaks;                     // login -> the read on which its stream breaks
     std::optional<budget::Failure> login_fails;    // every login fails so
     std::atomic<int> drop_logins{0};               // the next this many logins fail as a network's would (other)
+    // A server that takes this many connections at once (0: any): a login past them is turned
+    // away, saying `turned_away_said` first when it isn't empty (OpenSSH's login gate) (LIMITS.md 3.3).
+    int cap_open = 0;
+    std::string turned_away_said;
+    std::mutex open_mutex;
+    int open_now = 0;  // sessions alive
+    int most_open = 0; // the most alive at once
     std::atomic<int> closed{0};                    // logins up to this one the server has closed
     // > 0: no session answers a READ until this many logins happened (a Play stream's connections
     // all find work as they log in, however late their threads run on a busy machine); 20 s at most.
@@ -163,6 +171,10 @@ struct FakePool {
             client.start();
         }
         ~Session() override {
+            {
+                std::scoped_lock lock(fake.open_mutex);
+                --fake.open_now;
+            }
             std::scoped_lock lock(fake.mutex);
             fake.reads.insert(fake.reads.end(), server.reads.begin(), server.reads.end());
             auto& mine = fake.reads_by[login];
@@ -192,14 +204,27 @@ struct FakePool {
         sftp::Client client;
     };
 
-    std::shared_ptr<ssh::Pool> pool(int limit = 8, std::chrono::milliseconds failure_holds = 30s) {
+    // `clock`: the pool rule's (empty: the real one).
+    std::shared_ptr<ssh::Pool> pool(int limit = 8, std::chrono::milliseconds failure_holds = 30s,
+                                    std::function<ssh::Pool::Clock::time_point()> clock = {}) {
         auto o = ssh::Pools::download_options(limit);
         o.idle_timer = false;
         o.login_failure_holds = failure_holds;
+        o.clock = std::move(clock);
         return std::make_shared<ssh::Pool>([this]() -> std::unique_ptr<ssh::Session> {
             const int login = ++logins;
             if (login_fails) throw ssh::Error(*login_fails, "Fake refused the login: the key was refused");
             if (drop_logins-- > 0) throw ssh::Error(budget::Failure::other, "Fake didn't answer within 5 s");
+            {
+                std::scoped_lock lock(open_mutex);
+                if (cap_open > 0 && open_now >= cap_open) {
+                    ssh::Error e(budget::Failure::refused, "SSH handshake with Fake failed");
+                    e.said = turned_away_said;
+                    e.before_hello = true;
+                    throw e;
+                }
+                most_open = std::max(most_open, ++open_now);
+            }
             return std::make_unique<Session>(*this, login);
         }, o);
     }

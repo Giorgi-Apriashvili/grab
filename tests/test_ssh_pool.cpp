@@ -10,12 +10,19 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <stop_token>
+#include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace grab;
@@ -31,6 +38,17 @@ struct Logins {
     std::optional<budget::Failure> proxied;
     bool fatal = false;
     std::chrono::milliseconds takes{0};
+    // A server that takes `cap` connections (0: any): a login past them is turned away. A login gate:
+    // a login that started while `gate` others were logging in is turned away (0: none). What the
+    // server says as it turns one away, whether that comes before its hello, and who turns it away;
+    // the hello of the logins that work (LIMITS.md 3.12).
+    int cap = 0;
+    int gate = 0;
+    std::string said;
+    bool before_hello = false;
+    budget::From from = budget::From::server;
+    std::string hello;
+    std::mutex mutex; // the cap's check and the login's place among the alive, together
 
     struct Fake : ssh::Session {
         explicit Fake(Logins& l, int id) : logins(l), id(id) { ++logins.alive; }
@@ -38,9 +56,18 @@ struct Logins {
         Fake(const Fake&) = delete;
         Fake& operator=(const Fake&) = delete;
         sftp::Client& sftp() override { throw std::logic_error("no SFTP in this test"); }
+        std::string hello() override { return logins.hello; }
         Logins& logins;
         int id;
     };
+
+    [[nodiscard]] ssh::Error turned_away(const std::string& what) const {
+        ssh::Error e(budget::Failure::refused, what, proxied);
+        e.from = from;
+        e.before_hello = before_hello;
+        e.said = said;
+        return e;
+    }
 
     ssh::Pool::Connect connect() {
         return [this]() -> std::unique_ptr<ssh::Session> {
@@ -52,11 +79,13 @@ struct Logins {
             std::this_thread::sleep_for(takes);
             --now;
             if (refuse_first-- > 0) {
-                throw ssh::Error(budget::Failure::refused,
-                                 proxied ? "the proxy 127.0.0.1:1080 closed the connection before it answered" : "Failed getting banner",
-                                 proxied);
+                throw turned_away(proxied ? "the proxy 127.0.0.1:1080 closed the connection before it answered"
+                                          : "Failed getting banner");
             }
+            if (gate > 0 && at_once > gate) throw turned_away("SSH handshake with x failed");
             if (fatal) throw ssh::Error(budget::Failure::fatal, "the password was refused");
+            std::scoped_lock lock(mutex);
+            if (cap > 0 && alive >= cap) throw turned_away("SSH handshake with x failed: too many");
             return std::make_unique<Fake>(*this, id);
         };
     }
@@ -72,6 +101,60 @@ ssh::Pool::Options options(int limit, int logins_at_once = 4) {
 }
 
 int id_of(const ssh::Pool::Lease& lease) { return dynamic_cast<const Logins::Fake&>(*lease).id; }
+
+// The pool rule's clock, moved by hand (Pool::Options::clock).
+struct Hands {
+    std::shared_ptr<std::atomic<std::int64_t>> ms = std::make_shared<std::atomic<std::int64_t>>(0);
+    [[nodiscard]] std::function<ssh::Pool::Clock::time_point()> clock() const {
+        return [ms = ms] { return ssh::Pool::Clock::time_point{} + 1h + std::chrono::milliseconds(ms->load()); };
+    }
+    void move(std::chrono::milliseconds by) const { *ms += by.count(); }
+};
+
+// A rule's clock 100 s further on at each look: no candidate and no pause lasts from one look to the
+// next (tests of what the pool did before the rule).
+std::function<ssh::Pool::Clock::time_point()> racing() {
+    auto s = std::make_shared<std::atomic<std::int64_t>>(0);
+    return [s] { return ssh::Pool::Clock::time_point{} + std::chrono::seconds(s->fetch_add(100)); };
+}
+
+// What one acquire came to: a lease, or the error it threw.
+struct Outcome {
+    bool leased = false;
+    bool thrown = false;
+    bool not_now = false; // Error::not_now
+};
+template <class Acquire>
+Outcome outcome_of(Acquire&& acquire) {
+    Outcome o;
+    try {
+        o.leased = std::forward<Acquire>(acquire)().has_value();
+    } catch (const ssh::Error& e) {
+        o.thrown = true;
+        o.not_now = e.not_now;
+    }
+    return o;
+}
+
+// What a pool reported (Pool::on_refusal).
+struct Heard {
+    std::mutex mutex;
+    std::vector<ssh::Report> reports;
+    ssh::Pool::OnRefusal hook() {
+        return [this](const ssh::Report& r) {
+            std::scoped_lock lock(mutex);
+            reports.push_back(r);
+        };
+    }
+    std::size_t count() {
+        std::scoped_lock lock(mutex);
+        return reports.size();
+    }
+    ssh::Report last() {
+        std::scoped_lock lock(mutex);
+        return reports.empty() ? ssh::Report{} : reports.back();
+    }
+};
 
 } // namespace
 
@@ -169,6 +252,9 @@ TEST_CASE("ssh pool: through a proxy a refusal is a cap only while another conne
         }
         return std::nullopt;
     };
+    // The retries beside an open connection go on as they did: no pause of the rule's holds them.
+    auto o = options(4);
+    o.clock = racing();
     for (const Failure alone : {Failure::other, Failure::fatal}) {
         CAPTURE(static_cast<int>(alone));
         // Nothing else open: what it is alone, at once (ssh -D closes without a word for a server
@@ -176,7 +262,7 @@ TEST_CASE("ssh pool: through a proxy a refusal is a cap only while another conne
         Logins logins;
         logins.proxied = alone;
         logins.refuse_first = 100;
-        ssh::Pool pool(logins.connect(), options(4));
+        ssh::Pool pool(logins.connect(), o);
         CHECK(kind_of(pool) == alone);
         CHECK(logins.made == 1);
         // An idle connection is one open beside it (it holds the proxy's place between two files
@@ -197,7 +283,7 @@ TEST_CASE("ssh pool: through a proxy a refusal is a cap only while another conne
     // Another one in use: a cap, retried and then a refusal, as the server's own.
     Logins logins;
     logins.proxied = Failure::fatal;
-    ssh::Pool pool(logins.connect(), options(4));
+    ssh::Pool pool(logins.connect(), o);
     auto held = pool.acquire();
     REQUIRE(held);
     logins.refuse_first = 2;
@@ -238,7 +324,9 @@ TEST_CASE("ssh pool: through a proxy a refusal beside other logins under way wai
             std::this_thread::sleep_for(id == 1 ? 150ms : 10ms);
             throw ssh::Error(Failure::refused, "the proxy doesn't allow connections to box.invalid:23", Failure::fatal);
         };
-        ssh::Pool pool(std::move(connect), options(4));
+        auto o = options(4);
+        o.clock = racing(); // no pause of the rule's between the retries
+        ssh::Pool pool(std::move(connect), o);
         std::atomic<int> got{0}, done{0};
         std::atomic<bool> release{false};
         std::array<std::optional<Failure>, 3> kinds{};
@@ -538,4 +626,388 @@ TEST_CASE("ssh pools: a login that failed for good is kept until the server's Te
     pools.forget_hash_check("srv");
     REQUIRE(pool->hash_check({}, check));
     CHECK(asked == 2);
+}
+
+// ---- what a refusal teaches (LIMITS.md 3.3) ---------------------------------------------------
+
+TEST_CASE("ssh pool: a refusal is reported with what was known where it happened: open, alone, who, the hello, the words") {
+    Logins logins;
+    logins.hello = "SSH-2.0-mod_sftp";
+    Hands hands;
+    auto o = options(4);
+    o.clock = hands.clock();
+    o.retry_refused = {};
+    ssh::Pool pool(logins.connect(), o);
+    Heard heard;
+    pool.on_refusal(heard.hook());
+    auto held = pool.acquire();
+    REQUIRE(held);
+    { auto idle = pool.acquire_new(); } // one in use and one idle: 2 open
+    REQUIRE(pool.idle() == 1);
+    // The server's own: its words, before its hello.
+    logins.refuse_first = 1;
+    logins.said = "Not allowed at this time";
+    logins.before_hello = true;
+    CHECK_THROWS_AS((void)pool.acquire_new(), ssh::Error);
+    REQUIRE(heard.count() == 1);
+    auto r = heard.last();
+    CHECK(r.refusal.open == 2);
+    CHECK(r.refusal.alone());
+    CHECK(r.refusal.from == budget::From::server);
+    CHECK(r.refusal.before_hello);
+    CHECK(r.refusal.hello == "SSH-2.0-mod_sftp");
+    CHECK(r.refusal.said == "Not allowed at this time");
+    CHECK(r.verdict.lesson == budget::Lesson::gate);
+    CHECK(r.what == "Failed getting banner");
+    // The proxy's own answer, beside the open ones (Pool::beside_working, PROXIES.md 3.4): a cap
+    // candidate, with no words of the server's.
+    hands.move(10min);
+    logins.refuse_first = 1;
+    logins.said.clear();
+    logins.before_hello = false;
+    logins.from = budget::From::proxy;
+    logins.proxied = budget::Failure::fatal;
+    CHECK_THROWS_AS((void)pool.acquire_new(), ssh::Error);
+    REQUIRE(heard.count() == 2);
+    r = heard.last();
+    CHECK(r.refusal.from == budget::From::proxy);
+    CHECK(r.refusal.open == 2);
+    CHECK(r.verdict.lesson == budget::Lesson::candidate);
+    // With nothing open the proxy's answer is what it is alone, never reported (PROXIES.md 3.4).
+    held.reset();
+    pool.trim_idle(0);
+    logins.refuse_first = 1;
+    try {
+        (void)pool.acquire();
+        FAIL("no error");
+    } catch (const ssh::Error& e) {
+        CHECK(e.kind == budget::Failure::fatal);
+    }
+    CHECK(heard.count() == 2);
+}
+
+TEST_CASE("ssh pool: alone means no other connect at any time during this one's, logins pausing between tries not counted") {
+    // Login 1 is turned away at once and pauses; login 2 connects during that pause and is turned
+    // away alone. Then login 3 connects slowly and works, login 4 starts while it connects and is
+    // turned away after it ended: the server saw them together.
+    Logins logins;
+    std::atomic<int> made{0};
+    ssh::Pool::Connect connect = [&]() -> std::unique_ptr<ssh::Session> {
+        const int id = ++made;
+        std::this_thread::sleep_for(id == 4 ? 100ms : id == 5 ? 200ms : 5ms);
+        if (id == 3 || id == 4) return std::make_unique<Logins::Fake>(logins, id);
+        throw ssh::Error(budget::Failure::refused, "Failed getting banner");
+    };
+    auto o = options(4);
+    o.retry_refused = {300ms};
+    ssh::Pool pool(std::move(connect), o);
+    Heard heard;
+    pool.on_refusal(heard.hook());
+    const std::span<const std::chrono::milliseconds> no_retry{};
+    std::atomic<bool> first_in{false};
+    {
+        // 1 is turned away at 5 ms and pauses 300 ms; 2 connects at 60 ms and is turned away; 1
+        // tries again as 3, which works.
+        std::jthread first([&] { first_in = pool.acquire().has_value(); });
+        std::this_thread::sleep_for(60ms);
+        CHECK_THROWS_AS((void)pool.acquire({}, no_retry), ssh::Error);
+    }
+    CHECK(first_in);
+    REQUIRE(heard.count() == 2);
+    CHECK(heard.reports[0].refusal.alone());
+    CHECK(heard.reports[1].refusal.alone()); // 1 was pausing, not connecting
+    std::atomic<bool> fourth_in{false};
+    {
+        // 4 connects for 100 ms and works; 5 starts 30 ms in and is turned away at 230 ms, after 4
+        // ended: the server saw them together.
+        std::jthread fourth([&] { fourth_in = pool.acquire_new({}, no_retry).has_value(); });
+        std::this_thread::sleep_for(30ms);
+        CHECK_THROWS_AS((void)pool.acquire_new({}, no_retry), ssh::Error);
+    }
+    CHECK(fourth_in);
+    REQUIRE(heard.count() == 3);
+    CHECK(heard.reports[2].refusal.others == 1);
+    CHECK(heard.reports[2].verdict.lesson == budget::Lesson::crowd);
+    // One that started after it and ended before its refusal counts too (another pool: this one
+    // logs in one at a time now).
+    std::atomic<int> later_made{0};
+    ssh::Pool::Connect later = [&]() -> std::unique_ptr<ssh::Session> {
+        const int id = ++later_made;
+        std::this_thread::sleep_for(id == 1 ? 200ms : 50ms);
+        if (id == 2) return std::make_unique<Logins::Fake>(logins, id);
+        throw ssh::Error(budget::Failure::refused, "Failed getting banner");
+    };
+    ssh::Pool second(std::move(later), o);
+    Heard second_heard;
+    second.on_refusal(second_heard.hook());
+    std::atomic<bool> second_in{false};
+    {
+        std::jthread first([&] { CHECK_THROWS_AS((void)second.acquire({}, no_retry), ssh::Error); }); // 1: 0-200 ms
+        std::this_thread::sleep_for(30ms);
+        second_in = second.acquire_new({}, no_retry).has_value(); // 2: 30-80 ms, works
+    }
+    CHECK(second_in);
+    REQUIRE(second_heard.count() == 1);
+    CHECK(second_heard.reports[0].refusal.others == 1);
+}
+
+TEST_CASE("ssh pool: one at a time, a caller waiting its turn is told 'not now' when the login ahead of it is turned away") {
+    Logins logins;
+    Hands hands;
+    auto o = options(4);
+    o.clock = hands.clock();
+    o.retry_refused = {};
+    ssh::Pool pool(logins.connect(), o);
+    Heard heard;
+    pool.on_refusal(heard.hook());
+    auto held = pool.acquire(); // open: a pause applies
+    REQUIRE(held);
+    // A gate's words: one at a time from now on; past its pause.
+    logins.refuse_first = 1;
+    logins.said = "Not allowed at this time";
+    CHECK_THROWS_AS((void)pool.acquire_new(), ssh::Error);
+    REQUIRE(heard.last().verdict.one_at_a_time);
+    hands.move(1s);
+    // The next login is slow and turned away; a caller that comes meanwhile waits for its turn,
+    // and when the pause starts it is told "not now" with no login of its own.
+    logins.refuse_first = 1;
+    logins.takes = 150ms;
+    Outcome waited;
+    {
+        std::jthread ahead([&] { CHECK_THROWS_AS((void)pool.acquire(), ssh::Error); });
+        std::this_thread::sleep_for(40ms);
+        waited = outcome_of([&] { return pool.acquire(); });
+    }
+    REQUIRE(waited.thrown);
+    CHECK(waited.not_now);
+    CHECK(logins.made == 3); // the held one, the gate's, the one ahead
+    CHECK(heard.count() == 2);
+}
+
+TEST_CASE("ssh pool: after a crowd's refusal logins go one at a time, back to the pool's own after 4 that worked") {
+    Logins logins;
+    logins.takes = 60ms;
+    logins.gate = 1; // a login that starts while another logs in is turned away
+    auto o = options(8);
+    o.retry_refused = std::vector<std::chrono::milliseconds>(10, 1ms);
+    o.clock = racing(); // no pause holds the retries: one at a time is what is looked at
+    ssh::Pool pool(logins.connect(), o);
+    Heard heard;
+    pool.on_refusal(heard.hook());
+    std::vector<std::optional<ssh::Pool::Lease>> leases(2);
+    {
+        std::vector<std::jthread> callers;
+        for (auto& l : leases) callers.emplace_back([&pool, &l] { l = pool.acquire(); });
+    }
+    CHECK(std::ranges::all_of(leases, [](const auto& l) { return l.has_value(); }));
+    REQUIRE(heard.count() >= 1);
+    CHECK(heard.reports[0].verdict.lesson == budget::Lesson::crowd);
+    CHECK(heard.reports[0].verdict.one_at_a_time);
+    // Logins meanwhile one at a time: the gate turns none away.
+    const auto refusals = heard.count();
+    logins.most_at_once = 0;
+    std::vector<std::optional<ssh::Pool::Lease>> more(2);
+    {
+        std::vector<std::jthread> callers;
+        for (auto& l : more) callers.emplace_back([&pool, &l] { l = pool.acquire(); });
+    }
+    CHECK(std::ranges::all_of(more, [](const auto& l) { return l.has_value(); }));
+    CHECK(logins.most_at_once == 1);
+    CHECK(heard.count() == refusals);
+    // 4 have worked since: the pool's own logins at once again.
+    logins.gate = 0;
+    logins.most_at_once = 0;
+    std::vector<std::optional<ssh::Pool::Lease>> after(3);
+    {
+        std::vector<std::jthread> callers;
+        for (auto& l : after) callers.emplace_back([&pool, &l] { l = pool.acquire(); });
+    }
+    CHECK(std::ranges::all_of(after, [](const auto& l) { return l.has_value(); }));
+    CHECK(logins.most_at_once >= 2);
+    // A crowd's own tries again go one at a time too: none of them is turned away again.
+    Logins crowd;
+    crowd.takes = 60ms;
+    crowd.gate = 1;
+    ssh::Pool other(crowd.connect(), o);
+    Heard other_heard;
+    other.on_refusal(other_heard.hook());
+    std::vector<std::optional<ssh::Pool::Lease>> four(4);
+    {
+        std::vector<std::jthread> callers;
+        for (auto& l : four) callers.emplace_back([&other, &l] { l = other.acquire(); });
+    }
+    CHECK(std::ranges::all_of(four, [](const auto& l) { return l.has_value(); }));
+    CHECK(other_heard.count() >= 1);
+    CHECK(other_heard.count() <= 3);
+}
+
+TEST_CASE("ssh pool: a refusal that taught nothing holds new logins back 1, 2, 4 ... 60 s; meanwhile 'not now' makes no login") {
+    Logins logins;
+    logins.hello = "SSH-2.0-OpenSSH_10.6";
+    Hands hands;
+    auto o = options(4);
+    o.clock = hands.clock();
+    o.retry_refused = {};
+    ssh::Pool pool(logins.connect(), o);
+    Heard heard;
+    pool.on_refusal(heard.hook());
+    auto held = pool.acquire(); // one open: data flows on it meanwhile
+    REQUIRE(held);
+    // An OpenSSH server dropping new connections before its hello (decision 6): its gate.
+    logins.refuse_first = 1000;
+    logins.before_hello = true;
+    std::vector<std::chrono::milliseconds> pauses;
+    for (std::size_t step = 0; step < 8; ++step) {
+        const int made = logins.made;
+        try {
+            (void)pool.acquire_new();
+            FAIL("no error");
+        } catch (const ssh::Error& e) {
+            CHECK_FALSE(e.not_now);
+        }
+        CHECK(logins.made == made + 1);
+        REQUIRE(heard.count() == step + 1);
+        CHECK(heard.last().verdict.lesson == budget::Lesson::gate);
+        pauses.push_back(heard.last().verdict.pause);
+        // During the pause: "not now", a refusal that made no login, reported nothing and left
+        // nothing behind; an interactive caller's own pauses run out the same way.
+        for (const bool interactive : {false, true}) {
+            try {
+                const std::array waits{1ms, 1ms};
+                (void)(interactive ? pool.acquire({}, waits) : pool.acquire());
+                FAIL("no error");
+            } catch (const ssh::Error& e) {
+                CHECK(e.not_now);
+                CHECK(e.kind == budget::Failure::refused);
+            }
+        }
+        CHECK(logins.made == made + 1);
+        CHECK(heard.count() == step + 1);
+        CHECK(pool.open() == 1);
+        hands.move(pauses.back());
+    }
+    CHECK(pauses == std::vector<std::chrono::milliseconds>{1s, 2s, 4s, 8s, 15s, 30s, 60s, 60s});
+    // "Not now" made no login: acquire_remembered (previews, Play) doesn't keep it as a login that
+    // failed, and logs in once the hold is over.
+    CHECK_THROWS_AS((void)pool.acquire_new(), ssh::Error);
+    try {
+        (void)pool.acquire_remembered();
+        FAIL("no error");
+    } catch (const ssh::Error& e) {
+        CHECK(e.not_now);
+    }
+    hands.move(60s);
+    const int made_before = logins.made;
+    CHECK_THROWS_AS((void)pool.acquire_remembered(), ssh::Error);
+    CHECK(logins.made == made_before + 1);
+    hands.move(60s);
+    // A login that works ends it: the next refusal pauses 1 s again.
+    logins.refuse_first = 0;
+    REQUIRE(pool.acquire_new());
+    logins.refuse_first = 1;
+    CHECK_THROWS_AS((void)pool.acquire_new(), ssh::Error);
+    CHECK(heard.last().verdict.pause == 1s);
+    // With nothing open there is no pause: the callers' own waits, as before.
+    held.reset();
+    pool.trim_idle(0);
+    logins.refuse_first = 1;
+    logins.before_hello = false;
+    hands.move(1s);
+    CHECK_THROWS_AS((void)pool.acquire(), ssh::Error);
+    CHECK(heard.last().verdict.lesson == budget::Lesson::nothing_open);
+    CHECK(heard.last().verdict.pause == 0ms);
+    REQUIRE(pool.acquire()); // at once, no "not now"
+}
+
+TEST_CASE("ssh pool: a login gate that never opens costs at most 9 logins in 2 minutes beside an open connection") {
+    Logins logins;
+    Hands hands;
+    auto o = options(4);
+    o.clock = hands.clock();
+    o.retry_refused = {};
+    ssh::Pool pool(logins.connect(), o);
+    auto held = pool.acquire();
+    REQUIRE(held);
+    logins.refuse_first = 1'000'000;
+    logins.said = "Not allowed at this time";
+    // A download's stream asks every 100 ms (each refused range waits its second; with 10 streams).
+    int not_now = 0;
+    for (int tick = 0; tick <= 1200; ++tick) {
+        if (outcome_of([&] { return pool.acquire(); }).not_now) ++not_now;
+        hands.move(100ms);
+    }
+    CHECK(logins.made - 1 <= 9); // at 0, 1, 3, 7, 15, 30, 60 and 120 s
+    CHECK(logins.made - 1 >= 7);
+    CHECK(not_now + logins.made - 1 == 1201); // every other ask made no login
+}
+
+TEST_CASE("ssh pool: a limit confirmed lowers the pool's own at once; a caller waiting for room above it is told 'not now'") {
+    Logins logins;
+    Hands hands;
+    auto o = options(3);
+    o.clock = hands.clock();
+    o.retry_refused = {};
+    ssh::Pool pool(logins.connect(), o);
+    Heard heard;
+    pool.on_refusal(heard.hook());
+    auto a = pool.acquire();
+    auto b = pool.acquire();
+    REQUIRE((a && b));
+    logins.cap = 2; // the server takes 2
+    CHECK_THROWS_AS((void)pool.acquire(), ssh::Error);
+    CHECK(heard.last().verdict.lesson == budget::Lesson::candidate);
+    hands.move(2s); // past its pause
+    logins.takes = 200ms; // the confirming login is slow: a caller comes to wait for room meanwhile
+    Outcome second;
+    Outcome waiter;
+    {
+        std::jthread confirming([&] { second = outcome_of([&] { return pool.acquire(); }); });
+        std::this_thread::sleep_for(60ms);
+        std::jthread waiting([&] { waiter = outcome_of([&] { return pool.acquire(); }); });
+    }
+    REQUIRE(second.thrown);
+    CHECK_FALSE(second.not_now);
+    REQUIRE(heard.count() == 2);
+    CHECK(heard.last().verdict.lesson == budget::Lesson::confirmed);
+    CHECK(heard.last().verdict.lowered);
+    CHECK(pool.limit() == 2);
+    REQUIRE(waiter.thrown);
+    CHECK(waiter.not_now);
+    CHECK(logins.made == 4); // the waiter made no login
+    CHECK(pool.open() == 2);
+}
+
+TEST_CASE("ssh pool: every refusal is reported once, for acquire, acquire_new, acquire_remembered and interactive retries") {
+    const std::array waits{1ms, 1ms, 1ms};
+    for (int kind = 0; kind < 3; ++kind) {
+        CAPTURE(kind);
+        Logins logins;
+        logins.refuse_first = 3;
+        ssh::Pool pool(logins.connect(), options(4));
+        Heard heard;
+        pool.on_refusal(heard.hook());
+        const auto lease = kind == 0   ? pool.acquire({}, waits)
+                           : kind == 1 ? pool.acquire_new({}, waits)
+                                       : pool.acquire_remembered({}, waits);
+        CHECK(lease.has_value());
+        CHECK(logins.made == 4);
+        CHECK(heard.count() == 3);
+        CHECK(heard.last().verdict.lesson == budget::Lesson::nothing_open);
+    }
+    // A program's hook, which a command sets for its run (Pools::Hooked) and gives back after.
+    ssh::Pools pools;
+    std::vector<std::string> heard_by;
+    pools.on_refusal([&heard_by](const std::string& server, const ssh::Report&) { heard_by.push_back("program " + server); });
+    {
+        const ssh::Pools::Hooked run(pools,
+                                     [&heard_by](const std::string& server, const ssh::Report&) { heard_by.push_back("run " + server); });
+        auto now = pools.on_refusal({}); // taken out to be called, then put back
+        REQUIRE(now);
+        now("srv", ssh::Report{});
+        pools.on_refusal(now);
+    }
+    auto now = pools.on_refusal({});
+    REQUIRE(now);
+    now("srv", ssh::Report{});
+    CHECK(heard_by == std::vector<std::string>{"run srv", "program srv"});
 }

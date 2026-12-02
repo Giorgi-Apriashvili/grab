@@ -307,6 +307,8 @@ struct Ended {
     std::optional<budget::Failure> proxied;
     std::string what;
     std::chrono::milliseconds took{0};
+    budget::From from = budget::From::server; // who turned grab away (LIMITS.md 3.3)
+    bool before_hello = false;
 };
 
 // A login to host:port through `via`, a key pinned for it in a known_hosts of its own.
@@ -332,7 +334,8 @@ Ended log_in(const proxy::Proxy& via, const std::string& host = "x.invalid", int
         ssh::Connection c(t);
         out.what = "logged in";
     } catch (const ssh::Error& e) {
-        out = Ended{.kind = e.kind, .proxied = e.proxied, .what = e.what(), .took = {}};
+        out = Ended{.kind = e.kind, .proxied = e.proxied, .what = e.what(), .took = {}, .from = e.from,
+                    .before_hello = e.before_hello};
     }
     out.took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
     std::filesystem::remove(known_hosts);
@@ -488,6 +491,8 @@ TEST_CASE("proxy: each SOCKS5 refusal has its text and kind") {
         CHECK(ended.kind == r.kind);
         CHECK(ended.proxied == r.proxied);
         CHECK(ended.what == r.what);
+        // Turned away by the proxy itself, never the server's words or its gate (LIMITS.md 3.3).
+        if (r.kind == Failure::refused) CHECK(ended.from == budget::From::proxy);
     }
 }
 
@@ -644,6 +649,7 @@ TEST_CASE("proxy: each HTTP refusal has its text and kind; a redirect isn't foll
         CHECK(ended.proxied == a.proxied);
         CHECK(ended.what == a.what);
         CHECK(fake.requests().size() == 1);
+        if (a.kind == Failure::refused) CHECK(ended.from == budget::From::proxy);
     }
 }
 
@@ -815,6 +821,7 @@ TEST_CASE("proxy: a proxy closing before it answers, or the tunnel before the se
         CHECK(ended.proxied == budget::Failure::other);
         CHECK(ended.what == std::format("the proxy 127.0.0.1:{} closed the connection without answering (is it a{} proxy?)",
                                         hangs_up.port, kind == Kind::socks5 ? " SOCKS5" : "n HTTP"));
+        CHECK(ended.from == budget::From::proxy); // the proxy's own close (LIMITS.md 3.3)
 
         script.hang_up = false;
         script.close_after = true; // ssh -D answers success before it has reached the server
@@ -822,6 +829,9 @@ TEST_CASE("proxy: a proxy closing before it answers, or the tunnel before the se
         const auto dropped = log_in(drops.proxy());
         CHECK(dropped.kind == budget::Failure::refused);
         CHECK(dropped.proxied == budget::Failure::other);
+        // The tunnel closing before the server's first byte is the server's drop, before its hello.
+        CHECK(dropped.from == budget::From::server);
+        CHECK(dropped.before_hello);
         CHECK(dropped.what ==
               "the proxy connected, then the connection closed before x.invalid said anything: is the server up on port 2222?");
         // Trust's host-key scan, the first contact with a new server, says the same.

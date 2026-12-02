@@ -505,10 +505,16 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
     const auto limits_file = learned_limits_path(config);
     const auto limits = load_learned_limits(limits_file, gui.server_limits);
     fetch::Connections connections([&](const std::string& name, int budget) {
-        line.message(std::format("grab: {} refused a connection; using {} from now on", name, budget));
         if (auto saved = save_learned_limit(limits_file, name, budget, gui.server_limits); !saved) {
             line.message("grab: " + saved.error());
         }
+    });
+    // What the server's pool is turned away (LIMITS.md 3.3): the connections count it and follow a
+    // limit learned (saved above); said once when a limit is learned, and each time with -v. The
+    // hook before (the search's) is back when the run ends.
+    const ssh::Pools::Hooked hooked(pools, [&](const std::string& name, const ssh::Report& report) {
+        connections.refused(name, report.verdict);
+        if (report.verdict.lowered || opts.verbose) line.message("grab: " + budget::told(name, report.refusal, report.verdict));
     });
     std::optional<int> learned;
     if (const auto it = limits.find(server); it != limits.end()) learned = it->second;

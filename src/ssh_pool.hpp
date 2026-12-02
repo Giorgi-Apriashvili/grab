@@ -9,6 +9,13 @@
 // connections above 5 and runs fail2ban), a login the server turned away is tried again after a
 // pause, and a connection idle for a minute is closed.
 //
+// A login turned away is weighed where it happens (LIMITS.md 3.3): how many of the pool's
+// connections were open, whether it was alone, who turned it away, the server's hello and words. The
+// pool's budget::Rule says what that teaches: a limit confirmed by a second refusal lowers the
+// pool's own at once; a crowd or a login gate makes it log in one at a time; a refusal that taught
+// nothing holds its new logins back a while (1, 2, 4 ... 60 s) while connections are open. Each
+// refusal is reported once, to the pool's hook (set by its owner: Pools::on_refusal).
+//
 // libssh2 sessions aren't thread-safe; a Lease gives one thread a session until it's returned.
 
 #include "conn_budget.hpp"
@@ -67,6 +74,16 @@ public:
     // a request the next one never made, no command cut short on it (Connection::dropped), and
     // no SFTP that failed to start.
     [[nodiscard]] virtual bool reusable() { return true; }
+    // The server's hello (Connection::hello); empty where there is none.
+    [[nodiscard]] virtual std::string hello() { return connection() == nullptr ? std::string() : connection()->hello(); }
+};
+
+// A login turned away, as a pool reports it (LIMITS.md 3.3): what was known where it happened, what
+// that taught the pool's rule, and the error's words.
+struct Report {
+    budget::Refusal refusal;
+    budget::Verdict verdict;
+    std::string what;
 };
 
 // Logs in to `target`; SFTP starts when the session's sftp() is first called, so a login used only
@@ -168,7 +185,13 @@ public:
         // How long acquire_remembered keeps a login failure that may pass by itself (no answer in
         // time, the server turned it away after the retries).
         std::chrono::milliseconds login_failure_holds{30'000};
+        // The rule's clock (its candidate's minute, the pause, one at a time's 10 minutes); empty:
+        // Clock::now. Tests pass their own.
+        std::function<Clock::time_point()> clock;
     };
+    // Told of each login turned away (Report), once, from the thread that logged in, outside the
+    // pool's lock.
+    using OnRefusal = std::function<void(const Report&)>;
 
     Pool(Connect connect, Options options);
     // Every Lease must be gone first.
@@ -210,7 +233,12 @@ public:
     // of the pool's open (in use or idle), or another login under way that works (it waits for
     // those); with none it is its proxied kind at once (PROXIES.md 3.4).
     // `logins_at_once`: this caller's own cap on the pool's logins in progress (Play's burst on a
-    // Storage Box, which accepted 8 at once); 0: Options::logins_at_once. Other callers keep theirs.
+    // Storage Box, which accepted 8 at once); 0: Options::logins_at_once. Other callers keep theirs,
+    // and all are 1 while the rule has the pool log in one at a time.
+    // "Not now" (Error::not_now, a refusal that made no login): a caller that needs a new login
+    // while the pool holds its logins back after a refusal (connections being open), or that waited
+    // for room when the limit dropped below what is open, once its `retry_refused` pauses ran out
+    // (at once for a download, which gives its seat back and asks again).
     [[nodiscard]] std::optional<Lease> acquire(std::stop_token stop = {}, Retry retry_refused = std::nullopt,
                                                int logins_at_once = 0);
     // A new login, never an idle connection, for a command the server refused beside the SFTP
@@ -230,6 +258,8 @@ public:
                                                           Retry retry_refused = std::nullopt, int logins_at_once = 0);
     // The next acquire_remembered logs in again: a Test that worked, Trust, a server saved.
     void forget_login_failure();
+    // The pool's hook (any thread); empty: none.
+    void on_refusal(OnRefusal hook);
 
     // A turn to run a hash command (ssh_hash.hpp), held while it runs: at most
     // Options::hashes_at_once of them at once on this server, however many verifications share the
@@ -251,9 +281,15 @@ public:
     [[nodiscard]] std::optional<Turn> hash_turn(std::stop_token stop = {});
     [[nodiscard]] int hashes_at_once() const;
 
-    // Lowering it closes idle connections over it; borrowed ones close when they come back.
+    // Lowering it closes idle connections over it; borrowed ones close when they come back. A
+    // limit the rule confirmed lowers it the same way, by itself.
     void set_limit(int limit);
     [[nodiscard]] int limit() const;
+    // Connections logged in: borrowed or idle (what a refusal's `open` counts).
+    [[nodiscard]] int logged_in() const;
+    // The rule's clock now (Options::clock, else Clock::now): the callers' long waits on refusals
+    // (fetch::refused_too_long) go by it too.
+    [[nodiscard]] Clock::time_point time() const { return now(); }
     // Connections open: idle, borrowed and logging in.
     [[nodiscard]] int open() const;
     [[nodiscard]] int idle() const;
@@ -312,6 +348,31 @@ private:
                                               std::span<const std::chrono::milliseconds> pauses);
     void give_back(std::unique_ptr<Session> session, bool broken);
     [[nodiscard]] int open_locked() const { return leased_ + logging_in_ + static_cast<int>(idle_.size()); }
+    // Logged in: in use or idle (the rule's `open`).
+    [[nodiscard]] int logged_in_locked() const { return leased_ + static_cast<int>(idle_.size()); }
+    [[nodiscard]] Clock::time_point now() const { return options_.clock ? options_.clock() : Clock::now(); }
+    // A caller's logins at once now: 1 while the rule has the pool log in one at a time. Under the lock.
+    [[nodiscard]] int at_once(int caller) const { return rule_.one_at_a_time(now()) ? 1 : caller; }
+    // Why a caller that needs a new login is told "not now", if it is (acquire): the pool holds its
+    // logins back after a refusal while connections are open, or its limit dropped below what is
+    // open since the caller started waiting (`drops`: drops_ then). Under the lock.
+    [[nodiscard]] std::optional<std::string> held_back(std::uint64_t drops) const;
+    // One connect of a login, for the rule's `alone`: when it started, and the other connects under
+    // way at any time during it (`others`, counted as it ends).
+    struct Try {
+        Clock::time_point started;
+        int others = 0;
+        std::uint64_t mark = 0; // connects_ when it started
+        bool held = false;      // not made: the pool holds its logins back (a try `again` only)
+    };
+    // Starts one (one at a time: once no other connect is under way), or for a try `again`, not
+    // while the pool holds its logins back (`held`); nullopt once `stop` is requested first. Takes
+    // the lock.
+    [[nodiscard]] std::optional<Try> begin_try(const std::stop_token& stop, bool again);
+    void end_try(Try& t); // takes the lock
+    // A login turned away: the evidence and the rule's verdict (a confirmed limit lowers the pool's
+    // own at once), reported to the hook. Takes the lock.
+    void report(const Error& e, const Try& t);
     // Whether a refusal through a proxy came beside a working connection, which makes it a cap
     // (log_in): another of the pool's connections open now (in use or idle), else one of the
     // logins under way beside it that works; waits for those (until `stop`), and with none of
@@ -328,6 +389,14 @@ private:
     int logins_worked_ = 0; // logins that worked, ever: beside_working's sign that one did
     int deciding_ = 0;      // logins turned away through a proxy waiting in beside_working
     int hashing_ = 0; // hash turns out
+    // What refusals taught (LIMITS.md 3.3), the connects under way and started (Try), the limit's
+    // drops by the rule, and the server's hello as its last login that worked said it.
+    budget::Rule rule_;
+    int connecting_ = 0;
+    std::uint64_t connects_ = 0;
+    std::uint64_t drops_ = 0;
+    std::string hello_;
+    OnRefusal on_refusal_;
     Asked<FindCheck> find_asked_;
     Asked<HashCheck> hash_asked_;
     // acquire_remembered's: the login that failed, whether one of its logins worked since, and
@@ -356,11 +425,31 @@ private:
 class Pools {
 public:
     // How the program's users share their pools: refusals are left to the caller (fetch backs off
-    // across all its streams and learns the server's limit, conn_budget; Browse, searches and lists
-    // pass interactive_retry); idle connections close after 15 s, as rclone's own folder copies
-    // and listings still open theirs beside them (phase 2), but the most recently used one stays
-    // for 60 s, so a Browse click or a search a minute later doesn't pay a login (phase 4).
+    // across all its streams; Browse, searches and lists pass interactive_retry) while the pool's
+    // rule learns the server's limit; idle connections close after 15 s, as rclone's own folder
+    // copies and listings still open theirs beside them (phase 2), but the most recently used one
+    // stays for 60 s, so a Browse click or a search a minute later doesn't pay a login (phase 4).
     [[nodiscard]] static Pool::Options download_options(int limit);
+
+    // A login turned away at the pool of `server` (Pool::OnRefusal).
+    using OnRefusal = std::function<void(const std::string& server, const Report& report)>;
+    // The program's hook for every pool here, made before or after (any thread); returns the one it
+    // replaces. Each pool also writes every refusal to grab's log ("connections": what it taught,
+    // the evidence and the error).
+    OnRefusal on_refusal(OnRefusal hook);
+    // on_refusal for as long as it lives (a command's run, whose connections the hook uses); then
+    // the hook before is back.
+    class Hooked {
+    public:
+        Hooked(Pools& pools, OnRefusal hook) : pools_(pools), before_(pools.on_refusal(std::move(hook))) {}
+        ~Hooked() { pools_.on_refusal(std::move(before_)); }
+        Hooked(const Hooked&) = delete;
+        Hooked& operator=(const Hooked&) = delete;
+
+    private:
+        Pools& pools_;
+        OnRefusal before_;
+    };
 
     // `limit`: the server's connection budget now.
     [[nodiscard]] std::shared_ptr<Pool> get(const std::string& server, const Target& target, int limit);
@@ -387,8 +476,14 @@ private:
         Target target;
         std::shared_ptr<Pool> pool;
     };
+    // The program's hook, shared with each pool's (which may outlive this).
+    struct Hook {
+        std::mutex mutex;
+        OnRefusal hook;
+    };
     std::mutex mutex_;
     std::map<std::string, Entry> pools_;
+    std::shared_ptr<Hook> hook_ = std::make_shared<Hook>();
 };
 
 } // namespace grab::ssh

@@ -63,6 +63,13 @@ struct Tree {
     std::chrono::milliseconds delay{0};     // every session's pause before each read, as a network's
     std::size_t slice = 0;                  // every session's most bytes per read (0: all there are)
     std::chrono::milliseconds login_delay{0}; // each login takes this long
+    // A server that takes this many connections at once (0: any): a login past them is turned
+    // away, saying `turned_away_said` first when it isn't empty (OpenSSH's login gate).
+    int cap_open = 0;
+    std::string turned_away_said;
+    std::mutex open_mutex;
+    int open_now = 0;  // sessions alive
+    int most_open = 0; // the most alive at once
     // Every session's STATs and LSTATs, before they are answered (set while no session runs).
     std::function<void(const std::string&)> on_stat;
     // Every OPEN, CLOSE and READ (its path and length) as the sessions got them, when they did.
@@ -105,6 +112,10 @@ struct Tree {
             server.broken_after = t.break_first_after.exchange(0);
         }
         ~Session() override {
+            {
+                std::scoped_lock lock(tree.open_mutex);
+                --tree.open_now;
+            }
             std::lock_guard lock(tree.mutex);
             tree.reads.insert(tree.reads.end(), server.reads.begin(), server.reads.end());
             tree.most_waiting = std::max(tree.most_waiting, server.most_waiting);
@@ -128,13 +139,25 @@ struct Tree {
         sftp::Client client;
     };
 
-    std::shared_ptr<ssh::Pool> pool(int limit) {
+    // `clock`: the pool rule's (empty: the real one).
+    std::shared_ptr<ssh::Pool> pool(int limit, std::function<ssh::Pool::Clock::time_point()> clock = {}) {
         auto o = ssh::Pools::download_options(limit);
         o.idle_timer = false;
+        o.clock = std::move(clock);
         return std::make_shared<ssh::Pool>([this]() -> std::unique_ptr<ssh::Session> {
             ++logins;
             if (login_delay.count() > 0) std::this_thread::sleep_for(login_delay);
             if (refuse_logins-- > 0) throw ssh::Error(budget::Failure::refused, "SSH handshake with Fake failed");
+            {
+                std::scoped_lock lock(open_mutex);
+                if (cap_open > 0 && open_now >= cap_open) {
+                    ssh::Error e(budget::Failure::refused, "SSH handshake with Fake failed");
+                    e.said = turned_away_said;
+                    e.before_hello = true;
+                    throw e;
+                }
+                most_open = std::max(most_open, ++open_now);
+            }
             return std::make_unique<Session>(*this);
         }, o);
     }
@@ -690,6 +713,75 @@ TEST_CASE("grab engine folders: a full server's refused logins aren't [grab] ret
     folder::run(r.job, r.tree, r.m, {});
     for (const auto& f : r.tree.files) CHECK_MESSAGE(f.status == folder::State::done, f.path);
     CHECK(t.refuse_logins <= 0); // both were turned away
+}
+
+TEST_CASE("grab engine folders: a server that takes 2 connections: learned once, every file comes, no seat left (LIMITS.md 3.3)") {
+    Tree t;
+    t.dir("/data");
+    // More files than two connections keep on their way, so some stay queued for the workers turned away.
+    for (int i = 0; i < 600; ++i) t.file(std::format("/data/s{:03}.txt", i), test::pattern(1000 + i));
+    Run r(t.pool(4), "capped-small");
+    // About 4 s: past the learning, whose workers wait 1, then 2 s between logins turned away.
+    rate::RateLimiter limiter;
+    limiter.set_rate(160'000);
+    r.job.limiter = &limiter;
+    { auto listed = folder::list(r.job, r.tree, r.m, {}); REQUIRE_MESSAGE(listed, listed.error_or("")); }
+    std::atomic<int> learned_count{0};
+    std::atomic<int> learned_budget{0};
+    fetch::Connections connections([&](const std::string&, int budget) {
+        ++learned_count;
+        learned_budget = budget;
+    });
+    connections.configure("Fake", 4);
+    r.job.connections = &connections;
+    // The rule's pauses twenty times as fast; each refusal reported as a program's ssh::Pools hook does.
+    const auto start = ssh::Pool::Clock::now();
+    r.job.pool = t.pool(4, [start] { return start + (ssh::Pool::Clock::now() - start) * 20; }); // the listing's closed
+    t.cap_open = 2;
+    t.most_open = 0;
+    std::atomic<int> reported{0};
+    r.job.pool->on_refusal([&](const ssh::Report& report) {
+        ++reported;
+        connections.refused("Fake", report.verdict);
+    });
+    folder::run(r.job, r.tree, r.m, {});
+    for (const auto& f : r.tree.files) {
+        CHECK_MESSAGE(f.status == folder::State::done, f.path);
+        if (f.status == folder::State::done) {
+            CHECK_MESSAGE(util::read_file(r.local(f.path)) == t.files.at("/data/" + f.path), f.path);
+        }
+    }
+    CHECK(learned_count == 1);
+    CHECK(learned_budget == 2);
+    CHECK(r.job.pool->limit() == 2);
+    CHECK(reported >= 2);
+    CHECK(connections.refusals("Fake") == static_cast<std::uint64_t>(reported.load())); // once each
+    CHECK(t.most_open <= 2);
+    CHECK(connections.active("Fake", r.job.id) == 0);
+}
+
+TEST_CASE("grab engine folders: behind a login gate that never lets a second connection in, the folder still comes") {
+    Tree t;
+    t.dir("/data");
+    // More files than one connection keeps on their way, so some stay queued for the workers turned away.
+    for (int i = 0; i < 600; ++i) t.file(std::format("/data/s{:03}.txt", i), test::pattern(1000 + i));
+    Run r(t.pool(4), "gate-small");
+    rate::RateLimiter limiter;
+    limiter.set_rate(200'000); // about 3 s on the one connection
+    r.job.limiter = &limiter;
+    { auto listed = folder::list(r.job, r.tree, r.m, {}); REQUIRE_MESSAGE(listed, listed.error_or("")); }
+    // The pool's clock a thousand times as fast: fetch::refused_give_up's 5 minutes pass in 0.3 s,
+    // while the other workers wait on beside the one landing files.
+    const auto start = ssh::Pool::Clock::now();
+    r.job.pool = t.pool(4, [start] { return start + (ssh::Pool::Clock::now() - start) * 1000; }); // the listing's closed
+    t.cap_open = 1;
+    t.turned_away_said = "Not allowed at this time";
+    t.most_open = 0;
+    r.job.retries = 0;
+    folder::run(r.job, r.tree, r.m, {});
+    for (const auto& f : r.tree.files) CHECK_MESSAGE(f.status == folder::State::done, f.path, ": ", f.error);
+    CHECK(t.most_open == 1);
+    CHECK(r.job.pool->limit() == 4); // a gate is never a cap
 }
 
 TEST_CASE("grab engine folders: small files' broken connections wait 2, 4, 8 s between tries") {

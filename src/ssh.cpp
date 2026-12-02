@@ -1,5 +1,6 @@
 #include "ssh.hpp"
 
+#include "conn_budget.hpp"
 #include "jump.hpp"
 #include "proxy.hpp"
 #include "util.hpp"
@@ -7,6 +8,10 @@
 #ifdef _WIN32
 #include <winsock2.h> // IWYU pragma: keep
 #include <ws2tcpip.h> // IWYU pragma: keep
+// HeadRead's overlapped receive (winsock2.h brings windows.h in first).
+#include <ioapiset.h>
+#include <minwindef.h>
+#include <winnt.h>
 #else
 #include <fcntl.h>
 #include <netdb.h>
@@ -34,6 +39,7 @@
 #include <limits>
 #include <mutex>
 #include <sstream>
+#include <string_view>
 #include <vector>
 
 namespace grab::ssh {
@@ -185,7 +191,15 @@ socket_t connect_tcp(const Target& t) {
     if (closing()) throw closing_error();
     check_route(t);
     if (t.jump) {
-        const auto s = static_cast<socket_t>(jump::tunnel(*t.jump, t.host, t.port, t.connect_timeout));
+        socket_t s = no_socket;
+        try {
+            s = static_cast<socket_t>(jump::tunnel(*t.jump, t.host, t.port, t.connect_timeout));
+        } catch (Error& e) {
+            // Turned away here is the jump host's own answer ("resource shortage"), never the
+            // server's: its own login turned away is `other` already (jump::login_failed).
+            if (e.kind == budget::Failure::refused) e.from = budget::From::jump_host;
+            throw;
+        }
         if (t.send_buffer > 0) {
             setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&t.send_buffer), sizeof t.send_buffer);
         }
@@ -317,6 +331,12 @@ socket_t connect_tcp(const Target& t) {
         try {
             if (via.kind == proxy::Kind::socks5) proxy::socks5_connect(s, via, t.host, t.port, wait);
             else proxy::http_connect(s, via, t.host, t.port, wait);
+        } catch (Error& e) {
+            close_tracked(s);
+            if (closing()) throw closing_error();
+            // The proxy's own answer (SOCKS 02, HTTP 403 or 405, a close before it answered).
+            if (e.kind == budget::Failure::refused) e.from = budget::From::proxy;
+            throw;
         } catch (...) {
             close_tracked(s);
             if (closing()) throw closing_error();
@@ -343,6 +363,48 @@ std::string closed_before_banner(const Target& t) {
     return std::format("the proxy connected, then the connection closed before {} said anything: is the server up on "
                        "port {}?",
                        t.host, t.port);
+}
+
+// Until the server's hello is whole, the connection's bytes are read up to head_read at a time, and
+// at most head_most of them kept (Connection::Head).
+constexpr std::size_t head_read = 4096;
+constexpr std::size_t head_most = 8192;
+
+// Whether `head` holds a whole hello: a line starting "SSH-" that ended. A line's leading CRs are
+// skipped, as libssh2 skips them.
+bool hello_in(std::string_view head) {
+    for (std::size_t at = 0; at < head.size();) {
+        const auto end = head.find('\n', at);
+        if (end == std::string_view::npos) return false;
+        if (const auto text = head.find_first_not_of('\r', at); text < end && head.substr(text).starts_with("SSH-")) {
+            return true;
+        }
+        at = end + 1;
+    }
+    return false;
+}
+
+// The server's words before its hello, or before it closed without one, as plain text for messages
+// and the log: the lines up to one starting "SSH-", printable ASCII only, a space between lines, at
+// most 120 characters.
+std::string words_before_hello(std::string_view head) {
+    std::string out;
+    for (std::size_t at = 0; at < head.size();) {
+        const auto end = std::min(head.find('\n', at), head.size());
+        const std::string_view line = head.substr(at, end - at);
+        if (line.substr(std::min(line.find_first_not_of('\r'), line.size())).starts_with("SSH-")) break; // as hello_in
+        std::string plain;
+        for (const char c : line) {
+            if (c >= ' ' && c < 0x7F) plain += c;
+        }
+        if (const auto words = util::trim(plain); !words.empty()) {
+            if (!out.empty()) out += ' ';
+            out += words;
+        }
+        at = end + 1;
+    }
+    if (out.size() > 120) out.resize(120);
+    return out;
 }
 
 // Through a jump host, a tunnel whose jump-host login was lost (the pump says so, JUMPHOSTS.md 3.3):
@@ -793,10 +855,141 @@ std::expected<std::vector<HostKey>, std::string> scan_host_keys(const std::strin
     return scan_host_keys(shake, std::format("{}:{}", host, port), stop);
 }
 
+#ifdef _WIN32
+// One receive of up to head_read bytes, posted (overlapped) before it is needed, so that it is
+// already waiting when the bytes come and a reset right behind them can't drop them first
+// (LIMITS.md 3.3, 8): the connection's first is posted before grab's hello goes out (open), as a
+// gate writes its words and resets as soon as that hello arrives. A select that woke and then a recv
+// lost the words about once in 20; a receive posted after the hello was sent, about once in 200.
+struct HeadRead {
+    explicit HeadRead(socket_t s) : socket(s) {
+        o.hEvent = WSACreateEvent();
+        if (o.hEvent == WSA_INVALID_EVENT) return;
+        WSABUF into{.len = static_cast<ULONG>(buffer.size()), .buf = buffer.data()};
+        DWORD flags = 0;
+        if (WSARecv(socket, &into, 1, &got, &flags, &o, nullptr) == 0) {
+            state = State::done;
+        } else if (const int e = WSAGetLastError(); e == WSA_IO_PENDING) {
+            state = State::pending;
+        } else {
+            state = State::failed;
+            error = e;
+        }
+    }
+    ~HeadRead() {
+        if (state == State::pending) {
+            CancelIoEx(reinterpret_cast<HANDLE>(socket), &o);
+            DWORD flags = 0;
+            WSAGetOverlappedResult(socket, &o, &got, TRUE, &flags); // the buffer is in use until then
+        }
+        if (o.hEvent != WSA_INVALID_EVENT) WSACloseEvent(o.hEvent);
+    }
+    HeadRead(const HeadRead&) = delete;
+    HeadRead& operator=(const HeadRead&) = delete;
+
+    [[nodiscard]] bool taken() const { return state == State::taken; }
+    // Its bytes into `into` (at most `size`; the rest of a read is libssh2's later, Head::piece):
+    // what recv returns, -1 with the error in WSAGetLastError (WSAEWOULDBLOCK when it gave up at
+    // `until`, or as the program closes). One that couldn't be posted is a plain recv.
+    long long take(char* into, std::size_t size, std::chrono::steady_clock::time_point until) {
+        if (state == State::none) return ::recv(socket, into, static_cast<int>(size), 0);
+        if (state == State::pending && !wait(until)) return -1;
+        if (state == State::failed) {
+            state = State::taken;
+            WSASetLastError(error);
+            return -1;
+        }
+        state = State::taken;
+        const std::size_t n = std::min<std::size_t>(got, size);
+        std::memcpy(into, buffer.data(), n);
+        return static_cast<long long>(n);
+    }
+
+private:
+    // Until it completed (state done or failed); false when it gave up instead (cancelled).
+    bool wait(std::chrono::steady_clock::time_point until) {
+        const bool limited = until != std::chrono::steady_clock::time_point::max();
+        for (;;) {
+            auto slice = std::chrono::milliseconds(250);
+            if (limited) {
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now());
+                slice = std::clamp(left, std::chrono::milliseconds(0), slice);
+            }
+            const bool came =
+                WSAWaitForMultipleEvents(1, &o.hEvent, FALSE, static_cast<DWORD>(slice.count()), FALSE) == WSA_WAIT_EVENT_0;
+            const bool give_up = !came && (closing() || (limited && std::chrono::steady_clock::now() >= until));
+            if (give_up) CancelIoEx(reinterpret_cast<HANDLE>(socket), &o);
+            if (came || give_up) {
+                // What ended it: its bytes, the server's close, a cut socket, or the cancel.
+                DWORD flags = 0;
+                if (WSAGetOverlappedResult(socket, &o, &got, TRUE, &flags)) {
+                    state = State::done;
+                    return true;
+                }
+                const int e = WSAGetLastError();
+                state = State::failed;
+                error = e;
+                if (e != WSA_OPERATION_ABORTED) return true;
+                state = State::taken;
+                WSASetLastError(WSAEWOULDBLOCK);
+                return false;
+            }
+        }
+    }
+
+    enum class State { none, pending, done, failed, taken };
+    socket_t socket;
+    WSAOVERLAPPED o{};
+    std::array<char, head_read> buffer{};
+    DWORD got = 0;
+    State state = State::none;
+    int error = 0;
+};
+#endif
+
 // libssh2 callbacks reach the Connection through the session's abstract pointer.
 struct SessionAccess {
     static LIBSSH2_RECV_FUNC(recv) {
         auto* self = static_cast<Connection*>(*abstract);
+        Connection::Head& head = self->head_;
+        // The rest of a read taken before the hello was whole, in order.
+        if (head.given < head.piece.size()) {
+            const std::size_t n = std::min(length, head.piece.size() - head.given);
+            std::memcpy(buffer, head.piece.data() + head.given, n);
+            head.given += n;
+            return static_cast<ssize_t>(n);
+        }
+        if (!head.done) {
+            // libssh2 asks for the hello one byte at a time: one read, waiting as the bytes come,
+            // takes all that came, so the words of a server that closes without reading grab's
+            // hello are in before its reset. Past the session's time it is libssh2's to give up.
+            std::array<char, head_read> got{};
+#ifdef _WIN32
+            long long n = 0;
+            if (std::chrono::steady_clock::now() >= head.until) {
+                n = ::recv(static_cast<socket_t>(socket), got.data(), static_cast<int>(got.size()), flags);
+            } else if (head.first != nullptr && !head.first->taken()) {
+                n = head.first->take(got.data(), got.size(), head.until); // posted before grab's hello went out
+            } else {
+                n = HeadRead(static_cast<socket_t>(socket)).take(got.data(), got.size(), head.until);
+            }
+#else
+            const auto n = ::recv(static_cast<socket_t>(socket), got.data(), got.size(), flags);
+#endif
+            if (n < 0) return self->socket_failed();
+            if (n == 0) {
+                self->link_lost_ = true;
+                return 0;
+            }
+            self->received_.fetch_add(static_cast<std::uint64_t>(n), std::memory_order_relaxed);
+            const std::string_view piece(got.data(), static_cast<std::size_t>(n));
+            head.kept.append(piece.substr(0, head_most - std::min(head_most, head.kept.size())));
+            head.done = head.kept.size() >= head_most || hello_in(head.kept);
+            head.piece.assign(piece);
+            head.given = std::min(length, piece.size());
+            std::memcpy(buffer, piece.data(), head.given);
+            return static_cast<ssize_t>(head.given);
+        }
         auto n = ::recv(static_cast<socket_t>(socket), static_cast<char*>(buffer), static_cast<int>(length), flags);
         if (n < 0) return self->socket_failed();
         if (n == 0) self->link_lost_ = true; // the server closed the link
@@ -910,6 +1103,19 @@ void Connection::open(const Target& target) {
     if (libssh2_session_method_pref(session_, LIBSSH2_METHOD_HOSTKEY, hostkeys.c_str()) != 0)
         fail(budget::Failure::fatal, "grab can't check this kind of host key (" + hostkeys + ")");
 
+    // The reads before the hello wait as libssh2 would have: the session's time, from here. The first
+    // is posted now, before grab's hello goes out (HeadRead).
+    if (const std::int32_t ms = ms_or_none(target.timeout); ms > 0) {
+        head_.until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    }
+#ifdef _WIN32
+    HeadRead first(static_cast<socket_t>(socket_));
+    head_.first = &first;
+    struct Unhook {
+        Head& head;
+        ~Unhook() { head.first = nullptr; }
+    } const unhook{.head = head_};
+#endif
     if (int rc = libssh2_session_handshake(session_, static_cast<socket_t>(socket_)); rc != 0) {
         // A dropped or reset connection before the login is the server turning grab away
         // (MaxStartups, a full Storage Box); libssh2 reports a drop during the key exchange as a
@@ -919,13 +1125,33 @@ void Connection::open(const Target& target) {
         if (lost) {
             if (auto gone = jump_lost(target, static_cast<socket_t>(socket_))) throw *gone;
         }
-        if (lost && routed(target) && received_.load(std::memory_order_relaxed) == 0)
-            throw Error(budget::Failure::refused, closed_before_banner(target), budget::Failure::other);
         // No common algorithm can't get better by trying again.
         bool hopeless = !lost && (rc == LIBSSH2_ERROR_KEX_FAILURE || rc == LIBSSH2_ERROR_METHOD_NOT_SUPPORTED);
         bool slow = rc == LIBSSH2_ERROR_TIMEOUT;
-        fail(hopeless ? budget::Failure::fatal : slow ? budget::Failure::other : budget::Failure::refused,
-             "SSH handshake with " + target.host + " failed");
+        const auto kind = hopeless ? budget::Failure::fatal : slow ? budget::Failure::other : budget::Failure::refused;
+        // The server's words before it closed (OpenSSH's gate: "Not allowed at this time"), and
+        // whether its hello had come, for the pool's rule (LIMITS.md 3.3).
+        const std::string said = words_before_hello(head_.kept);
+        Error e = lost && routed(target) && received_.load(std::memory_order_relaxed) == 0
+                      ? Error(budget::Failure::refused, closed_before_banner(target), budget::Failure::other)
+                  : lost && !said.empty()
+                      ? Error(kind, std::format("SSH handshake with {} failed: it said \"{}\" and closed the connection",
+                                                target.host, said))
+                      : failure(kind, "SSH handshake with " + target.host + " failed");
+        e.before_hello = !hello_in(head_.kept);
+        e.said = said;
+        throw e;
+    }
+    // The handshake is done: libssh2 took the hello, whatever hello_in made of it, so the reads go
+    // straight to the socket from here (a hello it took that hello_in didn't would keep every read
+    // waiting in the head's).
+    head_.done = true;
+    head_.kept = std::string();
+    // The server's software, for the log and the pool's rule: printable ASCII, as words are kept.
+    if (const char* banner = libssh2_session_banner_get(session_)) {
+        for (const char* c = banner; *c != '\0' && hello_.size() < 120; ++c) {
+            if (*c >= ' ' && *c < 0x7F) hello_ += *c;
+        }
     }
     try {
         check_host_key(target, text);
@@ -942,11 +1168,13 @@ void Connection::open(const Target& target) {
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
 }
 
-void Connection::fail(budget::Failure kind, std::string_view what) const {
+void Connection::fail(budget::Failure kind, std::string_view what) const { throw failure(kind, what); }
+
+Error Connection::failure(budget::Failure kind, std::string_view what) const {
     // A jump host's login lost meanwhile is the cause, whatever libssh2 says (3.13), as
     // ChannelStream and SshCommand say it: a channel or SFTP failing to start included.
-    if (!jump_lost_.empty() && jump::ended(socket_) == jump::Ended::lost) throw Error(budget::Failure::other, jump_lost_);
-    throw Error(kind, session_ ? std::format("{}: {}", what, last_error(session_)) : std::string(what));
+    if (!jump_lost_.empty() && jump::ended(socket_) == jump::Ended::lost) return {budget::Failure::other, jump_lost_};
+    return {kind, session_ ? std::format("{}: {}", what, last_error(session_)) : std::string(what)};
 }
 
 void Connection::check_host_key(const Target& target, std::string_view known_hosts_text) {

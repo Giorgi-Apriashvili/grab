@@ -386,6 +386,22 @@ int run(const Options& opts) {
     // grab's own SSH connections, for the search and the download after it, so `grab -s x DEST`
     // logs in once; closed when the command ends.
     ssh::Pools pools;
+    // What the search's walk is turned away teaches as a download's refusals do (LIMITS.md 3.3): a
+    // limit learned is said and saved, so the download after it starts from it; with -v, every
+    // refusal is said. The download's own hook takes over while it runs.
+    const auto limits_file = learned_limits_path(opts.config.value_or(default_grab_config_path()));
+    const ssh::Pools::Hooked hooked(pools, [&](const std::string& name, const ssh::Report& report) {
+        if (report.verdict.lowered || opts.verbose) {
+            std::println(stderr, "grab: {}", budget::told(name, report.refusal, report.verdict));
+        }
+        if (!report.verdict.lowered) return;
+        // gui.json's limits from grab 0.17 and older, while limits.json doesn't exist yet (grab_side).
+        const auto gui = read_gui_state(limits_file.parent_path() / "gui.json");
+        const auto old_limits = gui && *gui ? (*gui)->server_limits : std::map<std::string, int>{};
+        if (auto saved = save_learned_limit(limits_file, name, report.verdict.limit, old_limits); !saved) {
+            std::println(stderr, "grab: {}", saved.error());
+        }
+    });
     auto found = search(*ctx, req, opts, trace, pools);
     if (!found) {
         error(found.error());

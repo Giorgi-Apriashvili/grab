@@ -27,7 +27,12 @@ TEST_CASE("connection budgets: known limits, overrides, learned values") {
     CHECK(budget::effective_budget(std::nullopt, 12, std::nullopt) == 12);
     CHECK(budget::effective_budget(std::nullopt, 12, 7) == 7);
     CHECK(budget::effective_budget(std::nullopt, 8, 20) == 8); // learning only lowers
-    CHECK(budget::effective_budget(16, 8, 3) == 16);            // an explicit setting wins
+    // A written number is the ceiling, a lower learned limit applies under it (LIMITS.md decision 1).
+    CHECK(budget::effective_budget(16, 8, std::nullopt) == 16);
+    CHECK(budget::effective_budget(16, 8, 3) == 3);
+    CHECK(budget::effective_budget(3, 12, 1) == 1); // the TODO case: written 3, the server takes 1
+    CHECK(budget::effective_budget(3, 12, 9) == 3); // a learned limit above the ceiling is ignored
+    CHECK(budget::effective_budget(0, 12, 5) == 5); // no written number: automatic
     // A learned value creeps back up after clean downloads, and is dropped at the default (G10).
     CHECK(budget::raised(9, 14) == 10);
     CHECK_FALSE(budget::raised(13, 14).has_value());
@@ -104,24 +109,262 @@ TEST_CASE("more downloads than connections: never past the budget, and the one w
     CHECK(pool.total_active() == 2);
 }
 
-TEST_CASE("a refusal lowers the budget, never below 1, and only while another connection gets data (G10)") {
-    budget::ServerPool pool(3);
+namespace {
+
+using RuleClock = budget::Rule::Clock;
+
+// A login turned away alone (no other connecting meanwhile) with `open` of the program's open.
+budget::Refusal turned_away(int open, budget::From from = budget::From::server) {
+    return budget::Refusal{.open = open, .others = 0, .from = from, .before_hello = false, .hello = {}, .said = {}};
+}
+
+} // namespace
+
+TEST_CASE("connection limits: a login gate teaches nothing, from its words or an OpenSSH drop before the hello (LIMITS.md 3.3, decision 6)") {
+    const auto t0 = RuleClock::time_point{} + 1h;
+    for (const char* words : {"Not allowed at this time", "Exceeded MaxStartups", "NOT ALLOWED AT THIS TIME"}) {
+        CAPTURE(words);
+        budget::Rule rule;
+        auto r = turned_away(4);
+        r.said = words;
+        r.hello = "SSH-2.0-mod_sftp"; // any server's words
+        for (int i = 0; i < 3; ++i) {
+            const auto v = rule.refused(r, t0 + i * 20s, 12, t0 + i * 20s);
+            CHECK(v.lesson == budget::Lesson::gate);
+            CHECK(v.limit == 12);
+            CHECK_FALSE(v.lowered);
+            CHECK(v.one_at_a_time);
+            CHECK(v.pause > 0ms); // connections are open: new logins wait
+        }
+    }
+    // An OpenSSH server dropping a connection before its hello: its gate or its penalties, never a
+    // cap, however often and however alone.
+    {
+        budget::Rule rule;
+        auto r = turned_away(2);
+        r.before_hello = true;
+        r.hello = "SSH-2.0-OpenSSH_10.6p1 Debian-5";
+        for (int i = 0; i < 3; ++i) CHECK(rule.refused(r, t0, 12, t0 + i * 10s).lesson == budget::Lesson::gate);
+        CHECK_FALSE(rule.candidate(t0 + 30s).has_value());
+    }
+    // The same drop from another server's software sets a candidate, and the next confirms it.
+    {
+        budget::Rule rule;
+        auto r = turned_away(2);
+        r.before_hello = true;
+        r.hello = "SSH-2.0-mod_sftp";
+        CHECK(rule.refused(r, t0, 12, t0).lesson == budget::Lesson::candidate);
+        CHECK(rule.candidate(t0 + 1s) == 2);
+        const auto v = rule.refused(r, t0 + 2s, 12, t0 + 2s);
+        CHECK(v.lesson == budget::Lesson::confirmed);
+        CHECK(v.lowered);
+        CHECK(v.limit == 2);
+    }
+    // ...as does a drop after an OpenSSH server's hello, and the proxy's or the jump host's own
+    // answer (decision 6 is about the server speaking).
+    for (const auto from : {budget::From::server, budget::From::proxy, budget::From::jump_host}) {
+        budget::Rule rule;
+        auto r = turned_away(3, from);
+        r.hello = "SSH-2.0-OpenSSH_10.6";
+        r.before_hello = from != budget::From::server;
+        if (from != budget::From::server) r.said = "Not allowed at this time"; // not the server's words
+        CHECK(rule.refused(r, t0, 12, t0).lesson == budget::Lesson::candidate);
+    }
+    CHECK(budget::openssh("SSH-2.0-OpenSSH_8.0"));
+    CHECK(budget::openssh("SSH-1.99-OpenSSH_3.9p1"));
+    CHECK_FALSE(budget::openssh("SSH-2.0-mod_sftp OpenSSH"));
+    CHECK_FALSE(budget::openssh("OpenSSH_10.6"));
+    CHECK_FALSE(budget::openssh(""));
+}
+
+TEST_CASE("connection limits: a crowd or nothing open teaches nothing; alone twice with k open learns k (LIMITS.md 3.3, decision 2)") {
+    const auto t0 = RuleClock::time_point{} + 1h;
+    SUBCASE("a refusal that wasn't alone: one at a time, nothing learned") {
+        budget::Rule rule;
+        auto r = turned_away(4);
+        r.others = 3;
+        for (int i = 0; i < 3; ++i) {
+            const auto v = rule.refused(r, t0, 14, t0 + i * 1s);
+            CHECK(v.lesson == budget::Lesson::crowd);
+            CHECK(v.limit == 14);
+            CHECK(v.one_at_a_time);
+        }
+        CHECK_FALSE(rule.candidate(t0 + 3s).has_value());
+        // The next one, alone, decides.
+        CHECK(rule.refused(turned_away(4), t0 + 5s, 14, t0 + 5s).lesson == budget::Lesson::candidate);
+        const auto v = rule.refused(turned_away(4), t0 + 6s, 14, t0 + 6s);
+        CHECK(v.lesson == budget::Lesson::confirmed);
+        CHECK(v.limit == 4); // straight to the number open: one step, not ten
+    }
+    SUBCASE("nothing open: not a cap (G10), and no pause") {
+        budget::Rule rule;
+        for (int i = 0; i < 3; ++i) {
+            const auto v = rule.refused(turned_away(0), t0, 12, t0 + i * 1s);
+            CHECK(v.lesson == budget::Lesson::nothing_open);
+            CHECK(v.limit == 12);
+            CHECK(v.pause == 0ms);
+            CHECK_FALSE(rule.paused(t0 + i * 1s));
+        }
+    }
+    SUBCASE("a login that works in between, or a minute, drops the candidate") {
+        budget::Rule rule;
+        CHECK(rule.refused(turned_away(4), t0, 12, t0).lesson == budget::Lesson::candidate);
+        rule.worked();
+        CHECK(rule.refused(turned_away(4), t0 + 1s, 12, t0 + 1s).lesson == budget::Lesson::candidate);
+        // The minute runs from the end of its pause (1 s): the confirming login can't start sooner.
+        CHECK(rule.candidate(t0 + 2s + 59s) == 4);
+        CHECK_FALSE(rule.candidate(t0 + 2s + 60s).has_value());
+        CHECK(rule.refused(turned_away(4), t0 + 62s, 12, t0 + 62s).lesson == budget::Lesson::candidate);
+    }
+    SUBCASE("more open at the second: the server took more, a new candidate") {
+        budget::Rule rule;
+        CHECK(rule.refused(turned_away(3), t0, 12, t0).lesson == budget::Lesson::candidate);
+        CHECK(rule.refused(turned_away(5), t0 + 1s, 12, t0 + 1s).lesson == budget::Lesson::candidate);
+        CHECK(rule.candidate(t0 + 2s) == 5);
+        const auto v = rule.refused(turned_away(2), t0 + 2s, 12, t0 + 2s); // fewer open: confirms the 5
+        CHECK(v.lesson == budget::Lesson::confirmed);
+        CHECK(v.limit == 5);
+    }
+    SUBCASE("the same however many refusals arrive, never below 1") {
+        budget::Rule rule;
+        int limit = 14;
+        for (int i = 0; i < 8; ++i) {
+            const auto v = rule.refused(turned_away(4), t0 + i * 1s, limit, t0 + i * 1s);
+            CHECK(v.limit == 4 + (i == 0 ? 10 : 0)); // the first is the candidate, the limit 14 still
+            CHECK(v.lowered == (i == 1));            // lowered once; the rest find it at 4 already
+            limit = v.limit;
+        }
+        budget::Rule one;
+        CHECK(one.refused(turned_away(1), t0, 0, t0).limit == 1);
+        const auto v = one.refused(turned_away(1), t0 + 1s, 3, t0 + 1s);
+        CHECK(v.limit == 1);
+        CHECK(v.lowered);
+    }
+}
+
+TEST_CASE("connection limits: the pause after a refusal that taught nothing grows, and a login that works ends it") {
+    const auto t0 = RuleClock::time_point{} + 1h;
+    budget::Rule rule;
+    auto gate = turned_away(2);
+    gate.said = "Not allowed at this time";
+    auto now = t0;
+    for (const int seconds : {1, 2, 4, 8, 15, 30, 60, 60}) {
+        const auto v = rule.refused(gate, now, 12, now);
+        CHECK(v.pause == std::chrono::seconds(seconds));
+        CHECK(rule.paused(now + std::chrono::seconds(seconds) - 1ms));
+        now += std::chrono::seconds(seconds);
+        CHECK_FALSE(rule.paused(now));
+    }
+    rule.worked();
+    CHECK_FALSE(rule.paused(now));
+    CHECK(rule.refused(gate, now, 12, now).pause == 1s);
+    // A refusal that lowered the limit has none: the logins above it are what stop.
+    budget::Rule learning;
+    CHECK(learning.refused(turned_away(4), t0, 12, t0).pause == 1s);
+    const auto v = learning.refused(turned_away(4), t0 + 1s, 12, t0 + 1s);
+    CHECK(v.lowered);
+    CHECK(v.pause == 0ms);
+    CHECK_FALSE(learning.paused(t0 + 1s));
+}
+
+TEST_CASE("connection limits: a crowd turned away together is one step of the pause, and a candidate outlives its own pause") {
+    const auto t0 = RuleClock::time_point{} + 1h;
+    SUBCASE("8 logins at once turned away with 4 open, then two alone one pause apart: 4, after a 1 s pause") {
+        budget::Rule rule;
+        auto crowd = turned_away(4);
+        crowd.others = 7;
+        for (int i = 0; i < 8; ++i) {
+            const auto v = rule.refused(crowd, t0 - 2s, 12, t0);
+            CHECK(v.lesson == budget::Lesson::crowd);
+            CHECK(v.pause == 1s); // the first sets it; the rest are its round, not 2, 4 ... 60 s
+        }
+        CHECK_FALSE(rule.paused(t0 + 1s));
+        const auto candidate = rule.refused(turned_away(4), t0 + 1s, 12, t0 + 1s + 500ms);
+        CHECK(candidate.lesson == budget::Lesson::candidate);
+        CHECK(candidate.pause == 2s);
+        const auto at = t0 + 1s + 500ms + 2s;
+        const auto v = rule.refused(turned_away(4), at, 12, at + 500ms);
+        CHECK(v.lesson == budget::Lesson::confirmed);
+        CHECK(v.limit == 4);
+        CHECK(v.lowered);
+    }
+    SUBCASE("after a long streak the candidate's pause is 60 s, and the refusal after it still confirms") {
+        budget::Rule rule;
+        auto gate = turned_away(4);
+        gate.said = "Not allowed at this time";
+        auto now = t0;
+        for (int i = 0; i < 7; ++i) {
+            now += rule.refused(gate, now, 14, now).pause;
+        }
+        const auto candidate = rule.refused(turned_away(4), now, 14, now);
+        CHECK(candidate.lesson == budget::Lesson::candidate);
+        CHECK(candidate.pause == 60s);
+        now += candidate.pause;
+        CHECK(rule.candidate(now) == 4);
+        const auto v = rule.refused(turned_away(4), now, 14, now + 1s);
+        CHECK(v.lesson == budget::Lesson::confirmed);
+        CHECK(v.limit == 4);
+    }
+}
+
+TEST_CASE("connection limits: one at a time after a crowd, back after 4 logins that worked, kept 10 minutes after a second") {
+    const auto t0 = RuleClock::time_point{} + 1h;
+    auto crowd = turned_away(2);
+    crowd.others = 2;
+    budget::Rule rule;
+    CHECK_FALSE(rule.one_at_a_time(t0));
+    CHECK(rule.refused(crowd, t0, 12, t0).one_at_a_time);
+    // Others of the same crowd (started before the first refusal came) aren't a second one.
+    CHECK(rule.refused(crowd, t0 - 1s, 12, t0 + 1s).one_at_a_time);
+    for (int i = 0; i < 3; ++i) {
+        rule.worked();
+        CHECK(rule.one_at_a_time(t0 + 2s));
+    }
+    rule.worked();
+    CHECK_FALSE(rule.one_at_a_time(t0 + 2s));
+    // A second crowd within 10 minutes, of a login that started after the first: 10 minutes more.
+    CHECK(rule.refused(crowd, t0 + 3min, 12, t0 + 3min).one_at_a_time);
+    for (int i = 0; i < 4; ++i) rule.worked();
+    CHECK(rule.one_at_a_time(t0 + 3min + 9min));
+    CHECK_FALSE(rule.one_at_a_time(t0 + 3min + 10min));
+    // A gate's refusal counts as a crowd's.
+    auto gate = turned_away(1);
+    gate.said = "Not allowed at this time";
+    budget::Rule gated;
+    CHECK(gated.refused(gate, t0, 12, t0).one_at_a_time);
+}
+
+TEST_CASE("connection limits: what a refusal did, in words") {
+    auto r = turned_away(4);
+    budget::Verdict v{.lesson = budget::Lesson::confirmed, .limit = 4, .lowered = true, .pause = {}, .one_at_a_time = false};
+    CHECK(budget::told("Box", r, v) == "Box turned away a connection with 4 open, twice: using 4 from now on");
+    r.said = "Not allowed at this time";
+    v = budget::Verdict{.lesson = budget::Lesson::gate, .limit = 12, .lowered = false, .pause = 4s, .one_at_a_time = true};
+    CHECK(budget::told("Main", r, v) ==
+          "Main turned a login away (\"Not allowed at this time\": busy, or holding back this PC for a while); trying again in 4 s");
+    r.said.clear();
+    CHECK(budget::told("Main", r, v) ==
+          "Main dropped a connection before the login (its login gate, not a connection limit); trying again in 4 s");
+    r.others = 3;
+    v.lesson = budget::Lesson::crowd;
+    v.pause = {};
+    CHECK(budget::told("Box", r, v) == "Box turned away a login while 3 others were logging in: logging in one at a time");
+    r.before_hello = true;
+    r.hello = "SSH-2.0-OpenSSH_10.6";
+    CHECK(budget::evidence(r) == "4 open · 3 others connecting · the server · before its hello · SSH-2.0-OpenSSH_10.6");
+}
+
+TEST_CASE("a lone download over a lowered budget keeps its working streams; one that someone waits for gives one up") {
+    budget::ServerPool pool(14);
     pool.add_user(1);
     auto t = budget::ServerPool::Clock::time_point{} + 10s;
-    pool.started(1, t);
-    CHECK_FALSE(pool.refused()); // a single connection failing says nothing about the limit
-    pool.started(1, t + 1s);
-    pool.started(1, t + 2s);
-    // Several open but none getting data: the server is full of something else's connections.
-    CHECK_FALSE(pool.refused());
-    CHECK(pool.budget() == 3);
-    pool.working(1, +1); // one gets data: the others are over the server's limit
-    CHECK(pool.refused());
-    CHECK(pool.budget() == 2);
-    CHECK(pool.refused());
-    CHECK(pool.budget() == 1);
-    CHECK_FALSE(pool.refused());
-    CHECK(pool.budget() == 1);
+    for (int i = 0; i < 6; ++i) pool.started(1, t);
+    pool.set_budget(4); // learned: 6 open over 4
+    CHECK_FALSE(pool.should_yield(1));
+    // Someone waiting below its share: then one goes.
+    pool.add_user(2);
+    pool.waiting(2, +1);
+    CHECK(pool.should_yield(1));
 }
 
 TEST_CASE("unused share is borrowed, and handed back when its owner waits") {

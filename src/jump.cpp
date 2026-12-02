@@ -672,7 +672,8 @@ std::unique_ptr<Session> log_in_with_grab(const ssh::Jump& jump) {
         const ssh::Agreed a = c.agreed();
         log::write("login", {server, who, route,
                              std::format("ok in {:.1f} s", static_cast<double>(c.login_time().count()) / 1000),
-                             std::format("{} · {} · {}{}", a.kex, a.host_key, a.cipher, a.mac.empty() ? "" : " · " + a.mac)});
+                             std::format("{} · {} · {}{}", a.kex, a.host_key, a.cipher, a.mac.empty() ? "" : " · " + a.mac),
+                             c.hello()});
         return std::make_unique<LibSession>(c.release());
     } catch (const ssh::Error& e) {
         const char* kind = e.kind == budget::Failure::refused ? "refused"

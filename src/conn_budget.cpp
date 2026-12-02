@@ -3,7 +3,11 @@
 #include "util.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <format>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace grab::budget {
 
@@ -14,10 +18,144 @@ bool is_storage_box(std::string_view host) {
 int default_budget(std::string_view host) { return is_storage_box(host) ? 14 : 12; }
 
 int effective_budget(std::optional<int> configured, int default_value, std::optional<int> learned) {
-    if (configured && *configured >= 1) return *configured;
-    int b = default_value;
+    int b = configured && *configured >= 1 ? *configured : default_value;
     if (learned && *learned >= 1) b = std::min(b, *learned);
     return std::max(b, 1);
+}
+
+bool gate_words(std::string_view said) {
+    const std::string words = util::to_lower(said);
+    return words.contains("not allowed at this time") || words.contains("exceeded maxstartups");
+}
+
+bool openssh(std::string_view hello) {
+    // "SSH-protoversion-softwareversion SP comments": the software after the second dash.
+    if (!hello.starts_with("SSH-")) return false;
+    const auto dash = hello.find('-', 4);
+    return dash != std::string_view::npos && hello.substr(dash + 1).starts_with("OpenSSH");
+}
+
+std::string told(std::string_view server, const Refusal& refusal, const Verdict& verdict) {
+    const std::string again =
+        verdict.pause.count() > 0
+            ? std::format("; trying again in {} s", std::chrono::ceil<std::chrono::seconds>(verdict.pause).count())
+            : std::string();
+    switch (verdict.lesson) {
+    case Lesson::gate:
+        if (!refusal.said.empty()) {
+            return std::format("{} turned a login away (\"{}\": busy, or holding back this PC for a while){}", server,
+                               refusal.said, again);
+        }
+        return std::format("{} dropped a connection before the login (its login gate, not a connection limit){}", server,
+                           again);
+    case Lesson::crowd:
+        return std::format("{} turned away a login while {} other{} logging in: logging in one at a time{}", server,
+                           refusal.others, refusal.others == 1 ? " was" : "s were", again);
+    case Lesson::nothing_open:
+        return std::format("{} turned away a connection while none of grab's were open (busy with other connections)",
+                           server);
+    case Lesson::candidate:
+        return std::format("{} turned away a connection with {} open: if the next one is turned away too, grab uses {}{}",
+                           server, refusal.open, refusal.open, again);
+    case Lesson::confirmed:
+        if (verdict.lowered) {
+            return std::format("{} turned away a connection with {} open, twice: using {} from now on", server,
+                               verdict.limit, verdict.limit);
+        }
+        return std::format("{} turned away a connection with {} open, twice: grab uses {} already{}", server,
+                           refusal.open, verdict.limit, again);
+    }
+    return std::string(server);
+}
+
+std::string evidence(const Refusal& refusal) {
+    std::string out = std::format("{} open · ", refusal.open);
+    out += refusal.alone() ? std::string("alone")
+                           : std::format("{} other{} connecting", refusal.others, refusal.others == 1 ? "" : "s");
+    out += refusal.from == From::proxy       ? " · the proxy"
+           : refusal.from == From::jump_host ? " · the jump host"
+                                             : " · the server";
+    if (refusal.from == From::server && refusal.before_hello) out += " · before its hello";
+    if (!refusal.said.empty()) out += std::format(" · said \"{}\"", refusal.said);
+    if (!refusal.hello.empty()) out += " · " + refusal.hello;
+    return out;
+}
+
+Verdict Rule::refused(const Refusal& refusal, Clock::time_point started, int limit, Clock::time_point now) {
+    limit = std::max(limit, 1);
+    if (candidate_ && now - candidate_->at >= candidate_holds) candidate_.reset();
+    Verdict v{.lesson = Lesson::nothing_open, .limit = limit, .lowered = false, .pause = {}, .one_at_a_time = false};
+    // 1. A login gate, never a cap: its words from any server; an OpenSSH server dropping a connection
+    // before its hello (decision 6: OpenSSH holds back only logins in progress and penalised addresses
+    // there, never open sessions). Neither is the proxy's or the jump host's own answer.
+    const bool from_server = refusal.from == From::server;
+    if (from_server && (gate_words(refusal.said) || (refusal.before_hello && openssh(refusal.hello)))) {
+        v.lesson = Lesson::gate;
+    } else if (!refusal.alone()) {
+        v.lesson = Lesson::crowd; // 2. MaxStartups counts logins in progress: the next one, alone, decides
+    } else if (refusal.open < 1) {
+        v.lesson = Lesson::nothing_open; // 3. full of something else's connections (G10)
+    } else if (candidate_ && refusal.open <= candidate_->open) {
+        // 4. The second alone with no more open: the limit drops to the number the first had open
+        // (decision 2), the same however many refusals arrive at once (6: never below 1).
+        v.lesson = Lesson::confirmed;
+        v.limit = std::min(limit, candidate_->open);
+        v.lowered = v.limit < limit;
+        candidate_.reset();
+    } else {
+        v.lesson = Lesson::candidate;
+    }
+    if (v.lesson == Lesson::gate || v.lesson == Lesson::crowd) {
+        // One at a time until single_logins work; a second such refusal, of a login that started
+        // after the first one came, keeps it for single_holds (a penalty lasts up to 10 minutes).
+        // Others of the first crowd turned away too are the same crowd.
+        if (!crowd_at_ || started >= *crowd_at_) {
+            if (crowd_at_ && now - *crowd_at_ < single_holds) single_until_ = now + single_holds;
+            crowd_at_ = now;
+        }
+        single_left_ = single_logins;
+    }
+    v.one_at_a_time = one_at_a_time(now);
+    if (v.lowered) {
+        streak_ = 0;
+        pause_until_.reset();
+        paused_at_.reset();
+    } else if (refusal.open > 0) {
+        // Data goes on over the open connections meanwhile: without a pause, a gate or a penalty
+        // that lasts minutes would be asked once or more a second (3.1). One step per round: a
+        // login that started before the pause now was set is of the round that set it (a crowd
+        // turned away together), and leaves the pause as it is.
+        if (paused_at_ && started < *paused_at_ && pause_until_) {
+            v.pause = std::max(std::chrono::duration_cast<std::chrono::milliseconds>(*pause_until_ - now),
+                               std::chrono::milliseconds(0));
+        } else {
+            v.pause = pauses[std::min(streak_, pauses.size() - 1)];
+            ++streak_;
+            pause_until_ = now + v.pause;
+            paused_at_ = now;
+        }
+    }
+    // A candidate holds for candidate_holds past its own pause, as the confirming login can't start
+    // before that ends.
+    if (v.lesson == Lesson::candidate) candidate_ = Candidate{.open = refusal.open, .at = now + v.pause};
+    return v;
+}
+
+void Rule::worked() {
+    candidate_.reset();
+    streak_ = 0;
+    pause_until_.reset();
+    paused_at_.reset();
+    if (single_left_ > 0) --single_left_;
+}
+
+bool Rule::one_at_a_time(Clock::time_point now) const {
+    return single_left_ > 0 || (single_until_ && now < *single_until_);
+}
+
+std::optional<int> Rule::candidate(Clock::time_point now) const {
+    if (!candidate_ || now - candidate_->at >= candidate_holds) return std::nullopt;
+    return candidate_->open;
 }
 
 std::optional<int> raised(int learned, int default_value) {
@@ -31,7 +169,7 @@ const ServerPool::User* ServerPool::find(int id) const {
 }
 
 void ServerPool::add_user(int id, int weight) {
-    if (find(id) == nullptr) users_.push_back(User{id, 0, 0, std::max(weight, 1)});
+    if (find(id) == nullptr) users_.push_back(User{.id = id, .active = 0, .waiting = 0, .weight = std::max(weight, 1)});
 }
 
 void ServerPool::set_weight(int id, int weight) {
@@ -113,7 +251,8 @@ bool ServerPool::should_yield(int id) const {
     for (const auto& o : users_) {
         if (o.id != id && o.waiting > 0 && o.active < share(o.id)) lacking += std::min(o.waiting, share(o.id) - o.active);
     }
-    return lacking > budget_ - total_active();
+    // Over a lowered budget the free ones go below 0: only someone waiting is a reason to give one up.
+    return lacking > 0 && lacking > budget_ - total_active();
 }
 
 ServerPool::Clock::time_point ServerPool::next_start(Clock::time_point now) const {
@@ -131,22 +270,6 @@ void ServerPool::started(int id, Clock::time_point now) {
 void ServerPool::finished(int id) {
     auto it = std::ranges::find(users_, id, &User::id);
     if (it != users_.end() && it->active > 0) --it->active;
-}
-
-void ServerPool::working(int id, int delta) {
-    auto it = std::ranges::find(users_, id, &User::id);
-    if (it != users_.end()) it->working = std::max(0, it->working + delta);
-}
-
-bool ServerPool::refused() {
-    // Only while another of grab's connections to it gets data: then the server's limit is below
-    // what grab opens. With none working, it is full of something else's connections, and a lower
-    // budget would only stay behind (review G10).
-    int working = 0;
-    for (const auto& u : users_) working += u.working;
-    if (working < 1 || budget_ <= 1) return false;
-    --budget_;
-    return true;
 }
 
 } // namespace grab::budget

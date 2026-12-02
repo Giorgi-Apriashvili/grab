@@ -94,7 +94,6 @@ struct Members {
 // What one worker's turn on a connection came to.
 struct SmallRun {
     std::size_t landed = 0;            // files put in place (or failed for their own reasons)
-    bool worked = false;               // data came: the pool counts the connection as working
     bool yielded = false;              // handed its connection to another download, which released it
     bool cut = false;                  // a limit switched on or lowered below what it had on its way
     std::optional<std::string> broken; // the connection broke: why
@@ -226,16 +225,16 @@ void run_small(const Job& job, Tree& tree, std::mutex& m, int workers, const std
             if (!lease) {
                 requeue_carried(); // another worker may take them meanwhile
                 if (std::exchange(kept, false)) member(-1);
-                if (!why.empty() && kind == budget::Failure::refused) job.connections->refused(job.server);
+                // The pool reports what was turned away (fetch::Connections::refused); the wait is ours.
                 job.connections->release(job.server, job.id);
                 if (why.empty()) return; // stopped
                 if (kind == budget::Failure::fatal) return fail_queued(why, false);
                 if (kind == budget::Failure::refused) {
                     // A full server is asked again 1, 2, 4, 8, then 15 s apart up to
                     // fetch::refused_give_up (as fetch and upload do, G9); it isn't one of the tries.
-                    const auto now = std::chrono::steady_clock::now();
-                    if (!refused_since) refused_since = now;
-                    if (now - *refused_since >= fetch::refused_give_up) return fail_queued(why, true);
+                    // Not while connections of the program's are open there (the folder's other
+                    // workers landing files): then it waits on.
+                    if (fetch::refused_too_long(*job.pool, refused_since)) return fail_queued(why, true);
                     pause_for(std::min(std::chrono::seconds(1 << std::min(refusals++, 4)), std::chrono::seconds(15)), stop);
                     continue;
                 }
@@ -267,12 +266,8 @@ void run_small(const Job& job, Tree& tree, std::mutex& m, int workers, const std
             if (stop.stop_requested() || run.broken || run.cut) lease->broken();
             lease.reset();
             if (!run.yielded) {
-                if (kept) { // its seat stays (above); its connection no longer works
-                    seated = true;
-                    if (run.worked) job.connections->working(job.server, job.id, -1);
-                } else {
-                    job.connections->release(job.server, job.id, 1, run.worked);
-                }
+                if (kept) seated = true; // its seat stays (above)
+                else job.connections->release(job.server, job.id);
             }
             if (run.landed > 0) failures = 0;
             if (run.cut) continue; // not a failure: its files go on over a new login

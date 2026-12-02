@@ -145,10 +145,6 @@ SmallRun small_on(const Job& job, Tree& tree, std::mutex& m, std::uint32_t membe
             const std::uint64_t room = s.size > at ? std::min<std::uint64_t>(r->size(), s.size - at) : 0;
             std::memcpy(s.data.data() + at, r->data(), static_cast<std::size_t>(room));
             s.got += room;
-            if (!run.worked) {
-                run.worked = true;
-                job.connections->working(job.server, job.id);
-            }
             if (r->size() < n && at + r->size() < s.size) {
                 send_read(id, at + r->size(), static_cast<std::uint32_t>(n - r->size())); // the rest, exactly
             }

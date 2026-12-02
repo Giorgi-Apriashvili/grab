@@ -38,6 +38,7 @@ struct _LIBSSH2_CHANNEL;
 namespace grab::ssh {
 
 struct Jump;
+struct HeadRead;
 
 // A Target's jump host (JUMPHOSTS.md): held through a pointer, as a Target holds it and a jump host
 // is a Target itself, and compared by value, so two Targets are equal only when their jump hosts
@@ -157,6 +158,15 @@ struct Error : std::runtime_error {
     // before the server said anything while the jump host's login stays up.
     std::optional<budget::Failure> proxied;
     LoginStep step; // which step of the login failed, for the jump host's messages
+    // On a `refused`, what a pool's rule needs of it (LIMITS.md 3.3): who turned grab away, whether
+    // the server's hello hadn't come yet, and the server's words before it closed (plain text).
+    budget::From from = budget::From::server;
+    bool before_hello = false;
+    std::string said;
+    // A pool's own "not now" (Pool::acquire): no login was made, the pool holds its logins back for a
+    // while (after a refusal, or over a limit it just learned). A caller treats it as a refusal; it is
+    // never reported or counted as one.
+    bool not_now = false;
 };
 
 // A command's result: what it wrote to stdout and stderr (each cut at the limit given, `cut`
@@ -244,6 +254,9 @@ public:
     [[nodiscard]] std::uint64_t received() const { return received_.load(std::memory_order_relaxed); }
     // How long the connect, key exchange and login took.
     [[nodiscard]] std::chrono::milliseconds login_time() const { return login_time_; }
+    // The server's hello, its first line: "SSH-2.0-OpenSSH_10.6p1 Debian-5" (plain text, for the
+    // log and a pool's rule, LIMITS.md 3.3).
+    [[nodiscard]] const std::string& hello() const { return hello_; }
 
     // For a jump host's pump (jump.cpp): the login's session and socket, which the caller then
     // owns, drives from the thread that logged in (it repoints the session's callbacks and their
@@ -258,8 +271,10 @@ public:
 private:
     void open(const Target& target);
     void close();
-    // Throws Error: `what`, then libssh2's last error.
+    // Throws failure(kind, what).
     [[noreturn]] void fail(budget::Failure kind, std::string_view what) const;
+    // Error: `what`, then libssh2's last error.
+    [[nodiscard]] Error failure(budget::Failure kind, std::string_view what) const;
     void check_host_key(const Target& target, std::string_view known_hosts_text);
     void log_in(const Target& target);
 
@@ -268,6 +283,23 @@ private:
     std::string password_; // the session's abstract points here (keyboard-interactive)
     std::atomic<std::uint64_t> received_{0};
     std::chrono::milliseconds login_time_{0};
+    // What came before the server's hello was whole, taken in reads of up to head_read bytes rather
+    // than libssh2's one byte at a time, each waiting as the bytes come: a server that writes its
+    // words ("Not allowed at this time") and closes without reading grab's hello resets the
+    // connection, and Windows drops what was received and not read yet when the reset comes
+    // (LIMITS.md 3.3, 8). libssh2 gets the bytes in order from `piece`; once the hello is in (or
+    // head_most bytes came without one), reads go to it straight.
+    struct Head {
+        std::string piece;      // the last read, from `given` on not handed to libssh2 yet
+        std::size_t given = 0;
+        std::string kept;       // every byte up to the hello, at most head_most
+        bool done = false;
+        // A read waits until then at most (the session's time from the handshake on; max: no limit).
+        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max();
+        HeadRead* first = nullptr; // Windows: the first read, posted before grab's hello went out (open)
+    };
+    Head head_;
+    std::string hello_;
     bool dropped_ = false;
     bool link_lost_ = false; // a socket read saw the server close, or a send or read failed
     bool jumped_ = false;    // the socket is a tunnel's near end (jump::ended knows why it ended)

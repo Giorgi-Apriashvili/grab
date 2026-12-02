@@ -590,10 +590,6 @@ sched::SmallRun send_small(const FolderJob& job, Tree& tree, std::mutex& m, cons
                     }
                     s.acked += n;
                     if (job.on_sent) job.on_sent(n);
-                    if (!run.worked) {
-                        run.worked = true;
-                        job.connections->working(job.server, job.id);
-                    }
                     {
                         std::lock_guard lock(m);
                         auto& f = tree.files[s.index];

@@ -48,6 +48,16 @@ struct Fake {
     std::size_t most_waiting = 0; // most requests a session answered in one batch: about its READs in flight
     std::atomic<int> logins{0};
     std::atomic<int> refuse_logins{0}; // the next this many logins are turned away (a full server)
+    // A server that takes this many connections at once (0: any): a login past them is turned
+    // away, after `login_takes` as each login takes, saying `turned_away_said` first when it isn't
+    // empty (OpenSSH's login gate).
+    int cap_open = 0;
+    std::string turned_away_said;
+    std::chrono::milliseconds login_takes{0};
+    std::mutex open_mutex;
+    int open_now = 0;    // sessions alive
+    int most_open = 0;   // the most alive at once
+    int logins_worked = 0;
     bool fatal_login = false;          // every login refused for good (a wrong password)
     std::set<int> sftp_fails;          // the logins (from 1) that can't start SFTP
     int no_sftp_from = 0;              // from this login on, the server refuses SFTP (0: never)
@@ -74,6 +84,10 @@ struct Fake {
             client.start();
         }
         ~Session() override {
+            {
+                std::scoped_lock lock(fake.open_mutex);
+                --fake.open_now;
+            }
             std::lock_guard lock(fake.mutex);
             fake.reads.insert(fake.reads.end(), server.reads.begin(), server.reads.end());
             fake.most_waiting = std::max(fake.most_waiting, server.most_waiting);
@@ -96,16 +110,36 @@ struct Fake {
         sftp::Client client;
     };
 
-    std::shared_ptr<ssh::Pool> pool(int limit) {
+    // The server's pool; with `connections`, its refusals reported to them as a program's
+    // ssh::Pools hook does (LIMITS.md 3.3). `clock`: the pool rule's (empty: the real one).
+    std::shared_ptr<ssh::Pool> pool(int limit, fetch::Connections* connections = nullptr,
+                                    std::function<ssh::Pool::Clock::time_point()> clock = {}) {
         auto o = ssh::Pools::download_options(limit);
         o.idle_timer = false;
-        return std::make_shared<ssh::Pool>([this]() -> std::unique_ptr<ssh::Session> {
+        o.clock = std::move(clock);
+        auto made = std::make_shared<ssh::Pool>([this]() -> std::unique_ptr<ssh::Session> {
             const int login = ++logins;
+            std::this_thread::sleep_for(login_takes);
             if (fatal_login) throw ssh::Error(budget::Failure::fatal, "Fake refused the login: it refused the password");
             if (refuse_logins-- > 0) throw ssh::Error(budget::Failure::refused, "SSH handshake with Fake failed");
+            {
+                std::scoped_lock lock(open_mutex);
+                if (cap_open > 0 && open_now >= cap_open) {
+                    ssh::Error e(budget::Failure::refused, "SSH handshake with Fake failed: too many connections");
+                    e.said = turned_away_said;
+                    e.before_hello = true;
+                    throw e;
+                }
+                most_open = std::max(most_open, ++open_now);
+                ++logins_worked;
+            }
             return std::make_unique<Session>(*this, login, sftp_fails.contains(login),
                                              no_sftp_from > 0 && login >= no_sftp_from);
         }, o);
+        if (connections != nullptr) {
+            made->on_refusal([connections](const ssh::Report& r) { connections->refused("Fake", r.verdict); });
+        }
+        return made;
     }
     std::uint64_t asked() {
         std::lock_guard lock(mutex);
@@ -221,20 +255,141 @@ TEST_CASE("grab engine: a missing file, and one the server won't open, fail with
     CHECK(missing.error == "no such file or folder");
 }
 
-TEST_CASE("grab engine: turned-away logins are waited out and lower the budget; a refused login fails at once") {
-    SUBCASE("a full server: the download waits, goes on, and learns") {
+TEST_CASE("grab engine: turned-away logins are waited out, counted once, and lower the budget only as a cap; a refused login fails at once") {
+    SUBCASE("a server full of others' connections: the download waits, goes on, and learns nothing (G10)") {
         Fake fake;
         const std::string content = test::pattern(3u << 20);
         fake.files["/data/f.bin"] = content;
-        fake.refuse_logins = 2; // the size check's first login and the next
+        fake.refuse_logins = 2; // the size check's first login and the next, with nothing open
         Dir dir("full");
-        auto pool = fake.pool(4);
         fetch::Connections connections;
+        auto pool = fake.pool(4, &connections);
         connections.configure("Fake", 4);
         const auto r = fetch::run(download(dir.path / "f.bin", pool), connections, {}, {});
         REQUIRE_MESSAGE(r.outcome == fetch::Outcome::done, r.error);
         CHECK(util::read_file(dir.path / "f.bin") == content);
-        CHECK(connections.refusals("Fake") == 2);
+        CHECK(connections.refusals("Fake") == 2); // reported by the pool, once each
+        CHECK(connections.budget("Fake") == 4);
+        CHECK(pool->limit() == 4);
+    }
+    SUBCASE("a server that takes 4: a 14-stream download learns 4 at once, keeps its working streams and the file") {
+        Fake fake;
+        const std::string content = test::pattern(40u << 20);
+        fake.files["/data/f.bin"] = content;
+        fake.cap_open = 4;
+        fake.login_takes = 20ms; // the first logins overlap, as on a server
+        Dir dir("capped");
+        std::atomic<int> learned_count{0};
+        std::atomic<int> learned_budget{0};
+        std::atomic<std::int64_t> learned_at{0}; // steady ns
+        fetch::Connections connections([&](const std::string&, int budget) {
+            ++learned_count;
+            learned_budget = budget;
+            learned_at = std::chrono::steady_clock::now().time_since_epoch().count();
+        });
+        // The rule's pauses ten times as fast, so the test takes seconds, not tens of them.
+        const auto start = ssh::Pool::Clock::now();
+        auto pool = fake.pool(14, &connections, [start] { return start + (ssh::Pool::Clock::now() - start) * 10; });
+        connections.configure("Fake", 14);
+        rate::RateLimiter limiter;
+        limiter.set_rate(8u << 20); // 5 s: it runs well past the learning (2-3 s)
+        auto d = download(dir.path / "f.bin", pool);
+        d.limiter = &limiter;
+        int most_after = 0; // seats held a second after it learned
+        const auto r = fetch::run(d, connections, [&](const fetch::Progress&) {
+            const auto at = learned_at.load();
+            if (at != 0 && std::chrono::steady_clock::now().time_since_epoch().count() - at > 1'000'000'000) {
+                most_after = std::max(most_after, connections.active("Fake", 1));
+            }
+        }, {});
+        REQUIRE_MESSAGE(r.outcome == fetch::Outcome::done, r.error);
+        CHECK(util::read_file(dir.path / "f.bin") == content);
+        CHECK(learned_count == 1);
+        CHECK(learned_budget == 4);
+        CHECK(connections.budget("Fake") == 4);
+        CHECK(pool->limit() == 4);
+        // Ten and more one step at a time before. Now at most the logins under way together when
+        // the first was turned away (Options::logins_at_once, 4: one crowd), then the candidate and
+        // its confirming.
+        CHECK(connections.refusals("Fake") <= 6);
+        CHECK(connections.refusals("Fake") >= 2);
+        CHECK(fake.most_open <= 4);
+        CHECK(fake.logins_worked == 4); // no working stream was closed and logged in again
+        CHECK(most_after > 0);
+        CHECK(most_after <= 4);
+    }
+    SUBCASE("a listing that joins the capped download meanwhile gets its seat: one stream steps aside, not more") {
+        Fake fake;
+        const std::string content = test::pattern(40u << 20);
+        fake.files["/data/f.bin"] = content;
+        fake.cap_open = 4;
+        fake.login_takes = 20ms;
+        Dir dir("capped-listing");
+        std::atomic<int> learned_count{0};
+        fetch::Connections connections([&](const std::string&, int) { ++learned_count; });
+        const auto start = ssh::Pool::Clock::now();
+        auto pool = fake.pool(14, &connections, [start] { return start + (ssh::Pool::Clock::now() - start) * 10; });
+        connections.configure("Fake", 14);
+        rate::RateLimiter limiter;
+        limiter.set_rate(6u << 20); // about 7 s
+        auto d = download(dir.path / "f.bin", pool);
+        d.limiter = &limiter;
+        fetch::Result r;
+        std::jthread running([&] { r = fetch::run(d, connections, {}, {}); });
+        const auto until = std::chrono::steady_clock::now() + 10s;
+        while (learned_count == 0 && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(20ms);
+        REQUIRE(learned_count == 1);
+        // The download's seats at their most over half a second (a stream between two ranges
+        // gives its seat back for a moment).
+        auto most_held = [&] {
+            int most = 0;
+            for (int i = 0; i < 50; ++i) {
+                most = std::max(most, connections.active("Fake", 1));
+                std::this_thread::sleep_for(10ms);
+            }
+            return most;
+        };
+        std::this_thread::sleep_for(1s); // settled on its 4
+        CHECK(most_held() == 4);
+        {
+            const fetch::Listing listing(connections, "Fake", {}, 1);
+            CHECK(listing.connections() == 1);
+            std::this_thread::sleep_for(200ms);
+            CHECK(most_held() == 3); // one stepped aside, and only one
+        }
+        running.join();
+        REQUIRE_MESSAGE(r.outcome == fetch::Outcome::done, r.error);
+        CHECK(util::read_file(dir.path / "f.bin") == content);
+        CHECK(fake.most_open <= 4);
+        CHECK(connections.active("Fake", 1) == 0);
+    }
+    SUBCASE("behind a login gate that lets one connection in, held by another user, a download waits for it, not 5 minutes and out") {
+        Fake fake;
+        const std::string content = test::pattern((1u << 20) + 7);
+        fake.files["/data/f.bin"] = content;
+        fake.cap_open = 1;
+        fake.turned_away_said = "Not allowed at this time";
+        Dir dir("gate");
+        fetch::Connections connections;
+        // The pool's clock a thousand times as fast: refused_give_up's 5 minutes pass in 0.3 s.
+        const auto start = ssh::Pool::Clock::now();
+        auto pool = fake.pool(4, &connections, [start] { return start + (ssh::Pool::Clock::now() - start) * 1000; });
+        connections.configure("Fake", 4);
+        // Another user of the server (Browse, a transfer) holds the one connection for 2.5 s: the
+        // download's size check is turned away by the gate meanwhile, with seats free.
+        auto held = pool->acquire();
+        REQUIRE(held.has_value());
+        std::jthread holding([&held] {
+            std::this_thread::sleep_for(2500ms);
+            held.reset();
+        });
+        const auto r = fetch::run(download(dir.path / "f.bin", pool), connections, {}, {});
+        REQUIRE_MESSAGE(r.outcome == fetch::Outcome::done, r.error);
+        CHECK(util::read_file(dir.path / "f.bin") == content);
+        CHECK(connections.refusals("Fake") >= 2); // turned away more than one 5-minute span apart
+        CHECK(pool->limit() == 4);                // a gate is never a cap
+        CHECK(connections.budget("Fake") == 4);
+        CHECK(fake.most_open == 1);
     }
     SUBCASE("a refused password: no retries, the reason") {
         Fake fake;
@@ -832,4 +987,32 @@ TEST_CASE("grab engine: a limit lowered below what a connection has on its way c
     // And nearer that than the 5 s average a meter not restarted shows (about 1.7 here; under load
     // the last second can come within 5 % of it, so not a fixed part of it).
     CHECK(std::abs(shown_then - came_since) < std::abs(shown_then - came_all));
+}
+
+TEST_CASE("grab engine: a download turned away beside its working connections keeps them busy, at about the speed of one at the server's limit") {
+    // Each run: a server that takes 2 connections, logins of 0.3 s and replies 20 ms after their
+    // requests; the download starts at the budget given.
+    auto run_at = [](int budget) {
+        Fake fake;
+        fake.files["/data/f.bin"] = test::pattern(128u << 20);
+        fake.cap_open = 2;
+        fake.login_takes = 300ms;
+        fake.latency = 20ms;
+        Dir dir("busy");
+        fetch::Connections connections;
+        auto pool = fake.pool(budget, &connections);
+        connections.configure("Fake", budget);
+        const auto started = std::chrono::steady_clock::now();
+        const auto r = fetch::run(download(dir.path / "f.bin", pool), connections, {}, {});
+        REQUIRE_MESSAGE(r.outcome == fetch::Outcome::done, r.error);
+        return std::chrono::steady_clock::now() - started;
+    };
+    const auto at_limit = run_at(2);
+    // 12 streams, 10 of them turned away or told "not now": those rest, while their ranges go on
+    // over the two connections (no range held back a second, no hold on the others' next ranges)
+    // and no stream over the budget takes turns at them. Before, this took four times as long.
+    const auto above = run_at(12);
+    MESSAGE("at the limit ", std::chrono::duration_cast<std::chrono::milliseconds>(at_limit).count(), " ms; from 12 ",
+            std::chrono::duration_cast<std::chrono::milliseconds>(above).count(), " ms");
+    CHECK(above < 2 * at_limit + 1s);
 }

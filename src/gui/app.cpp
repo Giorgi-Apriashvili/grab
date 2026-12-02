@@ -36,6 +36,7 @@
 #include "space.hpp"
 #include "speed.hpp"
 #include "ssh.hpp"
+#include "ssh_pool.hpp"
 #include "ssh_read.hpp"
 #include "update.hpp"
 #include "upload.hpp"
@@ -238,6 +239,11 @@ App::App(Host host, std::filesystem::path config_path, std::filesystem::path sta
         state_ = std::move(**saved);
     }
     parallel_ = state_.parallel;
+    // What a server's pool is turned away (LIMITS.md 3.3): every user of the server counts it, and a
+    // limit the pool confirmed lowers the seats here too (on_budget_learned keeps it). Its pool wrote
+    // the log's line.
+    pools_.on_refusal(
+        [this](const std::string& server, const ssh::Report& report) { connections_.refused(server, report.verdict); });
     // Learned connection limits are in limits.json, shared with the command (G195); what gui.json
     // held before moves there once.
     learned_ = load_learned_limits(limits_path_, state_.server_limits);
@@ -4303,7 +4309,6 @@ void App::on_budget_learned(const std::string& server, int budget) {
         std::lock_guard lock(mutex_);
         learned_[server] = budget;
     }
-    log::write("connections", {server, std::format("refused: using {}", budget)});
     report_save("the learned connection limits", save_learned_limit(limits_path_, server, budget), limits_unsaved_);
 }
 
