@@ -41,6 +41,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -354,6 +355,213 @@ TEST_CASE("jump hosts: Trust and an Edit's fetch go through the jump host, trust
     Scratch::pins(std::format("jump.invalid {}\n[box.invalid]:23 {}\n", key, key));
     CHECK(server_ops::fetch_note(grab_known_hosts_path(), "box.invalid", 23, keys, reach).empty());
     CHECK(server_ops::fetch_note(grab_known_hosts_path(), "box.invalid", 23, keys_of("box.invalid", 24), ssh::Reach{}).empty());
+}
+
+// ---- grab server (chunk 1b) ----------------------------------------------------------------------
+
+TEST_CASE("jump hosts: what Add and Edit offer for the jump host, and the jump-only question only of a server others go through") {
+    Scratch s;
+    s.write(std::string(main_conf) +
+            "\n[Box]\nhost = box.invalid\nport = 23\nuser = giorgi\nauth = agent\njump = main\n"
+            "\n[Lab]\nhost = lab.invalid\nuser = u\nauth = agent\nbind = 10.0.0.2\n"
+            "\n[Pi]\nhost = pi.invalid\nuser = u\nauth = agent\njump_only = true\n");
+    const auto env = s.env();
+    // Box goes through Main (its line in Main's own spelling); the servers it could go through are
+    // neither itself nor one that goes through another.
+    const auto box = server_ops::edit_jump(env, "Box");
+    CHECK(box.jump == "Main");
+    CHECK(box.servers == std::vector<std::string>{"Main", "Lab", "Pi"});
+    CHECK(box.why_not.empty());
+    CHECK_FALSE(box.asks_jump_only);
+    // Main: Box goes through it, so it takes no jump host itself, and it is asked whether it is only one.
+    const auto main = server_ops::edit_jump(env, "Main");
+    CHECK(main.jump.empty());
+    CHECK(main.why_not == "Box goes through Main, so Main connects directly or through a proxy");
+    CHECK(main.asks_jump_only);
+    CHECK_FALSE(main.jump_only);
+    // Pi, jump-only already with nothing through it: asked, Enter keeps it.
+    const auto pi = server_ops::edit_jump(env, "Pi");
+    CHECK(pi.asks_jump_only);
+    CHECK(pi.jump_only);
+    CHECK(pi.why_not.empty());
+    // Lab's bind belongs to the jump host's first hop.
+    CHECK(server_ops::edit_jump(env, "Lab").why_not ==
+          "Lab has a bind line, and through a jump host its connections leave this PC through the jump host: set bind "
+          "on the jump host instead (take it out of [Lab] with grab config)");
+    CHECK_FALSE(server_ops::edit_jump(env, "Lab").asks_jump_only);
+    // A new server is never asked, even under a name a server goes through (a jump host removed and
+    // added again): a piped Add's answers stay as they were. It can't take a jump host itself then.
+    const auto fresh = server_ops::edit_jump(env, "New");
+    CHECK_FALSE(fresh.asks_jump_only);
+    CHECK(fresh.jump.empty());
+    CHECK(fresh.why_not.empty());
+    s.write(std::string(main_conf) + "\n[Box]\nhost = box.invalid\nuser = giorgi\nauth = agent\njump = Gone\n");
+    const auto gone = server_ops::edit_jump(s.env(), "Gone");
+    CHECK_FALSE(gone.asks_jump_only);
+    CHECK(gone.why_not == "Box goes through Gone, so Gone connects directly or through a proxy");
+    // Nothing to go through at all: no other server, or only ones that go through another.
+    s.write("[Only]\nhost = only.invalid\nuser = u\nauth = agent\njump = Gone\n");
+    CHECK(server_ops::edit_jump(s.env(), "Only").why_not ==
+          "there's no saved server to go through yet (one that connects directly or through a proxy): add the jump host "
+          "first with grab server add");
+    CHECK(server_ops::edit_jump(s.env(), "New").why_not ==
+          "there's no saved server to go through yet (one that connects directly or through a proxy): add the jump host "
+          "first with grab server add");
+    // No jump line, but grab's copy of a jump host kept for it (grab refuses it rather than go
+    // around one): said, and nothing offered; with the line back, nothing to say.
+    s.write(std::string(main_conf) + "\n[Box]\nhost = box.invalid\nport = 23\nuser = giorgi\nauth = agent\n");
+    REQUIRE(passwords::save(s.store(), {{"Box", {{std::string(guard::jump_copy_key),
+                                                   passwords::Secret{.binding = login("giorgi", "box.invalid", 23),
+                                                                     .value = "ssh -J dragon@jump.invalid:22 -p 23 "
+                                                                              "giorgi@box.invalid"}}}}}));
+    const auto lost = server_ops::edit_jump(s.env(), "Box");
+    CHECK(lost.jump.empty());
+    CHECK(lost.lost == "[Box] has a jump host kept in grab's store but no jump line in grab.conf: choose its jump host "
+                       "(4), or Directly (1)");
+    CHECK(server_ops::edit_jump(s.env(), "Main").lost.empty());
+    s.write(std::string(main_conf) + "\n[Box]\nhost = box.invalid\nport = 23\nuser = giorgi\nauth = agent\njump = Main\n");
+    CHECK(server_ops::edit_jump(s.env(), "Box").lost.empty());
+    CHECK(box.lost.empty());
+}
+
+TEST_CASE("jump hosts: the jump host answered at the prompt is checked as the save and the fetch would check it") {
+    Scratch s;
+    s.write(std::string(main_conf) + "\n[Box]\nhost = box.invalid\nport = 23\nuser = giorgi\nauth = agent\njump = Main\n"
+                                     "\n[Bare]\nport = 22\n"
+                                     "\n[Old]\nhost = old.invalid\nuser = u\nauth = agent\ncommon_flags = --bind 10.0.0.2\n");
+    const auto env = s.env();
+    CHECK(server_ops::check_jump(env, "New", "Mian").error_or("") == "there's no server called Mian");
+    CHECK(server_ops::check_jump(env, "New", "new").error_or("") == "a server can't be its own jump host");
+    CHECK(server_ops::check_jump(env, "New", "Box").error_or("") ==
+          "Box goes through Main itself, and grab takes one jump host: choose Main, or connect Box directly");
+    CHECK(server_ops::check_jump(env, "Main", "Old").error_or("") ==
+          "Box goes through Main, so Main connects directly or through a proxy");
+    // One grab doesn't connect to: said with its own reason.
+    CHECK(server_ops::check_jump(env, "New", "Bare").error_or("").starts_with(
+        "[New] goes through Bare, which grab doesn't connect to: [Bare] has no connection details"));
+    CHECK(server_ops::check_jump(env, "New", "Old").error_or("").starts_with(
+        "[New] goes through Old, which grab doesn't connect to: [Old] common_flags' --bind 10.0.0.2 isn't read any more"));
+    // Not trusted yet: trust it first, nothing dialled.
+    CHECK(server_ops::check_jump(env, "New", "main").error_or("") ==
+          "[New] goes through Main, whose host key isn't trusted yet: trust Main first (Trust on Main's card, or grab "
+          "server trust Main)");
+    Scratch::pins(std::format("jump.invalid {}\n", key));
+    CHECK(server_ops::check_jump(env, "New", "main") == std::expected<std::string, std::string>("Main"));
+    CHECK(server_ops::check_jump(env, "New", "a\tb").error_or("").contains("control"));
+}
+
+TEST_CASE("jump hosts: grab server list's and test's words for the route, the jump host and Remove's warning") {
+    Scratch s;
+    s.write(std::string(main_conf) + "\n[Box]\nhost = 10.0.0.5\nuser = giorgi\nauth = agent\njump = Main\n"
+                                     "\n[Lab]\nhost = 10.0.0.6\nuser = giorgi\nauth = agent\njump = Main\n"
+                                     "\n[Pi]\nhost = pi.invalid\nport = 2222\nuser = u\nauth = agent\njump_only = true\n"
+                                     "\n[Gone]\nhost = 10.0.0.7\nuser = u\nauth = agent\njump = Mian\n");
+    const auto all = s.list();
+    const auto info = [&](std::string_view name) { return *std::ranges::find(all, name, &server_ops::ServerInfo::name); };
+    CHECK(server_ops::route_text(info("Box")) == "through the jump host Main");
+    CHECK(server_ops::route_text(info("Main")).empty());
+    CHECK(server_ops::jump_host_text(info("Main")) == "jump host for Box, Lab");
+    CHECK(server_ops::jump_host_text(info("Pi")) == "jump host only");
+    CHECK(server_ops::jump_host_text(info("Box")).empty());
+    // The test's header names the jump host as -v does; a line grab can't follow is the test's to say.
+    CHECK(server_ops::test_route_text(all, info("Box")) == "through the jump host Main (dragon@jump.invalid:22)");
+    CHECK(server_ops::test_route_text(all, info("Main")).empty());
+    CHECK(server_ops::test_route_text(all, info("Gone")).empty());
+    CHECK_FALSE(info("Gone").unusable.empty());
+    // Remove of the jump host says first who goes through it, and what becomes of them.
+    CHECK(server_ops::remove_warning(s.env(), "Main") ==
+          "Box and Lab go through Main. After removing Main they won't connect until you choose another way for them in "
+          "Edit.");
+    CHECK(server_ops::remove_warning(s.env(), "Box").empty());
+    CHECK(server_ops::remove_warning(s.env(), "Mian") ==
+          "Gone goes through Mian. After removing Mian it won't connect until you choose another way for it in Edit.");
+
+    // Main jump-only too, through a proxy itself.
+    s.write(std::string(main_conf) + "jump_only = true\nproxy = socks5://127.0.0.1:9050\n"
+                                     "\n[Box]\nhost = 10.0.0.5\nuser = giorgi\nauth = agent\njump = Main\n");
+    const auto again = s.list();
+    CHECK(server_ops::jump_host_text(again[0]) == "jump host for Box (jump host only)");
+    CHECK(server_ops::route_text(again[0]) == "through the SOCKS5 proxy 127.0.0.1:9050 (in grab.conf)");
+}
+
+TEST_CASE("jump hosts: a jump line the section alone refuses lists the server as not usable, with its details") {
+    Scratch s;
+    s.write(std::string(main_conf) +
+            "\n[Bad]\nhost = 10.0.0.6\nport = 2222\nuser = giorgi\nauth = agent\nproxy = socks5://127.0.0.1:9050\njump = Main\n"
+            "\n[Self]\nhost = 10.0.0.7\nuser = u\nauth = agent\njump = self\n"
+            "\n[Zone]\nhost = fe80::1%eth0\nuser = u\nauth = agent\njump = Main\n"
+            "\n[Broken]\nhost = 10.0.0.8\nuser = u\nauth = what\njump = Main\n");
+    const auto bad = s.info("Bad");
+    CHECK(bad.error.empty());
+    CHECK(bad.host == "10.0.0.6");
+    CHECK(bad.port == 2222);
+    CHECK(bad.user == "giorgi");
+    CHECK(bad.jump == "Main");
+    CHECK(bad.unusable ==
+          "[Bad] has both a proxy and a jump host: choose one in Edit (a jump host's own proxy carries the first step)");
+    CHECK(s.info("Self").unusable == "[Self] jump = self: a server can't be its own jump host");
+    CHECK(s.info("Zone").unusable == "[Zone] host fe80::1%eth0: an address with a zone can't be reached through a jump host");
+    // Anything else wrong with the section: unreadable as before.
+    CHECK(s.info("Broken").error == "[Broken] auth must be agent, key, password or stored_key, got 'what'");
+    // Its Test says it as not usable, nothing dialled; an Edit starts from its details.
+    const auto tested = server_ops::test_connection(s.env(), "Bad");
+    REQUIRE_MESSAGE(tested.has_value(), tested.error_or(""));
+    CHECK(server_ops::test_lines(*tested) == std::vector<std::string>{"not usable: " + bad.unusable});
+    CHECK_FALSE(tested->grab_ok.has_value());
+    CHECK(server_ops::edit_defaults(bad).host == "10.0.0.6");
+    CHECK(server_ops::test_connection(s.env(), "Broken").error_or("") == s.info("Broken").error);
+}
+
+TEST_CASE("jump hosts: an Edit of a section only its jump line refuses saves from its details, its secrets kept") {
+    Scratch s;
+    constexpr std::string_view bad =
+        "\n[Bad]\nhost = 10.0.0.6\nport = 2222\nuser = giorgi\nauth = {}\nproxy = socks5://127.0.0.1:9050\njump = Main\n{}";
+    const auto bad_login = login("giorgi", "10.0.0.6", 2222);
+    // The route the prompt gives: 1 (directly) or 4 (through Main); never both a proxy and a jump host.
+    const auto edit_to = [&](std::string_view route) {
+        auto wanted = server_ops::edit_defaults(s.info("Bad"));
+        wanted.proxy = proxy::Proxy{};
+        wanted.jump = std::string(route);
+        // ssh-agent with no key file given keeps the one it had (as Enter at the prompt).
+        if (wanted.auth == Auth::agent) wanted.key_file.clear();
+        CHECK_FALSE(server_ops::edit_needs_password(s.info("Bad"), wanted));
+        return server_ops::update_server(s.env(), wanted, std::nullopt, keys_of("10.0.0.6", 2222));
+    };
+    for (const std::string_view route : {"", "Main"}) {
+        CAPTURE(route);
+        // A saved password: Enter at the password keeps it.
+        s.write(std::string(main_conf) + std::format(bad, "password", ""));
+        REQUIRE(passwords::save(s.store(), {{"Bad", {{std::string(passwords::password),
+                                                       passwords::Secret{.binding = bad_login, .value = "fake-pw"}}}}}));
+        CHECK(s.info("Bad").secret_saved == true);
+        const auto saved = edit_to(route);
+        REQUIRE_MESSAGE(saved.has_value(), saved.error_or(""));
+        CHECK(passwords::value_for(s.secrets(), "Bad", passwords::password, bad_login) == "fake-pw");
+        CHECK(s.info("Bad").jump == route);
+        CHECK(s.info("Bad").unusable.empty());
+        CHECK_FALSE(section_of(s.text(), "Bad").contains("proxy = socks5"));
+
+        // A key kept in grab's store: offered and saved as it is.
+        s.write(std::string(main_conf) + std::format(bad, "stored_key", ""));
+        REQUIRE(passwords::save(s.store(), {{"Bad", {{std::string(passwords::key_pem),
+                                                       passwords::Secret{.binding = bad_login, .value = "fake-pem"}}}}}));
+        CHECK(s.info("Bad").auth == Auth::stored_key);
+        const auto stored = edit_to(route);
+        REQUIRE_MESSAGE(stored.has_value(), stored.error_or(""));
+        CHECK(passwords::value_for(s.secrets(), "Bad", passwords::key_pem, bad_login) == "fake-pem");
+        CHECK(section_of(s.text(), "Bad").contains("\nauth = stored_key\n"));
+
+        // ssh-agent with its key file, and what the server answered before: all kept.
+        s.write(std::string(main_conf) +
+                std::format(bad, "agent", "key_file = C:/keys/bad.pub\nmd5sum_command = md5sum\npath_override = /srv\n"));
+        REQUIRE(passwords::save(s.store(), {}));
+        const auto agent = edit_to(route);
+        REQUIRE_MESSAGE(agent.has_value(), agent.error_or(""));
+        const auto section = section_of(s.text(), "Bad");
+        CHECK(section.contains("\nkey_file = C:/keys/bad.pub\n"));
+        CHECK(section.contains("\nmd5sum_command = md5sum\n"));
+        CHECK(section.contains("\npath_override = /srv\n"));
+    }
 }
 
 TEST_CASE("jump hosts: a jump-only server's Test only logs in, and its line says so") {

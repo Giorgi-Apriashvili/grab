@@ -2015,9 +2015,18 @@ TEST_CASE("proxies: grab server edit's questions with Enter throughout keep a pr
         .secret = [](std::string_view) -> std::optional<std::string> { return std::string(); },
         .say = [&](std::string_view line) { said.emplace_back(line); },
     };
-    wanted.proxy = server_prompt::ask_proxy(enter, server_ops::edit_proxy(env, "box"), wanted);
-    REQUIRE(wanted.proxy.has_value());
-    CHECK(*wanted.proxy == socks(9, "fake-user"));
+    const server_prompt::Jumps jumps{
+        .offer = server_ops::edit_jump(env, "box"),
+        .check = [&](std::string_view jump) { return server_ops::check_jump(env, "box", jump); },
+    };
+    const auto chosen = server_prompt::ask_route(enter, server_ops::edit_proxy(env, "box"), jumps, wanted);
+    REQUIRE(chosen.has_value());
+    const auto route = chosen.value_or(server_prompt::Route{});
+    CHECK(route.jump.empty());
+    CHECK_FALSE(route.jump_only.has_value()); // nothing goes through box: not asked
+    wanted.proxy = route.proxy;
+    wanted.jump = route.jump;
+    CHECK(route.proxy == socks(9, "fake-user"));
     CHECK(said.size() == 1); // that it is kept in grab's store
     const auto done = server_ops::update_server(env, wanted, std::nullopt, std::nullopt);
     REQUIRE_MESSAGE(done.has_value(), done.error_or(""));

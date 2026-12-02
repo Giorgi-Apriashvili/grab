@@ -84,6 +84,15 @@ inline constexpr std::string_view rclone_prefix = "rclone.";
 // A section's connection details, checked (check below). nullopt when it has no `host`: a section
 // of grab 0.19 and before, whose server is still in rclone.conf until the import moves it.
 [[nodiscard]] std::expected<std::optional<Connection>, std::string> parse(const ini::Section& section);
+// A section that only its `jump` line keeps from being read (check's refusals of it: the server
+// itself, beside a proxy, to an address with a zone): its details, that line in them, and the first
+// refusal, so that `grab server list`, Test and the window show the server as not usable with its
+// reason rather than as unreadable (JUMPHOSTS.md 1b). nullopt for any other section.
+struct JumpRefused {
+    Connection connection;
+    std::string why;
+};
+[[nodiscard]] std::optional<JumpRefused> jump_refused(const ini::Section& section);
 
 // The grab.conf lines of `c`, keys in the order above, then its rclone.<key> lines; blank ones
 // left out.

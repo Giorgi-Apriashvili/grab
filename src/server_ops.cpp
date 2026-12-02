@@ -1,5 +1,6 @@
 #include "server_ops.hpp"
 
+#include "config.hpp"
 #include "conn_budget.hpp"
 #include "engine.hpp"
 #include "file_list.hpp"
@@ -23,6 +24,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cstddef>
 #include <format>
 #include <functional>
 #include <map>
@@ -85,6 +87,27 @@ std::expected<std::optional<server_conf::Connection>, std::string> connection_in
     const auto* section = doc->find(name);
     if (section == nullptr) return std::nullopt;
     return server_conf::parse(*section);
+}
+
+// connection_in, and for a section only its `jump` line keeps from being read (beside a proxy,
+// itself, a zone: server_conf::jump_refused) its details with that refusal, so that the list, Test
+// and Edit's save all start from the details the section holds.
+struct Details {
+    std::expected<std::optional<server_conf::Connection>, std::string> connection;
+    std::string refused;
+};
+
+Details details_in(std::string_view text, std::string_view name) {
+    Details out{.connection = connection_in(text, name), .refused = {}};
+    if (out.connection) return out;
+    const auto doc = ini::parse(text);
+    if (const auto* section = doc ? doc->find(name) : nullptr) {
+        if (auto r = server_conf::jump_refused(*section)) {
+            out.connection = std::optional(std::move(r->connection));
+            out.refused = std::move(r->why);
+        }
+    }
+    return out;
 }
 
 std::vector<std::string> section_names(const Env& env) {
@@ -393,27 +416,39 @@ std::vector<std::string> going_through(const Env& env, std::string_view name) {
     return doc ? going_through(*doc, name) : std::vector<std::string>{};
 }
 
-// The jump host a save of server `s` gives it (s.jump, not blank): its section's name as spelled (as
-// section names match), or why it can't be (no such server; itself; one that goes through another,
-// as grab takes one jump host; `s` being another server's jump host).
-std::expected<std::string, std::string> saved_jump(const Env& env, const servers::NewServer& s) {
-    const std::string& name = s.name;
-    const std::string jump = s.jump.value_or("");
-    const auto as_written = std::ranges::find(env.cfg.remotes, jump, &RemoteSettings::name);
-    const auto found = as_written != env.cfg.remotes.end()
+// The saved server called `name` as section names match: as written, else ignoring case (no two may
+// differ only in case); nullptr when there's none.
+const RemoteSettings* named_server(const GrabConfig& cfg, std::string_view name) {
+    const auto as_written = std::ranges::find(cfg.remotes, name, &RemoteSettings::name);
+    const auto found = as_written != cfg.remotes.end()
                            ? as_written
-                           : std::ranges::find_if(env.cfg.remotes, [&](const RemoteSettings& r) {
-                                 return server_conf::same_ignoring_case(r.name, jump);
+                           : std::ranges::find_if(cfg.remotes, [&](const RemoteSettings& r) {
+                                 return server_conf::same_ignoring_case(r.name, name);
                              });
-    if (found == env.cfg.remotes.end()) return util::failf("jump: there's no server called {}", jump);
-    if (server_conf::same_ignoring_case(found->name, name)) return util::fail("jump: a server can't be its own jump host");
+    return found != cfg.remotes.end() ? &*found : nullptr;
+}
+
+// "Box goes through Main, so Main connects directly or through a proxy": why server `name`, which
+// `others` go through, can't go through a jump host itself (one hop).
+std::string others_go_through_text(const std::vector<std::string>& others, std::string_view name) {
+    return std::format("{} {} through {}, so {} connects directly or through a proxy", util::join(others, ", "),
+                       others.size() == 1 ? "goes" : "go", name, name);
+}
+
+// The jump host `jump` (not blank) a save gives server `name`: its section's name as spelled (as
+// section names match), or why it can't be (no such server; itself; one that goes through another,
+// as grab takes one jump host; `name` being another server's jump host), the reason alone (a save
+// says it as the field's: "jump: ...").
+std::expected<std::string, std::string> saved_jump(const Env& env, std::string_view name, std::string_view jump) {
+    // Itself first, as the load has it (engine::jump_context): a new server isn't saved yet.
+    if (server_conf::same_ignoring_case(jump, name)) return util::fail("a server can't be its own jump host");
+    const auto* found = named_server(env.cfg, jump);
+    if (found == nullptr) return util::failf("there's no server called {}", jump);
     if (const auto others = going_through(env, name); !others.empty()) {
-        return util::failf("jump: {} {} through {}, so {} connects directly or through a proxy", util::join(others, ", "),
-                           others.size() == 1 ? "goes" : "go", name, name);
+        return util::fail(others_go_through_text(others, name));
     }
     if (const std::string further = line_jump(env, found->name); !further.empty()) {
-        return util::failf("jump: {} goes through {} itself, and grab takes one jump host: choose {}, or connect {} "
-                           "directly",
+        return util::failf("{} goes through {} itself, and grab takes one jump host: choose {}, or connect {} directly",
                            found->name, further, further, found->name);
     }
     return found->name;
@@ -647,7 +682,9 @@ std::vector<ServerInfo> list_servers(const Env& env) {
         info.bind = s.bind;
         info.connect_timeout = s.connect_timeout;
         info.io_timeout = s.io_timeout;
-        auto c = connection_in(env.grab_text, s.name);
+        // A section only its `jump` line keeps from being read (beside a proxy, itself, a zone): its
+        // details, and the refusal said as every refusal is, not as a section grab can't read.
+        auto [c, refused] = details_in(env.grab_text, s.name);
         if (!c) {
             info.error = c.error();
         } else if (!*c) {
@@ -684,6 +721,8 @@ std::vector<ServerInfo> list_servers(const Env& env) {
             info.jump = conn.jump;
             if (!info.guard.empty()) {
                 info.unusable = guard::text(s.name, info.guard);
+            } else if (!refused.empty()) {
+                info.unusable = std::move(refused);
             } else if (!conn.jump.empty() && doc) {
                 // As every connection checks it (engine::make_context): a line grab can't follow.
                 info.unusable = engine::make_context(env.cfg, s, conn, env.grab_conf, &*doc).jump_refused;
@@ -1158,8 +1197,8 @@ std::expected<std::string, std::string> add_server(const Env& loaded, const serv
     }
     // Its jump host, as that server's section spells it (JUMPHOSTS.md 3.9).
     if (s.jump && !s.jump->empty()) {
-        auto jump = saved_jump(env, s);
-        if (!jump) return util::fail(jump.error());
+        auto jump = saved_jump(env, s.name, *s.jump);
+        if (!jump) return util::fail("jump: " + jump.error());
         c.jump = std::move(*jump);
     }
     if (auto bad = server_conf::check(s.name, c); !bad.empty()) return util::fail(bad.front());
@@ -1275,6 +1314,59 @@ ProxyOffer edit_proxy(const Env& env, std::string_view name, const std::expected
     return out;
 }
 
+JumpOffer edit_jump(const Env& env, std::string_view name) {
+    JumpOffer out;
+    const auto* self = find_server(env.cfg, name);
+    const auto doc = ini::parse(env.grab_text);
+    const auto jump_of = [&](std::string_view server) {
+        const auto* section = doc ? doc->find(server) : nullptr;
+        return section != nullptr ? std::string(util::trim(section->get("jump").value_or(""))) : std::string();
+    };
+    // Its line, in the jump host's own spelling when it names a saved server.
+    out.jump = jump_of(name);
+    if (const auto* j = named_server(env.cfg, out.jump); j != nullptr && !out.jump.empty()) out.jump = j->name;
+    out.jump_only = self != nullptr && self->jump_only;
+    // No line, but a jump host was chosen for it (grab's own copy kept, as fetch_jump finds it).
+    if (out.jump.empty()) {
+        if (const auto store = passwords::load(env.passwords)) {
+            const auto* copy = passwords::find(*store, name, guard::jump_copy_key);
+            if (copy != nullptr && guard::own_jump_copy(copy->value, std::nullopt)) {
+                out.lost = std::format("[{}] has a jump host kept in grab's store but no jump line in grab.conf: choose "
+                                       "its jump host (4), or Directly (1)",
+                                       name);
+            }
+        }
+    }
+    const auto others = doc ? going_through(*doc, name) : std::vector<std::string>{};
+    out.asks_jump_only = self != nullptr && (!others.empty() || out.jump_only);
+    // The servers it could go through: not itself, nor one that goes through another (one hop).
+    for (const auto& r : env.cfg.remotes) {
+        if (!server_conf::same_ignoring_case(r.name, name) && jump_of(r.name).empty()) out.servers.push_back(r.name);
+    }
+    if (!others.empty()) {
+        out.why_not = others_go_through_text(others, name);
+    } else if (out.servers.empty()) {
+        out.why_not = "there's no saved server to go through yet (one that connects directly or through a proxy): add "
+                      "the jump host first with grab server add";
+    } else if (self != nullptr && self->bind) {
+        // The first hop leaves this PC from the jump host (3.9): a bind is the jump host's.
+        out.why_not = std::format("{} has a bind line, and through a jump host its connections leave this PC through "
+                                  "the jump host: set bind on the jump host instead (take it out of [{}] with grab "
+                                  "config)",
+                                  name, name);
+    }
+    return out;
+}
+
+std::expected<std::string, std::string> check_jump(const Env& env, std::string_view name, std::string_view jump) {
+    if (auto why = server_conf::check_value(jump)) return util::fail(*why);
+    auto named = saved_jump(env, name, jump);
+    if (!named) return named;
+    // As the host-key fetch through it finds it (3.4): one grab connects to, its key trusted.
+    if (auto via = fetch_jump(env, name, *named); !via) return util::fail(via.error());
+    return named;
+}
+
 bool edit_needs_host_key(const ServerInfo& current, const servers::NewServer& wanted) {
     return !current.error.empty() || !current.host_key_pinned || current.host != wanted.host ||
            current.port != wanted.port;
@@ -1296,8 +1388,9 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
     const auto* settings = find_server(env.cfg, wanted.name);
     if (settings == nullptr) return util::failf("no server called {} in grab.conf", wanted.name);
     if (auto problem = check_server(wanted)) return util::failf("{}: {}", problem->field, problem->why);
-    // Details that can't be read are replaced, as if there were none.
-    const auto read = connection_in(env.grab_text, wanted.name);
+    // Details that can't be read are replaced, as if there were none; those only the `jump` line
+    // keeps from being read are what the save compares with (the password, key and agent key kept).
+    const auto read = details_in(env.grab_text, wanted.name).connection;
     const std::optional<server_conf::Connection> current = read ? *read : std::nullopt;
     const bool typed = secret && !secret->empty();
     // The `proxy` line, read whatever else of the section can't be: one grab can't read stops the
@@ -1346,8 +1439,8 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
     if (wanted.jump) {
         next.jump.clear();
         if (!wanted.jump->empty()) {
-            auto jump = saved_jump(env, wanted);
-            if (!jump) return util::fail(jump.error());
+            auto jump = saved_jump(env, wanted.name, *wanted.jump);
+            if (!jump) return util::fail("jump: " + jump.error());
             next.jump = std::move(*jump);
         }
     } else if (const auto it = std::ranges::find_if(
@@ -1645,13 +1738,50 @@ std::string host_key_text(const ServerInfo& s) {
 }
 
 std::string route_text(const ServerInfo& s) {
-    if (s.proxy.kind == proxy::Kind::none) return {};
-    if (s.proxy_from == guard::ProxyFrom::kept) {
-        return std::format("through {} (kept in grab's store: from rclone, or a proxy line since removed; grab server "
-                           "edit {} writes it into grab.conf)",
-                           proxy::said(s.proxy), s.name);
+    std::vector<std::string> parts;
+    if (s.proxy.kind != proxy::Kind::none && s.proxy_from == guard::ProxyFrom::kept) {
+        parts.push_back(std::format("through {} (kept in grab's store: from rclone, or a proxy line since removed; grab "
+                                    "server edit {} writes it into grab.conf)",
+                                    proxy::said(s.proxy), s.name));
+    } else if (s.proxy.kind != proxy::Kind::none) {
+        parts.push_back(std::format("through {} (in grab.conf)", proxy::said(s.proxy)));
     }
-    return std::format("through {} (in grab.conf)", proxy::said(s.proxy));
+    if (!s.jump.empty()) parts.push_back("through the jump host " + s.jump);
+    return util::join(parts, ", ");
+}
+
+std::string jump_host_text(const ServerInfo& s) {
+    if (s.jump_for.empty()) return s.jump_only ? "jump host only" : "";
+    return std::format("jump host for {}{}", util::join(s.jump_for, ", "), s.jump_only ? " (jump host only)" : "");
+}
+
+std::string test_route_text(const std::vector<ServerInfo>& all, const ServerInfo& s) {
+    if (!s.jump.empty()) {
+        if (!s.unusable.empty()) return {};
+        // Named as the load matches it: as written, else ignoring case.
+        auto j = std::ranges::find(all, s.jump, &ServerInfo::name);
+        if (j == all.end()) {
+            j = std::ranges::find_if(all, [&](const ServerInfo& i) { return server_conf::same_ignoring_case(i.name, s.jump); });
+        }
+        if (j == all.end() || !j->error.empty()) return "through the jump host " + s.jump;
+        return std::format("through the jump host {} ({}@{})", j->name, j->user, proxy::address(j->host, j->port));
+    }
+    return s.proxy.kind == proxy::Kind::none ? std::string() : "through " + proxy::said(s.proxy);
+}
+
+std::string remove_warning(const Env& env, std::string_view name) {
+    const auto others = going_through(env, name);
+    if (others.empty()) return {};
+    // "Box", "Box and Lab", "Box, Lab and Pi".
+    std::string who;
+    for (std::size_t i = 0; i < others.size(); ++i) {
+        if (i > 0) who += i + 1 == others.size() ? " and " : ", ";
+        who += others[i];
+    }
+    const bool one = others.size() == 1;
+    return std::format("{} {} through {}. After removing {} {} won't connect until you choose another way for {} in "
+                       "Edit.",
+                       who, one ? "goes" : "go", name, name, one ? "it" : "they", one ? "it" : "them");
 }
 
 namespace {
@@ -1881,7 +2011,13 @@ std::expected<TestResult, std::string> test_connection(const Env& env, std::stri
                                                        std::stop_token stop) {
     const auto* s = find_server(env.cfg, name);
     if (s == nullptr) return util::failf("no server called {} in grab.conf", name);
-    auto c = connection_in(env.grab_text, name);
+    auto [c, refused] = details_in(env.grab_text, name);
+    if (!refused.empty()) {
+        // A `jump` line the section alone refuses: not usable, as list_servers says it.
+        TestResult result;
+        result.unusable = std::move(refused);
+        return result;
+    }
     if (!c) return util::fail(c.error());
     if (!*c) {
         return util::failf("[{}] has no connection details in grab.conf: fill them in with Edit (grab server edit {})",

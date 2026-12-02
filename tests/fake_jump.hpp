@@ -128,6 +128,8 @@ public:
     // What happened (under mutex).
     int reads_waited = 0; // reads that answered `again` (reads_wait_until)
     int logins = 0;
+    int logging_in = 0;      // logins under way now
+    int most_logging_in = 0; // the most under way at once
     int opens_done = 0;
     std::vector<std::pair<std::string, int>> asked; // each open answered (done or refused): host, port
     int bad_windows = 0; // opens that didn't offer jump::window
@@ -418,6 +420,7 @@ inline std::function<std::unique_ptr<jump::Session>(const ssh::Jump&)> FakeJumpH
         {
             std::scoped_lock lock(host->mutex);
             ++host->logins;
+            host->most_logging_in = std::max(host->most_logging_in, ++host->logging_in);
             delay = host->login_delay;
             until_closing = host->login_until_closing;
             if (!host->login_errors.empty()) {
@@ -428,6 +431,10 @@ inline std::function<std::unique_ptr<jump::Session>(const ssh::Jump&)> FakeJumpH
         const auto until = FakeJumpHost::Clock::now() + delay;
         while ((until_closing || FakeJumpHost::Clock::now() < until) && !ssh::connections_closing()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        {
+            std::scoped_lock lock(host->mutex);
+            --host->logging_in;
         }
         if (ssh::connections_closing()) throw ssh::closing_error();
         if (error) throw *error;

@@ -339,6 +339,26 @@ TEST_CASE("notices: what keeps grab off a server, named but never quoted") {
     CHECK(n[2].flag == "RCLONE_SFTP_USE_FSTAT");
 }
 
+TEST_CASE("notices: grab server list leaves out the guard's, which each server's not usable line says; other commands don't") {
+    // grab's copy of a jump host kept in the store with no jump line (JUMPHOSTS.md 3.9), and a note
+    // that isn't the guard's.
+    const passwords::Binding box{.user = "u", .host = "Box.example", .port = 22};
+    notices::Extras extras{
+        {"Box", {{"ssh", guard::jump_copy({.user = "dragon", .host = "jump.example", .port = 22}, true, box)}}}};
+    const auto n = notices_of(section("Box", "engine = rclone\n"), extras);
+    REQUIRE(n.size() == 2);
+    CHECK(n[0].key == "ignored:engine");
+    CHECK(n[1].key == "guard");
+    CHECK(n[1].text.contains("has a jump host kept in grab's store but no jump line in grab.conf"));
+    const auto listed = notices::before_server_command("list", n);
+    REQUIRE(listed.size() == 1);
+    CHECK(listed[0].key == "ignored:engine");
+    for (const char* other : {"add", "edit", "test", "trust", "remove"}) {
+        CAPTURE(other);
+        CHECK(notices::before_server_command(other, n) == n);
+    }
+}
+
 TEST_CASE("notices: a server that connects through the proxy rclone had for it again says so once (decision 4)") {
     const auto doc = ini::parse(section("Box") + section("Web") + section("Two") + section("Lined", "proxy = http://p.example:3128\n") +
                                 section("Fstat", "rclone.use_fstat = true\n"));

@@ -163,14 +163,14 @@ inline constexpr std::string_view open_not_answered = "Channel open not answered
 // wait for; kept after the last tunnel for the linger) opens a direct-tcpip channel to host:port,
 // one open at a time, and its pump copies the pair's pump_end to and from it. An open to another
 // server goes through a login of its own, so one that never answers holds up no other server's;
-// that login waits for the outcome of another server's first login still under way, so servers
-// starting together try a refused login once. `connect_timeout` covers the onward hop, from the
-// moment the jump host's login is ready until the channel is open (0: no limit). Throws ssh::Error
-// (3.6, 3.13): the jump host's own login failing (a fatal one kept until forget_failure: every
-// request, for any server behind it, gets it without a new login; an untrusted host key named for
-// `jump.server`), the channel refused, not answered in time, the login lost (a request on a login
-// that was up before it is tried once more on a new one), closing_error once the program is
-// closing. An address with a zone is refused.
+// that login waits for another server's first login only while none of that jump host is up yet, so
+// servers starting together try a refused login once; once one is up the others log in at once.
+// `connect_timeout` covers the onward hop, from the moment the jump host's login is ready until the
+// channel is open (0: no limit). Throws ssh::Error (3.6, 3.13): the jump host's own login failing
+// (a fatal one kept until forget_failure: every request, for any server behind it, gets it without
+// a new login; an untrusted host key named for `jump.server`), the channel refused, not answered in
+// time, the login lost (a request on a login that was up before it is tried once more on a new
+// one), closing_error once the program is closing. An address with a zone is refused.
 [[nodiscard]] std::uintptr_t tunnel(const ssh::Jump& jump, std::string_view host, int port,
                                     std::chrono::milliseconds connect_timeout);
 

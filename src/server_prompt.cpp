@@ -1,8 +1,11 @@
 #include "server_prompt.hpp"
 
 #include "guard.hpp"
+#include "proxy.hpp"
 #include "server_conf.hpp"
+#include "server_ops.hpp"
 #include "servers.hpp"
+#include "util.hpp"
 
 #include <algorithm>
 #include <format>
@@ -28,40 +31,14 @@ std::optional<std::string> ask_until(const Console& io, std::string_view prompt,
     }
 }
 
-} // namespace
-
-std::optional<proxy::Proxy> ask_proxy(const Console& io, const server_ops::ProxyOffer& offer,
-                                      const servers::NewServer& s) {
+// The proxy's own questions once its kind is chosen: its address, its user and, with a user, its
+// password; `offered` (nullptr: none) gives the defaults, and its password is kept with Enter while
+// `password_saved` and the kind, address and user stay the offered ones.
+std::optional<proxy::Proxy> ask_proxy_details(const Console& io, const proxy::Proxy* offered, bool password_saved,
+                                              proxy::Kind kind, std::string_view server) {
     using proxy::Kind;
-    const std::string_view server = s.name;
-    const std::string_view host = s.host;
-    const proxy::Proxy* const offered = offer.proxy ? &*offer.proxy : nullptr;
-    if (offered == nullptr && !offer.why.empty()) io.say("  " + offer.why);
-    if (offered != nullptr && offer.from == guard::ProxyFrom::kept) {
-        io.say(std::format("  {} goes through {}, kept in grab's store (from rclone, or a proxy line since removed): "
-                           "Enter keeps it, and the save writes it into grab.conf",
-                           server, proxy::said(*offered)));
-    }
-    const std::string_view was = offered == nullptr                ? ""
-                                 : offered->kind == Kind::socks5 ? "2"
-                                 : offered->kind == Kind::http   ? "3"
-                                                                 : "1";
-    auto how = ask_until(io, "Connect  1) directly  2) through a SOCKS5 proxy  3) through an HTTP proxy", was,
-                         [&](const std::string& v) -> std::optional<std::string> {
-                             if (v != "1" && v != "2" && v != "3") return "1, 2 or 3";
-                             // A proxy takes the server's name or address as it is (3.8).
-                             if (v != "1" && host.contains('%')) {
-                                 return std::format("the host {} is an address with a zone, which can't go through a "
-                                                    "proxy: choose 1",
-                                                    host);
-                             }
-                             return std::nullopt;
-                         });
-    if (!how) return std::nullopt;
-    if (*how == "1") return proxy::Proxy{};
-
     proxy::Proxy p;
-    p.kind = *how == "2" ? Kind::socks5 : Kind::http;
+    p.kind = kind;
     const bool had = offered != nullptr && offered->kind != Kind::none;
     // Each answer the check takes goes into `p`, so `p` holds the last one when the asking ends.
     auto address = ask_until(io, "Proxy host:port", had ? proxy::address(offered->host, offered->port) : "",
@@ -93,7 +70,7 @@ std::optional<proxy::Proxy> ask_proxy(const Console& io, const server_ops::Proxy
 
     // The saved password goes on only to the proxy and user it was typed for (as update_server
     // keeps it).
-    const bool keeps = offer.password_saved && had && offered->kind == p.kind && offered->host == p.host &&
+    const bool keeps = password_saved && had && offered->kind == p.kind && offered->host == p.host &&
                        offered->port == p.port && offered->user == p.user;
     for (;;) {
         auto typed = io.secret(keeps ? "Proxy password (not shown; Enter keeps the saved one)"
@@ -107,6 +84,106 @@ std::optional<proxy::Proxy> ask_proxy(const Console& io, const server_ops::Proxy
         p.password = std::move(*typed);
         return p;
     }
+}
+
+// The jump host's name, asked until `jumps.check` takes one; `def` the offered one. Its name as its
+// section spells it, or nullopt when the input ran out.
+std::optional<std::string> ask_jump_host(const Console& io, const Jumps& jumps, std::string_view def) {
+    const auto& servers = jumps.offer.servers;
+    const std::string prompt = servers.empty() ? std::string("Jump host (a saved server)")
+                                               : std::format("Jump host (a saved server: {})", util::join(servers, ", "));
+    std::string named;
+    auto answer = ask_until(io, prompt, def, [&](const std::string& v) -> std::optional<std::string> {
+        if (v.empty()) return "give the name of a saved server";
+        auto checked = jumps.check(v);
+        if (!checked) return checked.error();
+        named = std::move(*checked);
+        return std::nullopt;
+    });
+    if (!answer) return std::nullopt;
+    return named;
+}
+
+} // namespace
+
+std::optional<Route> ask_route(const Console& io, const server_ops::ProxyOffer& offer, const Jumps& jumps,
+                               const servers::NewServer& s) {
+    using proxy::Kind;
+    const std::string_view server = s.name;
+    const std::string_view host = s.host;
+    const server_ops::JumpOffer& j = jumps.offer;
+    // A proxy and a jump host both (refused, 3.8): nothing is offered, one has to be chosen.
+    const bool both = offer.proxy && offer.proxy->kind != Kind::none && !j.jump.empty();
+    const proxy::Proxy* const offered = offer.proxy && !both ? &*offer.proxy : nullptr;
+    // No jump line, but a jump host was chosen for it (grab refuses it rather than go around one):
+    // nothing is offered either, so Enter never takes it directly.
+    const bool lost = !j.lost.empty() && (offered == nullptr || offered->kind == Kind::none);
+    if (both) {
+        io.say("  " + server_conf::jump_and_proxy_text(server));
+    } else if (lost) {
+        io.say("  " + j.lost);
+    } else if (offered == nullptr && !offer.why.empty()) {
+        io.say("  " + offer.why);
+    }
+    if (offered != nullptr && offer.from == guard::ProxyFrom::kept) {
+        io.say(std::format("  {} goes through {}, kept in grab's store (from rclone, or a proxy line since removed): "
+                           "Enter keeps it, and the save writes it into grab.conf",
+                           server, proxy::said(*offered)));
+    }
+    const std::string_view was = offered == nullptr || lost      ? ""
+                                 : offered->kind == Kind::socks5 ? "2"
+                                 : offered->kind == Kind::http   ? "3"
+                                 : !j.jump.empty()               ? "4"
+                                                                 : "1";
+    auto how = ask_until(io,
+                         "Connect  1) directly  2) through a SOCKS5 proxy  3) through an HTTP proxy  4) through another "
+                         "server (jump host)",
+                         was, [&](const std::string& v) -> std::optional<std::string> {
+                             if (v != "1" && v != "2" && v != "3" && v != "4") return "1, 2, 3 or 4";
+                             // A proxy, and a jump host, take the server's name or address as it is
+                             // (3.8): a zone means nothing there.
+                             if (v == "4" && host.contains('%')) {
+                                 return std::format("the host {} is an address with a zone, which can't be reached "
+                                                    "through a jump host: choose 1",
+                                                    host);
+                             }
+                             if (v == "4" && !j.why_not.empty()) return j.why_not;
+                             if (v != "1" && v != "4" && host.contains('%')) {
+                                 return std::format("the host {} is an address with a zone, which can't go through a "
+                                                    "proxy: choose 1",
+                                                    host);
+                             }
+                             return std::nullopt;
+                         });
+    if (!how) return std::nullopt;
+
+    Route out;
+    if (*how == "4") {
+        auto named = ask_jump_host(io, jumps, was == "4" ? std::string_view(j.jump) : std::string_view());
+        if (!named) return std::nullopt;
+        out.jump = std::move(*named);
+    } else if (*how != "1") {
+        auto p = ask_proxy_details(io, offered, offer.password_saved, *how == "2" ? Kind::socks5 : Kind::http, server);
+        if (!p) return std::nullopt;
+        out.proxy = std::move(*p);
+    }
+
+    // Only of a server others go through, or one that is jump-only already (decision 5); Enter
+    // keeps what it is.
+    if (j.asks_jump_only) {
+        auto only = ask_until(io,
+                              std::format("Only a jump host for other servers (kept out of searches and downloads)? {}",
+                                          j.jump_only ? "[Y/n]" : "[y/N]"),
+                              "", [](const std::string& v) -> std::optional<std::string> {
+                                  const auto a = util::to_lower(v);
+                                  if (a.empty() || a == "y" || a == "yes" || a == "n" || a == "no") return std::nullopt;
+                                  return "y or n";
+                              });
+        if (!only) return std::nullopt;
+        const auto a = util::to_lower(*only);
+        out.jump_only = a.empty() ? j.jump_only : a == "y" || a == "yes";
+    }
+    return out;
 }
 
 } // namespace grab::server_prompt

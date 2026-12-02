@@ -33,6 +33,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -97,5 +98,10 @@ using Moved = std::set<std::string, std::less<>>;
 // for_config, then take_new in the configuration's notices.json: those not shown yet (every one
 // when that can't be saved: said every time rather than never), none when they can't be read.
 [[nodiscard]] std::vector<Notice> take_fresh(const std::filesystem::path& grab_conf);
+
+// Of `fresh` (take_new's), those `grab server COMMAND` prints before its own lines: every one but,
+// for `list`, the guard's reasons (key "guard"), which the "not usable" line under each server says
+// itself: said once, not twice (JUMPHOSTS.md chunk 1b). They count as shown either way.
+[[nodiscard]] std::vector<Notice> before_server_command(std::string_view command, const std::vector<Notice>& fresh);
 
 } // namespace grab::notices

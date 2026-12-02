@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <format>
 #include <system_error>
+#include <utility>
 
 #ifdef _WIN32
 #include <windows.h> // IWYU pragma: keep (CompareStringOrdinal)
@@ -122,6 +123,21 @@ std::expected<std::optional<Connection>, std::string> parse(const ini::Section& 
     }
     if (const auto problems = check(name, c); !problems.empty()) return util::fail(problems.front());
     return c;
+}
+
+std::optional<JumpRefused> jump_refused(const ini::Section& section) {
+    auto jump = nonblank(section, "jump");
+    if (!jump) return std::nullopt;
+    // Read without it: any other problem keeps the section unreadable, as parse says.
+    ini::Section without = section;
+    without.values.erase("jump");
+    auto read = parse(without);
+    if (!read || !*read) return std::nullopt;
+    Connection c = std::move(**read);
+    c.jump = std::move(*jump);
+    auto problems = check(section.name, c);
+    if (problems.empty()) return std::nullopt; // it reads as it is
+    return JumpRefused{.connection = std::move(c), .why = std::move(problems.front())};
 }
 
 std::vector<std::pair<std::string, std::string>> lines(const Connection& c) {

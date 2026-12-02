@@ -862,9 +862,14 @@ TEST_CASE("jump: servers that start during one refused login of the jump host sh
         }
     }
     for (const auto& s : said) CHECK(s == "the jump host Main refused the login (u): it refused the password");
-    host->with([](test::FakeJumpHost& h) { CHECK(h.logins == 1); });
+    host->with([](test::FakeJumpHost& h) {
+        CHECK(h.logins == 1);
+        CHECK(h.most_logging_in == 1);
+        h.most_logging_in = 0;
+    });
 
-    // A login that works: each server then has its own (decision 7), made once that first one is up.
+    // A login that works: each server then has its own (decision 7), made once that first one is up,
+    // and those log in at once, not one after another (a login up says the jump host takes them).
     jump::forget_failure(fake_jump().target);
     {
         std::vector<std::jthread> threads;
@@ -880,7 +885,11 @@ TEST_CASE("jump: servers that start during one refused login of the jump host sh
         }
     }
     for (const auto& s : said) CHECK(s == "opened");
-    host->with([](test::FakeJumpHost& h) { CHECK(h.logins == 4); });
+    host->with([](test::FakeJumpHost& h) {
+        CHECK(h.logins == 4);
+        // The first alone, then the other two together.
+        CHECK(h.most_logging_in == 2);
+    });
     CHECK(jump::logins() == 3);
 }
 

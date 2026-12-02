@@ -55,19 +55,26 @@ Commands:
   config               open grab.conf in your editor: [grab] editor, then $VISUAL, then
                        $EDITOR, else notepad. The file is created from the example if missing.
   server list          the configured servers: login, how it logs in, whether a password is
-                       saved, lookup method, whether its host key is pinned, the proxy it
-                       goes through, and why grab doesn't connect to one it can't use
-  server add [NAME]    set up a server step by step (host, login, proxy, host key, search
-                       roots); writes grab.conf (passwords to grab's encrypted store), then
-                       tests it. A proxy is SOCKS5 or HTTP, with or without a user name; grab
-                       never goes around it, and the proxy looks up the server's name
+                       saved, lookup method, whether its host key is pinned, the proxy or
+                       jump host it goes through, the servers that go through it, and why
+                       grab doesn't connect to one it can't use
+  server add [NAME]    set up a server step by step (host, login, proxy or jump host, host
+                       key, search roots); writes grab.conf (passwords to grab's encrypted
+                       store), then tests it. A proxy is SOCKS5 or HTTP, with or without a
+                       user name; grab never goes around it, and the proxy looks up the
+                       server's name. A jump host is another saved server, trusted first:
+                       grab logs in to it and connects onward from there, never directly
   server edit NAME     the same questions, the current answers as defaults; Enter keeps the
                        saved password while user, host and port stay the same, and the
-                       proxy's while the proxy and its user stay the same
-  server test NAME     log in as downloads, searches and verification do (through its proxy),
-                       and list its home
-  server trust NAME    fetch (through its proxy), confirm and pin a server's host key
-  server remove NAME   delete a server from grab.conf, its saved password and host keys
+                       proxy's while the proxy and its user stay the same. A server others
+                       go through can be made a jump host only (kept out of searches and
+                       downloads)
+  server test NAME     log in as downloads, searches and verification do (through its proxy
+                       or jump host), and list its home; a jump host only: the login alone
+  server trust NAME    fetch (through its proxy or jump host), confirm and pin a server's
+                       host key
+  server remove NAME   delete a server from grab.conf, its saved password and host keys; the
+                       servers going through it are named first (refused until edited)
   upload LOCAL... REMOTE_DIR
                        send files and folders to the server folder REMOTE_DIR (see above)
   update               install the latest GitHub release over this copy (Windows), after

@@ -570,4 +570,13 @@ std::vector<Notice> take_fresh(const std::filesystem::path& grab_conf) {
     return fresh ? std::move(*fresh) : std::move(*all);
 }
 
+std::vector<Notice> before_server_command(std::string_view command, const std::vector<Notice>& fresh) {
+    std::vector<Notice> out;
+    for (const auto& n : fresh) {
+        if (command == "list" && n.key == "guard") continue; // its "not usable" line says it
+        out.push_back(n);
+    }
+    return out;
+}
+
 } // namespace grab::notices

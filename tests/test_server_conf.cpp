@@ -184,6 +184,34 @@ TEST_CASE("server_conf: a section's jump line, written after proxy; what the sec
     CHECK(server_conf::check("Box", both) == std::vector<std::string>{server_conf::jump_and_proxy_text("Box")});
 }
 
+TEST_CASE("server_conf: a section only its jump line keeps from being read gives its details and the refusal") {
+    const auto refused = [](std::string_view text) {
+        const auto doc = ini::parse(text);
+        REQUIRE(doc.has_value());
+        const auto* s = doc->find("Box");
+        REQUIRE(s != nullptr);
+        return server_conf::jump_refused(*s);
+    };
+    const auto read = refused("[Box]\nhost = 10.0.0.5\nport = 2222\nuser = u\nauth = agent\nproxy = socks5://127.0.0.1:9050\n"
+                              "jump =  Main \n");
+    REQUIRE(read.has_value());
+    const auto both = read.value_or(server_conf::JumpRefused{});
+    CHECK(both.why == server_conf::jump_and_proxy_text("Box"));
+    CHECK(both.connection.host == "10.0.0.5");
+    CHECK(both.connection.port == 2222);
+    CHECK(both.connection.jump == "Main");
+    CHECK(both.connection.proxy.kind == proxy::Kind::socks5);
+    CHECK(refused("[Box]\nhost = 10.0.0.5\nuser = u\nauth = agent\njump = box\n").value_or(server_conf::JumpRefused{}).why ==
+          "[Box] jump = box: a server can't be its own jump host");
+    CHECK(refused("[Box]\nhost = fe80::1%eth0\nuser = u\nauth = agent\njump = Main\n").value_or(server_conf::JumpRefused{}).why ==
+          "[Box] host fe80::1%eth0: an address with a zone can't be reached through a jump host");
+    // A section that reads, one without a jump line, or one wrong in another way: none.
+    CHECK_FALSE(refused("[Box]\nhost = 10.0.0.5\nuser = u\nauth = agent\njump = Main\n").has_value());
+    CHECK_FALSE(refused("[Box]\nhost = 10.0.0.5\nuser = u\nauth = agent\n").has_value());
+    CHECK_FALSE(refused("[Box]\nhost = 10.0.0.5\nuser = u\nauth = what\njump = box\n").has_value());
+    CHECK_FALSE(refused("[Box]\nport = 22\njump = Main\n").has_value());
+}
+
 TEST_CASE("server_conf: clear messages for sections with a host but odd details") {
     const auto error = [](std::string_view text) { return parse_section(text).error_or(""); };
     CHECK(error("[s]\nhost = h\nuser = u\n").find("no login method: add auth = agent, key, password or stored_key") !=

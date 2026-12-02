@@ -225,6 +225,32 @@ struct ProxyOffer {
 // window's server list).
 [[nodiscard]] ProxyOffer edit_proxy(const Env& env, std::string_view name,
                                     const std::expected<passwords::Store, std::string>& store);
+// The jump host an Add or an Edit of server `name` starts from (JUMPHOSTS.md 3.12; a name grab.conf
+// doesn't have yet: a new server): its `jump` line ("" none; in the jump host's own spelling when it
+// names a saved server ignoring case), the saved servers it could go through for the question (not
+// itself, nor one that goes through another: one hop), why it can't go through one at all (servers
+// go through it; no server to go through; a bind in its section, which is the jump host's), and the
+// jump-only question (decision 5): asked only of a saved server others go through or that is
+// jump-only already, never of a new one, so a piped Add's answers stay as they were. `lost`: why
+// no way is offered when its section has no `jump` line but grab's own copy of a jump host is kept
+// for it (grab refuses it rather than go around a jump host, 3.9), so that Directly is only ever
+// typed, never taken by Enter.
+struct JumpOffer {
+    std::string jump;
+    std::vector<std::string> servers;
+    std::string why_not;
+    std::string lost;
+    bool asks_jump_only = false;
+    bool jump_only = false; // its `jump_only` now
+};
+[[nodiscard]] JumpOffer edit_jump(const Env& env, std::string_view name);
+// Saved server `jump` as server `name` would go through it: its name as its section spells it, or
+// why not, as the save and the host-key fetch would refuse it: no such server, itself, one that
+// goes through another itself (grab takes one jump host), servers going through `name`, one grab
+// doesn't connect to ("[Box] goes through Main, which grab doesn't connect to: ..."), or one whose
+// host key isn't trusted yet ("... trust Main first ...").
+[[nodiscard]] std::expected<std::string, std::string> check_jump(const Env& env, std::string_view name,
+                                                                 std::string_view jump);
 // Whether an edit from `current` to `wanted` must fetch and confirm the host key again: the
 // address changed, no key is pinned yet, or the section had no details to compare with.
 [[nodiscard]] bool edit_needs_host_key(const ServerInfo& current, const servers::NewServer& wanted);
@@ -321,8 +347,22 @@ struct TestResult {
 // The proxy `s` goes through, for `grab server list`, never its password: "through the SOCKS5
 // proxy alice@127.0.0.1:9050 (in grab.conf)", or for one grab's store keeps "... (kept in grab's
 // store: from rclone, or a proxy line since removed; grab server edit NAME writes it into
-// grab.conf)"; "" directly.
+// grab.conf)"; its jump line, "through the jump host Main" (JUMPHOSTS.md 3.12; one grab can't
+// follow is said in `unusable`); "" directly.
 [[nodiscard]] std::string route_text(const ServerInfo& s);
+// What `s` is to the servers that go through it, for `grab server list`: "jump host for Box, Lab",
+// with " (jump host only)" for a jump-only one; "jump host only" for one nothing goes through yet;
+// "" for the rest.
+[[nodiscard]] std::string jump_host_text(const ServerInfo& s);
+// The route a test of `s` (one of `all`, list_servers') takes, as `grab server test` and the test
+// after Add and Edit say it: "through the jump host Main (dragon@65.21.224.123:39909)" (the jump
+// host's name alone when `all` has no details of it), "through the SOCKS5 proxy
+// alice@127.0.0.1:9050"; "" directly, or for a jump line grab can't follow (the test says why).
+[[nodiscard]] std::string test_route_text(const std::vector<ServerInfo>& all, const ServerInfo& s);
+// What Remove of server `name` says before it asks (JUMPHOSTS.md 3.11), when servers go through
+// it: "Box and Lab go through Main. After removing Main they won't connect until you choose another
+// way for them in Edit."; "" when none does.
+[[nodiscard]] std::string remove_warning(const Env& env, std::string_view name);
 // What the host-key fetch of Add, Edit and Trust says beside the fingerprints when it went
 // through `through` and read a key `known_hosts` (grab's) doesn't hold for host:port yet: "Read
 // through the SOCKS5 proxy 127.0.0.1:9050. A proxy can show its own key here; if you can, compare

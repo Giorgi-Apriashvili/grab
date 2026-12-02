@@ -813,6 +813,11 @@ public:
         std::scoped_lock lock(mutex_);
         return accepting_ && !up_ && !failed_;
     }
+    // Whether its login is up: logged in, still taking requests.
+    [[nodiscard]] bool up() {
+        std::scoped_lock lock(mutex_);
+        return accepting_ && up_;
+    }
     // Waits for its first login's outcome, looking at the program closing every 250 ms.
     void await_login() {
         std::unique_lock lock(mutex_);
@@ -1538,11 +1543,16 @@ std::shared_ptr<Bastion> submit_to(const ssh::Jump& jump, std::string_view host,
         {
             std::scoped_lock lock(r.mutex);
             if (std::ranges::none_of(r.live, [&](const auto& b) { return b->serves(jump.target, host, port); })) {
-                // Another server's first login of this jump host under way: its outcome first, so
-                // that servers starting together try a refused login once, not once each (3.3,
-                // decision 7). Looked at under the lock: two of them never both log in.
-                const auto it = std::ranges::find_if(
-                    r.live, [&](const auto& b) { return b->jump().target == jump.target && b->logging_in(); });
+                // Another server's first login of this jump host under way while none is up yet: its
+                // outcome first, so that servers starting together try a refused login once, not
+                // once each (3.3, decision 7). Once one is up the login works: the others log in at
+                // once, not one after another. Looked at under the lock: two of them never both log
+                // in while none is up.
+                const auto of_jump = [&](const auto& b) { return b->jump().target == jump.target; };
+                const bool working = std::ranges::any_of(r.live, [&](const auto& b) { return of_jump(b) && b->up(); });
+                const auto it = working ? r.live.end() : std::ranges::find_if(r.live, [&](const auto& b) {
+                    return of_jump(b) && b->logging_in();
+                });
                 if (it == r.live.end()) {
                     auto b = std::make_shared<Bastion>(jump, host, port, r.options, wake);
                     if (!b->submit(request)) continue; // never: a new one takes it
