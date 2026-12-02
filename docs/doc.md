@@ -18,6 +18,7 @@ This is grab's full documentation; [README.md](../README.md) is the short introd
 - [Configure](#configure)
   - [Servers](#servers)
     - [Through a proxy](#through-a-proxy)
+    - [Through a jump host](#through-a-jump-host)
     - [Coming from an earlier grab](#coming-from-an-earlier-grab)
     - [Going back to 0.20](#going-back-to-020)
     - [Going back to 0.19](#going-back-to-019)
@@ -62,11 +63,12 @@ grab -f releases E:\Backup
 All of it goes through grab's own SSH client (libssh2 and OpenSSL, built in), which logs in once
 per connection and keeps the connections open between files, searches and downloads. Logging in
 never prompts: grab uses the keys in ssh-agent, or the password or key passphrase from its
-encrypted store (see [Servers](#servers)). It connects to each server directly, or through the
-SOCKS5 or HTTP proxy set for that server, and never around it (see
-[Through a proxy](#through-a-proxy)). Jump hosts (ProxyJump, ProxyCommand) and ssh commands aren't
-supported yet; a server whose settings send it through an ssh command, or set a proxy where grab
-doesn't take one (an rclone flag or variable), isn't connected to at all (see
+encrypted store (see [Servers](#servers)). It connects to each server directly, through the
+SOCKS5 or HTTP proxy set for that server, or through another of your servers as its jump host,
+and never around them (see [Through a proxy](#through-a-proxy) and
+[Through a jump host](#through-a-jump-host)). ProxyCommand and ssh commands aren't supported; a
+server whose settings send it through an ssh command, or set a proxy where grab doesn't take one
+(an rclone flag or variable), isn't connected to at all (see
 [Servers grab won't connect to](#servers-grab-wont-connect-to)).
 
 grab 0.19 and before ran [rclone](https://rclone.org) and ssh.exe for all of this; 0.20 kept
@@ -330,7 +332,8 @@ them.
 - **All servers** (at the top of the server picker) starts with one folder per server, and a
   search there covers every server's list at once. Results show their server, and Download
   sends each pick to its own server, into the same Save-to folder. Two picks with the same name
-  aren't downloaded into one folder.
+  aren't downloaded into one folder. A server used only as a jump host isn't in the picker or
+  All servers (see [Through a jump host](#through-a-jump-host)).
 - **File icons:** each file shows its type by icon and colour: video, audio, image, text
   (`.nfo`, subtitles, logs), PDF and other documents (e-books, Office), archives (including split
   parts like `.r00` and `.001`), programs (`.exe`, `.msi`, scripts) and disc images (`.iso`,
@@ -1208,9 +1211,9 @@ the window is open (Servers at first).
   own (for a grab.conf key, its line is removed). Only the server form has a Save and Cancel.
 - **Find a setting**, the box above the list (Ctrl+F in Settings), lists up to 10 settings as you
   type: those whose name or category match first, then those whose hint or other words for them
-  do (timeout, SSL, cipher, retry, reconnect, KiB, proxy, theme, log, version...), each as
-  "Connection › Give up if nothing comes for". ↑/↓ and Enter, or a click, open the setting's
-  page with the setting outlined for 2 seconds, and the box empties. Nothing found says "No
+  do (timeout, SSL, cipher, retry, reconnect, KiB, proxy, jump host, theme, log, version...),
+  each as "Connection › Give up if nothing comes for". ↑/↓ and Enter, or a click, open the
+  setting's page with the setting outlined for 2 seconds, and the box empties. Nothing found says "No
   setting matches “xyz”". Open grab.conf is found as "Advanced › Open grab.conf".
 - **Keys:** opening Settings puts the cursor in Find. In the list, ↑/↓ (round at the ends), Home
   and End pick a category, and its page shows at once. Anywhere in Settings, Ctrl+Tab or Ctrl+PgDn
@@ -1231,25 +1234,31 @@ the window is open (Servers at first).
   again. A server without connection details (one grab couldn't import, see
   [Servers](#servers)) opens with Edit to fill them in. A server grab won't connect to says "Not
   usable" and why on its card (see [Servers grab won't connect to](#servers-grab-wont-connect-to)),
-  a server with a proxy says which ("· through the SOCKS5 proxy 127.0.0.1:9050"), a server's own
-  connection keys show on its card ("bind 10.0.0.2"), and the settings' one-time notes (see
-  [Notes about settings](#notes-about-settings)) show once in the notice above the search.
+  a server with a proxy says which ("· through the SOCKS5 proxy 127.0.0.1:9050"), one with a jump
+  host names it ("· through Main") and a jump host the servers that go through it ("· jump host for
+  Box, Lab"), a server's own connection keys show on its card ("bind 10.0.0.2"), and the
+  settings' one-time notes (see [Notes about settings](#notes-about-settings)) show once in the
+  notice above the search.
 - **The form** (Add or Edit) is a page of its own, "Servers › Add a server" or "Servers › Edit
   Main", with Save and Cancel. It stays as you typed it while you look at another category; Esc
-  or ← Back cancels it, from any category. It holds the login, the proxy (the Connect row:
-  Directly, SOCKS5 proxy or HTTP proxy, see [Through a proxy](#through-a-proxy)), the search
-  folders, the depth and the connections, and last a **Connection** group with the server's own
-  values, where blank means Settings → Connection's:
+  or ← Back cancels it, from any category. It holds the login, the route (the Connect row:
+  Directly, SOCKS5 proxy, HTTP proxy or Another server, see [Through a proxy](#through-a-proxy)
+  and [Through a jump host](#through-a-jump-host)), the search folders, the depth and the
+  connections, and last a **Connection** group with the server's own values, where blank means
+  Settings → Connection's:
   - **Connect from** (`bind`): the address on this PC its connections leave from, such as a VPN's;
-    blank: any.
+    blank: any. Through a jump host it is greyed: the jump host's own is used.
   - **Connecting: give up after [ ] seconds** (`connect_timeout`): 0 (no limit) to 86400.
   - **No data: give up if nothing comes for [ ] seconds** (`io_timeout`): 1 to 86400.
-  - They take whole seconds or seconds to the millisecond (`1.5`), and go into the server's
+  - The times take whole seconds or seconds to the millisecond (`1.5`), and go into the server's
     section as `45s` (`1500ms` for 1.5, `off` for 0); a blank one removes its line.
     A time grab.conf holds in another form (`1m30s`) shows as 90 and stays as written unless you
     change it. A value grab can't take says why under its field before anything is saved.
-    `grab server add` and `edit` don't ask for them: there they are grab.conf lines (see
+    `grab server add` and `edit` don't ask for these three: there they are grab.conf lines (see
     [Connections](#connections)).
+  - **Jump host: Use only as a jump host** (`jump_only`): keeps a server that other servers go
+    through out of Browse, All servers and searches (see
+    [Through a jump host](#through-a-jump-host)).
 - **Test** logs in as downloads do and says what it found, ending with what the server agreed to:
   "✓ Connection OK · home folder listed · searches with find (GNU find) · checksums: md5sum ·
   agreed: curve25519-sha256@libssh.org · ssh-ed25519 · chacha20-poly1305@openssh.com", the key
@@ -1475,15 +1484,17 @@ auth = password
 
 How every connection to it is made (`bind`, `connect_timeout`, `io_timeout`, `max_connections`)
 is in [Connections](#connections); a proxy it goes through (`proxy`) in
-[Through a proxy](#through-a-proxy); which servers grab doesn't connect to, and why, in
-[Servers grab won't connect to](#servers-grab-wont-connect-to).
+[Through a proxy](#through-a-proxy); a jump host it goes through (`jump`, and `jump_only` for a
+server used only as one) in [Through a jump host](#through-a-jump-host); which servers grab
+doesn't connect to, and why, in [Servers grab won't connect to](#servers-grab-wont-connect-to).
 
 `grab server add` asks for:
 - the server's host, port and user
 - how to log in: a password, a key file (with an optional passphrase), or ssh-agent
-- how to connect: directly, or through a SOCKS5 or HTTP proxy, with its host and port, a user
+- how to connect: directly, through a SOCKS5 or HTTP proxy, with its host and port, a user
   name if it wants one, and that user's password through the same hidden prompt (see
-  [Through a proxy](#through-a-proxy))
+  [Through a proxy](#through-a-proxy)), or through another saved server, its jump host (see
+  [Through a jump host](#through-a-jump-host))
 - which folders to search
 
 Then it:
@@ -1513,13 +1524,16 @@ connection details is filled in the same way.
 `grab server remove NAME`, like Remove in Settings, takes the server's section out of grab.conf
 and deletes its saved password, its file list, what grab learned about it and its pins in the
 window's Quick access, and its host keys unless another server uses that address. Files you
-downloaded stay where they are. A server added again under that name starts with no pins.
+downloaded stay where they are. A server added again under that name starts with no pins. For a
+server others go through, it first names them (see [Through a jump host](#through-a-jump-host)).
 
 `grab server list` shows each server's login (`password saved` or `no password saved`, a key
 file's `passphrase saved`), how it is searched (`search with find or by listing folders`),
 `host key pinned` or `host key not trusted (grab server trust NAME)`, the connection keys
-that are set (`bind 10.0.0.2`), and a proxy it goes through (`through the SOCKS5 proxy
-127.0.0.1:9050 (in grab.conf)`). A server grab won't connect to gets a second line saying why
+that are set (`bind 10.0.0.2`), a proxy it goes through (`through the SOCKS5 proxy
+127.0.0.1:9050 (in grab.conf)`), a jump host it goes through (`through the jump host Main`), and
+for a jump host the servers that go through it (`jump host for Box`, with `(jump host only)` for
+one used only as a jump host). A server grab won't connect to gets a second line saying why
 (see [Servers grab won't connect to](#servers-grab-wont-connect-to)).
 `grab server test NAME` prints what Test in Settings shows, and repeats the server's
 [notes about settings](#notes-about-settings):
@@ -1534,8 +1548,9 @@ integrity method, beside a cipher without its own); see Security (SSH) under
 [Connections](#connections).
 
 A server with a proxy says so on the first line (`Testing box (u123456@u123456.your-storagebox.de:23)
-through the SOCKS5 proxy 127.0.0.1:9050 ...`). A server grab won't connect to shows
-`not usable: ...` with the reason instead, and nothing is tried.
+through the SOCKS5 proxy 127.0.0.1:9050 ...`), and so does one with a jump host (`Testing Lab
+(bob@10.0.0.5:22) through the jump host Main (alice@files.example.com:22) ...`). A server
+grab won't connect to shows `not usable: ...` with the reason instead, and nothing is tried.
 
 Passwords and passphrases are never shown and never put on a command line.
 - grab keeps them in its own store, `passwords` in `%APPDATA%\grab` (a configuration elsewhere
@@ -1556,8 +1571,9 @@ Passwords and passphrases are never shown and never put on a command line.
   connection must not go past. Save a server in Settings → Edit (or `grab server edit NAME`):
   for a password server, enter its password again; one that logs in with ssh-agent or a key
   file needs no change. Saving sets the whole store aside, with any proxy or ssh command a
-  server kept there: that server then connects directly, or through the proxy its grab.conf
-  `proxy` line gives it, whose password (if it has a user) is typed again with Edit.
+  server kept there: that server then connects directly, through the proxy its grab.conf
+  `proxy` line gives it, whose password (if it has a user) is typed again with Edit, or through
+  the jump host its `jump` line names.
   - That first change keeps the old store as `passwords.unreadable-<date>-<time>` (it may become
     readable again, e.g. once a domain controller is reachable after a reset), starts a new one
     and names the other servers whose passwords need entering again.
@@ -1575,12 +1591,12 @@ the answer in `limits.json`; Test checks again), else by listing its folders, wh
 
 A server can be reached through a SOCKS5 or an HTTP proxy: Tor, an `ssh -D` tunnel, or a company
 proxy. Each server has its own; a new server connects directly until you choose one. In Settings →
-Add and Edit it is the **Connect** row: Directly, SOCKS5 proxy or HTTP proxy, then the proxy's host
-and port, a user if the proxy wants a login, and that user's password. `grab server add` and
+Add and Edit it is the **Connect** row's SOCKS5 proxy or HTTP proxy (beside Directly and Another
+server, see [Through a jump host](#through-a-jump-host)), then the proxy's host and port, a user if the proxy wants a login, and that user's password. `grab server add` and
 `grab server edit` ask the same after the login:
 
 ```
-Connect  1) directly  2) through a SOCKS5 proxy  3) through an HTTP proxy [1]: 2
+Connect  1) directly  2) through a SOCKS5 proxy  3) through an HTTP proxy  4) through another server (jump host) [1]: 2
 Proxy host:port: 127.0.0.1:1080
 Proxy user name (Enter if none): alice
 Proxy password (not shown; Enter if none):
@@ -1701,6 +1717,177 @@ line written by hand, or a server whose host, user or port was changed by hand s
 for them until it is saved with Edit (no change needed): until then an older grab connects to it
 directly. `grab update` never goes back a version, so only a hand install meets this.
 
+#### Through a jump host
+
+A server that can be reached only from another SSH server (a machine on a private network behind a
+bastion, say) can go through that server, its **jump host**: grab logs in to the jump host
+first and connects to the server from there. The jump host is one of your saved servers, so it
+logs in as its own card says, with its own host key, login and proxy; add it (and trust it)
+first. A new server connects directly until you choose one. In Settings → Add and Edit it is the
+**Connect** row's **Another server**, then **Through** and the server to go through. `grab server
+add` and `grab server edit` ask the same after the login:
+
+```
+Connect  1) directly  2) through a SOCKS5 proxy  3) through an HTTP proxy  4) through another server (jump host) [1]: 4
+Jump host (a saved server: Main): Main
+```
+
+grab.conf keeps it as one line in the server's section:
+
+```ini
+[Lab]
+host = 10.0.0.5
+port = 22
+user = bob
+auth = agent
+jump = Main
+```
+
+- **Another saved server, one step.** `jump =` names a saved server; the name may differ in
+  case, and a save writes the server's own spelling. Blank or missing is no jump host. The jump
+  host connects directly or through its own proxy, never through a jump host of its own: a server
+  can't be its own jump host, and one whose jump host goes through another is refused ("[Lab] jump
+  = Box: Box goes through Main itself, and grab takes one jump host: choose Main for Lab, or
+  connect Box directly"). The Through list greys such servers ("Box (goes through Main)"), and a
+  server others go through can't choose Another server itself.
+- **Write Host and Port as the jump host sees them,** often a private address. grab hands the
+  jump host the server's name as written, and the jump host looks it up: grab never looks it up
+  on this PC. A host with a zone (`fe80::1%eth0`) can't go through a jump host.
+- **grab never goes around the jump host.** Every connection to the server goes through it:
+  downloads, uploads, searches, lists, Browse, previews, Play, Verify, changes on the server, Test,
+  Trust and the host-key check of Add and Edit. If the jump host fails, so does the connection;
+  grab never tries the server directly. A `jump` line grab can't follow (no such server, the
+  server itself, a jump host that goes through another or that grab doesn't connect to) refuses
+  the server with the reason; it is never ignored.
+- **A proxy or a jump host, never both.** A proxy carries a server's connections through a jump
+  host only as the jump host's own setting: with `proxy = socks5://127.0.0.1:9050` in Main's
+  section and `jump = Main` in Lab's, Lab is reached through Tor, then Main. A server with both
+  a `proxy` and a `jump` line is refused ("[Lab] has both a proxy and a jump host: choose one in
+  Edit (a jump host's own proxy carries the first step)"), and the Connect row takes one of them.
+- **`bind` is the jump host's too.** Through a jump host, connections leave this PC as the jump
+  host's do, so a `bind` goes in the jump host's section; one in the server's section refuses it
+  ("[Lab] bind: Lab's connections leave this PC through Main: set bind on Main instead"). In the
+  form, Connect from is greyed ("set on Main"), and saving leaves the server's own out. A run's
+  `--bind` sets the address grab reaches the jump host from.
+- **Trust the jump host first.** Both host keys are checked: the jump host's as Trust pinned it
+  for that saved server, the server's under its own host and port as written (`10.0.0.5`).
+  Nothing goes through a jump host whose key isn't trusted yet, and nothing is dialled: "[Lab]
+  goes through Main, whose host key isn't trusted yet: trust Main first (Trust on Main's card, or
+  grab server trust Main)" (the card of such a server says so too). Trust, Add and Edit then read
+  the server's key through the jump host, and for a key not pinned yet they add: "Read through
+  the jump host Main. Main could connect grab to another machine and show its key here; if you
+  can, compare these fingerprints with the server's owner." A jump host that connects grab to
+  another machine is stopped by the server's pinned key, refused as any changed key.
+- **One pin per address.** Two servers at the same host and port by different routes (10.0.0.5
+  behind two jump hosts, or `localhost` behind a jump host and on this PC) share one pin: trusting
+  one makes the other's key "changed" until it is trusted again.
+- **End to end.** The server's own SSH session runs inside the jump host's connection, so the
+  jump host passes on encrypted bytes only: it never sees the server's login, password, files or
+  commands. It sees which server and port you reach, when and how much, and its logs may record
+  that. Each step logs in from this PC with its own saved login; grab never asks the jump host to
+  forward ssh-agent. The server sees the jump host's address, not this PC's, so a server that bans
+  addresses after failed logins (fail2ban) bans the jump host's.
+- **One login on the jump host per server.** In each program (the window, a `grab` command), one
+  login on the jump host carries all of a server's connections, each one a forwarded connection
+  inside it; another server through the same jump host gets a login of its own, so a server that
+  doesn't answer holds up only its own connections. These logins come on top of the jump host's
+  own connections and its `max_connections`: count them on a jump host that takes few logins at
+  once. Servers that start together wait for the first login, and a login the jump host refused
+  (a wrong password, a changed key) isn't tried again for any server behind it until a Test, Trust
+  or save of the jump host or of a server through it. After a server's last connection the login
+  stays 30 seconds; a `grab` command ends it when it ends. The server's own connection count
+  (`max_connections`) is as before.
+- **When that login drops,** every connection of that server drops with it ("the connection to the
+  jump host Main was lost"), and downloads and uploads try again and go on, as after any dropped
+  connection.
+- **Messages say which step failed.** At the jump host itself they start with "the jump host
+  Main": "the jump host Main: can't reach files.example.com:22: connection refused (is it
+  running?)", "the jump host Main refused the login (alice): ...", "the jump host Main closed the
+  connection before the login (too many connections to Main?)" (tried again a few times, seconds
+  apart). On the way on they name both: "Main couldn't reach 10.0.0.5:22 (is the server up, and is
+  that its address as Main sees it?)", "Main didn't reach 10.0.0.5:22 within 30 s", "Main
+  connected onward, then the connection closed before 10.0.0.5 said anything: is the server up on
+  port 22?", "Main has no room for another forwarded connection right now". A jump host that
+  doesn't forward says so, and that fails at once, without the tries again, as a refused login
+  does: "Main doesn't let grab connect onward to 10.0.0.5:22 (forwarding is off for this login
+  there: AllowTcpForwarding, PermitOpen or the key's restrictions; SFTP-only servers can't be jump
+  hosts)", or "Main can't be a jump host: it doesn't forward connections (SFTP-only servers
+  can't)". The Test line names the jump host ("✓ Connection OK through Main", "✗ Connection
+  through Main failed: ..."). After that, the server's own login and files say what they say for
+  any server.
+- **Time:** each step keeps its own. The jump host logs in with its own `connect_timeout` and
+  `io_timeout` (through its proxy, at least 2 minutes to connect). The server's `connect_timeout`
+  covers the step from the jump host's login being ready until the jump host has reached the
+  server (30 s unless set; never raised to the proxy's 2 minutes), and its `io_timeout` what
+  follows, as always. `--contimeout` and `--timeout` apply to both.
+- **Speed:** a connection through a jump host can have up to 8 MiB of a download on its way
+  (grab's own window, about 80 MiB/s at a round trip of 100 ms to the jump host), but an OpenSSH
+  jump host takes at most 2 MiB of an upload at a time (its window, which grab can't change):
+  about 20 MiB/s per connection at 100 ms.
+- **Servers used only as a jump host.** A jump host is a saved server like any other, listed and
+  searched. A bastion that allows forwarding and nothing else would then fail there, so a server
+  can be **used only as a jump host**: the switch in the form's Connection group, `jump_only =
+  true` in its section, or `grab server edit`'s question, asked of a server others go through or
+  one that is jump-only already ("Only a jump host for other servers (kept out of searches and
+  downloads)? [y/N]"). Such a server is left out of the window's server picker, Browse, All
+  servers and their searches, list refreshes and Quick access (its pins stay in the pins file and
+  come back when the switch is off). It is never the default server: Make default isn't offered,
+  making the default server jump-only moves `default_remote` to the next server that isn't, and a
+  `default_remote` written by hand that names one is an error. With no `default_remote`, a run
+  without `-r` uses the only server that isn't jump-only. `-r` refuses it, for downloads,
+  searches and uploads alike ("[Main] is used only as a jump host (jump_only in [Main]), so grab
+  doesn't search, list or download there"). Its card says "jump host only", and Test only logs
+  in ("✓ Connection OK · logged in (used only as a jump host)"). A server that goes through a
+  jump host can't be one itself.
+- **Where the route shows:** the cards in Settings ("· through Main"; Main's "· jump host for Lab,
+  Box"), `grab server list` ("through the jump host Main"; Main's "jump host for Lab, Box"), Test
+  ("Testing the connection through Main…") and `grab server test` ("Testing Lab (bob@10.0.0.5:22)
+  through the jump host Main (alice@files.example.com:22) ..."), `-v` ("grab: Lab through grab's
+  own SSH client, through the jump host Main (alice@files.example.com:22): 30 s to connect, 30 s
+  for each answer, 6 tries again") and the log's login lines, where the jump host's own login is
+  "jump host Main for Lab". Never a password.
+- **Removing a jump host** asks first, naming the servers that go through it: "Lab and Box go
+  through Main. After removing Main they won't connect until you choose another way for them in
+  Edit." They keep their `jump` line and are refused ("[Lab] jump = Main: there's no server called
+  Main any more: Edit Lab and choose another way"), never connected to directly. A section renamed
+  by hand in grab.conf gets the same.
+- **Only grab's own settings count.** grab doesn't read `~/.ssh/config` (its ProxyJump and Host
+  aliases), doesn't run a ProxyCommand (a program of its own), and has no `--jump` on the command
+  line: a server's route is in its settings, for every run.
+
+**A kept 0.20 `-J`.** A server whose `ssh_options` from grab 0.20 holds `-J` or `-o ProxyJump`
+still connects directly, as it has since 0.21, and its one-time note now says how to choose a
+jump host (it shows once more): "[Lab] ssh_options is ignored: grab no longer runs ssh.exe. Lab's
+searches went through its -o ProxyJump; grab connects to Lab directly. To go through a jump host,
+add it as a server and choose it in Lab's Edit (Connect: Another server). Deleting the
+ssh_options line silences this note." Nothing changes until you choose. With a `jump` line too,
+the note says grab ignores the old one, and the `jump` line is the route.
+
+**Older grabs.** grab 0.21 to 0.28 don't know the `jump` line: they ignore it with a note ("[Lab]
+jump isn't a grab.conf setting (ignored)") and would connect to the server directly, from this
+PC's address, looking its name up here. So that a copy of one of them, installed by hand, doesn't,
+Add and Edit also keep the route in grab's store as an ssh command (`ssh -J
+alice@files.example.com:22 -p 22 bob@10.0.0.5`), the way the rclone import kept one:
+- 0.21 to 0.28 refuse that server ("[Lab] connects through an ssh command (rclone.ssh in grab's
+  store), which grab can't, so it doesn't connect to Lab rather than go around it: ..."). Their
+  advice there, to remove the server and add it again, would drop the jump host: come back to
+  this grab instead.
+- 0.20.1 hands the server to rclone (or refuses it, when `engine = grab` or `GRAB_ENGINE=grab`
+  says to use its own client), and rclone runs that command: Windows' ssh.exe goes through the
+  jump host with its own keys and known_hosts (not grab's store), or fails. When the jump host has
+  a proxy or a bind, the command fails before connecting.
+- None of them knows `jump_only` either: each names it once in the same way and treats such a
+  server as any other.
+
+This grab knows its own copy and goes by the `jump` line. Saving a jump host rewrites the copies of
+the servers that go through it; Directly, a proxy and Remove take a server's copy away. A `jump`
+line deleted by hand while the copy stays refuses the server ("[Lab] has a jump host kept in
+grab's store but no jump line in grab.conf, so grab doesn't connect to Lab rather than go around
+it: Edit Lab and choose its jump host, or Directly"). A `jump` line written by hand, or a server
+whose host, user or port was changed by hand since, has no copy until it is saved with Edit (no
+change needed): until then an older grab connects to it directly. `grab update` never goes back a
+version, so only a hand install meets this.
+
 #### Coming from an earlier grab
 
 **From 0.19 and before.** A grab.conf section then named a remote in an rclone.conf (grab's own
@@ -1780,7 +1967,10 @@ there, with rclone, from the copy grab keeps for older grabs; 0.21 to 0.25 refus
 exists once the server is saved with Add or Edit: a `proxy` line written by hand, or a server
 whose host, user or port was changed by hand since, has none until it is saved with Edit (no
 change needed), and until then 0.20.1 ignores the line and connects directly, as 0.21 to 0.25 do
-(see [Through a proxy](#through-a-proxy)).
+(see [Through a proxy](#through-a-proxy)). A server with a jump host goes through it there,
+from grab's copy, with rclone and Windows' ssh.exe, which uses its own keys and known_hosts (when
+the jump host has a proxy or a bind, it fails before connecting); 0.21 to 0.28 refuse it (see
+[Through a jump host](#through-a-jump-host)).
 
 #### Going back to 0.19
 
@@ -1858,7 +2048,7 @@ Default removes a line:
 
 | key               | default | what |
 |-------------------|---------|------|
-| `default_remote`  | blank = the only server, when there is one | the server for a run without `-r` |
+| `default_remote`  | blank = the only server, when there is one (servers used only as a jump host aside) | the server for a run without `-r` |
 | `editor`          | blank = `$VISUAL`, then `$EDITOR`, then Notepad | the editor `grab config` and Open grab.conf start |
 | `rclone_config`   | blank = grab's own, then rclone's standard one | the rclone.conf grab 0.19's servers came from (see [Coming from an earlier grab](#coming-from-an-earlier-grab)) |
 | `connect_timeout` | `30s`; `off` = as long as TCP tries | the time to reach a server, for every server without its own; through a proxy at least `2m` (see [Connections](#connections)) |
@@ -1893,13 +2083,20 @@ Add one `[section]` per server and choose with `-r NAME`.
 
 #### Servers grab won't connect to
 
-grab connects to each server with its own SSH client, directly or through the proxy set for it
-(see [Through a proxy](#through-a-proxy)). Some settings ask for what it can't do, or set a proxy
-where grab doesn't take one, and connecting anyway would go around what you set up (a proxy can be
-the only way a server should see you), so grab doesn't connect to such a server at all: downloads,
-searches, lists, Browse, previews, Play, Verify, Test, Trust and the host-key check of Add and
-Edit are all refused, with the reason (except Edit's check where Edit is the way out, below).
-Jump hosts may come in a later grab.
+grab connects to each server with its own SSH client, directly, through the proxy set for it or
+through its jump host (see [Through a proxy](#through-a-proxy) and
+[Through a jump host](#through-a-jump-host)). Some settings ask for what it can't do, or set a
+route where grab doesn't take one, and connecting anyway would go around what you set up (a proxy
+or a jump host can be the only way a server should see you), so grab doesn't connect to such a
+server at all: downloads, searches, lists, Browse, previews, Play, Verify, Test, Trust and the
+host-key check of Add and Edit are all refused, with the reason (except Edit's check where Edit
+is the way out, below).
+- A `jump` line grab can't follow: no saved server of that name (or none any more), the server
+  itself, a jump host that goes through another or that grab doesn't connect to, a `proxy` line
+  or a proxy kept in grab's store beside it, a `bind` line in the server's section, or a host
+  with a zone. Also grab's copy of a jump host kept in its store with no `jump` line (the line
+  deleted by hand). Edit the server and choose its jump host there, or another way (see
+  [Through a jump host](#through-a-jump-host)).
 - An ssh command in place of the SSH client; another SFTP subsystem or server command; a
   certificate login; insecure ciphers, or cipher, key exchange, MAC or host key lists that share
   nothing with grab's; one read at a time (`disable_concurrent_reads`) or fstat in place of stat
@@ -1941,9 +2138,15 @@ variable (for grab alone: `set RCLONE_SFTP_SOCKS_PROXY=` in that terminal before
 set the server's proxy again with Edit (for a proxy kept in grab's store), or, for another
 setting the import kept in grab's store, remove the server and add it again.
 
+A `jump` line grab can't follow gets no note; the server's card, `grab server list`, Test and
+every use of the server say why.
+
 `ssh_options`' ProxyCommand, ProxyJump and `-J` only ever routed ssh.exe's searches, never the
 downloads: grab now connects to such a server directly for searches too, as its downloads always
-did, and a note says so once (deleting the `ssh_options` line silences it).
+did, and a note says so once (deleting the `ssh_options` line silences it). For a `-J` or
+ProxyJump the note also says how to choose a jump host instead (see
+[Through a jump host](#through-a-jump-host)); a ProxyCommand, which runs a program, has no
+counterpart in grab.
 
 #### Notes about settings
 
@@ -1964,7 +2167,9 @@ repeat a server's notes every time. A note comes again when what it says changes
 - `folder_flags` and `file_flags`: ignored, they were rclone flags (files at once: At once in
   grab's window; speed: `--limit`).
 - `ssh_options`: ignored, with what to write instead (`-o ConnectTimeout=10`: `connect_timeout =
-  10s`; ServerAliveInterval: grab sends its own keepalives), and a jump route (see above).
+  10s`; ServerAliveInterval: grab sends its own keepalives), and a jump route it held, which grab
+  doesn't take: the server connects directly unless its `jump` line names a jump host (see
+  above, and [Through a jump host](#through-a-jump-host)).
 - `[grab]`'s `rclone =` and `ssh =`, when they named another program than grab 0.20 ran by
   default: ignored.
 - `rclone.<key>` settings that changed what rclone did (`skip_links`: grab's client follows
@@ -2149,8 +2354,10 @@ grab config [-c PATH]
 - `--bind ADDRESS`, `--contimeout TIME` (`off` for none) and `--timeout TIME` (1 s to 24 h) set
   how every connection of the run is made, over the server's `bind`, `connect_timeout` and
   `io_timeout` and `[grab]`'s defaults (see [Connections](#connections)); `--bind=` (blank)
-  connects from any address. How many times a download tries again is `[grab]`'s `retries`
-  (Settings → Connection), read when the run starts.
+  connects from any address. Through a jump host, `--bind` is the address grab reaches the jump
+  host from, and the two times apply to both steps (see
+  [Through a jump host](#through-a-jump-host)). How many times a download tries again is
+  `[grab]`'s `retries` (Settings → Connection), read when the run starts.
   A value grab can't use stops the run before anything connects (exit code `1`). `grab server`,
   `config`, `update` and `--init` refuse them: a server's own are set in its section.
 - A server with a bind left in an old key (`common_flags`, `folder_flags`, `ssh_options`) and no
@@ -2440,15 +2647,17 @@ sub-account's list in 3.5 s where rclone took 9.6 s.)
 
 Per server in Settings → Servers, Edit (Connections, and the Connection group: Connect from,
 Connecting, No data), or in its grab.conf section (Open grab.conf in Settings, or `grab config`);
-its server card and `grab server list` show the keys that are set. A proxy has its own row in
-Settings → Edit, Connect.
+its server card and `grab server list` show the keys that are set. A proxy or a jump host has
+its own row in Settings → Edit, Connect.
 
 | key               | default | what |
 |-------------------|---------|------|
 | `max_connections` | blank = automatic: 14 on Storage Boxes, 12 elsewhere | how many connections downloads (and walks) may hold to the server at once, all downloads together; 1–64. Also in Settings → Edit. Automatic is lowered when the server refuses connections and raised again by clean downloads |
 | `proxy`           | blank = directly, unless grab's store keeps a proxy for the server (Directly in Edit drops it) | `socks5://[user@]host:port` or `http://[user@]host:port`: every connection to the server goes through that proxy, never around it (see [Through a proxy](#through-a-proxy)) |
-| `bind`            | blank = any | the local address to connect from (one of this PC's addresses, to pick a network); with a proxy, the address grab reaches the proxy from |
-| `connect_timeout` | blank = `[grab]`'s, else `30s`; through a proxy at least `2m` (below); `off` = as long as TCP tries (a proxy's answer still gets `io_timeout`) | how long a new connection may take to reach the server (through a proxy: the proxy, its answer and its connection to the server together) |
+| `jump`            | blank = no jump host | the name of another saved server: every connection to this one goes through a login there, never around it; never beside `proxy` or this section's `bind` (see [Through a jump host](#through-a-jump-host)) |
+| `jump_only`       | `false` | `true`: the server is used only as other servers' jump host, kept out of searches, downloads, Browse and All servers, and never the default server; its Test only logs in |
+| `bind`            | blank = any | the local address to connect from (one of this PC's addresses, to pick a network); with a proxy, the address grab reaches the proxy from; refused beside `jump` (set it on the jump host) |
+| `connect_timeout` | blank = `[grab]`'s, else `30s`; through a proxy at least `2m` (below); `off` = as long as TCP tries (a proxy's answer still gets `io_timeout`) | how long a new connection may take to reach the server (through a proxy: the proxy, its answer and its connection to the server together; through a jump host: from the jump host's login being ready until it has reached the server) |
 | `io_timeout`      | blank = `[grab]`'s, else `30s`; `1s` to `24h` | the longest single wait after that: the handshake, the login, each read or listing. A download's piece that waits longer fails and is tried again |
 
 For every server, in `[grab]` (Settings → Connection):
@@ -2562,8 +2771,9 @@ write it, into the same file.
 - **What is logged** by both programs: each one's start and stop (its version and grab.conf; for
   the command what it was asked to do, with `-r`, an upload's local files, `-> DEST` and `-n`, but
   never the search words, and at the end its exit code); logins (the server, user@host:port,
-  directly or through which proxy, and "ok in 0.6 s" with what was agreed, or "failed" with the
-  kind of failure and grab's words); downloads and uploads (their start with the server, the path
+  directly or through which proxy or jump host, and "ok in 0.6 s" with what was agreed, or
+  "failed" with the kind of failure and grab's words; a jump host's own login as "jump host Main
+  for Lab", and "lost" when it drops); downloads and uploads (their start with the server, the path
   and where it goes, and how they ended, with the error, Verify's result and "to be tried again
   by itself" where there is one: in the window done, failed, paused, cancelled or skipped; from
   the command done, failed, stopped, skipped or quit (an upload: done, skipped, stopped or
@@ -2620,13 +2830,14 @@ src/servers.*   host keys, conf edits
 src/engine.*    a server's context, its connection settings, searches
 src/server_ops.* add/edit/trust/remove/test src/update.*   `grab update`, the window's check
 src/server_cli.cpp `grab server ...`: the questions, list and test lines
-src/server_prompt.* the proxy questions of `grab server add` and `edit`
+src/server_prompt.* the route questions of `grab server add` and `edit`: a proxy or a jump host
 src/server_conf.* a server's grab.conf keys (host, port, user, auth...) and the checks they pass
 src/passwords.* grab's password store: DPAPI, each value bound to its user@host:port
 src/rclone_conf.* rclone.conf read as rclone reads it (for the import only)
 src/rclone_import.* the one-time move of 0.19's servers from rclone.conf into grab.conf; deleting grab's old files
-src/guard.*     settings grab's own client can't serve (an ssh command, a proxy where grab doesn't take one...): refused, and why; which proxy a server goes through
+src/guard.*     settings grab's own client can't serve (an ssh command, a proxy where grab doesn't take one...): refused, and why; which proxy a server goes through; the copy of a jump host for older grabs
 src/proxy.*     proxies: the `proxy` line's forms, rclone's, and the SOCKS5 and HTTP CONNECT handshakes
+src/jump.*      jump hosts: one login per server behind one, its forwarded connections and the pump that carries them
 src/notices.*   the one-time notes about settings (notices.json)
 src/fetch.*     resumable ranged downloads  src/conn_budget.* per-server connection sharing
 src/folder.*    a folder's listed files, their states, which files the tree shows

@@ -30,9 +30,10 @@ connections, building and releasing) is in the full documentation,
   connection and keeps the connections open between files, searches and downloads. Logging in
   never prompts: grab uses the keys in ssh-agent, or the password or key passphrase from its
   encrypted store. A server's host key is pinned when you add it. It connects to the server
-  directly, or through the SOCKS5 or HTTP proxy you set for it (Tor, `ssh -D`, a company
-  proxy), which looks up the server's name; grab never goes around it. Jump hosts aren't
-  supported yet.
+  directly, through the SOCKS5 or HTTP proxy you set for it (Tor, `ssh -D`, a company proxy), or
+  through another of your servers as its jump host (a bastion). The proxy or the jump host looks
+  up the server's name, and grab never goes around it; through a jump host the server's own
+  session stays encrypted end to end.
 - **Several connections, resumable.** A file comes in byte ranges over the server's connection
   budget (14 on Hetzner Storage Boxes, 12 elsewhere) into `<name>.grabpart`, renamed when
   complete. A folder is listed once; its files of 2 MiB and more come the same way, smaller ones
@@ -204,6 +205,7 @@ PATH. More in [Build](docs/doc.md#build) and [From source](docs/doc.md#from-sour
   [changing files on the server](docs/doc.md#changing-files-on-the-server),
   [Settings](docs/doc.md#settings) by category
 - [Configure](docs/doc.md#configure): servers, logins, grab's password store and host keys,
+  [proxies](docs/doc.md#through-a-proxy), [jump hosts](docs/doc.md#through-a-jump-host),
   [grab.conf](docs/doc.md#grabconf),
   [servers grab won't connect to](docs/doc.md#servers-grab-wont-connect-to),
   [notes about settings](docs/doc.md#notes-about-settings),

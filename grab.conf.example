@@ -80,6 +80,9 @@ max_depth = 4
 # Blank = automatic: 14 on Hetzner Storage Boxes, 12 elsewhere, lowered when the server
 # refuses connections.
 max_connections =
+# Used only as other servers' jump host (jump below): kept out of searches, downloads and the
+# window's Browse and All servers, never the default server; its Test only logs in. Blank = false.
+# jump_only = true
 # Skip dot-directories such as .cache and .config while searching.
 skip_hidden = true
 # How every connection to this server is made: the local address to connect from (blank =
@@ -101,3 +104,10 @@ skip_hidden = true
 # 1080, Squid 3128.
 # proxy = socks5://127.0.0.1:9050
 # proxy = http://alice@proxy.example.com:3128
+# Another saved server every connection to this one goes through (a jump host, or bastion): grab
+# logs in to it first, as its own section says (its login, host key and proxy), and connects
+# onward from there; this server's host and port are as the jump host sees them, and the jump
+# host looks the name up. Blank = no jump host. Never beside a proxy or this section's bind (set
+# bind on the jump host), and one step only: the jump host can't go through another. grab never
+# goes around it: if it fails, so does the connection. Trust the jump host first.
+# jump = Main
