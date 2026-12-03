@@ -100,6 +100,9 @@ struct Loaded {
 // folder or target, a folder twice as spelled, a server's past max_per_server), and so is a kept
 // login folder that isn't a full server path. The rest as sealed_file::load.
 [[nodiscard]] Loaded load(const std::filesystem::path& file);
+// The rules as load reads them, nothing moved aside: the grab command's, which never writes the
+// file (SAVETO.md 3.4: only the window moves a damaged one aside). `aside` is always empty.
+[[nodiscard]] Loaded peek(const std::filesystem::path& file);
 
 // A change made to the file: the rules after it (as they are when it changed nothing, was refused
 // or couldn't be saved), whether it was written, and why not in the window's words ("" when it
@@ -257,12 +260,21 @@ struct Going {
     std::string rule_to = {};
     bool once = false;
 };
+// Whose words a refusal is in: the window's Download ("nothing was queued", Download to…), or the
+// grab command's ("nothing was downloaded", DEST).
+enum class Words { window, command };
 // Why nothing of a Download can be queued, before anything is (SAVETO.md 3.7): a folder of it on a
 // drive that isn't there (an unplugged E:, a letter no longer mapped, a share that doesn't answer),
-// or one that is a file or lies below one; in the window's words, naming whose folder it is. Each
-// drive asked once. A folder not there yet on a drive that is will be made when its download starts.
-// nullopt when every folder can be used. Asks the disk (a share that doesn't answer waits as long
-// as Windows does).
-[[nodiscard]] std::optional<std::string> unusable(std::span<const Going> folders);
+// or one that is a file or lies below one; in `words`, naming whose folder it is. Each drive asked
+// once. A folder not there yet on a drive that is will be made when its download starts. nullopt
+// when every folder can be used. Asks the disk (a share that doesn't answer waits as long as
+// Windows does).
+[[nodiscard]] std::optional<std::string> unusable(std::span<const Going> folders, Words words = Words::window);
+
+// ---- the grab command (SAVETO.md 3.9) -----------------------------------------------------------
+
+// `grab server list`'s line for `server`'s rules, in the order they were made: "save-to rules:
+// downloads/tv -> E:\Series; downloads/film -> E:\Movies"; "" when it has none.
+[[nodiscard]] std::string list_text(const Rules& rules, std::string_view server);
 
 } // namespace grab::saveto

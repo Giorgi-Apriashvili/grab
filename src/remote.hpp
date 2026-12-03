@@ -65,8 +65,10 @@ choose_matches(std::vector<std::string> matches, const Query& query, const PickO
                const std::function<std::string(const std::string&)>& describe = {});
 
 // Ask where to save: prints the prompt on `err`, reads one line from `in`. Enter means
-// `fallback`; surrounding quotes from a pasted path are dropped.
+// `fallback`; surrounding quotes from a pasted path are dropped. `others`: how many picks it is
+// asked for when the rest go by save-to rules ("Save the other 2 to folder"); 0 when it is for
+// every pick.
 [[nodiscard]] std::expected<std::filesystem::path, std::string>
-ask_destination(std::istream& in, std::ostream& err, const std::filesystem::path& fallback);
+ask_destination(std::istream& in, std::ostream& err, const std::filesystem::path& fallback, std::size_t others = 0);
 
 } // namespace grab

@@ -116,6 +116,25 @@ TEST_CASE("ask_destination: Enter = fallback, quotes stripped, EOF aborts") {
     CHECK_FALSE(ask_destination(eof, err, fallback).has_value());
 }
 
+TEST_CASE("ask_destination: for the picks under no save-to rule, when the rest go by rules (SAVETO.md 3.9)") {
+    const auto fallback = std::filesystem::path("C:\\cwd");
+    std::istringstream two("E:\\Work\n");
+    std::ostringstream err;
+    const auto a = ask_destination(two, err, fallback, 2);
+    CHECK(err.str() == "Save the other 2 to folder (Enter = C:\\cwd): ");
+    REQUIRE(a.has_value());
+    CHECK(util::path_to_utf8(*a) == "E:\\Work");
+    std::istringstream one("\n");
+    std::ostringstream said;
+    CHECK(ask_destination(one, said, fallback, 1) == fallback);
+    CHECK(said.str() == "Save the other one to folder (Enter = C:\\cwd): ");
+    // Every pick: as before rules.
+    std::istringstream all("\n");
+    std::ostringstream asked;
+    CHECK(ask_destination(all, asked, fallback, 0) == fallback);
+    CHECK(asked.str() == "Save to folder (Enter = C:\\cwd): ");
+}
+
 TEST_CASE("choose_matches: single, --first, --all, non-interactive, interactive") {
     const auto q = make_query("releases", false);
     const std::vector<std::string> two{"/home/alice/downloads/autoadd/releases",

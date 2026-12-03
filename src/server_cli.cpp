@@ -7,6 +7,7 @@
 #include "learned_limit.hpp"
 #include "notices.hpp"
 #include "proxy.hpp"
+#include "saveto.hpp"
 #include "server_conf.hpp"
 #include "server_ops.hpp"
 #include "server_prompt.hpp"
@@ -107,10 +108,19 @@ int server_list(const Env& env) {
         return exit_ok;
     }
     std::println("Servers in {}", util::path_to_utf8(env.grab_conf));
+    // The save-to rules made in the window, which a download without DEST goes by (SAVETO.md 3.9):
+    // read as they are, never moved aside or written.
+    const auto rules = saveto::peek(saveto::path_for(env.grab_conf));
+    if (!rules.damaged.empty()) std::println(stderr, "grab: note: the save-to rules couldn't be read ({})", rules.damaged);
+    // A server's rules, under its line.
+    const auto rules_line = [&](const std::string& name) {
+        if (const auto text = saveto::list_text(rules.rules, name); !text.empty()) std::println("  {:<14} {}", "", text);
+    };
     for (const auto& s : server_ops::list_servers(env)) {
         const std::string mark = s.is_default ? "*" : " ";
         if (!s.error.empty()) {
             std::println("{} {:<14} not usable: {}", mark, s.name, s.error);
+            rules_line(s.name);
             continue;
         }
         // How it searches: with find or by listing folders. A server grab doesn't connect to says
@@ -129,6 +139,7 @@ int server_list(const Env& env) {
                      route.empty() ? std::string() : ", " + route, jump_host.empty() ? std::string() : ", " + jump_host,
                      learned ? learned::list_text(*learned) : std::string());
         if (!s.unusable.empty()) std::println("  {:<14} not usable: {}", "", s.unusable);
+        rules_line(s.name);
     }
     return exit_ok;
 }

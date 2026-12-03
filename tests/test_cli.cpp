@@ -394,6 +394,18 @@ TEST_CASE("absolute remote targets are accepted as names") {
     CHECK(r->opts.target == "/home/alice/releases");
 }
 
+TEST_CASE("the help says how DEST and the save-to rules go together, and that grab server list shows the rules (SAVETO.md 3.9)") {
+    const auto help = usage();
+    CHECK(help.contains("Without DEST, a pick inside a server folder that has a save-to rule (made in grab's window)\n"
+                        "goes to the rule's folder on this PC, below it in the server's subfolders"));
+    CHECK(help.contains(R"(downloads/tv/Show/ep.mkv lands as E:\Series\Show\ep.mkv)"));
+    CHECK(help.contains("grab\nasks where the other picks go after you have picked (Enter = the current directory); with\n"
+                        "no console to ask on, it stops when one has no rule."));
+    CHECK(help.contains("A DEST always wins over the rules:\n`grab NAME .` saves into the current directory."));
+    CHECK(help.contains("connection limit grab learned, its save-to rules, and why grab"));
+    CHECK_FALSE(help.contains("Without DEST, grab asks for one after you have picked"));
+}
+
 TEST_CASE("usage mentions both modes") {
     const auto u = usage();
     CHECK(u.find("--folder") != std::string::npos);

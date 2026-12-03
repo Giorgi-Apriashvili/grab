@@ -1,6 +1,8 @@
 #include "cli_download.hpp"
 
+#include "cli.hpp"
 #include "cli_console.hpp"
+#include "cli_dest.hpp"
 #include "conn_budget.hpp"
 #include "engine.hpp"
 #include "existing.hpp"
@@ -16,6 +18,7 @@
 #include "quote.hpp"
 #include "rate.hpp"
 #include "remote.hpp"
+#include "saveto.hpp"
 #include "schedule.hpp"
 #include "space.hpp"
 #include "ssh_pool.hpp"
@@ -52,7 +55,6 @@ double seconds_since(Clock::time_point start) {
 struct Session {
     const engine::Context& ctx;
     const Options& opts;
-    const std::filesystem::path& dest;
     LiveLine& line;
     fetch::Connections& connections;
     rate::RateLimiter& limiter;
@@ -247,8 +249,10 @@ int fetch_file(const Session& s, const std::string& path, int id, std::filesyste
     return exit_download_failed;
 }
 
-// `local_name`: the folder's name in DEST when another pick has the server's (else empty).
-int fetch_folder(const Session& s, const std::string& path, int id, const std::filesystem::path& local_name) {
+// `into`: the folder it goes into, or with dir_is_dest its own directory (a save-to rule's own
+// folder); `local_name`: the folder's name there when another pick has the server's (else empty).
+int fetch_folder(const Session& s, const std::string& path, int id, const PickDest& into,
+                 const std::filesystem::path& local_name) {
     folder::Tree tree;
     std::mutex m;
     folder::Job job;
@@ -258,8 +262,9 @@ int fetch_folder(const Session& s, const std::string& path, int id, const std::f
     job.server = s.ctx.settings.name;
     job.id = id;
     job.remote_path = path;
-    job.dest = s.dest;
+    job.dest = into.folder;
     job.local_name = local_name;
+    job.dir_is_dest = into.dir_is_dest;
     job.files_at_once = [&s] { return s.files_at_once; }; // the window's "At once"
     job.on_command = s.trace;
     job.pool = s.pool;
@@ -321,7 +326,7 @@ int fetch_folder(const Session& s, const std::string& path, int id, const std::f
     if (const auto found = folder::conflicts(job, tree, m); !found.empty()) {
         if (job.existing == existing::Choice::ask) {
             s.line.clear();
-            const std::string folder_name = util::path_to_utf8(folder::job_dir(job).filename());
+            const std::string folder_name = folder::shown_name(job);
             std::vector<ExistingFile> files;
             for (const auto& c : found) {
                 if (files.size() == 10) break;
@@ -346,10 +351,10 @@ int fetch_folder(const Session& s, const std::string& path, int id, const std::f
         needed = t.total > t.bytes ? t.total - t.bytes : 0;
     }
     // Free space, now that the folder's size is known: before fetching anything.
-    if (const auto free = space::free_bytes(s.dest); free && needed > *free) {
+    if (const auto free = space::free_bytes(into.folder); free && needed > *free) {
         s.line.clear();
-        std::println(stderr, "grab: error: {}", space::shortage(space::drive_of(s.dest), needed, *free));
-        say(s, space::shortage(space::drive_of(s.dest), needed, *free));
+        std::println(stderr, "grab: error: {}", space::shortage(space::drive_of(into.folder), needed, *free));
+        say(s, space::shortage(space::drive_of(into.folder), needed, *free));
         return exit_download_failed;
     }
     {
@@ -407,9 +412,10 @@ int fetch_folder(const Session& s, const std::string& path, int id, const std::f
     return 0;
 }
 
-// --dry-run: what would be fetched, without writing anything. `target`: where it would land.
+// --dry-run: what would be fetched, without writing anything. `target`: where it would land (in
+// `into`, under a numbered name when `numbered`), and why there.
 void describe(const Session& s, const std::string& path, std::optional<std::uint64_t> size, int id,
-              const std::string& position, int budget, const std::filesystem::path& target) {
+              const std::string& position, int budget, const std::filesystem::path& target, const PickDest& into, bool numbered) {
     const auto local = util::path_to_utf8(target);
     std::string what;
     // A folder's files saved under other names than the server's: the characters Windows can't use
@@ -428,9 +434,10 @@ void describe(const Session& s, const std::string& path, std::optional<std::uint
         job.connections = &s.connections; // its walk takes them from the pool, as a download's
         job.server = s.ctx.settings.name;
         job.remote_path = path;
-        job.dest = s.dest;
+        job.dest = into.folder;
+        job.dir_is_dest = into.dir_is_dest;
         job.mapping = s.mapping;
-        if (target != folder::local_dir(s.dest, path, s.mapping)) job.local_name = target.filename();
+        if (numbered) job.local_name = target.filename();
         job.on_command = s.trace;
         job.id = id;
         job.pool = s.pool;
@@ -454,8 +461,9 @@ void describe(const Session& s, const std::string& path, std::optional<std::uint
             }
         }
     }
-    std::println(stderr, "grab: would fetch {}{} {}{}  ->  {}  (up to {} connections)", mode_noun(s.opts.mode), position,
-                 remote_spec(s.ctx.settings.rclone_remote, path), what, local, budget);
+    const std::string why = why_text(into); // a save-to rule's, or none in a run by rules
+    std::println(stderr, "grab: would fetch {}{} {}{}  ->  {}  ({}up to {} connections)", mode_noun(s.opts.mode), position,
+                 remote_spec(s.ctx.settings.rclone_remote, path), what, local, why.empty() ? std::string() : why + "; ", budget);
     for (const auto& line : renamed) std::println(stderr, "{}", line);
 }
 
@@ -468,7 +476,10 @@ std::expected<Answer, int> choose_existing(const Options& opts, const std::vecto
     std::println(stderr, "grab: {} already there {} from the server's:",
                  count == 1 ? std::string("1 file") : std::format("{} files", count),
                  unsure ? "may differ" : count == 1 ? "differs" : "differ");
-    for (const auto& f : files) std::println(stderr, "  {}", existing_line(f));
+    for (const auto& f : files) {
+        std::println(stderr, "  {}", existing_line(f));
+        if (!f.folder.empty()) std::println(stderr, "    in {}", f.folder); // the picks go to several folders
+    }
     if (count > files.size()) std::println(stderr, "  ... and {} more", count - files.size());
     if (!util::stdin_is_tty()) {
         std::println(stderr, "grab: error: nothing was replaced; to say what to do without being asked, add --existing "
@@ -498,7 +509,7 @@ std::expected<Answer, int> choose_existing(const Options& opts, const std::vecto
 DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts, const std::vector<std::string>& paths,
                                  const std::unordered_map<std::string, std::uint64_t>& sizes,
                                  const std::unordered_map<std::string, std::int64_t>& modified,
-                                 const std::filesystem::path& dest, ssh::Pools& pools) {
+                                 const std::vector<PickDest>& into, ssh::Pools& pools) {
     LiveLine line;
     const std::string& server = ctx.settings.name;
     const auto config = opts.config.value_or(default_grab_config_path());
@@ -572,17 +583,24 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
     }
 
     StopOnCtrlC ctrl_c;
-    Session s{ctx, opts, dest, line, connections, limiter, {}, ctrl_c.token()};
-    s.verify = verify;
-    s.files_at_once = std::clamp(gui.parallel, min_parallel, max_parallel);
     std::map<std::string, existing::Choice> answered;
     std::optional<existing::Choice> for_rest = opts.existing;
-    s.answered = &answered;
-    s.for_rest = &for_rest;
-    s.several = paths.size() > 1;
-    s.mapping = engine::mapping(ctx);
     std::string logged; // of the pick being fetched, for the log's end line
-    s.said = &logged;
+    Session s{.ctx = ctx,
+              .opts = opts,
+              .line = line,
+              .connections = connections,
+              .limiter = limiter,
+              .trace = {},
+              .stop = ctrl_c.token(),
+              .verify = verify,
+              .files_at_once = std::clamp(gui.parallel, min_parallel, max_parallel),
+              .answered = &answered,
+              .for_rest = &for_rest,
+              .several = paths.size() > 1,
+              .pool = nullptr,
+              .mapping = engine::mapping(ctx),
+              .said = &logged};
     if (opts.verbose) {
         s.trace = [&line](const std::vector<std::string>& argv) { line.message("+ " + quote::display_cmdline(argv)); };
         std::println(stderr, "grab: {}", run.start_text());
@@ -609,8 +627,17 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
         }
         for (const auto& why : run.take_errors()) std::println(stderr, "grab: {}", why);
     };
-    const std::size_t total = paths.size();
-    const auto targets = existing::pick_targets(dest, paths, opts.mode == Mode::folder, s.mapping);
+    const std::size_t total = std::min(paths.size(), into.size()); // one folder per pick
+    // Where each lands in its folder, numbered when another pick lands there too.
+    std::vector<existing::Into> places;
+    std::vector<std::filesystem::path> folders;
+    for (std::size_t i = 0; i < total; ++i) {
+        places.push_back(existing::Into{.folder = into[i].folder, .dir_is_dest = into[i].dir_is_dest});
+        folders.push_back(into[i].folder);
+    }
+    const auto targets = existing::pick_targets(places, paths, opts.mode == Mode::folder, s.mapping);
+    // The picks go to more than one folder (save-to rules): the question says each file's.
+    const bool several_folders = saveto::several_folders(folders);
     // A picked file's size and time (nanoseconds), when the pick list had them.
     auto known = [&](const std::string& path) -> std::optional<std::pair<std::uint64_t, std::optional<std::int64_t>>> {
         const auto size = sizes.find(path);
@@ -629,8 +656,12 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
             listed.push_back(paths[i]);
             if (listed.size() <= 10) {
                 const auto seconds = k->second ? std::optional(*k->second / 1'000'000'000) : std::nullopt;
-                found.push_back({.name = util::path_to_utf8(targets[i].filename()), .local = targets[i], .size = k->first,
-                                 .modified = seconds});
+                found.push_back({.name = util::path_to_utf8(targets[i].filename()),
+                                 .local = targets[i],
+                                 .size = k->first,
+                                 .modified = seconds,
+                                 .uncompared = {},
+                                 .folder = several_folders ? util::path_to_utf8(targets[i].parent_path()) : std::string()});
             }
         }
         if (!listed.empty()) {
@@ -645,20 +676,20 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
             if (answer->for_all) for_rest = answer->choice;
         }
     }
-    // Free space for the files picked, all together, before fetching any (a folder checks once
-    // it is listed). Files to be skipped don't count (review G113).
+    // Free space for the files picked, all together on each drive they go to, before fetching any
+    // (a folder checks once it is listed). Files to be skipped don't count (review G113).
     if (!opts.dry_run && opts.mode == Mode::file) {
-        std::uint64_t needed = 0;
+        std::vector<space::Need> needs;
         for (std::size_t i = 0; i < total; ++i) {
             const auto k = known(paths[i]);
             if (!k) continue;
             const auto it = answered.find(paths[i]);
             const auto choice = it != answered.end() ? it->second : for_rest.value_or(existing::Choice::ask);
             if (choice == existing::Choice::skip && existing::differs(targets[i], k->first, k->second)) continue;
-            needed += space::still_needed(targets[i], paths[i], k->first);
+            needs.push_back(space::Need{.folder = into[i].folder, .bytes = space::still_needed(targets[i], paths[i], k->first), .partial = false});
         }
-        if (const auto free = space::free_bytes(dest); free && needed > *free) {
-            std::println(stderr, "grab: error: {}", space::shortage(space::drive_of(dest), needed, *free));
+        if (const auto shorts = space::short_drives(space::Needs{.picks = needs, .queued = {}}, space::real_disk()); !shorts.empty()) {
+            for (const auto& drive : shorts) std::println(stderr, "grab: error: {}", space::shortage(drive.drive, drive.need, drive.free));
             tally.code = exit_download_failed;
             tally.failed = paths;
             end_run();
@@ -669,13 +700,15 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
         const std::string& path = paths[i];
         const int id = static_cast<int>(i) + 1;
         const std::string position = total > 1 ? std::format(" {}/{}", i + 1, total) : "";
-        // Another pick has its name: a numbered one instead (pick_targets).
-        const bool renamed = targets[i] != (opts.mode == Mode::folder ? folder::local_dir(dest, path, s.mapping)
-                                                                      : dest / local::relative(remote_basename(path), s.mapping));
+        // Another pick has its name: a numbered one instead (pick_targets). A save-to rule's own
+        // folder goes into the rule's folder itself.
+        const PickDest& d = into[i];
+        const bool own = opts.mode == Mode::folder && d.dir_is_dest;
+        const bool renamed = !own && targets[i] != d.folder.lexically_normal() / local::relative(remote_basename(path), s.mapping);
         if (opts.dry_run) {
             const auto it = sizes.find(path);
             describe(s, path, it == sizes.end() ? std::nullopt : std::optional(it->second), id, position, budget,
-                     targets[i]);
+                     targets[i], d, renamed);
             continue;
         }
         std::println(stderr, "grab: {}{} {}  ->  {}{}", mode_noun(opts.mode), position,
@@ -684,12 +717,14 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
         // The log (log.hpp): the transfer's start and its end, by the server, the path and where it
         // went; then its time and, when there is something to say, the words of a failure as
         // stderr had them or what verifying found. [q]uit at a question is "quit", not a failure.
-        log::write("download", {"start", server, path, util::path_to_utf8(targets[i])});
+        // The save-to rule that chose its folder, as the window's line names it.
+        if (d.rule.empty()) log::write("download", {"start", server, path, util::path_to_utf8(targets[i])});
+        else log::write("download", {"start", server, path, util::path_to_utf8(targets[i]), "rule=" + d.rule});
         logged.clear();
         const auto started = std::chrono::steady_clock::now();
         const int code = opts.mode == Mode::file
                              ? fetch_file(s, path, id, targets[i])
-                             : fetch_folder(s, path, id, renamed ? targets[i].filename() : std::filesystem::path());
+                             : fetch_folder(s, path, id, d, renamed ? targets[i].filename() : std::filesystem::path());
         const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
         std::vector<std::string> ended{code == 0                    ? "done"
                                        : code == proc::exit_stopped ? "stopped"

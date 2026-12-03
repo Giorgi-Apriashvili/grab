@@ -39,7 +39,12 @@ containing '/' is a remote path (absolute, or relative to the login home), check
 Without -s or -f, grab looks for files. With several matches you pick from a numbered
 list: 3, 1-5,8, a = all, Enter = 1.
 DEST is the local parent directory: each item is written as DEST\<name>, created if needed.
-Without DEST, grab asks for one after you have picked (Enter = the current directory).
+Without DEST, a pick inside a server folder that has a save-to rule (made in grab's window)
+goes to the rule's folder on this PC, below it in the server's subfolders: with the rule
+downloads/tv -> E:\Series, downloads/tv/Show/ep.mkv lands as E:\Series\Show\ep.mkv. grab
+asks where the other picks go after you have picked (Enter = the current directory); with
+no console to ask on, it stops when one has no rule. A DEST always wins over the rules:
+`grab NAME .` saves into the current directory.
 `grab config`, `grab update`, `grab server` and `grab upload` are commands; to search for a
 file or folder named that, use -s or -f (grab -f upload).
 
@@ -58,8 +63,8 @@ Commands:
   server list          the configured servers: login, how it logs in, whether a password is
                        saved, lookup method, whether its host key is pinned, the proxy or
                        jump host it goes through, the servers that go through it, a
-                       connection limit grab learned, and why grab doesn't connect to one it
-                       can't use
+                       connection limit grab learned, its save-to rules, and why grab
+                       doesn't connect to one it can't use
   server add [NAME]    set up a server step by step (host, login, proxy or jump host, host
                        key, search roots); writes grab.conf (passwords to grab's encrypted
                        store), then tests it. A proxy is SOCKS5 or HTTP, with or without a

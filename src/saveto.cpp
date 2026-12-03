@@ -211,6 +211,11 @@ Loaded load(const std::filesystem::path& file) {
                   .aside = std::move(loaded.aside)};
 }
 
+Loaded peek(const std::filesystem::path& file) {
+    auto loaded = sealed_file::peek(file, kind);
+    return Loaded{.rules = rules_of(loaded.servers), .newer = loaded.newer, .damaged = std::move(loaded.damaged), .aside = {}};
+}
+
 Updated update(const std::filesystem::path& file, const std::function<std::expected<bool, std::string>(Rules&)>& edit) {
     // The rules as the file had them, and after the edit; none when it never ran (the file unread).
     Rules before;
@@ -582,7 +587,9 @@ bool several_folders(std::span<const std::filesystem::path> folders) {
     return false;
 }
 
-std::optional<std::string> unusable(std::span<const Going> folders) {
+std::optional<std::string> unusable(std::span<const Going> folders, Words words) {
+    const bool command = words == Words::command;
+    const std::string_view nothing = command ? "nothing was downloaded" : "nothing was queued";
     std::map<std::string, bool> there;                   // by drive's name: whether its root is there
     std::set<std::filesystem::path::string_type> asked; // folders already looked at
     for (const Going& g : folders) {
@@ -592,9 +599,13 @@ std::optional<std::string> unusable(std::span<const Going> folders) {
         if (it == there.end()) it = there.emplace(drive->first, drive_there(g, drive->second)).first;
         if (!it->second) {
             const bool share = drive->first.starts_with('\\');
-            const std::string end = g.rule.empty() ? " Plug the drive in, or choose another folder." : " Plug the drive in, or use Download to….";
-            return std::format("{} {}, so nothing was queued{}.{}", drive->first, share ? "doesn't answer" : "isn't there", whose(g),
-                               share ? "" : end);
+            std::string_view end;
+            if (command) {
+                end = share ? " Pass DEST to save elsewhere." : " Plug the drive in, or pass DEST to save elsewhere.";
+            } else if (!share) {
+                end = g.rule.empty() ? " Plug the drive in, or choose another folder." : " Plug the drive in, or use Download to….";
+            }
+            return std::format("{} {}, so {}{}.{}", drive->first, share ? "doesn't answer" : "isn't there", nothing, whose(g), end);
         }
         // The folder, or the nearest folder above it that is there: one that is a file is in the way.
         if (!asked.insert(local::key(g.folder)).second) continue;
@@ -603,10 +614,21 @@ std::optional<std::string> unusable(std::span<const Going> folders) {
             const auto st = std::filesystem::status(p, ec);
             if (ec || !std::filesystem::exists(st)) continue;
             if (std::filesystem::is_directory(st)) break;
-            return std::format("{} is a file, not a folder, so nothing was queued{}.", util::path_to_utf8(p), whose(g));
+            return std::format("{} is a file, not a folder, so {}{}.", util::path_to_utf8(p), nothing, whose(g));
         }
     }
     return std::nullopt;
+}
+
+std::string list_text(const Rules& rules, std::string_view server) {
+    const auto it = rules.find(server);
+    if (it == rules.end() || it->second.rules.empty()) return {};
+    std::string out = "save-to rules: ";
+    for (std::size_t i = 0; i < it->second.rules.size(); ++i) {
+        const Rule& r = it->second.rules[i];
+        out += std::format("{}{} -> {}", i == 0 ? "" : "; ", r.folder, r.to);
+    }
+    return out;
 }
 
 } // namespace grab::saveto

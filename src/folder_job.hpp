@@ -213,6 +213,9 @@ struct Job;
 // A job's local directory: local_dir, or DEST\<job.local_name> when it has one, or DEST itself
 // with Job::dir_is_dest.
 [[nodiscard]] std::filesystem::path job_dir(const Job& job);
+// The name a job's files are shown under in the existing-file question: its directory's, or the
+// server folder's when that directory is a drive's root (a save-to rule's own folder into E:\).
+[[nodiscard]] std::string shown_name(const Job& job);
 
 // Deletes what a cancelled folder (`remote_path`) leaves behind: its big files' partial
 // downloads, grab's by their records. Finished files stay; a small file is only written whole; so

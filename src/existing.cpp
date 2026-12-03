@@ -5,8 +5,10 @@
 #include "util.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <format>
 #include <set>
+#include <span>
 #include <system_error>
 #include <vector>
 
@@ -83,15 +85,30 @@ std::optional<fs::path> kept_copy(const fs::path& target, std::uint64_t size, st
 
 std::vector<fs::path> pick_targets(const fs::path& dest, const std::vector<std::string>& paths, bool folders,
                                    const local::Mapping& mapping) {
+    const std::vector<Into> into(paths.size(), Into{.folder = dest, .dir_is_dest = false});
+    return pick_targets(into, paths, folders, mapping);
+}
+
+std::vector<fs::path> pick_targets(std::span<const Into> into, const std::vector<std::string>& paths, bool folders,
+                                   const local::Mapping& mapping) {
     std::vector<fs::path> out;
     std::set<fs::path::string_type> taken;
-    for (const auto& path : paths) {
-        auto target = dest / local::relative(remote_basename(path), mapping);
+    // A rule's own folder is the place of its pick, whatever comes before it.
+    for (std::size_t i = 0; i < paths.size() && i < into.size(); ++i) {
+        if (folders && into[i].dir_is_dest) taken.insert(local::key(into[i].folder.lexically_normal() / ""));
+    }
+    for (std::size_t i = 0; i < paths.size() && i < into.size(); ++i) {
+        const fs::path dest = into[i].folder.lexically_normal();
+        if (folders && into[i].dir_is_dest) {
+            out.push_back(dest);
+            continue;
+        }
+        auto target = dest / local::relative(remote_basename(paths[i]), mapping);
         const std::string name = util::path_to_utf8(target.filename());
-        for (int n = 2; taken.contains(local::key(target)) && n < 1000; ++n) {
+        for (int n = 2; taken.contains(local::key(target / "")) && n < 1000; ++n) {
             target = dest / util::path_from_utf8(folders ? std::format("{} ({})", name, n) : numbered(name, n));
         }
-        taken.insert(local::key(target));
+        taken.insert(local::key(target / ""));
         out.push_back(std::move(target));
     }
     return out;

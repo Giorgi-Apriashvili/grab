@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,6 +47,19 @@ enum class Choice { ask, replace, keep_both, skip };
 [[nodiscard]] std::vector<std::filesystem::path> pick_targets(const std::filesystem::path& dest,
                                                               const std::vector<std::string>& paths, bool folders,
                                                               const local::Mapping& mapping = {});
+// The folder a pick goes into (DEST, its save-to rule's, or the one asked for: SAVETO.md 3.9);
+// with `dir_is_dest`, a folder that is a save-to rule's own folder, whose files go into `folder`
+// itself (SAVETO.md 3.3).
+struct Into {
+    std::filesystem::path folder;
+    bool dir_is_dest = false;
+};
+// pick_targets with a folder per pick (`into`, one per path): FOLDER\<its name>, numbered when an
+// earlier pick takes that place in the same folder, however the folder is spelled; picks in two
+// folders never are. A `dir_is_dest` pick's place is its folder itself, never numbered: a pick
+// that would land there is.
+[[nodiscard]] std::vector<std::filesystem::path> pick_targets(std::span<const Into> into, const std::vector<std::string>& paths,
+                                                              bool folders, const local::Mapping& mapping = {});
 
 // The file already there, for the question.
 struct Local {

@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace grab;
@@ -160,6 +161,26 @@ TEST_CASE("picks of the same name land under numbered names, in pick order (G103
     CHECK(existing::pick_targets(dest, {"/tv/A/Season 1", "/tv/B/Season 1"}, true) ==
           std::vector<fs::path>{dest / "Season 1", dest / "Season 1 (2)"});
     CHECK(existing::pick_targets(dest, {"/x/v1.2", "/y/v1.2"}, true) == std::vector<fs::path>{dest / "v1.2", dest / "v1.2 (2)"});
+}
+
+TEST_CASE("a command's picks into a folder each (save-to rules) are numbered only where they land on one place (SAVETO.md 3.9)") {
+    using existing::Into;
+    const fs::path series = "E:\\Series";
+    const fs::path work = "C:\\Work";
+    const auto into = [](fs::path folder, bool own = false) { return Into{.folder = std::move(folder), .dir_is_dest = own}; };
+    // One name into two folders: neither numbered. Into one folder however spelled: numbered.
+    CHECK(existing::pick_targets(std::vector{into(series / "S03"), into(work), into("e:/series/S03/"), into(series)},
+                                 {"/tv/S03/ep.mkv", "/x/ep.mkv", "/y/EP.mkv", "/tv/ep.mkv"}, false) ==
+          std::vector<fs::path>{series / "S03" / "ep.mkv", work / "ep.mkv", fs::path("e:\\series\\S03") / "EP (2).mkv", series / "ep.mkv"});
+    // A rule's own folder is its pick's place, never numbered; a folder that lands there is, even
+    // picked before it.
+    CHECK(existing::pick_targets(std::vector{into("E:\\"), into(series, true), into(series)}, {"/other/Series", "/tv", "/tv/Show"}, true) ==
+          std::vector<fs::path>{fs::path("E:\\Series (2)"), series, series / "Show"});
+    // Two picks of rules' own folders that go to one folder both go there (one after another).
+    CHECK(existing::pick_targets(std::vector{into(series, true), into(series, true)}, {"/tv", "/tv2"}, true) ==
+          std::vector<fs::path>{series, series});
+    // Files never go by a rule's own folder.
+    CHECK(existing::pick_targets(std::vector{into(series, true)}, {"/tv"}, false) == std::vector<fs::path>{series / "tv"});
 }
 
 TEST_CASE("with a replacement character, picks that become one name are numbered (SETTINGS.md decision 4)") {

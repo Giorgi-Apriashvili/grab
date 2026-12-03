@@ -10,6 +10,7 @@
 #include <istream>
 #include <optional>
 #include <ostream>
+#include <string>
 #include <utility>
 
 namespace grab {
@@ -165,8 +166,9 @@ choose_matches(std::vector<std::string> matches, const Query& query, const PickO
 }
 
 std::expected<std::filesystem::path, std::string>
-ask_destination(std::istream& in, std::ostream& err, const std::filesystem::path& fallback) {
-    err << std::format("Save to folder (Enter = {}): ", util::path_to_utf8(fallback));
+ask_destination(std::istream& in, std::ostream& err, const std::filesystem::path& fallback, std::size_t others) {
+    const std::string which = others == 0 ? std::string() : others == 1 ? std::string(" the other one") : std::format(" the other {}", others);
+    err << std::format("Save{} to folder (Enter = {}): ", which, util::path_to_utf8(fallback));
     err.flush();
     std::string line;
     if (!std::getline(in, line)) return util::fail("aborted (no destination given)");

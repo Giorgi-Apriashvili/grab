@@ -47,6 +47,9 @@ struct Loaded {
 // settings lock (if it still can't be read then), so the next change doesn't replace it; one that
 // can't be read at all stays where it is.
 [[nodiscard]] Loaded load(const std::filesystem::path& file, const Kind& kind);
+// The file as load reads it, nothing moved or locked: a reader that never writes it (the grab
+// command reading the save-to rules, SAVETO.md 3.4). `aside` is always empty.
+[[nodiscard]] Loaded peek(const std::filesystem::path& file, const Kind& kind);
 
 // A change: given the file's "servers" (null: none), the servers to write in their place (an
 // object; with no member the file goes), nullopt when it changed nothing, or why it is refused.

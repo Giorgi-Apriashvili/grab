@@ -692,6 +692,13 @@ fs::path job_dir(const Job& job) {
     return job.local_name.empty() ? local_dir(job.dest, job.remote_path, job.mapping) : job.dest / job.local_name;
 }
 
+std::string shown_name(const Job& job) {
+    // A drive's root has no name: the server folder's.
+    std::string name = util::path_to_utf8(job_dir(job).filename());
+    if (name.empty()) name = remote_basename(job.remote_path);
+    return name;
+}
+
 fs::path local_dir(const fs::path& dest, const std::string& remote_path, const local::Mapping& mapping) {
     return dest / local::relative(remote_basename(remote_path), mapping);
 }

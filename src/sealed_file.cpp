@@ -77,6 +77,11 @@ Loaded load(const std::filesystem::path& file, const Kind& kind) {
     return Loaded{.servers = {}, .newer = false, .damaged = std::move(now.damaged), .aside = moved ? *moved : std::filesystem::path{}};
 }
 
+Loaded peek(const std::filesystem::path& file, const Kind& kind) {
+    Read now = read(file, kind);
+    return Loaded{.servers = std::move(now.servers), .newer = now.newer, .damaged = std::move(now.damaged), .aside = {}};
+}
+
 Updated update(const std::filesystem::path& file, const Kind& kind, const Edit& edit) {
     // Refused, the file left alone: what it holds isn't known.
     const auto unread = [&](std::string_view why) {

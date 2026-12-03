@@ -375,6 +375,23 @@ TEST_CASE("a job's directory: DEST\\<name>, its numbered name, or a save-to rule
     CHECK(folder::target_of(folder::job_dir(job), f) == std::filesystem::path(L"E:\\Lioness S03\\ep\uFF1A08.mkv"));
 }
 
+TEST_CASE("a job's files are shown under its directory's name, or the server folder's for a drive's root") {
+    folder::Job job;
+    job.remote_path = "downloads/tv";
+    job.dest = "E:\\Series";
+    CHECK(folder::shown_name(job) == "tv");
+    job.local_name = "tv (2)";
+    CHECK(folder::shown_name(job) == "tv (2)");
+    job.local_name.clear();
+    job.dir_is_dest = true;
+    CHECK(folder::shown_name(job) == "Series");
+    // A save-to rule's own folder into E:\ (review of chunk 1c): never "/ep.mkv".
+    job.dest = "E:\\";
+    CHECK(folder::shown_name(job) == "tv");
+    job.dest = R"(\\nas\media\)";
+    CHECK(folder::shown_name(job) == "tv");
+}
+
 TEST_CASE("a folder without a connection pool isn't listed") {
     folder::Job job;
     job.server = "Main";

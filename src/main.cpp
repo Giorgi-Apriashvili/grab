@@ -3,6 +3,7 @@
 // (cli_upload.hpp). See README.md.
 
 #include "cli.hpp"
+#include "cli_dest.hpp"
 #include "cli_download.hpp"
 #include "cli_upload.hpp"
 #include "config.hpp"
@@ -21,6 +22,7 @@
 #include "quote.hpp"
 #include "rclone_import.hpp"
 #include "remote.hpp"
+#include "saveto.hpp"
 #include "server_cli.hpp"
 #include "server_ops.hpp"
 #include "ssh_pool.hpp"
@@ -205,26 +207,6 @@ int do_config(const std::filesystem::path& path) {
     return *code;
 }
 
-// Absolute, normalized DEST directory, created if missing (unless `create` is false, as for
-// --dry-run, which must not touch the disk).
-std::expected<std::filesystem::path, std::string> prepare_destination(const std::filesystem::path& in,
-                                                                     bool create = true) {
-    std::error_code ec;
-    auto dest = std::filesystem::absolute(in, ec);
-    if (ec) return util::failf("bad destination '{}': {}", util::path_to_utf8(in), ec.message());
-    dest = dest.lexically_normal();
-    if (std::filesystem::exists(dest, ec) && !std::filesystem::is_directory(dest, ec)) {
-        return util::failf("destination '{}' exists and is not a directory", util::path_to_utf8(dest));
-    }
-    if (!create) return dest;
-    std::filesystem::create_directories(dest, ec);
-    if (ec) {
-        return util::failf("cannot create destination '{}': {}", util::path_to_utf8(dest),
-                           ec.message());
-    }
-    return dest;
-}
-
 // "45 s", "12 min", "3 h", "2 days".
 std::string age_text(std::int64_t seconds) {
     if (seconds < 90) return std::format("{} s", seconds);
@@ -362,21 +344,17 @@ int run(const Options& opts) {
     auto ctx = configure(opts);
     if (!ctx) return ctx.error();
 
-    // destination: a given DEST is checked before the search so a typo fails fast; a missing
-    // one is asked for after the pick, which needs a terminal.
+    // destination (cli_dest.hpp): a given DEST is checked before the search so a typo fails fast;
+    // without one, picks under the server's save-to rules go to their folders, and the rest are
+    // asked for after the pick, which needs a terminal.
     const bool interactive = util::stdin_is_tty();
-    std::filesystem::path dest;
-    if (opts.dest) {
-        auto prepared = prepare_destination(*opts.dest, !opts.dry_run);
-        if (!prepared) {
-            error(prepared.error());
-            return exit_config;
-        }
-        dest = std::move(*prepared);
-    } else if (!interactive) {
-        error("no DEST given and no terminal to ask for one; pass DEST, e.g. grab NAME E:\\Downloads");
-        return exit_usage;
-    }
+    const DestSetup where{.dest = opts.dest,
+                          .rules_file = saveto::path_for(opts.config.value_or(default_grab_config_path())),
+                          .server = ctx->settings.name,
+                          .interactive = interactive,
+                          .dry_run = opts.dry_run};
+    const auto start = dest_start(where, std::cerr);
+    if (!start) return start.error() == DestStop::usage ? exit_usage : exit_config;
 
     // 3. resolve the remote path ---------------------------------------------------------
     engine::SearchRequest req;
@@ -480,27 +458,20 @@ int run(const Options& opts) {
         return exit_not_found;
     }
 
-    if (!opts.dest) {
-        std::error_code cwd_ec;
-        const auto cwd = std::filesystem::current_path(cwd_ec);
-        for (int attempt = 0;; ++attempt) {
-            auto answer = ask_destination(std::cin, std::cerr, cwd);
-            if (!answer) {
-                error(answer.error());
-                return exit_usage;
-            }
-            auto prepared = prepare_destination(*answer, !opts.dry_run);
-            if (prepared) {
-                dest = std::move(*prepared);
-                break;
-            }
-            error(prepared.error());
-            if (attempt == 2) return exit_config;
-        }
-    }
+    // Each pick's folder: DEST, its save-to rule's, or the one asked for now (Enter = the current
+    // folder).
+    std::error_code cwd_ec;
+    const auto going = dest_of_picks(*start, where,
+                                     Picked{.paths = *chosen,
+                                            .folders = opts.mode == Mode::folder,
+                                            .mapping = engine::mapping(*ctx),
+                                            .cwd = std::filesystem::current_path(cwd_ec)},
+                                     std::cin, std::cerr);
+    if (!going) return going.error() == DestStop::usage ? exit_usage : exit_config;
+    if (const auto fields = rules_log(where.server, *going); !fields.empty()) log::write("download", fields);
 
     // 4 + 5. download each chosen item -------------------------------------------------
-    const DownloadTally tally = download_with_grab(*ctx, opts, *chosen, sizes, modified, dest, pools);
+    const DownloadTally tally = download_with_grab(*ctx, opts, *chosen, sizes, modified, *going, pools);
     if (opts.dry_run) return exit_ok;
 
     if (const std::size_t total = chosen->size(); total > 1) {

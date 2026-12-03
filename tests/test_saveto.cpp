@@ -820,3 +820,78 @@ TEST_CASE("save-to rules: the existing-file question names each file's folder on
     CHECK(saveto::several_folders(Paths{"E:\\Series", "D:\\Series"}));
     CHECK(saveto::several_folders(Paths{"E:\\Series", "E:\\Series2"}));
 }
+
+TEST_CASE("save-to rules: the grab command reads the file and never moves a damaged one aside or writes it (chunk 1c)") {
+    const Dir d("grab-test-saveto-peek");
+    // None yet: no rules, nothing said.
+    const auto none = saveto::peek(d.file);
+    CHECK(none.rules.empty());
+    CHECK(none.damaged.empty());
+    add_to(d.file, "Main", "downloads/tv", "E:\\Series", "/home/u");
+    const auto bytes = util::read_file(d.file).value_or("");
+    const auto read = saveto::peek(d.file);
+    CHECK(read.rules == Rules{{"Main", Server{.home = "/home/u", .rules = {rule("downloads/tv", "E:\\Series")}}}});
+    CHECK(read.damaged.empty());
+    CHECK(util::read_file(d.file).value_or("") == bytes);
+    // Damaged: why, the file left where it is as it is (only the window moves it aside).
+    REQUIRE(util::write_file_atomic(d.file, "damaged"));
+    const auto damaged = saveto::peek(d.file);
+    CHECK(damaged.rules.empty());
+    CHECK(damaged.damaged == "it isn't a file of grab's save-to rules");
+    CHECK(damaged.aside.empty());
+    CHECK(util::read_file(d.file).value_or("") == "damaged");
+    CHECK(d.aside().empty());
+    // Held with no sharing: not read at all, and said so.
+    HANDLE h = CreateFileW(d.file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(h != INVALID_HANDLE_VALUE);
+    const auto held = saveto::peek(d.file);
+    CloseHandle(h);
+    CHECK(held.rules.empty());
+    CHECK(held.damaged.starts_with("cannot open '"));
+    CHECK(held.aside.empty());
+    CHECK(d.aside().empty());
+}
+
+TEST_CASE("save-to rules: grab server list names a server's rules in the order they were made (chunk 1c)") {
+    Rules rules{{"Main", Server{.home = "/home/u", .rules = {rule("downloads/tv", "E:\\Series"), rule("downloads/film", "E:\\Movies")}}},
+                {"Box", Server{.home = {}, .rules = {rule("/srv/x", R"(\\nas\media\X)")}}}};
+    CHECK(saveto::list_text(rules, "Main") == R"(save-to rules: downloads/tv -> E:\Series; downloads/film -> E:\Movies)");
+    CHECK(saveto::list_text(rules, "Box") == R"(save-to rules: /srv/x -> \\nas\media\X)");
+    CHECK(saveto::list_text(rules, "Box.Guest").empty());
+    rules["Box"].rules.clear();
+    CHECK(saveto::list_text(rules, "Box").empty());
+}
+
+TEST_CASE("save-to rules: the grab command's refusal of a drive that isn't there or a folder that is a file, in its own words (chunk 1c)") {
+    const Dir d("grab-test-saveto-command-words");
+    const fs::path file = d.dir / "Series.txt";
+    {
+        std::ofstream(file) << "x";
+    }
+    using Going = saveto::Going;
+    const auto missing = [] {
+        for (char c = 'Z'; c >= 'D'; --c) {
+            std::error_code ec;
+            if (!fs::exists(util::path_from_utf8(std::format("{}:\\", c)), ec)) return std::string(1, c);
+        }
+        return std::string();
+    }();
+    REQUIRE_FALSE(missing.empty());
+    const auto gone = std::vector{Going{.folder = util::path_from_utf8(missing + R"(:\Series\S03)"), .rule = "downloads/tv",
+                                        .rule_to = missing + R"(:\Series)", .once = false}};
+    CHECK(saveto::unusable(gone, saveto::Words::command) ==
+          std::optional<std::string>(std::format(R"({0}: isn't there, so nothing was downloaded: the rule for downloads/tv saves to {0}:\Series. )"
+                                                 "Plug the drive in, or pass DEST to save elsewhere.",
+                                                 missing)));
+    // The window's words are as they were.
+    CHECK(saveto::unusable(gone) ==
+          std::optional<std::string>(std::format(R"({0}: isn't there, so nothing was queued: the rule for downloads/tv saves to {0}:\Series. )"
+                                                 "Plug the drive in, or use Download to….",
+                                                 missing)));
+    const std::string shown = util::path_to_utf8(file);
+    CHECK(saveto::unusable(std::vector{Going{.folder = file / "S03", .rule = "downloads/tv", .rule_to = shown, .once = false}},
+                           saveto::Words::command) ==
+          std::optional<std::string>(
+              std::format("{0} is a file, not a folder, so nothing was downloaded: the rule for downloads/tv saves to {0}.", shown)));
+    CHECK_FALSE(saveto::unusable(std::vector{Going{.folder = d.dir / "new", .rule = "tv", .rule_to = "x", .once = false}}, saveto::Words::command));
+}
