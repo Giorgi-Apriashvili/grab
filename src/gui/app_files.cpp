@@ -15,6 +15,7 @@
 #include "log.hpp"
 #include "pins.hpp"
 #include "rclone_encoding.hpp"
+#include "saveto.hpp"
 #include "server_files.hpp"
 #include "sftp.hpp"
 #include "ssh_hash.hpp"
@@ -356,8 +357,13 @@ std::expected<server_files::Account, std::string> App::files_account(const std::
     auto a = server_files::account(fs.where, stop);
     if (stop.stop_requested()) return a;
     if (a) {
-        std::scoped_lock lock(files_mutex_);
-        accounts_[server] = *a;
+        {
+            std::scoped_lock lock(files_mutex_);
+            accounts_[server] = *a;
+        }
+        // The login folder kept with the server's save-to rules, when it has some and it differs
+        // (SAVETO.md 3.2): a command, and the window before Browse asks again, match by it.
+        carry_saveto([&](saveto::Rules& r) { return saveto::set_home(r, server, a->home); });
     }
     post_account(server, a);
     return a;
@@ -590,10 +596,11 @@ void App::files_message(const std::string& type, const Value& msg) {
             if (rename) changed.from = {path, real[0]};
             changed.to = {r->path, real.back()};
             files_changed(server, b->home, changed, changed.from);
-            // A pin of the folder, and those below it, follow it.
+            // A pin or save-to rule of the folder, and those below it, follow it.
             if (rename) {
                 const std::vector<pins::Moved> moves{{.from = path, .to = r->path}};
                 carry_pins([&](pins::Pins& p) { return pins::follow(p, server, b->home, moves); });
+                carry_saveto([&](saveto::Rules& rules) { return saveto::follow(rules, server, b->home, moves); });
             }
         });
     } else if (type == "filesLook" || type == "filesPaste") {
@@ -737,9 +744,13 @@ void App::files_message(const std::string& type, const Value& msg) {
                 if (!p.empty()) changed.to.push_back(p);
             }
             files_changed(server, b->home, changed, went_away);
-            // The pins of what moved, and those below it, follow it (a copy leaves them).
+            // The pins and save-to rules of what moved, and those below it, follow it (a copy leaves
+            // them).
             const auto moves = pins::moved_by_paste(copying, items, r.placed, again, placed_again);
-            if (!moves.empty()) carry_pins([&](pins::Pins& p) { return pins::follow(p, server, b->home, moves); });
+            if (!moves.empty()) {
+                carry_pins([&](pins::Pins& p) { return pins::follow(p, server, b->home, moves); });
+                carry_saveto([&](saveto::Rules& rules) { return saveto::follow(rules, server, b->home, moves); });
+            }
         });
     } else if (type == "filesSize") {
         // {paths, check}: their files, folders, links and bytes (the delete question's counts, with
@@ -801,7 +812,8 @@ void App::files_message(const std::string& type, const Value& msg) {
             const bool all_went = r.error.empty() && !r.stopped;
             files_changed(server, b->home, changed, all_went ? changed.from : std::vector<std::string>{});
             // What went is unpinned, with what is below it (PINS.md decision 6); one that ended early
-            // keeps every pin: which of them went isn't known.
+            // keeps every pin: which of them went isn't known. Its save-to rules stay (SAVETO.md
+            // section 2): a folder made again takes its rule up again.
             carry_pins([&](pins::Pins& p) { return pins::deleted(p, server, b->home, changed.from, r); });
         });
     } else if (type == "filesProps") {

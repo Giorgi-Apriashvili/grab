@@ -202,9 +202,9 @@ struct Problem {
 // (guard::jump_copy) into the store as rclone.ssh, bound to the server's login; servers whose `jump`
 // line already names the new one (a jump host removed and added again) get theirs rewritten.
 // `jump_only` as s.jump_only says; such a server never becomes the default. If writing grab.conf
-// fails, the store goes back to what it was, so the name stays free. Pins an older grab's Remove
-// left under its name (the window's Quick access, pins.hpp) go: a new server starts with none.
-// Returns a note, or "".
+// fails, the store goes back to what it was, so the name stays free. Pins, save-to rules and a
+// Save-to folder an older grab's Remove left under its name (the window's Quick access, pins.hpp;
+// saveto.hpp; gui.json's `destinations`) go: a new server starts with none. Returns a note, or "".
 [[nodiscard]] std::expected<std::string, std::string> add_server(const Env& env, const servers::NewServer& s,
                                                                  const std::optional<std::string>& secret,
                                                                  const HostKeys& keys);
@@ -285,8 +285,9 @@ struct JumpOffer {
 // can get one here. `keys`, when given, are pinned (in place of any for the new host and port).
 // A new user, host or port drops what the old one told grab (shell_type and the sum commands,
 // asked again by the next Test), the learned connection limit and timings (G122), and the old
-// address's keys unless another server is there (review G87); its pinned folders stay, as its
-// Save-to folder does (pins.hpp).
+// address's keys unless another server is there (review G87), and the login folder kept for its
+// save-to rules (saveto.hpp); its pinned folders and save-to rules stay, as its Save-to folder
+// does (pins.hpp).
 // The proxy (PROXIES.md 3.3, 3.7): `wanted.proxy` replaces it (none: directly), its password
 // typed, else the saved one while the proxy and its user stay the same; unset keeps the server's:
 // its `proxy` line (one grab can't read stops the save), else the one proxy the store keeps for
@@ -315,7 +316,8 @@ struct JumpOffer {
 // its saved passwords, its host and port's keys unless another grab.conf section, or a remote of
 // an explicit rclone_config whose known_hosts_file is grab's, is at that address (review G87;
 // grab's old rclone.conf doesn't count), its file list, learned connection limit and timings
-// (G122), and its pinned folders (pins.hpp). Returns a note naming what couldn't be cleaned up
+// (G122), its pinned folders (pins.hpp), its save-to rules (saveto.hpp) and its Save-to folder
+// (gui.json's `destinations`, SAVETO.md 3.10). Returns a note naming what couldn't be cleaned up
 // (the server is gone either way).
 [[nodiscard]] std::expected<std::string, std::string> remove_server(const Env& env, std::string_view name);
 

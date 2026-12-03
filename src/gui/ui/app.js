@@ -9,6 +9,7 @@
 //                 Browse's changes on servers: filesAccount, filesRename, filesMkdir, filesLook, filesPaste,
 //                 filesSize, filesDelete, filesProps, filesHash, filesCancel,
 //                 Quick access: pinsAdd, pinsRemove, pinsRename, pinsMove, pinsClear,
+//                 save-to rules: saveToAdd, saveToChange, saveToRemove (Browse's menus and Settings → Transfers, SAVETO.md 3.5),
 //                 updates: updateCheckNow, setUpdateCheck, updateStart, updateRestart, updateDismiss, openReleasePage,
 //                 settings: servers, serverSave, serverConfirm, serverCancel, serverTrust,
 //                 serverTest, serverForgetLimit, serverRemove, serverDefault, pickFile, openConfig, setSetting,
@@ -17,7 +18,7 @@
 //   from backend: init, searchResult, searchError, browseResult, suggestions, activity, folderPicked, queue, queueDelta,
 //                 files, fileDelta, speed, openAsk, downloadsNote, error, update, spaceShort, existing,
 //                 updateChecked, limit, played, uploadCheck, uploadExisting, theme, pageRestored (from the window itself),
-//                 filesAccount, filesDone, filesProgress, pins,
+//                 filesAccount, filesDone, filesProgress, pins, saveTo,
 //                 Settings' answers to its changes: verify, updateCheck, parallel, schedule, setting (and theme, uploadExisting),
 //                 locale (Windows' date patterns again, after a change in Region settings),
 //                 settings: servers, settingsBusy, hostKeys, serverSaved, serverTested, limitForgotten,
@@ -87,6 +88,10 @@ const state = {
   // Browse's last folder per server while the window runs (absent: its top); '*' -> the server
   // All servers had open. Not kept across starts: each start opens a server at its top.
   browsePaths: {},
+  // The save-to rules as the backend has them (SAVETO.md 3.4): { server: { home, rules: [{ folder,
+  // to }] } }, `home` the login folder it matches them by. From every init and after every change
+  // ("saveTo"); the backend owns the list, the page never sends it.
+  saveTo: {},
   // Back and Forward: one history for the window (all servers) while it runs. `cur` the place
   // Browse is at or opening; `back` and `fwd` the places before and after it, nearest last. A
   // place: { remote (the server picker's choice), server, path, top, cursorKey, scroll, shown }.
@@ -2444,6 +2449,18 @@ $('#modal-body').addEventListener('keydown', (ev) => {
   ev.preventDefault();
   if (!$('#modal-ok').disabled) $('#modal-ok').click();
 });
+
+// The save-to rules as the backend has them now: in every init ({ servers }), and after every
+// change, follow or Remove ("saveTo"), which says why when it was refused or couldn't be saved.
+function takeSaveTo(saveTo) {
+  const servers = saveTo && saveTo.servers;
+  state.saveTo = servers && typeof servers === 'object' && !Array.isArray(servers) ? servers : {};
+}
+
+function onSaveTo(msg) {
+  takeSaveTo(msg);
+  if (msg.error) showBanner(msg.error);
+}
 
 // The pins as the backend has them now: in every init, and after every change ("pins"); its
 // refusal said in the footer, or the change asked for once done.
@@ -7368,12 +7385,22 @@ function onInit(msg) {
     applySplit();
     applyDlView(msg.downloads); // its sort and column widths
   }
-  // Sent again after every server change; folders typed here but not used yet win.
-  state.destinations = { ...msg.destinations, ...state.destinations };
+  // Sent again after every server change; folders typed here but not used yet win, except those of
+  // servers no longer listed: a Remove took its Save to from the backend, and a server of that name
+  // added later starts without it (SAVETO.md 3.10). All servers' ('*') stays, and so does every one
+  // while grab.conf can't be read (no servers listed then). The backend also names the servers whose
+  // Save to it dropped (destinationsGone): an Add after a `grab server remove` lists the name again.
+  const listed = new Set((Array.isArray(msg.remotes) ? msg.remotes : []).map((r) => r.name));
+  const gone = new Set(Array.isArray(msg.destinationsGone) ? msg.destinationsGone : []);
+  const own = Object.fromEntries(Object.entries(state.destinations).filter(([name]) => !gone.has(name)
+    && (msg.configError || name === ALL || listed.has(name))));
+  state.destinations = { ...msg.destinations, ...own };
   state.remotes = msg.remotes;
   state.remote = msg.remote;
   // Quick access's pins, from every init: a Remove or an Add changed them.
   takePins(msg.pins);
+  // The save-to rules too (SAVETO.md 3.4).
+  takeSaveTo(msg.saveTo);
   // Sent again after a server change: each server's account is asked again as Browse opens it,
   // and what Cut or Copy held on a server gone is let go.
   ops.accounts.clear();
@@ -9609,6 +9636,7 @@ if (webview) {
       case 'filesDone': onFilesDone(msg); break;
       case 'filesProgress': onFilesProgress(msg); break;
       case 'pins': onPins(msg); break;
+      case 'saveTo': onSaveTo(msg); break;
       case 'theme': setTheme(msg.mode, false); onSettingAnswer('theme', msg); break;
       case 'verify': case 'updateCheck': onSwitchAnswer(msg); break;
       case 'setting': onSetting(msg); break;

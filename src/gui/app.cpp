@@ -33,6 +33,7 @@
 #include "regional.hpp"
 #include "remote.hpp"
 #include "resources.hpp"
+#include "saveto.hpp"
 #include "schedule.hpp"
 #include "server_ops.hpp"
 #include "space.hpp"
@@ -233,6 +234,7 @@ App::App(Host host, std::filesystem::path config_path, std::filesystem::path sta
       records_dir_(state_path_.parent_path() / "uploads"),
       recent_path_(state_path_.parent_path() / "recent"),
       pins_path_(state_path_.parent_path() / "pins"),
+      saveto_path_(state_path_.parent_path() / "saveto"),
       limits_path_(state_path_.parent_path() / "limits.json"),
       marks_(std::make_shared<limit_mark::Marks>(limit_mark::file_for(limits_path_))),
       limits_(limits_path_, marks_),
@@ -992,6 +994,11 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
             std::scoped_lock lock(pins_mutex_);
             if (auto said = reload_pins(); !said.empty()) notices_.push_back(std::move(said));
         }
+        {
+            // The save-to rules too, for the same reason.
+            std::scoped_lock lock(saveto_mutex_);
+            if (auto said = reload_saveto(); !said.empty()) notices_.push_back(std::move(said));
+        }
         send_init();
         post_update(); // the page may have been reloaded
         maybe_check_updates();
@@ -1287,6 +1294,8 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
         files_message(type, *msg);
     } else if (type.starts_with("pins")) {
         pins_message(type, *msg);
+    } else if (type.starts_with("saveTo")) {
+        saveto_message(type, *msg);
     } else if (type == "serverRemove" || type == "serverDefault") {
         const bool remove = type == "serverRemove";
         const std::string name = msg->string_of("name").value_or("");
@@ -1298,6 +1307,11 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
                 if (!note) return settings_error(note.error());
                 if (!note->empty()) settings_error(*note);
                 forget_server(name);
+                // Its Save to went from gui.json (SAVETO.md 3.10); the window writes the file whole
+                // from state_, so its copy goes too. Only for a Remove: an Edit to another login
+                // (forget_server above runs for it as well) keeps Save to. Before servers_changed's
+                // init, on the UI thread, whose state_ it is; that init tells the page to drop its own.
+                host_.defer([this, name = std::string(name)] { drop_destination(name); });
             } else if (auto done = server_ops::set_default(*env, name); !done) {
                 return settings_error(done.error());
             }
@@ -1438,6 +1452,151 @@ void App::post_pins(const pins::Pins& all, const std::string& error) const {
     post(v);
 }
 
+// ---- Save-to rules (SAVETO.md, chunk 1a) --------------------------------------------------------
+
+namespace {
+
+// What a rules file that couldn't be read says: moved aside (`aside`), or left where it is.
+std::string saveto_unread(const std::string& why, const std::filesystem::path& aside) {
+    if (aside.empty()) {
+        return std::format("The save-to rules couldn't be read ({}); their file is left as it is, and no rule can be "
+                           "changed until it can be read.",
+                           why);
+    }
+    return std::format("The save-to rules couldn't be read ({}), so they start empty; the old file is kept as {}.", why,
+                       util::path_to_utf8(aside));
+}
+
+} // namespace
+
+void App::saveto_message(const std::string& type, const Value& msg) {
+    const std::string server = msg.string_of("server").value_or("");
+    // Settings' Add types the folder: read as Browse's address bar reads it ("~/x" is x).
+    const std::string folder = bool_of(msg, "typed") ? browse::address_path(msg.string_of("folder").value_or(""))
+                                                     : msg.string_of("folder").value_or("");
+    const std::string to = msg.string_of("to").value_or("");
+    if (server.empty()) return;
+    const bool adding = type == "saveToAdd";
+    if (!adding && type != "saveToChange" && type != "saveToRemove") return;
+    // The login folder's real path, once Browse asked it this session: one folder however spelled.
+    std::string home;
+    {
+        std::scoped_lock lock(files_mutex_);
+        if (const auto it = accounts_.find(server); it != accounts_.end()) home = it->second.home;
+    }
+    // Only a server the window lists (the UI thread's read of grab.conf, without the import): not
+    // one used only as a jump host, from which nothing downloads.
+    const auto refuse = [&](const std::string& why) {
+        std::scoped_lock lock(saveto_mutex_);
+        post_saveto(why);
+    };
+    const auto cfg = load_grab_config(config_path_);
+    const auto listed = cfg ? cfg->listed() : std::vector<const RemoteSettings*>{};
+    if (!std::ranges::any_of(listed, [&](const RemoteSettings* r) { return r->name == server; })) {
+        return refuse(std::format("{} isn't one of your servers any more.", server));
+    }
+    std::string target;
+    if (type != "saveToRemove") {
+        // The folder first (the whole server is Save to's), then the target, which asks the disk
+        // whether it is a file: outside the lock.
+        if (adding) {
+            std::string kept;
+            {
+                std::scoped_lock lock(saveto_mutex_);
+                kept = saveto::home_of(saveto_, server, home);
+            }
+            if (auto why = saveto::bad_folder(folder, kept)) return refuse(*why);
+        }
+        auto checked = saveto::check_target(to);
+        if (!checked) return refuse(checked.error());
+        target = std::move(*checked);
+    }
+    // Each change runs within change_saveto below, so it takes these by reference.
+    std::function<std::expected<bool, std::string>(saveto::Rules&)> edit;
+    if (adding) {
+        edit = [&](saveto::Rules& r) { return saveto::add(r, server, folder, target, home).transform([] { return true; }); };
+    } else if (type == "saveToChange") {
+        edit = [&](saveto::Rules& r) { return saveto::change(r, server, folder, target, home); };
+    } else {
+        edit = [&](saveto::Rules& r) -> std::expected<bool, std::string> { return saveto::remove(r, server, folder, home); };
+    }
+    change_saveto(edit);
+}
+
+void App::change_saveto(const std::function<std::expected<bool, std::string>(saveto::Rules&)>& edit) {
+    std::scoped_lock lock(saveto_mutex_);
+    auto done = saveto::update(saveto_path_, edit);
+    took_saveto(done);
+    post_saveto(done.error);
+}
+
+void App::carry_saveto(const std::function<bool(saveto::Rules&)>& edit) {
+    std::scoped_lock lock(saveto_mutex_);
+    // None of the window's rules is touched: nothing to read or write (only this window adds rules).
+    if (saveto::Rules mine = saveto_; !edit(mine)) return;
+    auto done = saveto::update(saveto_path_, [&](saveto::Rules& r) -> std::expected<bool, std::string> { return edit(r); });
+    const saveto::Rules before = saveto_;
+    took_saveto(done);
+    // Also when this change was nobody's but the file had changed (a Remove or Add by `grab server`,
+    // a file moved aside): the page shows what the file has.
+    if (done.changed || !done.error.empty() || saveto_ != before) post_saveto(done.error);
+}
+
+std::string App::reload_saveto() {
+    auto loaded = saveto::load(saveto_path_);
+    // Left where it is (it couldn't be read at all): what was shown stays.
+    if (!loaded.damaged.empty() && loaded.aside.empty()) return saveto_unread(loaded.damaged, loaded.aside);
+    saveto_ = std::move(loaded.rules);
+    return loaded.damaged.empty() ? std::string{} : saveto_unread(loaded.damaged, loaded.aside);
+}
+
+void App::took_saveto(saveto::Updated& done) {
+    if (!done.aside.empty()) tell(saveto_unread(done.damaged, done.aside));
+    if (!done.unread) saveto_ = std::move(done.rules);
+}
+
+Value App::saveto_json() const {
+    Value servers = Value::make_object();
+    const auto cfg = load_grab_config(config_path_);
+    if (cfg) {
+        for (const auto* r : cfg->listed()) {
+            const auto it = saveto_.find(r->name);
+            if (it == saveto_.end() || it->second.rules.empty() || servers.find(r->name) != nullptr) continue;
+            std::string home;
+            {
+                std::scoped_lock lock(files_mutex_);
+                if (const auto a = accounts_.find(r->name); a != accounts_.end()) home = a->second.home;
+            }
+            Value list = Value::make_array();
+            for (const saveto::Rule& rule : it->second.rules) {
+                Value e = Value::make_object();
+                e.set("folder", str(rule.folder));
+                e.set("to", str(rule.to));
+                list.push(std::move(e));
+            }
+            Value entry = Value::make_object();
+            entry.set("home", str(saveto::home_of(saveto_, r->name, home)));
+            entry.set("rules", std::move(list));
+            servers.set(r->name, std::move(entry));
+        }
+    }
+    Value out = Value::make_object();
+    out.set("servers", std::move(servers));
+    return out;
+}
+
+void App::post_saveto(const std::string& error) const {
+    Value v = saveto_json();
+    v.set("type", str("saveTo"));
+    if (!error.empty()) v.set("error", str(error));
+    post(v);
+}
+
+void App::drop_destination(const std::string& name) {
+    if (state_.destinations.erase(name) > 0) save_state();
+    if (std::ranges::find(destinations_gone_, name) == destinations_gone_.end()) destinations_gone_.push_back(name);
+}
+
 void App::send_init() {
     Value init = Value::make_object();
     init.set("type", str("init"));
@@ -1512,6 +1671,11 @@ void App::send_init() {
         std::scoped_lock lock(pins_mutex_);
         init.set("pins", pins_json(pins_, cfg));
     }
+    {
+        // The same for the save-to rules.
+        std::scoped_lock lock(saveto_mutex_);
+        init.set("saveTo", saveto_json());
+    }
     if (state_.sort) init.set("sort", sort_to_json(*state_.sort));
     // The page takes these from its first init only: init comes again after every server change.
     if (state_.split) init.set("split", num(*state_.split));
@@ -1519,6 +1683,13 @@ void App::send_init() {
     Value dests = Value::make_object();
     for (const auto& [remote, path] : state_.destinations) dests.set(remote, str(path));
     init.set("destinations", std::move(dests));
+    if (!destinations_gone_.empty()) {
+        // Said once: the page forgets its own Save to for these (a Remove or an Add dropped it).
+        Value gone = Value::make_array();
+        for (const std::string& name : destinations_gone_) gone.push(str(name));
+        init.set("destinationsGone", std::move(gone));
+        destinations_gone_.clear();
+    }
     init.set("defaultDest", str(known_folder(FOLDERID_Downloads)));
     init.set("parallel", num(state_.parallel));
     Value limit = limit_message(schedule::local_now());
@@ -2690,6 +2861,12 @@ void App::servers_changed() {
         if (auto said = reload_pins(); !said.empty()) tell(std::move(said));
         post_pins(pins_, {});
     }
+    {
+        // The same for the save-to rules, and an Edit to another login dropped their login folder.
+        std::scoped_lock lock(saveto_mutex_);
+        if (auto said = reload_saveto(); !said.empty()) tell(std::move(said));
+        post_saveto({});
+    }
     if (auto env = load_env()) post_servers(*env);
     host_.defer([this] { send_init(); }); // the search view's server list; state_ is UI-thread only
 }
@@ -2869,6 +3046,12 @@ void App::apply_pending(Pending p, std::stop_token stop) {
     if (secret) std::fill(secret->begin(), secret->end(), '\0');
     if (!done) return settings_error(done.error());
     if (!done->empty()) settings_error(*done);
+    // A new server starts with no Save to (server_ops dropped one left in gui.json under its name):
+    // the window's copy goes too, or its next save would write it back, and the page's (SAVETO.md
+    // 3.10; also after a `grab server remove` while the window ran, when no init said it).
+    if (p.kind == Pending::Kind::add) {
+        host_.defer([this, name = p.server.name] { drop_destination(name); });
+    }
     // Its previews kept may be another server's files now, and a login that failed may work; a
     // server at another login also loses what grab learned for the old one (G122).
     if (p.moved) forget_server(p.server.name);

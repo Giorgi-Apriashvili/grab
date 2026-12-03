@@ -32,6 +32,7 @@ add_executable(grab_tests
     test_gui_state.cpp
     test_regional.cpp
     test_pins.cpp
+    test_saveto.cpp
     test_servers.cpp
     test_server_ops.cpp
     test_server_prompt.cpp

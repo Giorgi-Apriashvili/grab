@@ -1,10 +1,10 @@
 #include "pins.hpp"
 
 #include "browse.hpp"
-#include "config.hpp"
 #include "gui_state.hpp"
 #include "json.hpp"
 #include "rclone_encoding.hpp"
+#include "sealed_file.hpp"
 #include "server_files.hpp"
 #include "util.hpp"
 
@@ -20,7 +20,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -32,33 +31,21 @@ constexpr std::string_view header = "grab-pins-sealed 1\n";
 constexpr std::string_view purpose = "grab pinned folders";
 constexpr std::string_view full_text = "Quick access holds 100 folders per server: unpin one first.";
 
-// The file as it is now.
-struct Read {
-    Pins pins;
-    bool newer = false;
-    std::string damaged; // why it can't be read; empty when it can (or there is none)
-    bool io = false;     // not read at all (an I/O error): its content may be good
-};
+// The file's kind (sealed_file.hpp).
+constexpr sealed_file::Kind kind{.header = header,
+                                 .purpose = purpose,
+                                 .what = "grab's pins",
+                                 .version = version,
+                                 .newer_text = newer_text,
+                                 .cant_save = cant_save};
 
-// A file whose content can't be read, and why.
-Read damaged(std::string why) { return Read{.pins = {}, .newer = false, .damaged = std::move(why), .io = false}; }
-
-Read read(const std::filesystem::path& file) {
-    auto data = util::read_file_if_exists(file);
-    if (!data) return Read{.pins = {}, .newer = false, .damaged = std::move(data.error()), .io = true};
-    if (!*data) return Read{.pins = {}, .newer = false, .damaged = {}, .io = false}; // none yet
-    const std::string& saved = **data;
-    if (!saved.starts_with(header)) return damaged("it isn't a file of grab's pins");
-    const auto text = util::unprotect_for_user(std::string_view(saved).substr(header.size()), purpose);
-    if (!text) return damaged("it can't be decrypted: another Windows account's, or damaged");
-    const auto doc = json::parse(*text);
-    const json::Value* v = doc && doc->kind == json::Value::Kind::object ? doc->find("version") : nullptr;
-    if (v == nullptr || v->kind != json::Value::Kind::number || v->number < 1) return damaged("it isn't what grab saves there");
+// The pins of the file's "servers": entries that can't be a pin left out, and so are a server's
+// pins past max_per_server and a path twice.
+Pins pins_of(const json::Value& servers) {
     Pins pins;
-    const json::Value* servers = doc->find("servers");
-    for (std::size_t i = 0; servers != nullptr && servers->kind == json::Value::Kind::object && i < servers->keys.size(); ++i) {
-        const json::Value& entries = servers->items[i];
-        if (servers->keys[i].empty() || entries.kind != json::Value::Kind::array) continue;
+    for (std::size_t i = 0; servers.kind == json::Value::Kind::object && i < servers.keys.size(); ++i) {
+        const json::Value& entries = servers.items[i];
+        if (servers.keys[i].empty() || entries.kind != json::Value::Kind::array) continue;
         std::vector<Pin> list;
         for (const json::Value& e : entries.items) {
             if (list.size() == max_per_server) break;
@@ -69,12 +56,13 @@ Read read(const std::filesystem::path& file) {
             if (name && bad_name(*name)) name.reset();
             list.push_back(Pin{.path = std::move(*path), .name = std::move(name).value_or("")});
         }
-        if (!list.empty()) pins.emplace(servers->keys[i], std::move(list)); // a server twice: the first
+        if (!list.empty()) pins.emplace(servers.keys[i], std::move(list)); // a server twice: the first
     }
-    return Read{.pins = std::move(pins), .newer = v->number > version, .damaged = {}, .io = false};
+    return pins;
 }
 
-std::expected<void, std::string> write(const std::filesystem::path& file, const Pins& pins) {
+// The file's "servers" for `pins`: {"Main":[{"path":"downloads/tv"},{"path":"/srv","name":"S"}]}.
+json::Value servers_of(const Pins& pins) {
     json::Value servers = json::Value::make_object();
     for (const auto& [server, list] : pins) {
         if (list.empty()) continue;
@@ -87,24 +75,7 @@ std::expected<void, std::string> write(const std::filesystem::path& file, const 
         }
         servers.set(server, std::move(entries));
     }
-    if (servers.keys.empty()) {
-        std::error_code ec;
-        std::filesystem::remove(file, ec);
-        if (ec) return util::fail(ec.message());
-        return {};
-    }
-    json::Value doc = json::Value::make_object();
-    doc.set("version", json::Value::make_number(version));
-    doc.set("servers", std::move(servers));
-    const auto sealed = util::protect_for_user(json::stringify(doc), purpose);
-    if (!sealed) return util::fail("Windows couldn't encrypt it for your account");
-    return util::write_file_atomic(file, std::string(header) + *sealed);
-}
-
-// Moved aside, so that no change replaces it, and the pins start empty.
-Loaded set_aside(const std::filesystem::path& file, std::string why) {
-    auto moved = util::move_aside(file, "bad");
-    return Loaded{.pins = {}, .newer = false, .damaged = std::move(why), .aside = moved ? *moved : std::filesystem::path{}};
+    return servers;
 }
 
 // UTF-8 `s` (valid) by its code points.
@@ -159,50 +130,29 @@ std::string shown_name(const Pin& pin) {
 }
 
 Loaded load(const std::filesystem::path& file) {
-    // Left where it is: not read at all (its content may be good), or not even the lock.
-    const auto left = [](std::string why) { return Loaded{.pins = {}, .newer = false, .damaged = std::move(why), .aside = {}}; };
-    Read first = read(file);
-    if (first.damaged.empty()) return Loaded{.pins = std::move(first.pins), .newer = first.newer, .damaged = {}, .aside = {}};
-    if (first.io) return left(std::move(first.damaged));
-    // Moved aside only while no other grab writes it, and only if it still can't be read then.
-    auto lock = lock_settings();
-    if (!lock) return left(std::move(first.damaged));
-    Read now = read(file);
-    if (now.damaged.empty()) return Loaded{.pins = std::move(now.pins), .newer = now.newer, .damaged = {}, .aside = {}};
-    if (now.io) return left(std::move(now.damaged));
-    return set_aside(file, std::move(now.damaged));
+    auto loaded = sealed_file::load(file, kind);
+    return Loaded{.pins = pins_of(loaded.servers), .newer = loaded.newer, .damaged = std::move(loaded.damaged),
+                  .aside = std::move(loaded.aside)};
 }
 
 Updated update(const std::filesystem::path& file, const std::function<std::expected<bool, std::string>(Pins&)>& edit) {
-    // Refused, the file left alone: what it holds isn't known.
-    const auto unread = [](std::string_view why) {
-        return Updated{.pins = {}, .changed = false, .error = std::format("{}{}", cant_save, why), .unread = true,
-                       .damaged = {}, .aside = {}};
-    };
-    auto lock = lock_settings();
-    if (!lock) return unread(lock.error());
-    Read now = read(file);
-    std::string damaged;
-    std::filesystem::path aside;
-    if (now.io) return unread(now.damaged);
-    if (!now.damaged.empty()) {
-        auto moved = util::move_aside(file, "bad");
-        if (!moved) return unread(std::format("{}, and it couldn't be moved aside: {}", now.damaged, moved.error()));
-        damaged = std::move(now.damaged);
-        aside = std::move(*moved);
-        now = Read{.pins = {}, .newer = false, .damaged = {}, .io = false}; // the change starts from none
-    }
-    const auto done = [&](Pins p, bool changed, std::string error) {
-        return Updated{.pins = std::move(p), .changed = changed, .error = std::move(error), .unread = false,
-                       .damaged = damaged, .aside = aside};
-    };
-    Pins pins = now.pins;
-    auto changed = edit(pins);
-    if (!changed) return done(std::move(now.pins), false, std::move(changed.error()));
-    if (!*changed) return done(std::move(now.pins), false, {});
-    if (now.newer) return done(std::move(now.pins), false, std::string(newer_text));
-    if (auto saved = write(file, pins); !saved) return done(std::move(now.pins), false, std::format("{}{}", cant_save, saved.error()));
-    return done(std::move(pins), true, {});
+    // The pins as the file had them, and after the edit; none when it never ran (the file unread).
+    Pins before;
+    Pins after;
+    auto done = sealed_file::update(file, kind, [&](const json::Value& servers) -> std::expected<std::optional<json::Value>, std::string> {
+        before = pins_of(servers);
+        after = before;
+        auto changed = edit(after);
+        if (!changed) return util::fail(std::move(changed.error()));
+        if (!*changed) return std::nullopt;
+        return servers_of(after);
+    });
+    return Updated{.pins = done.changed ? std::move(after) : std::move(before),
+                   .changed = done.changed,
+                   .error = std::move(done.error),
+                   .unread = done.unread,
+                   .damaged = std::move(done.damaged),
+                   .aside = std::move(done.aside)};
 }
 
 std::optional<std::size_t> find(const Pins& pins, std::string_view server, std::string_view path, std::string_view home) {
@@ -290,34 +240,45 @@ std::vector<Moved> moved_by_paste(bool copying, std::span<const server_files::It
     return out;
 }
 
-bool follow(Pins& pins, std::string_view server, std::string_view home, std::span<const Moved> moves) {
-    auto* list = list_of(pins, server);
-    if (list == nullptr) return false;
+std::vector<Ready> ready(std::span<const Moved> moves, std::string_view home) {
     // Each move by the folder it left; the login folder and "/" never move (grab refuses to).
-    struct Move {
-        std::string from; // canonical
-        std::string to;   // as given
-    };
     const std::string login = server_files::canonical("", home);
-    std::vector<Move> canon;
+    std::vector<Ready> out;
     for (const Moved& m : moves) {
         std::string from = server_files::canonical(m.from, home);
         if (m.to.empty() || from.empty() || from == "/" || from == login || from == server_files::canonical(m.to, home)) continue;
         std::string to = m.to;
         while (to.size() > 1 && to.ends_with('/')) to.pop_back();
-        canon.push_back(Move{.from = std::move(from), .to = std::move(to)});
+        out.push_back(Ready{.from = std::move(from), .to = std::move(to)});
     }
+    return out;
+}
+
+std::optional<std::string> moved_path(std::string_view path, std::string_view home, std::span<const Ready> moves) {
+    // The deepest folder it is at or below (the first of two as deep).
+    const std::string at = server_files::canonical(path, home);
+    const Ready* by = nullptr;
+    for (const Ready& m : moves) {
+        if ((at == m.from || browse::is_below(at, m.from)) && (by == nullptr || m.from.size() > by->from.size())) by = &m;
+    }
+    if (by == nullptr) return std::nullopt;
+    return by->to + at.substr(by->from.size());
+}
+
+std::optional<std::string> moved_path(std::string_view path, std::string_view home, std::span<const Moved> moves) {
+    return moved_path(path, home, std::span<const Ready>(ready(moves, home)));
+}
+
+bool follow(Pins& pins, std::string_view server, std::string_view home, std::span<const Moved> moves) {
+    auto* list = list_of(pins, server);
+    if (list == nullptr) return false;
+    const std::vector<Ready> canon = ready(moves, home);
     std::vector<bool> followed(list->size(), false);
     for (std::size_t i = 0; i < list->size(); ++i) {
         Pin& pin = (*list)[i];
-        const std::string at = server_files::canonical(pin.path, home);
-        // The deepest folder it is at or below.
-        const Move* by = nullptr;
-        for (const Move& m : canon) {
-            if ((at == m.from || browse::is_below(at, m.from)) && (by == nullptr || m.from.size() > by->from.size())) by = &m;
-        }
-        if (by == nullptr) continue;
-        pin.path = by->to + at.substr(by->from.size());
+        auto to = moved_path(pin.path, home, std::span<const Ready>(canon));
+        if (!to) continue;
+        pin.path = std::move(*to);
         followed[i] = true;
     }
     if (!std::ranges::contains(followed, true)) return false;

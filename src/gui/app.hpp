@@ -18,6 +18,7 @@
 #include "queue_row.hpp"
 #include "queue_view.hpp"
 #include "rate.hpp"
+#include "saveto.hpp"
 #include "schedule.hpp"
 #include "server_files.hpp"
 #include "server_ops.hpp"
@@ -922,6 +923,40 @@ private:
     // A change's outcome into pins_ (not when the file couldn't be read: they stay), a file it moved
     // aside told. Caller holds pins_mutex_.
     void took_pins(pins::Updated& done);
+
+    // ---- Save-to rules (saveto.hpp; SAVETO.md, chunk 1a) ----
+    // The page's saveToAdd {server, folder, to, typed?} (`typed`: Settings' Add, the folder read as
+    // an address typed in Browse is, browse::address_path; else exactly as Browse or a hit has it;
+    // Undo sends the old values again), saveToChange {server, folder, to} (a new target) and
+    // saveToRemove {server, folder}: one change, checked (a server of grab.conf's the window lists;
+    // the folder and the target in their limits, the target not a file on this PC), made to the
+    // file as it is then (saveto::update), and answered with the whole list ("saveTo"), with
+    // `error` when it was refused or couldn't be saved. The page never sends its list. UI thread
+    // (a typed target on a share that doesn't answer waits there as long as Windows does).
+    void saveto_message(const std::string& type, const json::Value& msg);
+    // `edit` made to the rules file, saveto_ replaced and posted. Any thread.
+    void change_saveto(const std::function<std::expected<bool, std::string>(saveto::Rules&)>& edit);
+    // grab's own rename or move carried into the rules (saveto::follow), or the login folder Browse
+    // learned kept for a server with rules (saveto::set_home), when it changes saveto_ (no read or
+    // write otherwise): written, and posted when the list or the file changed or it failed. Any
+    // thread.
+    void carry_saveto(const std::function<bool(saveto::Rules&)>& edit);
+    // saveto_ from the file as it is now (as reload_pins). What to tell, else "". Caller holds
+    // saveto_mutex_.
+    [[nodiscard]] std::string reload_saveto();
+    // A change's outcome into saveto_ (as took_pins). Caller holds saveto_mutex_.
+    void took_saveto(saveto::Updated& done);
+    // The rules as the page takes them (init.saveTo, "saveTo"): {servers: {name: {home, rules:
+    // [{folder, to}]}}}, of the servers the window lists (grab.conf read now), in its order; `home`
+    // the login folder the backend matches them by (the one Browse knows now, else the kept one;
+    // "" none). Caller holds saveto_mutex_.
+    [[nodiscard]] json::Value saveto_json() const;
+    // {type: saveTo, servers, error?}. Caller holds saveto_mutex_, so the lists go out in the
+    // order they were written.
+    void post_saveto(const std::string& error) const;
+    // A removed or added server's Save to out of state_ (saved when it had one), and named in the
+    // next init's destinationsGone so the page drops its own copy (SAVETO.md 3.10). UI thread.
+    void drop_destination(const std::string& name);
     // `text` told once the page is open (now, if it is), as a saved file set aside is. Any thread.
     void tell(std::string text);
     // {type: pins, pins: {server: [{path, name?}]}, error?}: `all` of grab.conf's servers only (a
@@ -959,6 +994,11 @@ private:
     // them both.
     mutable std::mutex pins_mutex_; // guards pins_; held through a change's write and its post
     pins::Pins pins_;
+    std::filesystem::path saveto_path_; // the save-to rules, sealed (saveto.hpp)
+    // The save-to rules as last read or written, as pins_ for Quick access (the same threads change
+    // it: servers_changed, carry_saveto). Taken before files_mutex_, never while it is held.
+    mutable std::mutex saveto_mutex_; // guards saveto_; held through a change's write and its post
+    saveto::Rules saveto_;
     std::filesystem::path limits_path_; // learned connection limits, shared with the command
     // The two programs' marks beside it (LIMITS.md decision 5), held by pools_ while connected; and
     // the window's learned limits, its own kept beside limits.json's (learned::Window; thread-safe,
@@ -967,6 +1007,9 @@ private:
     mutable learned::Window limits_;
     std::chrono::steady_clock::time_point limits_looked_{}; // UI thread: limits_tick's last look
     GuiState state_;
+    // UI thread: servers whose Save to a Remove or an Add dropped since the last init, which says
+    // so once (init.destinationsGone), so the page forgets its own copy too (SAVETO.md 3.10).
+    std::vector<std::string> destinations_gone_;
     std::vector<std::string> notices_; // UI thread: saved files set aside, told once the page is open
     std::string import_banner_;        // UI thread: the one-time notice after an import, until the page shows it
     bool page_ready_ = false;          // UI thread: the page has sent "init"

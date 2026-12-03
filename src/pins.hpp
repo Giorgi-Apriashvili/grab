@@ -143,6 +143,24 @@ struct Moved {
                                                 std::span<const std::string> placed,
                                                 std::span<const server_files::Item> again,
                                                 std::span<const std::string> placed_again);
+// Where `path` (on one server) is after grab's renames and moves `moves`: at or below a `from`, it
+// takes the deepest such move's `to`, with `to`'s spelling and the rest of its own path below it
+// ("tv2" is not below "tv"; links aren't followed: compared by spelling only, as
+// server_files::canonical makes them with `home`). nullopt when no move took it: one that went
+// nowhere or stayed where it was, and the login folder and "/", never move (grab refuses to).
+[[nodiscard]] std::optional<std::string> moved_path(std::string_view path, std::string_view home, std::span<const Moved> moves);
+// A move made ready for moved_path once, rather than once per path: its `from` canonical with the
+// home, its `to` as given without a last '/'.
+struct Ready {
+    std::string from;
+    std::string to;
+    bool operator==(const Ready&) const = default;
+};
+// `moves` ready for moved_path with `home`: those that went somewhere else, without the login
+// folder and "/" (which never move: grab refuses to).
+[[nodiscard]] std::vector<Ready> ready(std::span<const Moved> moves, std::string_view home);
+// moved_path with the moves made ready (`ready` with this `home`): only `path` is made canonical.
+[[nodiscard]] std::optional<std::string> moved_path(std::string_view path, std::string_view home, std::span<const Ready> moves);
 // grab's own renames and moves on `server`: each pin at or below a `from` follows to its `to`, with
 // `to`'s spelling and the rest of its own path below it ("tv2" is not below "tv"; links aren't
 // followed: compared by spelling only). Its own name stays. Two pins that end at one folder keep

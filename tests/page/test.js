@@ -7,7 +7,8 @@
 // and 4; Settings → Appearance; Browse's changes on a server; Quick access's pinned folders and the
 // address field's error, PINS.md chunk 2; Settings' categories and Find a setting, SETTINGS.md chunk
 // 1; Settings → Connection, the server form's Connection group and auto-retry's rows, chunk 2a;
-// Settings → Logging, chunk 4; Settings → Language, Updates' last check and About, chunk 5), run in
+// Settings → Logging, chunk 4; Settings → Language, Updates' last check and About, chunk 5; a removed
+// server's Save to and the save-to rules taken from the backend, SAVETO.md chunk 1a), run in
 // headless Edge by run_page_test.ps1.
 const out = [];
 window.pageTestOut = out; // read by run_page_test.ps1 when test.js never finishes, to name where it stopped
@@ -7206,6 +7207,90 @@ try {
     state.cursor = -1;
     renderRows();
     renderBrowseBar();
+  }
+
+  // ---- save-to rules (SAVETO.md, chunk 1a): a removed server's Save to forgotten (3.10) -------------
+  // The page keeps its own copy of each server's Save to and lays it over every init's (a folder
+  // typed but not used yet wins), so at each init it forgets the folders of servers no longer in
+  // the list; All servers' ('*') stays, and so does everything while grab.conf can't be read.
+  {
+    const b = state.browse;
+    const browseWas = { ...b };
+    const remotesWas = state.remotes;
+    const remoteWas = state.remote;
+    const destinationsWas = state.destinations;
+    const recentWas = state.recentLoaded;
+    const splitWas = split.loaded;
+    state.recentLoaded = true;
+    split.loaded = true;
+    const two = [{ name: 'Main', host: 'h', user: 'u' }, { name: 'Main2', host: 'h', user: 'u' }];
+    const init = (remotes, destinations, over = {}) => onInit({ type: 'init', version: 't', remotes, remote: 'Main', destinations,
+      defaultDest: state.defaultDest, theme: state.theme, sort: sortToSave(state.sort), pins: {}, ...over });
+    const dests = () => Object.entries(state.destinations).sort(([x], [y]) => (x < y ? -1 : 1));
+    state.destinations = {};
+    init(two, { Main: 'C:\\M', Main2: 'C:\\M2', '*': 'C:\\All' });
+    state.destinations.Main = 'C:\\typed'; // typed into the field, not used yet
+    state.destinations.Main2 = 'C:\\typed2';
+    check('save-to: init brings each server\'s Save to, the page\'s own typed ones over it', dests(),
+      [['*', 'C:\\All'], ['Main', 'C:\\typed'], ['Main2', 'C:\\typed2']]);
+    // Main2 removed: the backend's copy is gone from the init, and the page's own goes too.
+    init([two[0]], { Main: 'C:\\M', '*': 'C:\\All' });
+    check('save-to: a removed server\'s Save to goes at the next init, the others\' and All servers\' stay (3.10)', dests(),
+      [['*', 'C:\\All'], ['Main', 'C:\\typed']]);
+    // A server of that name added again starts with the Downloads folder, not the old one.
+    init(two, { Main: 'C:\\M', '*': 'C:\\All' });
+    check('save-to: a server of that name added in the same session has no Save to of the old one', dests(),
+      [['*', 'C:\\All'], ['Main', 'C:\\typed']]);
+    // `grab server remove Main2` in a terminal (no init), then the window's Add of Main2: its init
+    // lists Main2 again and names it in destinationsGone, so the page's own folder goes too.
+    state.destinations.Main2 = 'C:\\old2';
+    init(two, { Main: 'C:\\M', '*': 'C:\\All' }, { destinationsGone: ['Main2'] });
+    const afterAdd = dests();
+    init(two, { Main: 'C:\\M', '*': 'C:\\All' });
+    state.destinations.Main2 = 'C:\\new2';
+    init(two, { Main: 'C:\\M', '*': 'C:\\All' });
+    check('save-to: an init naming a server in destinationsGone drops the page\'s own Save to for it, once (3.10)',
+      [afterAdd, state.destinations.Main2], [[['*', 'C:\\All'], ['Main', 'C:\\typed']], 'C:\\new2']);
+    delete state.destinations.Main2;
+    // grab.conf can't be read (no servers listed): nothing is forgotten.
+    state.destinations.Main2 = 'C:\\typed2';
+    init([], { Main: 'C:\\M' }, { configError: 'grab.conf: line 3: x', configPath: 'C:\\x\\grab.conf' });
+    check('save-to: while grab.conf can\'t be read no Save to is forgotten', dests(),
+      [['*', 'C:\\All'], ['Main', 'C:\\typed'], ['Main2', 'C:\\typed2']]);
+    init(two, {});
+    showBanner('');
+    state.configBanner = false;
+
+    // The rules: from every init, and from each answer ("saveTo"), which says a refusal in the banner.
+    const rules = () => ({ Main: { home: '/home/u', rules: [{ folder: 'downloads/tv', to: 'E:\\Series' }] } });
+    init(two, {}, { saveTo: { servers: rules() } });
+    const fromInit = state.saveTo;
+    init(two, {}, { saveTo: { servers: {} } });
+    const emptied = state.saveTo;
+    init(two, {}, {});
+    check('save-to: init brings the rules, and every init after it replaces them (none: none)', [fromInit, emptied, state.saveTo],
+      [rules(), {}, {}]);
+    onSaveTo({ type: 'saveTo', servers: rules() });
+    const answered = [state.saveTo, $('#banner').hidden];
+    onSaveTo({ type: 'saveTo', servers: {}, error: 'tv already saves to E:\\Series.' });
+    check('save-to: an answer replaces the rules; one with a refusal says it in the banner', [answered, state.saveTo, $('#banner').hidden,
+      $('#banner').textContent], [[rules(), true], {}, false, 'tv already saves to E:\\Series.']);
+    onSaveTo({ type: 'saveTo', servers: [] });
+    check('save-to: rules that aren\'t an object are none', state.saveTo, {});
+    showBanner('');
+    check('save-to: nothing is sent to the backend by any of this', sent.filter((m) => m.type.startsWith('saveTo')), []);
+
+    state.destinations = destinationsWas;
+    state.recentLoaded = recentWas;
+    split.loaded = splitWas;
+    Object.assign(b, browseWas);
+    state.remotes = remotesWas;
+    state.remote = remoteWas;
+    ops.accounts.clear();
+    renderRemotes();
+    renderRows();
+    renderBrowseBar();
+    sent.length = 0;
   }
 
   panel.style.width = '1250px';

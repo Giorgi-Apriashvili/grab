@@ -18,6 +18,7 @@
 #include "passwords.hpp"
 #include "pins.hpp"
 #include "proxy.hpp"
+#include "saveto.hpp"
 #include "scoped_env.hpp"
 #include "server_conf.hpp"
 #include "server_ops.hpp"
@@ -968,6 +969,139 @@ TEST_CASE("pinned folders: Remove drops only that server's, Add those left under
     // The last pins go with the last server that has some: no file is left.
     REQUIRE(server_ops::remove_server(s.env(), "agent").has_value());
     CHECK_FALSE(std::filesystem::exists(file));
+}
+
+TEST_CASE("Save to: Remove drops the server's folder from gui.json, Add one left under its name, an Edit keeps it (SAVETO.md 3.10)") {
+    Scratch s;
+    s.write("grab.conf", grab_conf); // box and agent
+    const auto gui_file = state_dir(s.conf) / "gui.json";
+    GuiState gui;
+    // All servers' ('*'), and one an older grab's Remove left under a name.
+    gui.destinations = {{"box", "E:\\Box"}, {"agent", "E:\\Agent"}, {"*", "E:\\All"}, {"old", "E:\\Left"}};
+    gui.timings = {{"lsjson:agent", 70}};
+    REQUIRE(save_gui_state(gui_file, gui));
+    const auto destinations = [&] {
+        const auto read = read_gui_state(gui_file);
+        REQUIRE(read.has_value());
+        return read.value_or(std::nullopt).value_or(GuiState{}).destinations;
+    };
+
+    // An Edit to another host keeps it (only what grab learned about the old login goes).
+    auto box = server(Auth::agent);
+    box.host = "box2.example.com";
+    auto edited = server_ops::update_server(s.env(), box, std::nullopt,
+                                            server_ops::HostKeys{.lines = {"[box2.example.com]:23 ssh-ed25519 BOX2"}, .fingerprints = {}});
+    REQUIRE_MESSAGE(edited.has_value(), edited.error_or(""));
+    CHECK(destinations().contains("box"));
+
+    // Remove: box's goes, nobody else's, and nothing else of gui.json.
+    auto removed = server_ops::remove_server(s.env(), "box");
+    REQUIRE(removed.has_value());
+    CHECK_MESSAGE(removed->empty(), *removed);
+    CHECK(destinations() == std::map<std::string, std::string>{{"agent", "E:\\Agent"}, {"*", "E:\\All"}, {"old", "E:\\Left"}});
+    CHECK(read_gui_state(gui_file).value_or(std::nullopt).value_or(GuiState{}).timings == std::map<std::string, int>{{"lsjson:agent", 70}});
+
+    // Add: a new server starts with no Save to, whatever was left under its name.
+    auto added = server_ops::add_server(s.env(), server(Auth::agent, "old"), std::nullopt, box_keys);
+    REQUIRE_MESSAGE(added.has_value(), added.error_or(""));
+    CHECK_MESSAGE(added->empty(), *added);
+    CHECK(destinations() == std::map<std::string, std::string>{{"agent", "E:\\Agent"}, {"*", "E:\\All"}});
+}
+
+TEST_CASE("save-to rules: Remove drops only that server's, Add those left under its name; Edit keeps them, one to another login without their login folder") {
+    Scratch s;
+    s.write("grab.conf", grab_conf); // box and agent
+    const auto file = saveto::path_for(s.conf);
+    const auto rule_on = [&](const std::string& server, const std::string& folder, const std::string& home = {}) {
+        const auto done = saveto::update(file, [&](saveto::Rules& r) {
+            return saveto::add(r, server, folder, "E:\\Series", home).transform([] { return true; });
+        });
+        REQUIRE_MESSAGE(done.changed, done.error);
+    };
+    rule_on("box", "/home/movies/tv", "/home/u1");
+    rule_on("box", "incoming");
+    rule_on("agent", "downloads", "/home/me");
+    rule_on("old", "left/by/an/older/grab"); // a server an older grab's Remove left rules of
+    const auto server_of = [&](const std::string& server) {
+        const auto loaded = saveto::load(file).rules;
+        const auto it = loaded.find(server);
+        return it == loaded.end() ? saveto::Server{.home = "-", .rules = {}} : it->second;
+    };
+    const auto folders = [&](const std::string& server) {
+        std::vector<std::string> out;
+        for (const auto& r : server_of(server).rules) out.push_back(r.folder);
+        return out;
+    };
+
+    // An Edit that keeps its login (here: its search folders) keeps the rules and their login folder.
+    auto same = server(Auth::agent);
+    same.search_roots = {"/home/x"};
+    auto edited = server_ops::update_server(s.env(), same, std::nullopt, std::nullopt);
+    REQUIRE_MESSAGE(edited.has_value(), edited.error_or(""));
+    CHECK(server_of("box").home == "/home/u1");
+    // One that moves box to another host keeps its rules, but not the old account's login folder.
+    auto box = server(Auth::agent);
+    box.host = "box2.example.com";
+    edited = server_ops::update_server(s.env(), box, std::nullopt,
+                                       server_ops::HostKeys{.lines = {"[box2.example.com]:23 ssh-ed25519 BOX2"}, .fingerprints = {}});
+    REQUIRE_MESSAGE(edited.has_value(), edited.error_or(""));
+    CHECK_MESSAGE(edited->empty(), *edited);
+    CHECK(folders("box") == std::vector<std::string>{"/home/movies/tv", "incoming"});
+    CHECK(server_of("box").home.empty());
+    CHECK(server_of("agent").home == "/home/me"); // another server's stays
+
+    // Remove (the window's and grab server remove's): box's go, nobody else's.
+    auto removed = server_ops::remove_server(s.env(), "box");
+    REQUIRE(removed.has_value());
+    CHECK_MESSAGE(removed->empty(), *removed);
+    CHECK(server_of("box").home == "-");
+    CHECK(folders("agent") == std::vector<std::string>{"downloads"});
+    CHECK(folders("old") == std::vector<std::string>{"left/by/an/older/grab"});
+
+    // Add: a new server starts with none, whatever was left under its name; the others stay.
+    auto added = server_ops::add_server(s.env(), server(Auth::agent, "old"), std::nullopt, box_keys);
+    REQUIRE_MESSAGE(added.has_value(), added.error_or(""));
+    CHECK_MESSAGE(added->empty(), *added);
+    CHECK(server_of("old").home == "-");
+    CHECK(folders("agent") == std::vector<std::string>{"downloads"});
+
+    // The last rules go with the last server that has some: no file is left.
+    REQUIRE(server_ops::remove_server(s.env(), "agent").has_value());
+    CHECK_FALSE(std::filesystem::exists(file));
+}
+
+TEST_CASE("save-to rules: Remove and Add say when the rules file was moved aside or couldn't be changed") {
+    Scratch s;
+    s.write("grab.conf", grab_conf); // box and agent
+    const auto file = saveto::path_for(s.conf);
+    // Damaged: moved aside, and the note says where.
+    REQUIRE(util::write_file_atomic(file, "damaged"));
+    auto removed = server_ops::remove_server(s.env(), "box");
+    REQUIRE(removed.has_value());
+    CHECK_MESSAGE(removed->starts_with("the window's save-to rules couldn't be read (it isn't a file of grab's save-to rules) and were "
+                                       "moved aside to "),
+                  *removed);
+    CHECK(removed->find("saveto.bad-") != std::string::npos);
+    CHECK_FALSE(std::filesystem::exists(file));
+
+    // Held by another program: left alone, and the note gives why once.
+    const auto done = saveto::update(file, [](saveto::Rules& r) { return saveto::add(r, "box", "tv", "E:\\TV").transform([] { return true; }); });
+    REQUIRE(done.changed);
+    const auto good = util::read_file(file).value_or("");
+    HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(h != INVALID_HANDLE_VALUE);
+    auto added = server_ops::add_server(s.env(), server(Auth::agent), std::nullopt, box_keys);
+    CloseHandle(h);
+    REQUIRE_MESSAGE(added.has_value(), added.error_or(""));
+    CHECK_MESSAGE(added->starts_with("save-to rules an older grab left under this name could not be removed: cannot open"), *added);
+    CHECK(added->find("couldn't save") == std::string::npos);
+    CHECK(util::read_file(file).value_or("") == good);
+    h = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(h != INVALID_HANDLE_VALUE);
+    removed = server_ops::remove_server(s.env(), "agent");
+    CloseHandle(h);
+    REQUIRE(removed.has_value());
+    CHECK_MESSAGE(removed->starts_with("grab couldn't save the save-to rules: cannot open"), *removed);
 }
 
 TEST_CASE("pinned folders: Remove and Add say when the pins file was moved aside or couldn't be changed") {

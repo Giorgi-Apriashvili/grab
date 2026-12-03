@@ -54,6 +54,8 @@ add_library(grab_core STATIC
     src/gui_state.cpp
     src/regional.cpp
     src/pins.cpp
+    src/sealed_file.cpp
+    src/saveto.cpp
     src/servers.cpp
     src/server_ops.cpp
     src/server_prompt.cpp

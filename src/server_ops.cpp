@@ -12,6 +12,7 @@
 #include "pins.hpp"
 #include "proxy.hpp"
 #include "rclone_import.hpp"
+#include "saveto.hpp"
 #include "server_conf.hpp"
 #include "sftp.hpp"
 #include "ssh.hpp"
@@ -218,6 +219,44 @@ std::string forget_pins(const Env& env, const std::string& name, bool leftover) 
         }
     }
     return util::join(notes, "; ");
+}
+
+// The save-to rules of server `name` (saveto.hpp) changed by `edit`: all dropped when it is
+// removed, or when a new server takes a name whose rules an older grab's Remove left (`leftover`);
+// only the login folder kept for them on an Edit to another user, host or port. An Edit keeps the
+// rules themselves, as it keeps the Save-to folder. What to tell: a rules file that couldn't be
+// read and was moved aside, and why they stay; else "".
+std::string change_saveto(const Env& env, bool leftover, const std::function<bool(saveto::Rules&)>& edit) {
+    const auto done = saveto::update(saveto::path_for(env.grab_conf),
+                                     [&](saveto::Rules& r) -> std::expected<bool, std::string> { return edit(r); });
+    std::vector<std::string> notes;
+    if (!done.aside.empty()) {
+        notes.push_back(std::format("the window's save-to rules couldn't be read ({}) and were moved aside to {}", done.damaged,
+                                    util::path_to_utf8(done.aside)));
+    }
+    if (!done.error.empty()) {
+        if (!leftover) {
+            notes.push_back(done.error); // "grab couldn't save the save-to rules: <why>"
+        } else {
+            std::string_view why = done.error;
+            if (why.starts_with(saveto::cant_save)) why.remove_prefix(saveto::cant_save.size());
+            notes.push_back(std::format("save-to rules an older grab left under this name could not be removed: {}", why));
+        }
+    }
+    return util::join(notes, "; ");
+}
+
+// The window's Save-to folder of server `name` (gui.json `destinations`) dropped: when it is
+// removed, and when a new server takes a name an older grab's Remove left one under (SAVETO.md
+// 3.10). An Edit keeps it. A gui.json that can't be read is left alone. Why not, else "".
+std::string forget_save_to(const Env& env, const std::string& name) {
+    const auto gui = state_dir(env.grab_conf) / "gui.json";
+    auto state = read_gui_state(gui);
+    if (!state || !*state || (*state)->destinations.erase(name) == 0) return {};
+    if (auto saved = save_gui_state(gui, **state); !saved) {
+        return std::format("grab couldn't forget its Save-to folder ({})", saved.error());
+    }
+    return {};
 }
 
 // grab's store, for a change, and what the change has to tell. One that can't be read at all is
@@ -1265,10 +1304,15 @@ std::expected<std::string, std::string> add_server(const Env& loaded, const serv
     if (!set) return undo(set.error());
     if (auto written = write_grab_conf(env, *set); !written) return undo(written.error());
     log::write("server", {"added", s.name, std::format("{}@{}:{}", c.user, c.host, c.port), login_logged(c.auth)});
-    // A new server starts with no pins, whatever was left under its name.
+    // A new server starts with no pins, save-to rules or Save-to folder, whatever was left under
+    // its name.
     std::vector<std::string> notes;
     if (!note.empty()) notes.push_back(note);
     if (auto why = forget_pins(env, s.name, true); !why.empty()) notes.push_back(std::move(why));
+    if (auto why = change_saveto(env, true, [&](saveto::Rules& r) { return saveto::forget_server(r, s.name); }); !why.empty()) {
+        notes.push_back(std::move(why));
+    }
+    if (auto why = forget_save_to(env, s.name); !why.empty()) notes.push_back(std::move(why));
     // A refused login kept for it as a jump host, or for its jump host, goes with the save.
     if (Env after = env; read_grab_conf(after)) forget_refused_logins(after, s.name);
     return util::join(notes, "; ");
@@ -1596,6 +1640,11 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
             }
         }
         if (auto why = forget_learned(env, wanted.name); !why.empty()) notes.push_back(std::move(why));
+        // Its save-to rules stay; the login folder kept for them was the old account's.
+        if (auto why = change_saveto(env, false, [&](saveto::Rules& r) { return saveto::forget_home(r, wanted.name); });
+            !why.empty()) {
+            notes.push_back(std::move(why));
+        }
     }
     // A refused login kept for it as a jump host, or for its jump host, goes with the save.
     if (Env after = env; read_grab_conf(after)) forget_refused_logins(after, wanted.name);
@@ -1660,6 +1709,10 @@ std::expected<std::string, std::string> remove_server(const Env& loaded, std::st
     }
     if (auto why = forget_learned(env, server); !why.empty()) notes.push_back(std::move(why));
     if (auto why = forget_pins(env, server, false); !why.empty()) notes.push_back(std::move(why));
+    if (auto why = change_saveto(env, false, [&](saveto::Rules& r) { return saveto::forget_server(r, server); }); !why.empty()) {
+        notes.push_back(std::move(why));
+    }
+    if (auto why = forget_save_to(env, server); !why.empty()) notes.push_back(std::move(why));
     return util::join(notes, "; ");
 }
 
