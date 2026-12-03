@@ -826,10 +826,11 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
     // fetch::limited_in_flight on their way; a limit switched on or lowered below what it has on
     // its way (fetch::limited_keep) drops the connection (`a.cut`), else charges that to the new
     // rate, as downloads do.
-    auto send_range = [&](std::size_t i, std::uint64_t offset, Attempt& a) {
+    // `seated`: the pool's drops() before the stream took its seat (ssh::Pool::acquire).
+    auto send_range = [&](std::size_t i, std::uint64_t offset, Attempt& a, std::uint64_t seated) {
         std::optional<ssh::Pool::Lease> lease;
         try {
-            lease = u.pool->acquire(token);
+            lease = u.pool->acquire(token, std::nullopt, 0, seated);
         } catch (const ssh::Error& e) {
             a.failure = e.kind;
             a.error = e.what();
@@ -1059,6 +1060,9 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
                 if (token.stop_requested()) return;
                 continue;
             }
+            // The pool's drops before the seat, as a download's streams (fetch.cpp): a seat given
+            // just before the budget followed a limit the pool learned isn't held waiting above it.
+            const std::uint64_t seated = u.pool->drops();
             if (!connections.acquire(u.server, u.id, token, false)) {
                 --holding;
                 return;
@@ -1105,7 +1109,7 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
                     Sending(const Sending&) = delete;
                     Sending& operator=(const Sending&) = delete;
                 } sending(u, carried);
-                send_range(i, offset, a);
+                send_range(i, offset, a, seated);
                 sending.carry = a.cut && !token.stop_requested();
                 if (u.on_reading) {
                     std::lock_guard lock(m);

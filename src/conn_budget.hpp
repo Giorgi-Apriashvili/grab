@@ -164,8 +164,11 @@ enum class Probe { none, trying, worked, failed };
 // Whether a server's hello names OpenSSH ("SSH-2.0-OpenSSH_10.6p1 Debian-5").
 [[nodiscard]] bool openssh(std::string_view hello);
 // What a refusal did, for -v, stderr and the log (LIMITS.md 3.10), `server` named: "Box turned away a
-// connection with 4 open, twice: using 4 from now on".
-[[nodiscard]] std::string told(std::string_view server, const Refusal& refusal, const Verdict& verdict);
+// connection with 4 open, twice: using 4 from now on". A limit learned that isn't `remembered`
+// (another grab is connected there, decision 5): "...: using 4 for now, not remembered (another grab
+// is connected to it)".
+[[nodiscard]] std::string told(std::string_view server, const Refusal& refusal, const Verdict& verdict,
+                               bool remembered = true);
 // The evidence in a few words, for the log: "4 open · alone · the server · before its hello".
 [[nodiscard]] std::string evidence(const Refusal& refusal);
 // Said once when logins were turned away beside `open` working connections for Rule::still_after

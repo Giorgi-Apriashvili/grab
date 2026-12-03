@@ -1,5 +1,7 @@
 #include <doctest/doctest.h>
 
+#include "conn_budget.hpp"
+#include "fake_proxy.hpp"
 #include "limit_mark.hpp"
 #include "one_shot_server.hpp"
 #include "ssh.hpp"
@@ -199,5 +201,47 @@ TEST_CASE("the two programs' mark: a pool Pools made holds it from its first log
     CHECK_FALSE(other.others(place(address, "Silent")));
     CHECK(pools.current("Silent") == pool);
     CHECK(pools.current("Nothing") == nullptr);
+}
+
+TEST_CASE("the two programs' mark: a proxy that turns a Pools pool away with nothing open fails it at once, saying so when another grab holds connections there") {
+    Folder f("grab-test-marks-proxy");
+    const auto marks = std::make_shared<limit_mark::Marks>(f.file);
+    limit_mark::Marks other(f.file);
+    ssh::Pools pools;
+    pools.mark(marks);
+    test::ProxyScript script;
+    script.rep = 0x02; // SOCKS5: "not allowed", as a proxy that caps its connections answers too
+    test::FakeProxy proxy(script);
+    ssh::Target t;
+    t.host = "capped.invalid";
+    t.port = 2222;
+    t.user = "u";
+    t.agent = true;
+    t.known_hosts = f.dir / "known_hosts";
+    t.connect_timeout = 10s;
+    t.timeout = 10s;
+    t.proxy = proxy.proxy();
+    REQUIRE(util::write_file_atomic(
+        t.known_hosts, "[capped.invalid]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n"));
+    const auto failure = [&] {
+        try {
+            (void)pools.get("Capped", t, 2)->acquire();
+            return std::string("logged in");
+        } catch (const ssh::Error& e) {
+            CHECK(e.kind == budget::Failure::fatal); // at once, not tried again (PROXIES.md 3.4)
+            return std::string(e.what());
+        }
+    };
+    const std::string alone =
+        "the proxy doesn't allow connections to capped.invalid:2222 (company proxies often allow only port 443)";
+    CHECK(failure() == alone);
+    // Another grab connected to that address holds the proxy's connections there.
+    const auto there = place(limit_mark::address(t.host, t.port), "Capped");
+    other.connected(there, true);
+    CHECK(failure() == "the proxy turned the connection away while another grab is connected to this server and holds its "
+                       "connections (the proxy may let no more through): try again once that grab is done");
+    other.connected(there, false);
+    CHECK(failure() == alone);
+    CHECK(proxy.connections() == 3);
 }
 #endif

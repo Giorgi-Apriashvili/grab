@@ -148,6 +148,24 @@ Error not_now(const std::string& why) {
     return e;
 }
 
+// What a refusal through a proxy or jump host with nothing of the pool's open says while another
+// grab is connected to the server (Pool::others_connected): that one's connections may be all the
+// proxy lets through, or all the server takes, so "the proxy doesn't allow connections to ..." or
+// "is the server up?" would mislead. The jump host's own "no room" stays: it counts the channels
+// of this program's own login there.
+std::string held_text(const Error& e) {
+    switch (e.from) {
+    case budget::From::proxy:
+        return "the proxy turned the connection away while another grab is connected to this server and holds its "
+               "connections (the proxy may let no more through): try again once that grab is done";
+    case budget::From::server:
+        return "the connection closed before the server said anything, while another grab is connected to this server "
+               "and holds its connections (it may take no more): try again once that grab is done";
+    case budget::From::jump_host: break;
+    }
+    return e.what();
+}
+
 } // namespace
 
 std::optional<std::string> Pool::held_back(std::uint64_t drops) const {
@@ -161,12 +179,15 @@ std::optional<std::string> Pool::held_back(std::uint64_t drops) const {
     return std::nullopt;
 }
 
-std::optional<Pool::Lease> Pool::acquire(std::stop_token stop, Retry retry_refused, int logins_at_once) {
+std::optional<Pool::Lease> Pool::acquire(std::stop_token stop, Retry retry_refused, int logins_at_once,
+                                         std::optional<std::uint64_t> seated) {
     const std::span<const std::chrono::milliseconds> pauses = retry_refused.value_or(options_.retry_refused);
     const int caller = logins_at_once > 0 ? logins_at_once : options_.logins_at_once;
     std::unique_lock lock(mutex_);
     auto room = [this, caller] { return open_locked() < options_.limit && logging_in_ < at_once(caller); };
-    const std::uint64_t drops = drops_;
+    // From before the caller's seat, when it has one: a seat given before its owner followed a drop
+    // isn't held here waiting for room above the new limit.
+    const std::uint64_t drops = seated.value_or(drops_);
     std::size_t waited = 0; // the caller's pauses spent while the pool held its logins back
     for (;;) {
         if (stop.stop_requested()) return std::nullopt;
@@ -275,8 +296,9 @@ std::optional<Pool::Lease> Pool::acquire_remembered(std::stop_token stop, Retry 
     try {
         lease = acquire(std::move(stop), retry_refused, logins_at_once);
     } catch (const Error& e) {
-        // "Not now" made no login: nothing failed to keep.
-        outcome(e.not_now ? std::nullopt
+        // "Not now" made no login: nothing failed to keep. Nor does a failure beside another grab's
+        // connections: it may pass once that one is done.
+        outcome(e.not_now || e.beside_others ? std::nullopt
                           : std::optional(LoginFailure{.kind = e.kind, .what = e.what(), .since = Clock::now()}),
                 false);
         throw;
@@ -307,6 +329,25 @@ void Pool::on_busy(OnBusy hook) {
         on_busy_ = std::move(hook);
     }
     announce();
+}
+
+void Pool::others_connected(Others check) {
+    std::scoped_lock lock(mutex_);
+    others_ = std::move(check);
+}
+
+bool Pool::others_there() {
+    Others check;
+    {
+        std::scoped_lock lock(mutex_);
+        check = others_;
+    }
+    return check && check();
+}
+
+std::uint64_t Pool::drops() const {
+    std::scoped_lock lock(mutex_);
+    return told_drops_;
 }
 
 void Pool::announce() {
@@ -386,7 +427,14 @@ void Pool::report(const Error& e, Try& t, bool end) {
     changed_.notify_all();
     drop.clear();
     r.what = e.what();
+    r.others = others_there();
     if (hook) hook(r);
+    if (r.verdict.lowered) {
+        // The owner's seats follow the drop now (its hook lowered them): a seat taken from here on
+        // is within the new limit (acquire's `seated`).
+        std::scoped_lock lock(mutex_);
+        ++told_drops_;
+    }
 }
 
 std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, const std::stop_token& stop,
@@ -438,7 +486,12 @@ std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, cons
                         break;
                     }
                     if (!capped) {
-                        failed = std::make_exception_ptr(Error(*e.proxied, e.what()));
+                        // While another grab holds connections there, the words say so: they may be
+                        // what the proxy or the server is full of.
+                        const bool others = others_there();
+                        Error alone(*e.proxied, others ? held_text(e) : std::string(e.what()));
+                        alone.beside_others = others && e.from != budget::From::jump_host; // its words as they were
+                        failed = std::make_exception_ptr(alone);
                         break;
                     }
                     report(e, *t, false); // once per refusal, retries too
@@ -747,6 +800,20 @@ Pools::OnRefusal Pools::on_refusal(OnRefusal hook) {
     return std::exchange(hook_->hook, std::move(hook));
 }
 
+std::vector<std::string> refusal_logged(std::string_view server, const Report& r) {
+    const char* lesson = r.verdict.lesson == budget::Lesson::gate           ? "gate"
+                         : r.verdict.lesson == budget::Lesson::crowd        ? "crowd"
+                         : r.verdict.lesson == budget::Lesson::nothing_open ? "nothing open"
+                         : r.verdict.lesson == budget::Lesson::candidate    ? "candidate"
+                         : r.verdict.lesson == budget::Lesson::try_failed   ? "try failed"
+                         : r.verdict.lowered                                ? "learned"
+                                                                            : "confirmed";
+    // A limit learned while another grab is connected there isn't remembered (decision 5): the line
+    // says so, as the program's own "not remembered" line after it does.
+    return {std::string(server), std::format("turned away: {}", lesson),
+            budget::told(server, r.refusal, r.verdict, !r.others), budget::evidence(r.refusal), r.what};
+}
+
 std::shared_ptr<Pool> Pools::get(const std::string& server, const Target& target, int limit) {
     std::lock_guard lock(mutex_);
     auto it = pools_.find(server);
@@ -759,15 +826,7 @@ std::shared_ptr<Pool> Pools::get(const std::string& server, const Target& target
     auto pool = std::make_shared<Pool>([target, server] { return open_session(target, server); }, std::move(options));
     // Each refusal once in the log, by the pool where it happened, then to the program's hook.
     pool->on_refusal([hook = hook_, name = std::make_shared<const std::string>(server)](const Report& r) {
-        const char* lesson = r.verdict.lesson == budget::Lesson::gate           ? "gate"
-                             : r.verdict.lesson == budget::Lesson::crowd        ? "crowd"
-                             : r.verdict.lesson == budget::Lesson::nothing_open ? "nothing open"
-                             : r.verdict.lesson == budget::Lesson::candidate    ? "candidate"
-                             : r.verdict.lesson == budget::Lesson::try_failed   ? "try failed"
-                             : r.verdict.lowered                                ? "learned"
-                                                                                : "confirmed";
-        log::write("connections", {*name, std::format("turned away: {}", lesson), budget::told(*name, r.refusal, r.verdict),
-                                   budget::evidence(r.refusal), r.what});
+        log::write("connections", refusal_logged(*name, r));
         if (r.verdict.lasting) log::write("connections", {*name, "still turned away", budget::still_text(*name, r.refusal.open)});
         OnRefusal h;
         {
@@ -777,11 +836,12 @@ std::shared_ptr<Pool> Pools::get(const std::string& server, const Target& target
         if (h) h(*name, r);
     });
     // The program's mark for the address the server's cap belongs to, while the pool has
-    // connections (LIMITS.md 3.8).
+    // connections, and the others' (LIMITS.md 3.8).
     if (marks_) {
-        pool->on_busy([marks = marks_, place = std::make_shared<const limit_mark::Place>(limit_mark::Place{
-                                           .address = limit_mark::address(target.host, target.port), .server = server})](
-                          bool busy) { marks->connected(*place, busy); });
+        const auto place = std::make_shared<const limit_mark::Place>(
+            limit_mark::Place{.address = limit_mark::address(target.host, target.port), .server = server});
+        pool->on_busy([marks = marks_, place](bool busy) { marks->connected(*place, busy); });
+        pool->others_connected([marks = marks_, place] { return marks->others(*place); });
     }
     pools_[server] = Entry{.target = target, .pool = pool};
     return pool;

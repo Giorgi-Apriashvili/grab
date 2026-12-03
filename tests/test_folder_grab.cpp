@@ -7,6 +7,7 @@
 #include "fetch.hpp"
 #include "folder.hpp"
 #include "folder_job.hpp"
+#include "late_hook.hpp"
 #include "local_name.hpp"
 #include "queue_view.hpp"
 #include "rate.hpp"
@@ -758,6 +759,32 @@ TEST_CASE("grab engine folders: a server that takes 2 connections: learned once,
     CHECK(connections.refusals("Fake") == static_cast<std::uint64_t>(reported.load())); // once each
     CHECK(t.most_open <= 2);
     CHECK(connections.active("Fake", r.job.id) == 0);
+}
+
+TEST_CASE("grab engine folders: a server that takes 2, its limit heard of late: small files' seats taken under the old budget meanwhile aren't held above it") {
+    Tree t;
+    t.dir("/data");
+    for (int i = 0; i < 600; ++i) t.file(std::format("/data/s{:03}.txt", i), test::pattern(1000 + i));
+    Run r(t.pool(8), "capped-small-late", 8);
+    rate::RateLimiter limiter;
+    limiter.set_rate(100'000); // about 8 s: past the learning and the hook's wait
+    r.job.limiter = &limiter;
+    { auto listed = folder::list(r.job, r.tree, r.m, {}); REQUIRE_MESSAGE(listed, listed.error_or("")); }
+    const auto start = ssh::Pool::Clock::now();
+    r.job.pool = t.pool(8, [start] { return start + (ssh::Pool::Clock::now() - start) * 20; }); // the listing's closed
+    t.cap_open = 2;
+    t.most_open = 0;
+    // Longer than the workers' first waits (1, then 2 s): those turned away are back meanwhile,
+    // seated under 8.
+    test::LateHook hook(*r.job.pool, r.connections, "Fake", r.job.id, std::chrono::milliseconds(2500));
+    folder::run(r.job, r.tree, r.m, {});
+    hook.watching.join();
+    for (const auto& f : r.tree.files) CHECK_MESSAGE(f.status == folder::State::done, f.path);
+    CHECK(hook.learned == 2);
+    CHECK(r.connections.budget("Fake") == 2);
+    CHECK(hook.samples == 40);
+    CHECK(hook.over == 0); // waiting in the pool, they held their seats above 2
+    CHECK(t.most_open <= 2);
 }
 
 TEST_CASE("grab engine folders: behind a login gate that never lets a second connection in, the folder still comes") {

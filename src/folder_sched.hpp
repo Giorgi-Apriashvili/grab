@@ -207,17 +207,23 @@ void run_small(const Job& job, Tree& tree, std::mutex& m, int workers, const std
         // with its carried files (or with none, the others sending the rest) and the folder couldn't
         // end (UPLOADS.md 12, chunk 6).
         bool seated = false;
+        // The pool's drops before the seat was taken: a seat given just before the budget followed a
+        // limit the pool learned isn't held waiting in the pool above it (ssh::Pool::acquire).
+        std::uint64_t drops_seen = 0;
         for (;;) {
             if (stop.stop_requested() || (carried.empty() && !any_queued())) {
                 if (seated) job.connections->release(job.server, job.id);
                 return;
             }
-            if (!std::exchange(seated, false) && !job.connections->acquire(job.server, job.id, stop, false)) return;
+            if (!std::exchange(seated, false)) {
+                drops_seen = job.pool->drops();
+                if (!job.connections->acquire(job.server, job.id, stop, false)) return;
+            }
             std::optional<ssh::Pool::Lease> lease;
             std::string why;
             auto kind = budget::Failure::other;
             try {
-                lease = job.pool->acquire(stop);
+                lease = job.pool->acquire(stop, std::nullopt, 0, drops_seen);
             } catch (const ssh::Error& e) {
                 why = e.what();
                 kind = e.kind;

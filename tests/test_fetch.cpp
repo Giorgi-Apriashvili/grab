@@ -339,11 +339,15 @@ TEST_CASE("connection limits: what a refusal did, in words") {
     budget::Verdict v{
         .lesson = budget::Lesson::confirmed, .limit = 4, .lowered = true, .pause = {}, .one_at_a_time = false, .lasting = false};
     CHECK(budget::told("Box", r, v) == "Box turned away a connection with 4 open, twice: using 4 from now on");
+    // Not remembered, as another grab is connected there (decision 5): nothing about the future.
+    CHECK(budget::told("Box", r, v, false) ==
+          "Box turned away a connection with 4 open, twice: using 4 for now, not remembered (another grab is connected to it)");
     r.said = "Not allowed at this time";
     v = budget::Verdict{
         .lesson = budget::Lesson::gate, .limit = 12, .lowered = false, .pause = 4s, .one_at_a_time = true, .lasting = false};
     CHECK(budget::told("Main", r, v) ==
           "Main turned a login away (\"Not allowed at this time\": busy, or holding back this PC for a while); trying again in 4 s");
+    CHECK(budget::told("Main", r, v, false) == budget::told("Main", r, v)); // only a limit learned is remembered or not
     r.said.clear();
     CHECK(budget::told("Main", r, v) ==
           "Main dropped a connection before the login (its login gate, not a connection limit); trying again in 4 s");

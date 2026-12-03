@@ -978,6 +978,160 @@ TEST_CASE("ssh pool: a limit confirmed lowers the pool's own at once; a caller w
     CHECK(pool.open() == 2);
 }
 
+TEST_CASE("ssh pool: a seat taken before its owner followed a limit learned isn't held waiting above it ('not now'); drops() moves on once the hook returned") {
+    // Streams back from their rest together take seats while the confirming login is turned away;
+    // the owner's budget (fetch::Connections) follows the drop only in the pool's hook, so a seat
+    // given just before is over it. Waiting for room in the pool, it was held until a working
+    // connection's range ended (test_fetch_grab's "a server that takes 4": 7 seats for a limit of 4).
+    Logins logins;
+    Hands hands;
+    auto o = options(4);
+    o.clock = hands.clock();
+    o.retry_refused = {};
+    ssh::Pool pool(logins.connect(), o);
+    std::vector<std::uint64_t> in_hook; // drops() as the hook saw it
+    pool.on_refusal([&](const ssh::Report&) { in_hook.push_back(pool.drops()); });
+    auto held = pool.acquire();
+    REQUIRE(held);
+    const std::uint64_t before = pool.drops();
+    CHECK(before == 0);
+    logins.cap = 1; // the server takes 1
+    CHECK_THROWS_AS((void)pool.acquire_new(), ssh::Error); // alone with 1 open: a candidate
+    hands.move(2s);                                        // past its pause
+    CHECK_THROWS_AS((void)pool.acquire_new(), ssh::Error); // confirmed: 1
+    REQUIRE(pool.limit() == 1);
+    CHECK(in_hook == std::vector<std::uint64_t>{0, 0}); // the drop counts once the owner has heard of it
+    CHECK(pool.drops() == 1);
+    const int made = logins.made;
+    // Seated before the drop: at the new limit with nothing idle, "not now" at once, no login (held
+    // waiting instead, it is stopped after 2 s and fails here).
+    Outcome seated_before;
+    {
+        std::stop_source stopping;
+        std::atomic<bool> done{false};
+        std::jthread before_drop([&] {
+            seated_before = outcome_of([&] { return pool.acquire(stopping.get_token(), std::nullopt, 0, before); });
+            done = true;
+        });
+        for (int i = 0; i < 200 && !done; ++i) std::this_thread::sleep_for(10ms);
+        stopping.request_stop();
+    }
+    CHECK(seated_before.thrown);
+    CHECK(seated_before.not_now);
+    CHECK(logins.made == made);
+    // Seated after it: within the limit its owner gives now, so it waits for the connection in use,
+    // and takes it without a login.
+    std::atomic<bool> got{false};
+    {
+        std::jthread after([&] {
+            const auto lease = pool.acquire({}, std::nullopt, 0, pool.drops());
+            got = lease.has_value() && lease->reused();
+        });
+        std::this_thread::sleep_for(100ms);
+        CHECK_FALSE(got);
+        held.reset();
+    }
+    CHECK(got);
+    CHECK(logins.made == made);
+}
+
+TEST_CASE("ssh pool: while another grab is connected there, a report says so, and a proxy's refusal with nothing open says why it fails") {
+    using budget::Failure;
+    Logins logins;
+    auto o = options(4);
+    o.clock = racing(); // no pause holds the second's retry
+    ssh::Pool pool(logins.connect(), o);
+    Heard heard;
+    pool.on_refusal(heard.hook());
+    // Directly: reported, with who else is connected there (the pool's log line says "not
+    // remembered" for a limit learned then).
+    logins.refuse_first = 1;
+    REQUIRE(pool.acquire().has_value());
+    REQUIRE(heard.count() == 1);
+    CHECK_FALSE(heard.last().others); // no one asked: nobody
+    bool others = true;
+    pool.others_connected([&others] { return others; });
+    logins.refuse_first = 1;
+    REQUIRE(pool.acquire_new().has_value());
+    REQUIRE(heard.count() == 2);
+    CHECK(heard.last().others);
+    // Through a proxy with nothing of the pool's open: its kind at once, as before (PROXIES.md
+    // 3.4), but the words say another grab holds connections there, which may be what the proxy
+    // or the server is full of.
+    ssh::Pool cold(logins.connect(), options(4));
+    cold.others_connected([&others] { return others; });
+    const auto failure = [&](budget::From from, Failure proxied) {
+        logins.refuse_first = 1;
+        logins.proxied = proxied;
+        logins.from = from;
+        try {
+            (void)cold.acquire();
+            return std::string("logged in");
+        } catch (const ssh::Error& e) {
+            CHECK(e.kind == proxied);
+            return std::string(e.what());
+        }
+    };
+    CHECK(failure(budget::From::proxy, Failure::fatal) ==
+          "the proxy turned the connection away while another grab is connected to this server and holds its connections "
+          "(the proxy may let no more through): try again once that grab is done");
+    CHECK(failure(budget::From::server, Failure::other) ==
+          "the connection closed before the server said anything, while another grab is connected to this server and holds "
+          "its connections (it may take no more): try again once that grab is done");
+    // The jump host's own "no room" counts its channels on this program's login: its words stay.
+    CHECK(failure(budget::From::jump_host, Failure::other) ==
+          "the proxy 127.0.0.1:1080 closed the connection before it answered");
+    others = false;
+    CHECK(failure(budget::From::proxy, Failure::fatal) == "the proxy 127.0.0.1:1080 closed the connection before it answered");
+    // Previews and Play keep a failure for the next callers (acquire_remembered), but not one beside
+    // another grab's connections: once that grab is done, the next one asks the proxy again.
+    ssh::Pool remembered(logins.connect(), options(4));
+    remembered.others_connected([&others] { return others; });
+    others = true;
+    logins.refuse_first = 1;
+    logins.proxied = Failure::fatal;
+    logins.from = budget::From::proxy;
+    CHECK_THROWS_AS((void)remembered.acquire_remembered(), ssh::Error);
+    others = false;
+    const int made = logins.made;
+    const auto lease = remembered.acquire_remembered();
+    CHECK(lease.has_value());
+    CHECK(logins.made == made + 1);
+    // Alone, a proxy that doesn't allow the server is kept, as before: no new try.
+    ssh::Pool alone(logins.connect(), options(4));
+    alone.others_connected([&others] { return others; });
+    logins.refuse_first = 1;
+    CHECK_THROWS_AS((void)alone.acquire_remembered(), ssh::Error);
+    CHECK_THROWS_AS((void)alone.acquire_remembered(), ssh::Error);
+    CHECK(logins.made == made + 2);
+}
+
+TEST_CASE("ssh pool: a refusal's line in grab.log says what it taught, and a limit learned beside another grab isn't remembered") {
+    const budget::Refusal r{
+        .open = 4, .others = 0, .from = budget::From::server, .before_hello = true, .hello = "SSH-2.0-OpenSSH_10.0", .said = {}};
+    ssh::Report report{.refusal = r,
+                       .verdict = budget::Verdict{.lesson = budget::Lesson::confirmed,
+                                                  .limit = 4,
+                                                  .lowered = true,
+                                                  .pause = {},
+                                                  .one_at_a_time = false,
+                                                  .lasting = false},
+                       .what = "SSH handshake with Box failed",
+                       .others = false};
+    auto line = ssh::refusal_logged("Box", report);
+    REQUIRE(line.size() == 5);
+    CHECK(line[0] == "Box");
+    CHECK(line[1] == "turned away: learned");
+    CHECK(line[2] == "Box turned away a connection with 4 open, twice: using 4 from now on");
+    CHECK(line[3] == budget::evidence(r));
+    CHECK(line[4] == "SSH handshake with Box failed");
+    report.others = true;
+    line = ssh::refusal_logged("Box", report);
+    REQUIRE(line.size() == 5);
+    CHECK(line[2] ==
+          "Box turned away a connection with 4 open, twice: using 4 for now, not remembered (another grab is connected to it)");
+}
+
 TEST_CASE("ssh pool: on_busy says when it has connections (logging in, in use or idle) and when none, in order (the two programs' mark)") {
     Logins logins;
     std::mutex m;

@@ -167,6 +167,10 @@ struct Error : std::runtime_error {
     // while (after a refusal, or over a limit it just learned). A caller treats it as a refusal; it is
     // never reported or counted as one.
     bool not_now = false;
+    // A refusal through a proxy or jump host with nothing of the pool's open, while another grab
+    // was connected to the server (Pool::others_connected; its words say so): it may pass once that
+    // grab is done, so it isn't kept for the next callers (Pool::acquire_remembered).
+    bool beside_others = false;
 };
 
 // A command's result: what it wrote to stdout and stderr (each cut at the limit given, `cut`

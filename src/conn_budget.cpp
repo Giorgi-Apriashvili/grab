@@ -144,7 +144,7 @@ bool openssh(std::string_view hello) {
     return dash != std::string_view::npos && hello.substr(dash + 1).starts_with("OpenSSH");
 }
 
-std::string told(std::string_view server, const Refusal& refusal, const Verdict& verdict) {
+std::string told(std::string_view server, const Refusal& refusal, const Verdict& verdict, bool remembered) {
     const std::string again =
         verdict.pause.count() > 0
             ? std::format("; trying again in {} s", std::chrono::ceil<std::chrono::seconds>(verdict.pause).count())
@@ -170,8 +170,10 @@ std::string told(std::string_view server, const Refusal& refusal, const Verdict&
         return std::format("{} still takes {} connection{}", server, verdict.limit, verdict.limit == 1 ? "" : "s");
     case Lesson::confirmed:
         if (verdict.lowered) {
-            return std::format("{} turned away a connection with {} open, twice: using {} from now on", server,
-                               verdict.limit, verdict.limit);
+            const char* kept =
+                remembered ? "from now on" : "for now, not remembered (another grab is connected to it)";
+            return std::format("{} turned away a connection with {} open, twice: using {} {}", server, verdict.limit,
+                               verdict.limit, kept);
         }
         return std::format("{} turned away a connection with {} open, twice: grab uses {} already{}", server,
                            refusal.open, verdict.limit, again);

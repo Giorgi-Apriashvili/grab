@@ -88,7 +88,16 @@ struct Report {
     budget::Refusal refusal;
     budget::Verdict verdict;
     std::string what;
+    // Another grab program, or another server of this one at its address, was connected to the
+    // server as it came (Pool::others_connected): a limit it taught isn't remembered then (LIMITS.md
+    // decision 5), and the pool's log line says so.
+    bool others = false;
 };
+
+// The fields of a pool's "connections" line in grab.log for a refusal it reported (Pools::get): the
+// server, "turned away: learned" (or gate, crowd, ...), what it did (budget::told; "not remembered"
+// for a limit learned while others were connected there), the evidence and the error's words.
+[[nodiscard]] std::vector<std::string> refusal_logged(std::string_view server, const Report& r);
 
 // Logs in to `target`; SFTP starts when the session's sftp() is first called, so a login used only
 // for commands (find) never pays for it. Throws Error.
@@ -203,6 +212,10 @@ public:
     // back to none (false), in that order, outside the pool's lock: the two programs' mark
     // (limit_mark.hpp).
     using OnBusy = std::function<void(bool)>;
+    // Whether another grab program, or another server of this one at the server's address, is
+    // connected there now (the two programs' mark, limit_mark::Marks::others). Asked outside the
+    // pool's lock.
+    using Others = std::function<bool()>;
 
     Pool(Connect connect, Options options);
     // Every Lease must be gone first.
@@ -250,8 +263,13 @@ public:
     // while the pool holds its logins back after a refusal (connections being open), or that waited
     // for room when the limit dropped below what is open, once its `retry_refused` pauses ran out
     // (at once for a download, which gives its seat back and asks again).
+    // `seated`: drops() as the caller read it before it took its seat (fetch::Connections). A drop
+    // since then counts as one it waited through: its seat may have been given while the owner's
+    // budget was still above the limit the pool just learned, and it isn't held waiting for room
+    // above that limit; "not now" instead. Without one, drops count from the call on.
     [[nodiscard]] std::optional<Lease> acquire(std::stop_token stop = {}, Retry retry_refused = std::nullopt,
-                                               int logins_at_once = 0);
+                                               int logins_at_once = 0,
+                                               std::optional<std::uint64_t> seated = std::nullopt);
     // A new login, never an idle connection, for a command the server refused beside the SFTP
     // session of a reused one (MaxSessions 1): nothing else runs on it. When the pool is full, its
     // oldest idle connection is closed to make room (idle ones count toward the limit); else as
@@ -273,6 +291,14 @@ public:
     void on_refusal(OnRefusal hook);
     // The pool's other hook, set before its first login (Pools::get); empty: none.
     void on_busy(OnBusy hook);
+    // Who else is connected to the server (Pools::get sets it; empty: nobody, as without a mark): a
+    // report says so (Report::others), and a refusal through a proxy with nothing of this pool's
+    // open (PROXIES.md 3.4) fails saying another grab holds connections there, which may be what
+    // the proxy or the server is full of.
+    void others_connected(Others check);
+    // The limit's drops by the rule whose report the pool's hook has returned from, so its owner's
+    // seats follow them already (fetch::Connections::refused): acquire's `seated`.
+    [[nodiscard]] std::uint64_t drops() const;
 
     // A turn to run a hash command (ssh_hash.hpp), held while it runs: at most
     // Options::hashes_at_once of them at once on this server, however many verifications share the
@@ -397,7 +423,8 @@ private:
     [[nodiscard]] int at_once(int caller) const { return rule_.one_at_a_time(now()) ? 1 : caller; }
     // Why a caller that needs a new login is told "not now", if it is (acquire): the pool holds its
     // logins back after a refusal while connections are open, or its limit dropped below what is
-    // open since the caller started waiting (`drops`: drops_ then). Under the lock.
+    // open since the caller started waiting (`drops`: drops_ then, or what drops() said before it
+    // took its seat). Under the lock.
     [[nodiscard]] std::optional<std::string> held_back(std::uint64_t drops) const;
     // One connect of a login, for the rule's `alone`: when it started, and the other connects under
     // way at any time during it (`others`, counted as it ends).
@@ -422,6 +449,8 @@ private:
     // logins under way beside it that works; waits for those (until `stop`), and with none of
     // them working it is the proxy's answer alone. Takes the lock.
     [[nodiscard]] bool beside_working(const std::stop_token& stop);
+    // others_connected's answer now (false without one). Takes the lock to copy it; asks outside it.
+    [[nodiscard]] bool others_there();
 
     Connect connect_;
     Options options_;
@@ -439,10 +468,12 @@ private:
     int connecting_ = 0;
     std::uint64_t connects_ = 0;
     std::uint64_t drops_ = 0;
+    std::uint64_t told_drops_ = 0; // drops whose report the hook has returned from (drops())
     Usage usage_;
     std::string hello_;
     OnRefusal on_refusal_;
     OnBusy on_busy_;
+    Others others_;
     std::mutex announce_mutex_; // on_busy's calls one at a time, in order
     bool busy_said_ = false;    // what on_busy was last told
     Asked<FindCheck> find_asked_;

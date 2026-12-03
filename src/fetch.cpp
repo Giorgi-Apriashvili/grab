@@ -934,10 +934,12 @@ Result run(const Download& d, Connections& connections, const std::function<void
     // which came at full speed for seconds after the switch: nothing calls back a READ), the
     // stream ends at once and its connection is dropped (`a.cut`); the range goes on from its bytes over a new login. With
     // less on its way, that is charged to the new rate (RateLimiter::debit).
-    auto sftp_range = [&](std::size_t i, std::uint64_t offset, Attempt& a) {
+    //
+    // `seated`: the pool's drops() before the stream took its seat (ssh::Pool::acquire).
+    auto sftp_range = [&](std::size_t i, std::uint64_t offset, Attempt& a, std::uint64_t seated) {
         std::optional<ssh::Pool::Lease> lease;
         try {
-            lease = d.pool->acquire(token);
+            lease = d.pool->acquire(token, std::nullopt, 0, seated);
         } catch (const ssh::Error& e) {
             a.failure = e.kind;
             a.error = e.what();
@@ -1155,7 +1157,11 @@ Result run(const Download& d, Connections& connections, const std::function<void
                 continue;
             }
             // A connection first: work found while waiting for one could be gone by then. Not
-            // staggered: the server's ssh::Pool paces its own logins.
+            // staggered: the server's ssh::Pool paces its own logins. The pool's drops before it: a
+            // seat given just before the budget followed a limit the pool learned isn't held
+            // waiting in the pool above that limit (streams back from their rest together held 7
+            // seats against a limit of 4 for over a second).
+            const std::uint64_t seated = d.pool->drops();
             if (!connections.acquire(d.server, d.id, token, false)) {
                 --holding;
                 return;
@@ -1205,7 +1211,7 @@ Result run(const Download& d, Connections& connections, const std::function<void
                     Reading(const Reading&) = delete;
                     Reading& operator=(const Reading&) = delete;
                 } reading(d, carried);
-                sftp_range(i, offset, a);
+                sftp_range(i, offset, a, seated);
                 reading.carry = a.cut && !token.stop_requested();
                 if (d.on_reading) {
                     std::lock_guard lock(m);

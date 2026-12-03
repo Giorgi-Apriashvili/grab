@@ -4,6 +4,7 @@
 #include "fake_pool.hpp"
 #include "fake_sftp.hpp"
 #include "fetch.hpp"
+#include "late_hook.hpp"
 #include "rate.hpp"
 #include "rclone_encoding.hpp"
 #include "sftp.hpp"
@@ -634,6 +635,33 @@ TEST_CASE("upload: a server that takes 2 connections: learned once, its working 
     CHECK(connections.refusals("Fake") == static_cast<std::uint64_t>(reported.load())); // once each
     CHECK(srv.fake.most_open <= 2);
     CHECK(connections.active("Fake", 1) == 0);
+}
+
+TEST_CASE("upload: a server that takes 2, its limit heard of late: seats taken under the old budget meanwhile aren't held above it") {
+    Server srv;
+    Dir dir("capped-late");
+    const std::string content = test::pattern(24u << 20);
+    const fs::path local = local_file(dir, content);
+    srv.fake.cap_open = 2;
+    fetch::Connections connections;
+    const auto start = ssh::Pool::Clock::now();
+    auto pool = srv.fake.pool(8, 30s, [start] { return start + (ssh::Pool::Clock::now() - start) * 10; });
+    // Longer than the streams' 1 s rest: those turned away are back meanwhile, seated under 8.
+    test::LateHook hook(*pool, connections, "Fake", 1, 1500ms);
+    connections.configure("Fake", 8);
+    rate::RateLimiter limiter;
+    limiter.set_rate(4u << 20); // 6 s: well past the learning and the hook's wait
+    auto u = upload_of(local, pool, dir);
+    u.limiter = &limiter;
+    const auto r = upload::run(u, connections, {}, {});
+    hook.watching.join();
+    REQUIRE_MESSAGE(r.outcome == upload::Outcome::done, r.error);
+    CHECK(srv.file("/up/f.bin") == content);
+    CHECK(hook.learned == 2);
+    CHECK(connections.budget("Fake") == 2);
+    CHECK(hook.samples == 40);
+    CHECK(hook.over == 0); // waiting in the pool, they held their seats above 2
+    CHECK(srv.fake.most_open <= 2);
 }
 
 TEST_CASE("upload: behind a login gate that lets one connection in, held by another user, an upload waits for it, not 5 minutes and out") {

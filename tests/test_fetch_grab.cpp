@@ -3,6 +3,7 @@
 #include "conn_budget.hpp"
 #include "fake_sftp.hpp"
 #include "fetch.hpp"
+#include "late_hook.hpp"
 #include "rate.hpp"
 #include "speed.hpp"
 #include "sftp.hpp"
@@ -318,6 +319,33 @@ TEST_CASE("grab engine: turned-away logins are waited out, counted once, and low
         CHECK(fake.logins_worked == 4); // no working stream was closed and logged in again
         CHECK(most_after > 0);
         CHECK(most_after <= 4);
+    }
+    SUBCASE("a server that takes 4, its limit heard of late: seats taken under the old budget meanwhile aren't held above it") {
+        Fake fake;
+        const std::string content = test::pattern(40u << 20);
+        fake.files["/data/f.bin"] = content;
+        fake.cap_open = 4;
+        fake.login_takes = 20ms;
+        Dir dir("capped-late");
+        fetch::Connections connections;
+        const auto start = ssh::Pool::Clock::now();
+        auto pool = fake.pool(14, nullptr, [start] { return start + (ssh::Pool::Clock::now() - start) * 10; });
+        // Longer than the streams' 1 s rest: those turned away are back meanwhile, seated under 14.
+        test::LateHook hook(*pool, connections, "Fake", 1, 1500ms);
+        connections.configure("Fake", 14);
+        rate::RateLimiter limiter;
+        limiter.set_rate(6u << 20); // about 7 s: well past the learning and the hook's wait
+        auto d = download(dir.path / "f.bin", pool);
+        d.limiter = &limiter;
+        const auto r = fetch::run(d, connections, {}, {});
+        hook.watching.join();
+        REQUIRE_MESSAGE(r.outcome == fetch::Outcome::done, r.error);
+        CHECK(util::read_file(dir.path / "f.bin") == content);
+        CHECK(hook.learned == 4);
+        CHECK(connections.budget("Fake") == 4);
+        CHECK(hook.samples == 40);
+        CHECK(hook.over == 0); // waiting in the pool, they held up to 9 seats for a second and more
+        CHECK(fake.most_open <= 4);
     }
     SUBCASE("a listing that joins the capped download meanwhile gets its seat: one stream steps aside, not more") {
         Fake fake;
