@@ -38,7 +38,6 @@ struct Logins {
     std::optional<budget::Failure> proxied;
     bool fatal = false;
     std::chrono::milliseconds takes{0};
-    std::vector<std::chrono::milliseconds> takes_each; // by login, the first one first: in place of `takes`
     // A server that takes `cap` connections (0: any): a login past them is turned away. A login gate:
     // a login that started while `gate` others were logging in is turned away (0: none). What the
     // server says as it turns one away, whether that comes before its hello, and who turns it away;
@@ -50,6 +49,11 @@ struct Logins {
     budget::From from = budget::From::server;
     std::string hello;
     std::mutex mutex; // the cap's check and the login's place among the alive, together
+    // Called with a login's number as it starts (before `takes`), and as its session's hello is read
+    // once it worked (the pool's look at a login that worked): a test holds a login at either. Empty:
+    // none. Set before the logins start.
+    std::function<void(int)> starting;
+    std::function<void(int)> hello_read;
 
     struct Fake : ssh::Session {
         explicit Fake(Logins& l, int id) : logins(l), id(id) { ++logins.alive; }
@@ -57,7 +61,10 @@ struct Logins {
         Fake(const Fake&) = delete;
         Fake& operator=(const Fake&) = delete;
         sftp::Client& sftp() override { throw std::logic_error("no SFTP in this test"); }
-        std::string hello() override { return logins.hello; }
+        std::string hello() override {
+            if (logins.hello_read) logins.hello_read(id);
+            return logins.hello;
+        }
         Logins& logins;
         int id;
     };
@@ -77,7 +84,8 @@ struct Logins {
             int seen = most_at_once.load();
             while (at_once > seen && !most_at_once.compare_exchange_weak(seen, at_once)) {
             }
-            std::this_thread::sleep_for(std::cmp_less_equal(id, takes_each.size()) ? takes_each[id - 1] : takes);
+            if (starting) starting(id);
+            std::this_thread::sleep_for(takes);
             --now;
             if (refuse_first-- > 0) {
                 throw turned_away(proxied ? "the proxy 127.0.0.1:1080 closed the connection before it answered"
@@ -110,6 +118,24 @@ struct Hands {
         return [ms = ms] { return ssh::Pool::Clock::time_point{} + 1h + std::chrono::milliseconds(ms->load()); };
     }
     void move(std::chrono::milliseconds by) const { *ms += by.count(); }
+};
+
+// A point a test holds a thread at (here) until it lets go, and sees the thread got there (reached).
+// Neither waits more than 10 s: a test that fails leaves no thread held for good.
+struct Hold {
+    std::atomic<bool> got_there{false};
+    std::atomic<bool> go{false};
+    void here() {
+        got_there = true;
+        const auto end = std::chrono::steady_clock::now() + 10s;
+        while (!go && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(1ms);
+    }
+    [[nodiscard]] bool reached() const {
+        const auto end = std::chrono::steady_clock::now() + 10s;
+        while (!got_there && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(1ms);
+        return got_there;
+    }
+    void let_go() { go = true; }
 };
 
 // A rule's clock 100 s further on at each look: no candidate and no pause lasts from one look to the
@@ -1185,20 +1211,24 @@ TEST_CASE("ssh pool: a login waiting for its next try when the limit drops makes
     auto a = pool.acquire();
     auto b = pool.acquire();
     REQUIRE((a && b));
-    // A caller turned away waits 150 ms for its next try, counted among the logins meanwhile.
+    // A caller turned away waits for its next try, counted among the logins meanwhile: held as its
+    // refusal is reported (its try ended, before its pause).
     logins.refuse_first = 1;
+    Hold turned;
+    pool.on_refusal([&](const ssh::Report&) { turned.here(); });
     std::optional<ssh::Pool::Lease> c;
     {
         std::jthread caller([&] {
-            const std::array waits{150ms};
+            const std::array waits{1ms};
             c = pool.acquire({}, waits);
         });
-        std::this_thread::sleep_for(50ms);
+        REQUIRE(turned.reached());
         // Meanwhile the limit drops to what is logged in, and a working connection comes back
         // (chunk 1b's live run: it was closed, and the waiting login made a third tunnel).
         pool.set_limit(2);
         a.reset();
         CHECK(pool.idle() == 1);
+        turned.let_go();
     }
     REQUIRE(c);
     CHECK((c && c->reused()));
@@ -1215,22 +1245,28 @@ TEST_CASE("ssh pool: a login waiting its turn for its first try when the limit d
     o.retry_refused = {};
     // The caller behind: held as its login starts, past acquire's look at the limit.
     std::atomic<bool> arm{false};
-    std::atomic<bool> held{false};
-    std::atomic<bool> go{false};
+    Hold queued;
     o.before_login = [&] {
-        if (!arm.exchange(false)) return;
-        held = true;
-        while (!go) std::this_thread::sleep_for(1ms);
+        if (arm.exchange(false)) queued.here();
+    };
+    // Login 3, the one ahead (it works): held under way, then as the pool looks at it once it worked.
+    Hold under_way;
+    Hold worked;
+    logins.starting = [&](int id) {
+        if (id == 3) under_way.here();
+    };
+    logins.hello_read = [&](int id) {
+        if (id == 3) worked.here();
     };
     ssh::Pool pool(logins.connect(), o);
     auto a = pool.acquire();
     auto b = pool.acquire();
     REQUIRE((a && b));
-    // Logins 3 (slow, works) and 4 (turned away with a gate's words: one at a time from then on).
-    logins.takes_each = {0ms, 0ms, 300ms, 20ms};
+    // Login 4, beside it, is turned away with a gate's words: one at a time from then on.
     logins.refuse_first = 1;
     logins.said = "Not allowed at this time";
     std::optional<ssh::Pool::Lease> ahead;
+    std::string ahead_failed; // what its acquire threw, if it did
     Outcome behind;
     std::atomic<bool> done{false};
     {
@@ -1239,17 +1275,39 @@ TEST_CASE("ssh pool: a login waiting its turn for its first try when the limit d
             behind = outcome_of([&] { return pool.acquire(stop); });
             done = true;
         });
-        while (!held) std::this_thread::sleep_for(1ms);
-        std::jthread slow([&] { ahead = pool.acquire(); });
-        std::this_thread::sleep_for(30ms);
+        REQUIRE(queued.reached());
+        std::jthread slow([&] {
+            try {
+                ahead = pool.acquire();
+            } catch (const ssh::Error& e) {
+                ahead_failed = e.what();
+            }
+        });
+        REQUIRE(under_way.reached());
         CHECK_THROWS_AS((void)pool.acquire_new(), ssh::Error);
-        // The caller behind goes on into its login: its turn comes after the slow one (chunk 1b's
+        // The caller behind goes on into its login: its turn comes after the one ahead (chunk 1b's
         // live run: logins queued before a drop).
-        go = true;
-        std::this_thread::sleep_for(30ms);
-        pool.set_limit(3); // what will be open once the slow one is done
+        queued.let_go();
+        // The limit drops to what will be open once the one ahead is done. A working connection idle
+        // as it drops stays, and so does one given back after: logins waiting their turn don't count,
+        // only the one connecting. Both are used again, no login.
+        b.reset();
+        pool.set_limit(3);
+        CHECK(pool.idle() == 1);
+        a.reset();
+        CHECK(pool.idle() == 2);
+        a = pool.acquire();
+        b = pool.acquire();
+        CHECK((a && a->reused() && b && b->reused()));
+        // The one ahead works; the pool's look at it is held a moment. The caller behind waits through
+        // it: it never sees that try ended while the pause the login ends is still on ("not now").
+        under_way.let_go();
+        REQUIRE(worked.reached());
+        const auto looked = std::chrono::steady_clock::now() + 100ms;
+        while (!done && std::chrono::steady_clock::now() < looked) std::this_thread::sleep_for(1ms);
+        worked.let_go();
         slow.join();
-        REQUIRE(ahead);
+        REQUIRE_MESSAGE(ahead, ahead_failed);
         // A working connection comes back: it stays, and the caller behind takes it (no hang if not:
         // the thread is stopped at the end).
         a.reset();
@@ -1257,7 +1315,7 @@ TEST_CASE("ssh pool: a login waiting its turn for its first try when the limit d
     }
     CHECK(behind.leased);
     CHECK(pool.idle() == 1); // the one given back, taken and given back again
-    CHECK(logins.made == 4); // a, b, the slow one and the one turned away: none for the caller behind
+    CHECK(logins.made == 4); // a, b, the one ahead and the one turned away: none for the caller behind
     CHECK(logins.alive == 3);
     CHECK(pool.open() == 3);
 }

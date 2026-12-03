@@ -447,6 +447,7 @@ std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, cons
     std::unique_ptr<Session> session;
     std::exception_ptr failed;
     bool capped = false; // turned away through a proxy beside a working connection: a cap
+    bool try_open = false; // its last try failed for good and ends below, with its outcome
     for (std::size_t attempt = 0;;) {
         auto t = begin_try(stop, attempt > 0);
         if (!t) { // stopped
@@ -464,13 +465,12 @@ std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, cons
         if (!t->held) {
             try {
                 session = connect_();
-                end_try(*t);
                 failed = nullptr;
-                break;
+                break; // its try ends below, with its outcome
             } catch (const Error& e) {
                 failed = std::current_exception();
                 if (e.kind != budget::Failure::refused) {
-                    end_try(*t);
+                    try_open = true;
                     break;
                 }
                 // Turned away through a proxy (PROXIES.md 3.4): a cap only beside a working
@@ -499,7 +499,7 @@ std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, cons
                     report(e, *t, true); // ended and judged at once
                 }
             } catch (...) {
-                end_try(*t);
+                try_open = true;
                 failed = std::current_exception();
                 break;
             }
@@ -516,6 +516,11 @@ std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, cons
     if (session) hello = session->hello();
     lock.lock();
     --logging_in_;
+    // Its try ends under the same lock as its login ends (as a refusal's report ends and judges): a
+    // login waiting its turn behind it never sees it ended and not yet open (nor the pause one that
+    // worked ends still on: "not now"), or a failed one still counted, and a connection given back
+    // meanwhile counts it.
+    if (session || try_open) --connecting_;
     if (session) {
         ++leased_;
         ++logins_worked_;
