@@ -41,6 +41,10 @@
 #include <utility>
 #include <vector>
 
+namespace grab::limit_mark {
+class Marks;
+} // namespace grab::limit_mark
+
 namespace grab::ssh {
 
 // Pauses before each new try of a login the server turned away (budget::Failure::refused), for
@@ -188,10 +192,17 @@ public:
         // The rule's clock (its candidate's minute, the pause, one at a time's 10 minutes); empty:
         // Clock::now. Tests pass their own.
         std::function<Clock::time_point()> clock;
+        // Called as a login starts, outside the lock, before its first try (a test seam: a login
+        // held there has passed acquire's look at the limit); empty: none.
+        std::function<void()> before_login;
     };
     // Told of each login turned away (Report), once, from the thread that logged in, outside the
     // pool's lock.
     using OnRefusal = std::function<void(const Report&)>;
+    // Told when the pool's connections go from none to some (true: logging in, in use or idle) and
+    // back to none (false), in that order, outside the pool's lock: the two programs' mark
+    // (limit_mark.hpp).
+    using OnBusy = std::function<void(bool)>;
 
     Pool(Connect connect, Options options);
     // Every Lease must be gone first.
@@ -260,6 +271,8 @@ public:
     void forget_login_failure();
     // The pool's hook (any thread); empty: none.
     void on_refusal(OnRefusal hook);
+    // The pool's other hook, set before its first login (Pools::get); empty: none.
+    void on_busy(OnBusy hook);
 
     // A turn to run a hash command (ssh_hash.hpp), held while it runs: at most
     // Options::hashes_at_once of them at once on this server, however many verifications share the
@@ -289,6 +302,8 @@ public:
     // from + 1 are logged in at once, and a refusal alone with `from` open sends the limit back to
     // `from` at once (budget::Rule::probe). probing() says how it stands.
     void probe(int from);
+    // The try ends untold (the window's, unused: its limit back at `from`): probing() says none.
+    void end_probe();
     [[nodiscard]] budget::Probe probing() const;
     // What the pool saw, for full use (LIMITS.md 3.4): logins turned away (each reported refusal),
     // and how often a connection was handed out with every one of its limit logged in. Compared
@@ -360,10 +375,15 @@ private:
     // How long an answer holds, from when it was given.
     [[nodiscard]] Clock::duration holds(const FindCheck& check) const;
     [[nodiscard]] Clock::duration holds(const HashCheck& check) const;
-    // A new login under the lock, which it gives up while logging in.
+    // A new login under the lock, which it gives up while logging in. None made, with `over` set,
+    // when the limit dropped below what is open while it waited its turn (one at a time, or between
+    // its tries): its caller looks again, for an idle connection or "not now".
     [[nodiscard]] std::optional<Lease> log_in(std::unique_lock<std::mutex>& lock, const std::stop_token& stop,
-                                              std::span<const std::chrono::milliseconds> pauses);
+                                              std::span<const std::chrono::milliseconds> pauses, bool& over);
     void give_back(std::unique_ptr<Session> session, bool broken);
+    // Tells on_busy's hook when the pool went from no connections to some, or back, since it last
+    // did. Takes the lock; never called under it.
+    void announce();
     [[nodiscard]] int open_locked() const { return leased_ + logging_in_ + static_cast<int>(idle_.size()); }
     // Logged in: in use or idle (the rule's `open`).
     [[nodiscard]] int logged_in_locked() const { return leased_ + static_cast<int>(idle_.size()); }
@@ -386,15 +406,17 @@ private:
         int others = 0;
         std::uint64_t mark = 0; // connects_ when it started
         bool held = false;      // not made: the pool holds its logins back (a try `again` only)
+        bool over = false;      // not made: the limit dropped below what is open while it waited (held too)
     };
-    // Starts one (one at a time: once no other connect is under way), or for a try `again`, not
-    // while the pool holds its logins back (`held`); nullopt once `stop` is requested first. Takes
-    // the lock.
+    // Starts one (one at a time: once no other connect is under way); not for a try `again` while
+    // the pool holds its logins back (`held`), nor for any try once the limit dropped below what is
+    // open (`over`: the login itself counted); nullopt once `stop` is requested first. Takes the lock.
     [[nodiscard]] std::optional<Try> begin_try(const std::stop_token& stop, bool again);
     void end_try(Try& t); // takes the lock
     // A login turned away: the evidence and the rule's verdict (a confirmed limit lowers the pool's
-    // own at once), reported to the hook. Takes the lock.
-    void report(const Error& e, const Try& t);
+    // own at once), reported to the hook. Takes the lock. With `end`, the try ends under the same
+    // lock (as end_try): no login waiting its turn starts in between, above a limit it lowers.
+    void report(const Error& e, Try& t, bool end);
     // Whether a refusal through a proxy came beside a working connection, which makes it a cap
     // (log_in): another of the pool's connections open now (in use or idle), else one of the
     // logins under way beside it that works; waits for those (until `stop`), and with none of
@@ -420,6 +442,9 @@ private:
     Usage usage_;
     std::string hello_;
     OnRefusal on_refusal_;
+    OnBusy on_busy_;
+    std::mutex announce_mutex_; // on_busy's calls one at a time, in order
+    bool busy_said_ = false;    // what on_busy was last told
     Asked<FindCheck> find_asked_;
     Asked<HashCheck> hash_asked_;
     // acquire_remembered's: the login that failed, whether one of its logins worked since, and
@@ -475,10 +500,17 @@ public:
         OnRefusal before_;
     };
 
+    // The two programs' marks (LIMITS.md 3.8): each pool made here holds its server's address there
+    // while it has connections (Pool::on_busy). Set before the first get; null: none.
+    void mark(std::shared_ptr<limit_mark::Marks> marks);
+    [[nodiscard]] std::shared_ptr<limit_mark::Marks> marks();
+
     // `limit`: the server's connection budget now.
     [[nodiscard]] std::shared_ptr<Pool> get(const std::string& server, const Target& target, int limit);
     // Whether get would hand out the pool it has for the server (one for this very target).
     [[nodiscard]] bool has(const std::string& server, const Target& target);
+    // The server's pool now, whatever its target; null: none yet.
+    [[nodiscard]] std::shared_ptr<Pool> current(const std::string& server);
     // The usage of the server's pool now (Pool::usage; none yet: nothing seen).
     [[nodiscard]] Pool::Usage usage(const std::string& server);
     // The server's pool (if any) drops its find check's answer, so its next search loads the one
@@ -510,6 +542,7 @@ private:
     std::mutex mutex_;
     std::map<std::string, Entry> pools_;
     std::shared_ptr<Hook> hook_ = std::make_shared<Hook>();
+    std::shared_ptr<limit_mark::Marks> marks_;
 };
 
 } // namespace grab::ssh

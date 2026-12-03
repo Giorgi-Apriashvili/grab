@@ -8,6 +8,7 @@
 #include "folder_job.hpp"
 #include "gui_state.hpp"
 #include "learned_limit.hpp"
+#include "limit_mark.hpp"
 #include "local_name.hpp"
 #include "local_walk.hpp"
 #include "log.hpp"
@@ -35,6 +36,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <print>
 #include <set>
@@ -1107,14 +1109,21 @@ int upload_with_grab(const engine::Context& ctx, const Options& opts) {
         return exit_config;
     }
     // The connection limit learned from refusals, and a try at one more when one is due, as a
-    // download's (download_with_grab); what this run learns is saved there too.
+    // download's (download_with_grab); what this run learns is saved there too, except while another
+    // grab is connected there (decision 5: the two programs' mark, held by the pools below).
+    ssh::Pools pools;
+    const auto marks = std::make_shared<limit_mark::Marks>(limit_mark::file_for(learned_limits_path(config)));
+    pools.mark(marks);
+    const auto place = std::make_shared<const limit_mark::Place>(
+        limit_mark::Place{.address = limit_mark::address(ctx.remote.host, ctx.remote.port), .server = server});
     learned::Run run({.file = learned_limits_path(config),
                       .server = server,
                       .under = learned::under(ctx),
                       .written = ctx.settings.max_connections.has_value(),
                       .now = learned::now(),
                       .may_try = true,
-                      .dry_run = opts.dry_run},
+                      .dry_run = opts.dry_run,
+                      .shared = [marks, place] { return marks->others(*place); }},
                      gui.server_limits);
     for (const auto& why : run.take_errors()) std::println(stderr, "grab: {}", why);
     fetch::Connections connections;
@@ -1132,12 +1141,12 @@ int upload_with_grab(const engine::Context& ctx, const Options& opts) {
         std::println(stderr, "grab: uploads are checked against the server's checksum afterwards{}",
                      opts.verify ? "" : " (the window's setting; --no-verify skips it)");
     }
-    ssh::Pools pools;
     // What the server's pool is turned away (LIMITS.md 3.3), as a download's run takes it.
     const ssh::Pools::Hooked hooked(pools, [&](const std::string& name, const ssh::Report& report) {
         connections.refused(name, report.verdict);
-        if (name == server) run.refused(report.verdict, learned::now());
-        if ((report.verdict.lowered && report.verdict.lesson == budget::Lesson::confirmed) || opts.verbose) {
+        if (name == server && !run.refused(report.verdict, learned::now())) {
+            if (opts.verbose) line.message("grab: " + learned::unsaved_text(name, report.verdict));
+        } else if ((report.verdict.lowered && report.verdict.lesson == budget::Lesson::confirmed) || opts.verbose) {
             line.message("grab: " + budget::told(name, report.refusal, report.verdict));
         }
         if (report.verdict.lasting) line.message("grab: " + budget::still_text(name, report.refusal.open));

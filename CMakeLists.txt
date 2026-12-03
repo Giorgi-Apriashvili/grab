@@ -60,6 +60,7 @@ add_library(grab_core STATIC
     src/server_files.cpp
     src/conn_budget.cpp
     src/learned_limit.cpp
+    src/limit_mark.cpp
     src/auto_retry.cpp
     src/fetch.cpp
     src/upload.cpp

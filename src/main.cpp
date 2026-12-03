@@ -13,6 +13,7 @@
 #include "ini.hpp"
 #include "jump.hpp"
 #include "learned_limit.hpp"
+#include "limit_mark.hpp"
 #include "log.hpp"
 #include "match.hpp"
 #include "notices.hpp"
@@ -35,6 +36,7 @@
 #include <format>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <print>
 #include <string>
@@ -390,11 +392,21 @@ int run(const Options& opts) {
     ssh::Pools pools;
     // What the search's walk is turned away teaches as a download's refusals do (LIMITS.md 3.3): a
     // limit learned is said and saved, so the download after it starts from it; with -v, every
-    // refusal is said. The download's own hook takes over while it runs.
+    // refusal is said. Not saved while another grab is connected there (decision 5: the two
+    // programs' mark, which the pools hold while connected); the download goes by it all the same.
+    // The download's own hook takes over while it runs.
     const auto limits_file = learned_limits_path(opts.config.value_or(default_grab_config_path()));
+    const auto marks = std::make_shared<limit_mark::Marks>(limit_mark::file_for(limits_file));
+    pools.mark(marks);
     const auto under = learned::under(*ctx);
+    const auto address = limit_mark::address(ctx->remote.host, ctx->remote.port);
     const ssh::Pools::Hooked hooked(pools, [&](const std::string& name, const ssh::Report& report) {
         const bool learned_now = report.verdict.lowered && report.verdict.lesson == budget::Lesson::confirmed;
+        if (learned_now && marks->others(limit_mark::Place{.address = address, .server = name})) {
+            log::write("connections", {name, "not remembered", learned::unsaved_text(name, report.verdict)});
+            if (opts.verbose) std::println(stderr, "grab: {}", learned::unsaved_text(name, report.verdict));
+            return;
+        }
         if (learned_now || opts.verbose) std::println(stderr, "grab: {}", budget::told(name, report.refusal, report.verdict));
         if (report.verdict.lasting) std::println(stderr, "grab: {}", budget::still_text(name, report.refusal.open));
         if (!learned_now) return;

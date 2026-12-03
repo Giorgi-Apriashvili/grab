@@ -11,7 +11,7 @@
 //                 Quick access: pinsAdd, pinsRemove, pinsRename, pinsMove, pinsClear,
 //                 updates: updateCheckNow, setUpdateCheck, updateStart, updateRestart, updateDismiss, openReleasePage,
 //                 settings: servers, serverSave, serverConfirm, serverCancel, serverTrust,
-//                 serverTest, serverRemove, serverDefault, pickFile, openConfig, setSetting,
+//                 serverTest, serverForgetLimit, serverRemove, serverDefault, pickFile, openConfig, setSetting,
 //                 logging: pickSaveFile, openFolder {which: 'log'}, clearLogs,
 //                 about and What's new: openLink {which}, licence {which}, copyVersionInfo, openFolder {which: 'settings'}
 //   from backend: init, searchResult, searchError, browseResult, suggestions, activity, folderPicked, queue, queueDelta,
@@ -20,7 +20,7 @@
 //                 filesAccount, filesDone, filesProgress, pins,
 //                 Settings' answers to its changes: verify, updateCheck, parallel, schedule, setting (and theme, uploadExisting),
 //                 locale (Windows' date patterns again, after a change in Region settings),
-//                 settings: servers, settingsBusy, hostKeys, serverSaved, serverTested,
+//                 settings: servers, settingsBusy, hostKeys, serverSaved, serverTested, limitForgotten,
 //                 serverError, filePicked, importBanner,
 //                 logging: fileSaved, logStatus, logsCleared,
 //                 updates' last check: updateStatus; about: licence, versionInfoCopied
@@ -8909,6 +8909,85 @@ function loginText(s) {
   return how;
 }
 
+// A day (Unix seconds) as Settings → Interface writes dates: "2026-11-28", or the user's short date
+// like Windows ("28.11.2026"); '' when unknown.
+function fmtDay(sec, style = formats.date) {
+  if (!Number.isFinite(sec) || sec <= 0) return '';
+  const d = new Date(sec * 1000);
+  if (Number.isNaN(d.getTime())) return '';
+  const l = formats.locale;
+  if (style === 'windows' && l && l.shortDate) return fmtPattern(d, l.shortDate, l);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+// When a server's learned limit was learned (s.learned.since): "on 2026-11-28", or "earlier" for one
+// an older grab kept.
+function learnedWhen(l) {
+  const day = fmtDay(l.since);
+  return day ? `on <span class="day">${esc(day)}</span>` : 'earlier';
+}
+
+// The Forget beside a learned limit (LIMITS.md 3.2): what grab learned of the server's connections
+// goes, so it tries its ceiling again.
+function forgetButton(s) {
+  return `<button type="button" class="link" data-act="forget-limit" data-name="${esc(s.name)}"${settings.busy ? ' disabled' : ''}>Forget</button>`;
+}
+
+// The connections grab goes by for a server, on its card (LIMITS.md 3.9): "up to 12 download
+// connections (automatic)", "up to 3 download connections" when written; what it learned from
+// refusals below that, with Forget ("up to 4 download connections (Box took no more on 2026-11-28;
+// automatic 14 · Forget)"), one it goes by for now without remembering it, or a try at one more.
+function connsText(s) {
+  const up = (n) => `up to ${n} download connection${n === 1 ? '' : 's'}`;
+  const l = s.learned;
+  if (!l) return `${up(s.connections || s.maxConnections || s.autoConnections)}${s.maxConnections ? '' : ' (automatic)'}`;
+  if (l.trying) return `${up(l.limit + 1)} (trying one more than the ${l.limit} learned ${learnedWhen(l)})`;
+  const ceiling = `${s.maxConnections ? `yours is ${s.maxConnections}` : `automatic ${s.autoConnections}`} · ${forgetButton(s)}`;
+  const name = esc(s.name);
+  if (l.live === 'shared') {
+    return `${up(l.limit)} for now (${name} took no more while another grab was connected to it: not remembered; ${ceiling})`;
+  }
+  if (l.live === 'unsaved') return `${up(l.limit)} (${name} took no more, and grab couldn't save it: until grab closes; ${ceiling})`;
+  return `${up(l.limit)} (${l.since > 0 ? `${name} took no more ${learnedWhen(l)}` : 'learned earlier'}; ${ceiling})`;
+}
+
+// The form's hint beside Connections (LIMITS.md 3.9): automatic's number, and what grab goes by
+// below the ceiling, with Forget: "blank = automatic (14; grab uses 4, learned on 2026-11-28 ·
+// Forget)".
+function connsHint(s) {
+  if (!s) return 'blank = automatic';
+  const l = s.learned;
+  const auto = `blank = automatic (${s.autoConnections}`;
+  if (!l) return `${auto})`;
+  if (l.trying) return `${auto}; grab is trying ${l.limit + 1}, one more than the ${l.limit} learned ${learnedWhen(l)})`;
+  if (l.live === 'shared') return `${auto}; grab uses ${l.limit} for now, while another grab is connected to ${esc(s.name)} · ${forgetButton(s)})`;
+  if (l.live === 'unsaved') return `${auto}; grab uses ${l.limit} until it closes · ${forgetButton(s)})`;
+  return `${auto}; grab uses ${l.limit}, learned ${learnedWhen(l)} · ${forgetButton(s)})`;
+}
+
+// The form's Connections placeholder and hint, for the server it edits as the list has it now.
+function renderConnsHint() {
+  const f = settings.form;
+  const s = f && f.editing ? settings.servers.find((x) => x.name === f.name) : null;
+  $('#f-conns').placeholder = s ? String(s.autoConnections) : '';
+  $('#conns-hint').innerHTML = connsHint(s);
+}
+
+// Settings started or ended a server change: the cards, or with the form open its head and the
+// hint's Forget, follow the busy state.
+function onSettingsBusy(msg) {
+  settings.busy = msg.busy;
+  if (!msg.busy) {
+    settings.status = '';
+    // A test still "pending" now was cancelled: its result comes before this message.
+    for (const k of Object.keys(settings.tests)) if (settings.tests[k].pending) delete settings.tests[k];
+  }
+  if (settings.form) {
+    renderStatus();
+    renderConnsHint();
+  } else renderServers();
+}
+
 function serverCard(s) {
   const btn = (act, label, cls = '') =>
     `<button type="button" class="${cls}" data-act="${act}" data-name="${esc(s.name)}"${settings.busy ? ' disabled' : ''}>${label}</button>`;
@@ -8930,7 +9009,7 @@ function serverCard(s) {
     ? `<span class="bad">${esc(s.error)}</span>`
     : `${esc(s.user)}@${esc(s.host)}:${s.port}${routeText(s)}${jumpForText(s)} · ${loginText(s)}` +
       (s.jumpOnly ? '' : ` · searched ${SEARCHED_TEXT[s.search] || SEARCHED_TEXT.probe} in ${esc(where)}, depth ${s.depth}` +
-        ` · up to ${s.maxConnections || s.autoConnections} download connections${s.maxConnections ? '' : ' (automatic)'}`) +
+        ` · ${connsText(s)}`) +
       (s.connectionKeys ? ` · ${esc(s.connectionKeys)}` : '');
   const status = [];
   if (!s.error && !s.guard) {
@@ -9247,8 +9326,7 @@ function openForm(name) {
   $('#f-roots').value = s ? s.roots.join('\n') : '';
   $('#f-depth').value = s ? s.depth : 4;
   $('#f-conns').value = s && s.maxConnections ? s.maxConnections : '';
-  $('#f-conns').placeholder = s ? String(s.autoConnections) : '';
-  $('#conns-hint').textContent = s ? `blank = automatic (now ${s.autoConnections})` : 'blank = automatic';
+  renderConnsHint();
   // Its own connection keys (SETTINGS.md 3.3); blank is Settings → Connection's value.
   $('#f-bind').value = s && s.bind ? s.bind : '';
   $('#f-connect-timeout').value = s && s.connectTimeout !== null && s.connectTimeout !== undefined ? String(s.connectTimeout) : '';
@@ -9463,6 +9541,18 @@ function onServerError(msg) {
   }
 }
 
+// Forget's answer: "Forgot what grab learned about Box's connections: up to 14 again" in the head
+// for a moment, as a change's "Saved" is; why not, for longer.
+function onLimitForgotten(msg) {
+  clearTimeout(settings.savedTimer);
+  settings.saved = { ok: !!msg.ok, text: msg.text || '' };
+  renderStatus();
+  settings.savedTimer = setTimeout(() => {
+    settings.saved = null;
+    renderStatus();
+  }, msg.ok ? SAVED_MS * 2 : NOT_SAVED_MS);
+}
+
 function onServerSaved(msg) {
   if (settings.form) closeForm();
   settings.tests[msg.name] = { pending: true };
@@ -9483,6 +9573,8 @@ function onSettingsAction(act, name) {
     return send({ type: 'serverTrust', name });
   }
   if (act === 'default') return send({ type: 'serverDefault', name });
+  // What grab learned of its connections (LIMITS.md 3.2): answered "limitForgotten", then the list.
+  if (act === 'forget-limit') return send({ type: 'serverForgetLimit', name });
   if (act === 'remove') {
     // Its pins in Quick access go too (PINS.md 3.4). Servers that go through it are said first
     // (JUMPHOSTS.md 3.11): they won't connect until another way is chosen for them.
@@ -9550,17 +9642,11 @@ if (webview) {
       case 'servers':
         settings.servers = msg.items;
         takeConnection(msg.connection);
+        if (settings.form) renderConnsHint(); // a Forget from the form's hint
         renderServers();
         break;
-      case 'settingsBusy':
-        settings.busy = msg.busy;
-        if (!msg.busy) {
-          settings.status = '';
-          // A test still "pending" now was cancelled: its result comes before this message.
-          for (const k of Object.keys(settings.tests)) if (settings.tests[k].pending) delete settings.tests[k];
-        }
-        if (settings.form) renderStatus(); else renderServers();
-        break;
+      case 'limitForgotten': onLimitForgotten(msg); break;
+      case 'settingsBusy': onSettingsBusy(msg); break;
       case 'hostKeys': onHostKeys(msg); break;
       case 'serverSaved': onServerSaved(msg); break;
       case 'serverTested': settings.tests[msg.name] = msg; renderServers(); break;
@@ -10205,6 +10291,11 @@ $('#open-config').addEventListener('click', () => send({ type: 'openConfig' }));
 $('#server-list').addEventListener('click', (ev) => {
   const btn = ev.target.closest('button[data-act]');
   if (btn && !btn.disabled) onSettingsAction(btn.dataset.act, btn.dataset.name);
+});
+// The form's Forget, in the Connections hint.
+$('#conns-hint').addEventListener('click', (ev) => {
+  const btn = ev.target instanceof Element ? ev.target.closest('button[data-act="forget-limit"]') : null;
+  if (btn && !btn.disabled) onSettingsAction('forget-limit', btn.dataset.name);
 });
 $('#server-form').addEventListener('submit', (ev) => { ev.preventDefault(); submitForm(); });
 $('#form-cancel').addEventListener('click', () => {

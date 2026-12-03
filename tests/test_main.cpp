@@ -5,6 +5,9 @@
 #include <string>
 
 #ifdef _WIN32
+#include "limit_mark.hpp"
+#include "util.hpp"
+
 #include <windows.h> // IWYU pragma: keep (umbrella header for the Win32 API)
 #else
 #include <cstdlib>
@@ -19,6 +22,17 @@
 // itself (the live cases' GRAB_TEST_* variables).
 int main(int argc, char** argv) {
 #ifdef _WIN32
+    // A child of test_limit_mark.cpp, GRAB_TEST_HOLD_MARK="<lock file>|<address>": it holds the
+    // two programs' mark there as a connected grab would, until it is killed (2 minutes at most).
+    if (std::wstring hold(1024, L'\0'); GetEnvironmentVariableW(L"GRAB_TEST_HOLD_MARK", hold.data(), 1024) > 0) {
+        hold.resize(hold.find(L'\0'));
+        const auto bar = hold.find(L'|');
+        if (bar == std::wstring::npos) return 2;
+        grab::limit_mark::Marks marks{std::filesystem::path(hold.substr(0, bar))};
+        marks.connected(grab::limit_mark::Place{.address = grab::util::to_utf8(hold.substr(bar + 1)), .server = "child"}, true);
+        Sleep(120'000);
+        return 0;
+    }
     const auto pid = std::to_string(GetCurrentProcessId());
 #else
     const auto pid = std::to_string(getpid());

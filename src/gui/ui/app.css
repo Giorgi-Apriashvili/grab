@@ -1269,6 +1269,10 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
 .server-actions { display: flex; gap: 4px; margin-left: auto; }
 .server-actions button { height: 26px; padding: 0 9px; font-size: 12px; }
 .server-meta { margin-top: 3px; color: var(--muted); user-select: text; }
+/* Forget beside a learned limit, on the card and in the form's hint: a link inside the text. */
+.server-meta .link, #conns-hint .link { height: auto; padding: 0 2px; border: 0; background: none; color: var(--accent); font-size: inherit; line-height: inherit; cursor: pointer; }
+.server-meta .link:hover:not(:disabled), #conns-hint .link:hover:not(:disabled) { background: none; text-decoration: underline; }
+.server-meta .day, #conns-hint .day { white-space: nowrap; }
 .server-status { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; }
 .good { color: var(--ok); }
 .bad { color: var(--danger); }

@@ -248,6 +248,10 @@ public:
     // How often the server's connections were all seen in use with someone wanting more (full use,
     // LIMITS.md 3.4): a run that ends with a higher number than it started with had full use.
     [[nodiscard]] std::uint64_t full_uses(const std::string& server);
+    // Whether the server's connections are all in use now with someone wanting more (what full_uses
+    // counts), and whether any user holds or waits for one: the window's looks for a try at one more.
+    [[nodiscard]] bool full(const std::string& server);
+    [[nodiscard]] bool busy(const std::string& server);
     [[nodiscard]] int active(const std::string& server, int id);
     [[nodiscard]] int budget(const std::string& server);
     // `id`'s fair part of the server's budget now.
@@ -259,8 +263,9 @@ private:
     std::atomic<int> next_id_{0};
     budget::ServerPool& pool(const std::string& server); // caller holds mutex_
     // Counts full use (full_uses) when the server's connections are all taken and someone waits for
-    // one or could use more than it has. Caller holds mutex_.
+    // one or could use more than it has (full_locked). Caller holds mutex_.
     void note_full(const std::string& server, const budget::ServerPool& p);
+    [[nodiscard]] bool full_locked(const std::string& server, const budget::ServerPool& p) const;
     std::mutex mutex_;
     std::condition_variable_any changed_;
     std::map<std::string, budget::ServerPool> pools_;

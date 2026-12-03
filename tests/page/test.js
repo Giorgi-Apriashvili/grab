@@ -3183,6 +3183,167 @@ try {
     sent.length = 0;
   }
 
+  // ---- connection limits on the cards and the form (LIMITS.md 3.9, chunk 2) ----------------------
+  // Each card says the connections grab goes by: automatic, written, learned below them (when, the
+  // ceiling, Forget), one it goes by for now while another grab is connected, one it couldn't save,
+  // a try at one more; the form's hint the same; Forget (real clicks) sends serverForgetLimit, and its
+  // answer shows in the head; a list from an older backend (no "connections", no "learned") as before.
+  {
+    const viewWas = $('#settings-view').hidden;
+    const openWas = settings.open;
+    const serversWas = settings.servers;
+    const dateWas = formats.date;
+    const localeWas = formats.locale;
+    $('#settings-view').hidden = false;
+    settings.open = true;
+    formats.date = 'iso';
+    const day = Math.floor(new Date(2026, 10, 28, 12, 0, 0).getTime() / 1000); // local noon, 28 Nov 2026
+    const srv = (over) => ({ name: 'x', isDefault: false, roots: [], depth: 4, maxConnections: null, autoConnections: 12,
+      connections: 12, learned: null, error: '', host: 'x.example', user: 'u', port: 22, auth: 'agent', keyFile: '', search: 'find',
+      pinned: true, guard: '', connectionKeys: '', bind: '', connectTimeout: null, ioTimeout: null, secretSaved: null, route: '',
+      routeFrom: '', proxyOffer: { kind: 'none', host: '', port: 0, user: '', said: '', from: '', passwordSaved: false },
+      proxyWhy: '', jump: '', jumpFor: [], jumpOnly: false, jumpOffer: '', jumpLost: false, removeWarning: '', ...over });
+    const learnedOf = (limit, since, live = '', trying = false) => ({ limit, since, live, trying });
+    settings.servers = [
+      srv({ name: 'Auto' }),
+      srv({ name: 'Mine', maxConnections: 3, connections: 3 }),
+      srv({ name: 'Box', host: 'u1.your-storagebox.de', autoConnections: 14, connections: 4, learned: learnedOf(4, day) }),
+      srv({ name: 'Capped', maxConnections: 6, connections: 1, learned: learnedOf(1, 0) }),
+      srv({ name: 'Trying', connections: 5, learned: learnedOf(4, day, '', true) }),
+      srv({ name: 'Shared', connections: 2, learned: learnedOf(2, 0, 'shared') }),
+      srv({ name: 'Disk', connections: 2, learned: learnedOf(2, 0, 'unsaved') }),
+      srv({ name: 'Old', connections: undefined, learned: undefined, autoConnections: 7 }),
+    ];
+    settings.tests = {};
+    settings.form = null;
+    renderServers();
+    const card = (name) => [...document.querySelectorAll('#server-list .server')].find((c) => c.querySelector('.server-name').textContent === name);
+    const conns = (name) => {
+      const m = card(name).querySelector('.server-meta').textContent;
+      return m.slice(m.indexOf('up to '));
+    };
+    const forgets = (name) => [...card(name).querySelectorAll('[data-act="forget-limit"]')];
+    const click = (el) => {
+      const r = el.getBoundingClientRect();
+      for (const type of ['mousedown', 'mouseup', 'click']) {
+        el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: r.left + 2, clientY: r.top + 2, button: 0 }));
+      }
+    };
+    const lastSent = (type) => { const m = sent.filter((x) => x.type === type); return m[m.length - 1]; };
+
+    check('limits: nothing learned says the ceiling, automatic or written, as before',
+      [conns('Auto'), conns('Mine'), conns('Old')],
+      ['up to 12 download connections (automatic)', 'up to 3 download connections', 'up to 7 download connections (automatic)']);
+    check('limits: a learned limit says the server took no more, when, the ceiling and Forget',
+      [conns('Box'), conns('Capped')],
+      ['up to 4 download connections (Box took no more on 2026-11-28; automatic 14 · Forget)',
+        'up to 1 download connection (learned earlier; yours is 6 · Forget)']);
+    check('limits: a try at one more says so, with no Forget meanwhile',
+      [conns('Trying'), forgets('Trying').length], ['up to 5 download connections (trying one more than the 4 learned on 2026-11-28)', 0]);
+    check('limits: one for now beside another grab, and one grab couldn\'t save, each with Forget',
+      [conns('Shared'), conns('Disk')],
+      ['up to 2 download connections for now (Shared took no more while another grab was connected to it: not remembered; ' +
+        'automatic 12 · Forget)',
+      'up to 2 download connections (Disk took no more, and grab couldn\'t save it: until grab closes; automatic 12 · Forget)']);
+    check('limits: Forget is a link button beside a learned limit only',
+      [forgets('Box').map((b) => [b.type, b.className, b.dataset.name]), forgets('Auto').length, forgets('Mine').length],
+      [[['button', 'link', 'Box']], 0, 0]);
+    formats.date = 'windows';
+    formats.locale = { shortDate: 'dd.MM.yyyy', shortTime: 'HH:mm' };
+    renderServers();
+    check('limits: the day in Settings → Interface\'s date format', conns('Box'),
+      'up to 4 download connections (Box took no more on 28.11.2026; automatic 14 · Forget)');
+    formats.locale = { shortDate: "dd'<b>'MM", shortTime: 'HH:mm' };
+    renderServers();
+    check('limits: a date format\'s own text shows as written, never as HTML',
+      [conns('Box'), card('Box').querySelectorAll('.server-meta b').length],
+      ['up to 4 download connections (Box took no more on 28<b>11; automatic 14 · Forget)', 0]);
+    formats.date = 'iso';
+    formats.locale = localeWas;
+    renderServers();
+
+    sent.length = 0;
+    click(forgets('Box')[0]);
+    check('limits: Forget on a card asks the backend for that server', lastSent('serverForgetLimit'), { type: 'serverForgetLimit', name: 'Box' });
+    settings.busy = true;
+    renderServers();
+    check('limits: Forget waits while Settings is busy', forgets('Box')[0].disabled, true);
+    settings.busy = false;
+    renderServers();
+    onLimitForgotten({ type: 'limitForgotten', name: 'Box', ok: true, text: 'Forgot what grab learned about Box\'s connections: up to 14 again' });
+    check('limits: Forget\'s answer in the head', [$('#settings-status').textContent, !!$('#settings-status .good')],
+      ['Forgot what grab learned about Box\'s connections: up to 14 again', true]);
+    onLimitForgotten({ type: 'limitForgotten', name: 'Box', ok: false, text: 'Couldn\'t forget what grab learned about Box\'s connections: access denied' });
+    check('limits: a Forget that failed says why', [$('#settings-status').textContent, !!$('#settings-status .bad')],
+      ['Couldn\'t forget what grab learned about Box\'s connections: access denied', true]);
+    settings.saved = null;
+    renderStatus();
+    // Forget is a link inside the text: the accent's colour, no border, no taller than the line
+    // around it.
+    const token = (name) => {
+      const probe = document.createElement('span');
+      probe.style.color = `var(--${name})`;
+      document.body.append(probe);
+      const c = getComputedStyle(probe).color;
+      probe.remove();
+      return c;
+    };
+    const linkLook = (el) => {
+      const cs = getComputedStyle(el);
+      const line = parseFloat(getComputedStyle(el.parentElement).fontSize) * 1.6;
+      return [cs.color === token('accent'), cs.borderTopWidth, el.getBoundingClientRect().height <= line];
+    };
+    check('limits: Forget on a card looks like a link', linkLook(forgets('Box')[0]), [true, '0px', true]);
+    openForm('Box');
+    check('limits form: Forget in the hint looks like a link', linkLook($('#conns-hint [data-act="forget-limit"]')), [true, '0px', true]);
+    closeForm();
+
+    // The form: the placeholder is automatic's own number, the hint what grab goes by below it.
+    const hint = () => $('#conns-hint').textContent;
+    openForm('Box');
+    check('limits form: a learned limit in the hint, with Forget; automatic\'s own number in the field',
+      [hint(), $('#f-conns').placeholder, $('#f-conns').value], ['blank = automatic (14; grab uses 4, learned on 2026-11-28 · Forget)', '14', '']);
+    sent.length = 0;
+    click($('#conns-hint [data-act="forget-limit"]'));
+    check('limits form: Forget in the hint asks for that server, the form staying open',
+      [lastSent('serverForgetLimit'), !!settings.form, sent.some((m) => m.type === 'serverSave')],
+      [{ type: 'serverForgetLimit', name: 'Box' }, true, false]);
+    // Settings busy and back (a Forget under way, one that failed): the hint's Forget follows.
+    const hintForget = () => $('#conns-hint [data-act="forget-limit"]');
+    onSettingsBusy({ type: 'settingsBusy', busy: true });
+    const busyNow = hintForget().disabled;
+    onSettingsBusy({ type: 'settingsBusy', busy: false });
+    check('limits form: the hint\'s Forget waits while Settings is busy, and comes back',
+      [busyNow, hintForget().disabled, !!settings.form], [true, false, true]);
+    // The list after Forget: the hint follows it with the form open.
+    settings.servers = settings.servers.map((s) => (s.name === 'Box' ? { ...s, connections: 14, learned: null } : s));
+    renderConnsHint();
+    check('limits form: the hint follows the list after Forget', hint(), 'blank = automatic (14)');
+    closeForm();
+    const hintOf = (name) => { openForm(name); const h = hint(); closeForm(); return h; };
+    check('limits form: the hint for each kind',
+      [hintOf('Auto'), hintOf('Mine'), hintOf('Capped'), hintOf('Trying'), hintOf('Shared'), hintOf('Disk')],
+      ['blank = automatic (12)', 'blank = automatic (12)', 'blank = automatic (12; grab uses 1, learned earlier · Forget)',
+        'blank = automatic (12; grab is trying 5, one more than the 4 learned on 2026-11-28)',
+        'blank = automatic (12; grab uses 2 for now, while another grab is connected to Shared · Forget)',
+        'blank = automatic (12; grab uses 2 until it closes · Forget)']);
+    openForm(null);
+    check('limits form: a new server\'s hint and placeholder', [hint(), $('#f-conns').placeholder], ['blank = automatic', '']);
+    closeForm();
+
+    settings.servers = serversWas;
+    settings.tests = {};
+    settings.form = null;
+    formats.date = dateWas;
+    formats.locale = localeWas;
+    renderServers();
+    document.activeElement.blur();
+    $('#settings-view').hidden = viewWas;
+    settings.open = openWas;
+    setStatus('');
+    sent.length = 0;
+  }
+
   // ---- Settings: the categories, one page at a time, Find a setting (SETTINGS.md 3.1, chunk 1) ----
   // The vertical tab list (its order, ARIA, ↑ ↓ Home End and clicks with the page following),
   // Ctrl+Tab and Ctrl+PgDn/PgUp, Ctrl+F, Esc's steps, Alt+← and ← Back, Ctrl+, both ways, the

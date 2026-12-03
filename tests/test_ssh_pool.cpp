@@ -38,6 +38,7 @@ struct Logins {
     std::optional<budget::Failure> proxied;
     bool fatal = false;
     std::chrono::milliseconds takes{0};
+    std::vector<std::chrono::milliseconds> takes_each; // by login, the first one first: in place of `takes`
     // A server that takes `cap` connections (0: any): a login past them is turned away. A login gate:
     // a login that started while `gate` others were logging in is turned away (0: none). What the
     // server says as it turns one away, whether that comes before its hello, and who turns it away;
@@ -76,7 +77,7 @@ struct Logins {
             int seen = most_at_once.load();
             while (at_once > seen && !most_at_once.compare_exchange_weak(seen, at_once)) {
             }
-            std::this_thread::sleep_for(takes);
+            std::this_thread::sleep_for(std::cmp_less_equal(id, takes_each.size()) ? takes_each[id - 1] : takes);
             --now;
             if (refuse_first-- > 0) {
                 throw turned_away(proxied ? "the proxy 127.0.0.1:1080 closed the connection before it answered"
@@ -975,6 +976,136 @@ TEST_CASE("ssh pool: a limit confirmed lowers the pool's own at once; a caller w
     CHECK(waiter.not_now);
     CHECK(logins.made == 4); // the waiter made no login
     CHECK(pool.open() == 2);
+}
+
+TEST_CASE("ssh pool: on_busy says when it has connections (logging in, in use or idle) and when none, in order (the two programs' mark)") {
+    Logins logins;
+    std::mutex m;
+    std::vector<bool> said;
+    auto told = [&] {
+        std::scoped_lock lock(m);
+        return said;
+    };
+    {
+        ssh::Pool pool(logins.connect(), options(2));
+        pool.on_busy([&](bool busy) {
+            std::scoped_lock lock(m);
+            said.push_back(busy);
+        });
+        CHECK(told().empty()); // nothing open: nothing to say
+        {
+            auto a = pool.acquire();
+            REQUIRE(a);
+            CHECK(told() == std::vector<bool>{true});
+        }
+        CHECK(pool.idle() == 1);
+        CHECK(told() == std::vector<bool>{true}); // an idle connection counts (a Storage Box counts it)
+        pool.trim_idle(0);
+        CHECK(told() == std::vector<bool>{true, false});
+        // A login that fails with nothing else open: connected while it tried.
+        logins.fatal = true;
+        CHECK_THROWS_AS((void)pool.acquire(), ssh::Error);
+        CHECK(told() == std::vector<bool>{true, false, true, false});
+        logins.fatal = false;
+        // A broken one given back closes, the last.
+        auto b = pool.acquire();
+        REQUIRE(b);
+        if (b) b->broken();
+        b.reset();
+        CHECK(told() == std::vector<bool>{true, false, true, false, true, false});
+        auto c = pool.acquire();
+        REQUIRE(c);
+        c.reset();
+        CHECK(pool.idle() == 1);
+    }
+    // Its idle connection closed with it.
+    CHECK(told() == std::vector<bool>{true, false, true, false, true, false, true, false});
+}
+
+TEST_CASE("ssh pool: a login waiting for its next try when the limit drops makes none: a working connection given back stays and is its") {
+    Logins logins;
+    auto o = options(3);
+    o.retry_refused = {};
+    o.clock = racing(); // no pause holds its next try: the limit is what is looked at
+    ssh::Pool pool(logins.connect(), o);
+    auto a = pool.acquire();
+    auto b = pool.acquire();
+    REQUIRE((a && b));
+    // A caller turned away waits 150 ms for its next try, counted among the logins meanwhile.
+    logins.refuse_first = 1;
+    std::optional<ssh::Pool::Lease> c;
+    {
+        std::jthread caller([&] {
+            const std::array waits{150ms};
+            c = pool.acquire({}, waits);
+        });
+        std::this_thread::sleep_for(50ms);
+        // Meanwhile the limit drops to what is logged in, and a working connection comes back
+        // (chunk 1b's live run: it was closed, and the waiting login made a third tunnel).
+        pool.set_limit(2);
+        a.reset();
+        CHECK(pool.idle() == 1);
+    }
+    REQUIRE(c);
+    CHECK((c && c->reused()));
+    CHECK(logins.made == 3); // a, b and the try turned away: no login in its place
+    CHECK(logins.alive == 2);
+    CHECK(pool.open() == 2);
+}
+
+TEST_CASE("ssh pool: a login waiting its turn for its first try when the limit drops makes none, and a working connection given back stays") {
+    Logins logins;
+    Hands hands;
+    auto o = options(5);
+    o.clock = hands.clock();
+    o.retry_refused = {};
+    // The caller behind: held as its login starts, past acquire's look at the limit.
+    std::atomic<bool> arm{false};
+    std::atomic<bool> held{false};
+    std::atomic<bool> go{false};
+    o.before_login = [&] {
+        if (!arm.exchange(false)) return;
+        held = true;
+        while (!go) std::this_thread::sleep_for(1ms);
+    };
+    ssh::Pool pool(logins.connect(), o);
+    auto a = pool.acquire();
+    auto b = pool.acquire();
+    REQUIRE((a && b));
+    // Logins 3 (slow, works) and 4 (turned away with a gate's words: one at a time from then on).
+    logins.takes_each = {0ms, 0ms, 300ms, 20ms};
+    logins.refuse_first = 1;
+    logins.said = "Not allowed at this time";
+    std::optional<ssh::Pool::Lease> ahead;
+    Outcome behind;
+    std::atomic<bool> done{false};
+    {
+        arm = true;
+        std::jthread waiting([&](const std::stop_token& stop) {
+            behind = outcome_of([&] { return pool.acquire(stop); });
+            done = true;
+        });
+        while (!held) std::this_thread::sleep_for(1ms);
+        std::jthread slow([&] { ahead = pool.acquire(); });
+        std::this_thread::sleep_for(30ms);
+        CHECK_THROWS_AS((void)pool.acquire_new(), ssh::Error);
+        // The caller behind goes on into its login: its turn comes after the slow one (chunk 1b's
+        // live run: logins queued before a drop).
+        go = true;
+        std::this_thread::sleep_for(30ms);
+        pool.set_limit(3); // what will be open once the slow one is done
+        slow.join();
+        REQUIRE(ahead);
+        // A working connection comes back: it stays, and the caller behind takes it (no hang if not:
+        // the thread is stopped at the end).
+        a.reset();
+        for (int i = 0; i < 200 && !done; ++i) std::this_thread::sleep_for(10ms);
+    }
+    CHECK(behind.leased);
+    CHECK(pool.idle() == 1); // the one given back, taken and given back again
+    CHECK(logins.made == 4); // a, b, the slow one and the one turned away: none for the caller behind
+    CHECK(logins.alive == 3);
+    CHECK(pool.open() == 3);
 }
 
 TEST_CASE("ssh pool: a try at one more works once one more is open; turned away alone it goes back at once, with one refusal (LIMITS.md 3.4)") {

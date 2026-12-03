@@ -207,6 +207,8 @@ public:
     // back to `from` at once, needing no second one (3.3 rule 5); a gate, a crowd, nothing open or
     // fewer than `from` open says nothing of it (fewer: a candidate as any other), and it goes on.
     void probe(int from);
+    // The try ends untold (the window's, never one more open: its limit back at `from`).
+    void end_probe() { probe_ = Probe::none; }
     // `open` logged in now: a try with one more than it started from open has worked.
     void opened(int open);
     [[nodiscard]] Probe probing() const { return probe_; }

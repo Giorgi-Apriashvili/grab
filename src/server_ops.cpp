@@ -28,6 +28,7 @@
 #include <format>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <system_error>
@@ -1965,9 +1966,10 @@ void save_commands(const Env& env, std::string_view name, const server_conf::Con
 // that connection, which says how searches go; its answer replaces the one saved in `limits_file`
 // (engine::find_memory), so a server changed since is searched the new way by the next command
 // (the window drops its pool's answer, App::test_server). The hash check last, which says whether
-// downloads can be verified there (phase 5). Nothing is set when stopped.
+// downloads can be verified there (phase 5). Nothing is set when stopped. With `on`, all of it on the
+// window's seat of the server's own pool (TestSeat), its checks asked again there.
 void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path& limits_file, const std::stop_token& stop,
-               TestResult& result) {
+               const TestOn& on, TestResult& result) {
     auto failed = [&](std::string why) {
         result.grab_ok = false;
         result.grab_error = std::move(why);
@@ -1983,12 +1985,27 @@ void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path
     // A Test of a jump host, or of a server through one, tries a refused login of it again (3.3).
     jump::forget_failure(*target);
     if (target->jump) jump::forget_failure(target->jump->target);
-    ssh::Pool::Options options;
-    options.limit = 1;
-    options.idle_timer = false;
-    ssh::Pool pool([&target, &ctx] { return ssh::open_session(*target, ctx.settings.name); }, options);
+    TestSeat seated;
+    if (on) {
+        auto got = on(stop);
+        if (!got) return failed(got.error());
+        seated = std::move(*got);
+        if (!seated.pool) return; // stopped while waiting for its seat
+        // Asked again, as with a pool of its own: not the answers the server's pool kept.
+        seated.pool->forget_find_check();
+        seated.pool->set_hash_check(std::nullopt);
+    } else {
+        ssh::Pool::Options options;
+        options.limit = 1;
+        options.idle_timer = false;
+        seated.pool = std::make_shared<ssh::Pool>(
+            [target = *target, name = ctx.settings.name] { return ssh::open_session(target, name); }, options);
+    }
+    ssh::Pool& pool = *seated.pool;
     try {
-        auto lease = pool.acquire(stop, ssh::interactive_retry);
+        // A new login, never one the window's pool kept: the Test proves the login works now (at
+        // the limit, the oldest idle connection is closed to make room).
+        auto lease = on ? pool.acquire_new(stop, ssh::interactive_retry) : pool.acquire(stop, ssh::interactive_retry);
         if (!lease) return;
         // What it agreed to (decision 3), for the window's line.
         if (const auto* c = (*lease)->connection()) result.agreed = c->agreed();
@@ -2049,8 +2066,8 @@ void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path
 
 } // namespace
 
-std::expected<TestResult, std::string> test_connection(const Env& env, std::string_view name,
-                                                       std::stop_token stop) {
+std::expected<TestResult, std::string> test_connection(const Env& env, std::string_view name, std::stop_token stop,
+                                                       const TestOn& on) {
     const auto* s = find_server(env.cfg, name);
     if (s == nullptr) return util::failf("no server called {} in grab.conf", name);
     auto [c, refused] = details_in(env.grab_text, name);
@@ -2099,7 +2116,7 @@ std::expected<TestResult, std::string> test_connection(const Env& env, std::stri
         result.grab_error = pinned.error();
         return result;
     }
-    test_grab(env, ctx, learned_limits_path(env.grab_conf), stop, result);
+    test_grab(env, ctx, learned_limits_path(env.grab_conf), stop, on, result);
     if (stop.stop_requested()) return util::fail("cancelled");
     // The test's own line beside its login's (the pool's open_session wrote that one).
     log::write("server", {"tested", std::string(name), result.ok() ? "ok" : "failed",

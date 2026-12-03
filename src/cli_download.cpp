@@ -8,6 +8,7 @@
 #include "folder_job.hpp"
 #include "gui_state.hpp"
 #include "learned_limit.hpp"
+#include "limit_mark.hpp"
 #include "local_name.hpp"
 #include "log.hpp"
 #include "process.hpp"
@@ -28,6 +29,7 @@
 #include <format>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <print>
@@ -513,31 +515,43 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
     // The connection limit learned from refusals, by the window or an earlier command, and a try
     // at one more when one is due (LIMITS.md 3.4); what this run learns is saved there too (review
     // G195), merged with what the file holds then. No try on a pool the search before was turned
-    // away on: it may still pause its logins, or log in one at a time.
+    // away on: it may still pause its logins, or log in one at a time. Neither saved nor tried while
+    // another grab is connected there (decision 5: the two programs' mark).
+    const auto marks = pools.marks();
+    const auto place = std::make_shared<const limit_mark::Place>(
+        limit_mark::Place{.address = limit_mark::address(ctx.remote.host, ctx.remote.port), .server = server});
     learned::Run run({.file = learned_limits_path(config),
                       .server = server,
                       .under = learned::under(ctx),
                       .written = ctx.settings.max_connections.has_value(),
                       .now = learned::now(),
                       .may_try = pools.usage(server).refusals == 0,
-                      .dry_run = opts.dry_run},
+                      .dry_run = opts.dry_run,
+                      .shared = [marks, place] { return marks && marks->others(*place); }},
                      gui.server_limits);
     fetch::Connections connections;
     // What the server's pool is turned away (LIMITS.md 3.3): the connections count it and follow a
     // limit learned, which the run saves; said once when a limit is learned, and each time with -v
-    // (a try turned away too); once after 5 minutes of refusals beside working connections. The
-    // hook before (the search's) is back when the run ends.
+    // (a try turned away too); once after 5 minutes of refusals beside working connections. Not
+    // saved while another grab is connected there: said with -v. The hook before (the search's) is
+    // back when the run ends.
     const ssh::Pools::Hooked hooked(pools, [&](const std::string& name, const ssh::Report& report) {
         connections.refused(name, report.verdict);
-        if (name == server) run.refused(report.verdict, learned::now());
-        if ((report.verdict.lowered && report.verdict.lesson == budget::Lesson::confirmed) || opts.verbose) {
+        if (name == server && !run.refused(report.verdict, learned::now())) {
+            if (opts.verbose) line.message("grab: " + learned::unsaved_text(name, report.verdict));
+        } else if ((report.verdict.lowered && report.verdict.lesson == budget::Lesson::confirmed) || opts.verbose) {
             line.message("grab: " + budget::told(name, report.refusal, report.verdict));
         }
         if (report.verdict.lasting) line.message("grab: " + budget::still_text(name, report.refusal.open));
         for (const auto& why : run.take_errors()) line.message("grab: " + why);
     });
     for (const auto& why : run.take_errors()) std::println(stderr, "grab: {}", why);
-    const int budget = run.budget();
+    int budget = run.budget();
+    // A limit the search before learned but didn't save (another grab connected there) holds for
+    // this run too: its pool went by it already.
+    if (const auto searched = pools.current(server); searched && pools.usage(server).refusals > 0) {
+        budget = std::min(budget, searched->limit());
+    }
     connections.configure(server, budget);
     rate::RateLimiter limiter;
     if (opts.limit) limiter.set_rate(*opts.limit);

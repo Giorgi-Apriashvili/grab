@@ -18,11 +18,17 @@
 #include <chrono>
 #include <expected>
 #include <filesystem>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace grab::ssh {
+class Pool;
+} // namespace grab::ssh
 
 namespace grab::server_ops {
 
@@ -414,8 +420,20 @@ struct TestResult {
 // (engine::check_pinned, check_jump_pinned), fails at once, nothing dialled. A server used only as a
 // jump host (jump_only) only logs in (`login_only`). A refused login of the jump host (or of this
 // server as one) that the jump-host registry keeps is tried again (jump::forget_failure).
+// The window's Test takes a seat of the server's own connections (LIMITS.md decision 4): its login
+// is a new one through the server's pool (never an idle connection: the Test proves the login works
+// now), all of the Test runs on that pool, and the connection stays there afterwards for Browse or
+// the account check. Never more than the server's limit; a Test while transfers hold every seat waits
+// for one, as Browse does.
+struct TestSeat {
+    std::shared_ptr<ssh::Pool> pool; // null: stopped while waiting for the seat
+    std::shared_ptr<void> seat;      // held for the Test's whole run, given back as it goes
+};
+using TestOn = std::function<std::expected<TestSeat, std::string>(const std::stop_token& stop)>;
+// `on`: the window's seat; empty: a pool of the test's own, one connection (`grab server test`,
+// add and edit: nothing else of that command is connected).
 [[nodiscard]] std::expected<TestResult, std::string> test_connection(const Env& env, std::string_view name,
-                                                                     std::stop_token stop = {});
+                                                                     std::stop_token stop = {}, const TestOn& on = {});
 
 // A test's result as `grab server add | edit | test` print it, one line:
 //   grab: OK, home folder listed, searches with find (GNU find), checksums: md5sum, agreed:

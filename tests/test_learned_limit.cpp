@@ -1,13 +1,16 @@
 #include "conn_budget.hpp"
 #include "gui_state.hpp"
 #include "learned_limit.hpp"
+#include "limit_mark.hpp"
 #include "util.hpp"
 
 #include <doctest/doctest.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -53,7 +56,8 @@ struct Limits {
                                    .written = true,
                                    .now = now,
                                    .may_try = true,
-                                   .dry_run = false};
+                                   .dry_run = false,
+                                   .shared = {}};
     }
     [[nodiscard]] std::optional<budget::Learned> entry() const { return load_limit_entry(file, "Capped"); }
     void put(const budget::Learned& l) const {
@@ -361,24 +365,350 @@ TEST_CASE("a cap confirmed during a try is the try's verdict: the file keeps it,
     }
 }
 
+namespace {
+
+// limits.json read-only for a while, writable again at the end, so the folder can go.
+struct ReadOnly {
+    explicit ReadOnly(std::filesystem::path f) : file(std::move(f)) {
+        std::filesystem::permissions(file, std::filesystem::perms::owner_read);
+    }
+    ~ReadOnly() {
+        std::error_code ec;
+        std::filesystem::permissions(file, std::filesystem::perms::owner_all, ec);
+    }
+    ReadOnly(const ReadOnly&) = delete;
+    ReadOnly& operator=(const ReadOnly&) = delete;
+    std::filesystem::path file;
+};
+
+} // namespace
+
 TEST_CASE("a try whose claim can't be written doesn't start: the run goes by the learned limit and says why") {
     Limits limits("grab-test-run-claim-unwritten");
     limits.put(at(1, t0 - 10, t0 - 1));
-    std::filesystem::permissions(limits.file, std::filesystem::perms::owner_read);
-    // Writable again at the end, so the folder can go.
-    struct Writable {
-        explicit Writable(std::filesystem::path f) : file(std::move(f)) {}
-        ~Writable() {
-            std::error_code ec;
-            std::filesystem::permissions(file, std::filesystem::perms::owner_all, ec);
-        }
-        Writable(const Writable&) = delete;
-        Writable& operator=(const Writable&) = delete;
-        std::filesystem::path file;
-    } writable(limits.file);
+    const ReadOnly writable(limits.file);
     learned::Run run(limits.setup(t0));
     CHECK_FALSE(run.trying());
     CHECK(run.budget() == 1);
     CHECK(run.take_errors().size() == 1);
     CHECK(run.start_text() != "trying 2 connections to Capped (1 worked at once last time)");
+}
+
+TEST_CASE("a command's run while another grab is connected there: no try, a limit learned not saved, a try left unjudged (decision 5)") {
+    Limits limits("grab-test-run-shared");
+    limits.put(at(1, t0 - 10, t0 - 1)); // due, and used fully since
+    bool other = true;
+    auto setup = limits.setup(t0);
+    setup.shared = [&other] { return other; };
+    {
+        learned::Run run(setup);
+        CHECK_FALSE(run.trying());
+        CHECK(run.budget() == 1);
+    }
+    CHECK(limits.entry() == at(1, t0 - 10, t0 - 1)); // nothing claimed
+    // A cap learned beside it: the run goes by it (its pool did), nothing saved.
+    {
+        Limits fresh("grab-test-run-shared-learned");
+        auto twelve = fresh.setup(t0, budget::Under{.ceiling = 12, .route = capped().route});
+        twelve.shared = [&other] { return other; };
+        learned::Run run(twelve);
+        CHECK(run.refused(verdict(budget::Lesson::candidate, 12, false), t0 + 1)); // nothing to save: said as ever
+        CHECK_FALSE(run.refused(verdict(budget::Lesson::confirmed, 2, true), t0 + 2));
+        CHECK_FALSE(fresh.entry());
+        other = false;
+        CHECK(run.refused(verdict(budget::Lesson::confirmed, 2, true), t0 + 3));
+        CHECK(or_none(fresh.entry()).limit == 2);
+    }
+    // A try started alone; another grab connected by its end: not judged, its claim as written.
+    {
+        learned::Run run(setup);
+        REQUIRE(run.trying() == 1);
+        other = true;
+        CHECK(run.finish(budget::Probe::worked, false, t0 + 5).empty());
+    }
+    CHECK(or_none(limits.entry()).limit == 1);
+    CHECK(or_none(limits.entry()).probe_after == t0 + 3600);
+    // ...and one turned away then isn't saved either: no doubled wait.
+    limits.put(at(1, t0 - 10, t0 - 1));
+    other = false;
+    {
+        learned::Run run(setup);
+        REQUIRE(run.trying() == 1);
+        other = true;
+        CHECK_FALSE(run.refused(verdict(budget::Lesson::try_failed, 1, true), t0 + 5));
+        (void)run.finish(budget::Probe::failed, false, t0 + 6);
+    }
+    CHECK(or_none(limits.entry()).probe_every == 0);
+    CHECK(learned::unsaved_text("Box", verdict(budget::Lesson::confirmed, 2, true)) ==
+          "Box turned away a connection with 2 open while another grab is connected to it: using 2 for now, not "
+          "remembered");
+    CHECK(learned::unsaved_text("Box", verdict(budget::Lesson::try_failed, 4, true)) ==
+          "Box still takes 4 connections for now (another grab is connected to it: not remembered)");
+}
+
+// ---- the window's limits (learned::Window, chunk 2) ------------------------------------------
+
+namespace {
+
+budget::Under automatic() { return budget::Under{.ceiling = 12, .route = capped().route}; }
+constexpr const char* where = "main.invalid:22";
+
+limit_mark::Place place(std::string address, std::string server) {
+    return limit_mark::Place{.address = std::move(address), .server = std::move(server)};
+}
+
+budget::Learned learned_at(int limit, const budget::Under& under, std::int64_t probe_after = t0 + 3600) {
+    return budget::Learned{.limit = limit,
+                           .adopted = false,
+                           .under = under,
+                           .since = t0 - 86'400,
+                           .full = 0,
+                           .probe_after = probe_after,
+                           .probe_every = 0};
+}
+
+constexpr learned::Window::Seen full_use{.full = true, .busy = true, .probe = budget::Probe::none};
+
+// The window's looks, one a second for `seconds` at most, until one changes its connections.
+std::optional<learned::Window::Retune> looks(learned::Window& w, int seconds, const learned::Window::Seen& seen,
+                                             std::int64_t& now) {
+    for (int i = 0; i < seconds; ++i) {
+        if (auto r = w.tick("Capped", seen, std::chrono::seconds(1), ++now)) return r;
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+TEST_CASE("the window: every use goes by the learned limit, one learned there saved merged; an older grab's number tied at its first use (LIMITS.md 3.2)") {
+    Limits limits("grab-test-window-uses");
+    learned::Window w(limits.file, nullptr);
+    CHECK(w.budget("Capped", automatic(), where) == 12);
+    w.lowered("Capped", 2, t0);
+    CHECK(or_none(limits.entry()).limit == 2);
+    CHECK(or_none(limits.entry()).under == automatic());
+    const auto saved = w.take_saved();
+    REQUIRE(saved);
+    CHECK((saved && saved->has_value()));
+    // The next uses (Browse, the next file, a preview) stay at 2, never back at the ceiling (3.1 (a)).
+    for (int i = 0; i < 3; ++i) CHECK(w.budget("Capped", automatic(), where) == 2);
+    // A command learned 1 meanwhile: the next use goes by it, and the window's 2 never goes over it.
+    limits.put(learned_at(1, automatic()));
+    CHECK(w.budget("Capped", automatic(), where) == 1);
+    w.lowered("Capped", 2, t0 + 5);
+    CHECK(or_none(limits.entry()).limit == 1);
+    // A number grab 0.28 left: tied to the ceiling and route of now at its first use.
+    REQUIRE(util::write_file_atomic(limits.file, R"({"Capped":3})"));
+    CHECK(w.budget("Capped", automatic(), where) == 3);
+    CHECK_FALSE(or_none(limits.entry()).adopted);
+    CHECK(or_none(limits.entry()).under == automatic());
+    // A server never used here has nothing to keep a limit with.
+    w.lowered("Other", 2, t0);
+    CHECK_FALSE(load_limit_entry(limits.file, "Other"));
+    CHECK(w.servers() == std::vector<std::string>{"Capped"});
+}
+
+TEST_CASE("the window: a limit learned while another grab is connected there isn't saved, and holds until that one is gone (decision 5)") {
+    Limits limits("grab-test-window-shared");
+    const auto marks = std::make_shared<limit_mark::Marks>(limit_mark::file_for(limits.file));
+    limit_mark::Marks command(limit_mark::file_for(limits.file));
+    learned::Window w(limits.file, marks);
+    CHECK(w.budget("Capped", automatic(), where) == 12);
+    command.connected(place(where, "Capped"), true);
+    w.lowered("Capped", 2, t0);
+    CHECK_FALSE(limits.entry()); // the other's connections took the rest: not the server's limit
+    for (int i = 0; i < 3; ++i) CHECK(w.budget("Capped", automatic(), where) == 2); // across uses
+    auto shown = w.shown("Capped", automatic());
+    CHECK(shown.connections == 2);
+    CHECK(shown.live == 2);
+    CHECK(shown.live_shared);
+    CHECK_FALSE(shown.learned);
+    // The other one gone: grab goes by its ceiling again, and the same refusal alone is saved.
+    command.connected(place(where, "Capped"), false);
+    CHECK(w.budget("Capped", automatic(), where) == 12);
+    CHECK_FALSE(w.shown("Capped", automatic()).live);
+    w.lowered("Capped", 2, t0 + 10);
+    CHECK(or_none(limits.entry()).limit == 2);
+    // The window's own goes with another ceiling (a number written meanwhile, by hand too).
+    command.connected(place(where, "Capped"), true);
+    w.lowered("Capped", 1, t0 + 20);
+    CHECK(w.budget("Capped", automatic(), where) == 1);
+    const budget::Under six{.ceiling = 6, .route = capped().route};
+    CHECK(w.budget("Capped", six, where) == 6);
+    command.connected(place(where, "Capped"), false);
+}
+
+TEST_CASE("the window: a limit it couldn't save holds for the session, and the failure is told once") {
+    Limits limits("grab-test-window-unsaved");
+    limits.put(learned_at(4, automatic()));
+    learned::Window w(limits.file, nullptr);
+    CHECK(w.budget("Capped", automatic(), where) == 4);
+    {
+        const ReadOnly unwritable(limits.file);
+        w.lowered("Capped", 2, t0);
+    }
+    const auto saved = w.take_saved();
+    REQUIRE(saved);
+    CHECK((saved && !saved->has_value()));
+    CHECK_FALSE(w.take_saved()); // told once
+    CHECK(or_none(limits.entry()).limit == 4);
+    for (int i = 0; i < 3; ++i) CHECK(w.budget("Capped", automatic(), where) == 2);
+    const auto shown = w.shown("Capped", automatic());
+    CHECK(shown.live == 2);
+    CHECK_FALSE(shown.live_shared);
+    CHECK(shown.connections == 2);
+}
+
+TEST_CASE("the window: a Save keeping the number and route keeps what was learned; another number or route drops it (decision 1)") {
+    Limits limits("grab-test-window-saved");
+    learned::Window w(limits.file, nullptr);
+    limits.put(learned_at(2, automatic()));
+    CHECK(w.budget("Capped", automatic(), where) == 2);
+    w.saved("Capped", automatic(), automatic()); // an Edit saved as it was
+    CHECK(or_none(limits.entry()).limit == 2);
+    CHECK(w.budget("Capped", automatic(), where) == 2);
+    const budget::Under six{.ceiling = 6, .route = capped().route};
+    w.saved("Capped", automatic(), six); // max_connections = 6 written: grab tries 6
+    CHECK_FALSE(limits.entry());
+    CHECK(w.budget("Capped", six, where) == 6);
+    limits.put(learned_at(2, six));
+    const budget::Under proxied{.ceiling = 6, .route = "8fe38440"};
+    w.saved("Capped", six, proxied); // through a proxy now
+    CHECK_FALSE(limits.entry());
+    // A number an older grab kept (not tied yet): an unchanged Save keeps it, to be tied at its
+    // first use; a changed number or route drops it too.
+    REQUIRE(util::write_file_atomic(limits.file, R"({"Capped":3})"));
+    w.saved("Capped", six, six);
+    CHECK(or_none(limits.entry()).adopted);
+    w.saved("Capped", six, budget::Under{.ceiling = 3, .route = six.route}); // a number above it
+    CHECK_FALSE(limits.entry());
+    REQUIRE(util::write_file_atomic(limits.file, R"({"Capped":1})"));
+    w.saved("Capped", six, proxied);
+    CHECK_FALSE(limits.entry());
+    // Added anew: one learned under its ceiling and route stays.
+    limits.put(learned_at(2, six));
+    w.saved("Capped", std::nullopt, six);
+    CHECK(or_none(limits.entry()).limit == 2);
+}
+
+TEST_CASE("the window: Forget drops the learned limit and the window's own; grab goes by the ceiling at once") {
+    Limits limits("grab-test-window-forget");
+    const auto marks = std::make_shared<limit_mark::Marks>(limit_mark::file_for(limits.file));
+    limit_mark::Marks command(limit_mark::file_for(limits.file));
+    limits.put(learned_at(4, automatic()));
+    learned::Window w(limits.file, marks);
+    CHECK(w.budget("Capped", automatic(), where) == 4);
+    command.connected(place(where, "Capped"), true);
+    w.lowered("Capped", 2, t0);
+    CHECK(w.budget("Capped", automatic(), where) == 2);
+    const auto had = w.forget("Capped");
+    REQUIRE(had);
+    CHECK(had.value());
+    CHECK_FALSE(limits.entry());
+    CHECK(w.budget("Capped", automatic(), where) == 12);
+    const auto again = w.forget("Capped");
+    REQUIRE(again);
+    CHECK_FALSE(again.value());
+    command.connected(place(where, "Capped"), false);
+}
+
+TEST_CASE("the window: a try at one more after 10 minutes of full use, the next a minute after one that worked; one turned away waits an hour (LIMITS.md 3.4)") {
+    Limits limits("grab-test-window-tries");
+    limits.put(learned_at(2, automatic(), t0 - 1)); // due
+    learned::Window w(limits.file, nullptr);
+    REQUIRE(w.budget("Capped", automatic(), where) == 2);
+    std::int64_t now = t0;
+    // Full use turned away meanwhile counts from nothing again.
+    CHECK_FALSE(looks(w, 300, full_use, now));
+    w.refused("Capped", verdict(budget::Lesson::crowd, 2, false), now);
+    CHECK_FALSE(looks(w, 599, full_use, now));
+    auto r = looks(w, 1, full_use, now);
+    REQUIRE(r);
+    CHECK(r == learned::Window::Retune{.budget = 3, .probe = 2});
+    CHECK(w.budget("Capped", automatic(), where) == 3); // its uses go by one more meanwhile
+    CHECK(w.shown("Capped", automatic()).trying == 2);
+    CHECK(w.shown("Capped", automatic()).connections == 3);
+    // Claimed in the file: the number that worked stays, the claim pushes the next try a wait on.
+    CHECK(or_none(limits.entry()).limit == 2);
+    CHECK(or_none(limits.entry()).probe_after == now + 3600);
+    // Three were open at once: saved, and the next try a minute of full use later.
+    CHECK_FALSE(w.tick("Capped", {.full = true, .busy = true, .probe = budget::Probe::worked}, std::chrono::seconds(1),
+                       ++now));
+    CHECK(or_none(limits.entry()).limit == 3);
+    CHECK(or_none(limits.entry()).since == now);
+    CHECK(w.budget("Capped", automatic(), where) == 3);
+    CHECK_FALSE(looks(w, 59, full_use, now));
+    r = looks(w, 1, full_use, now);
+    REQUIRE(r);
+    CHECK(r == learned::Window::Retune{.budget = 4, .probe = 3});
+    // Turned away alone with three open: back at 3, the next try an hour away.
+    w.refused("Capped", verdict(budget::Lesson::try_failed, 3, true), ++now);
+    CHECK(or_none(limits.entry()).limit == 3);
+    CHECK(or_none(limits.entry()).probe_every == 3600);
+    CHECK(w.budget("Capped", automatic(), where) == 3);
+    CHECK_FALSE(looks(w, 700, full_use, now));
+    // A cap confirmed during a try is its verdict: no "took one more" after it.
+    limits.put(learned_at(3, automatic(), now));
+    CHECK(w.budget("Capped", automatic(), where) == 3);
+    r = looks(w, 600, full_use, now);
+    REQUIRE(r);
+    w.refused("Capped", verdict(budget::Lesson::confirmed, 2, true), ++now);
+    w.lowered("Capped", 2, now);
+    CHECK_FALSE(w.tick("Capped", {.full = true, .busy = true, .probe = budget::Probe::worked}, std::chrono::seconds(1),
+                       ++now));
+    CHECK(or_none(limits.entry()).limit == 2);
+    CHECK(w.budget("Capped", automatic(), where) == 2);
+}
+
+TEST_CASE("the window: a try it ended untold (another ceiling written meanwhile) ends on the pool too") {
+    Limits limits("grab-test-window-untold");
+    limits.put(learned_at(2, automatic(), t0 - 1));
+    learned::Window w(limits.file, nullptr);
+    REQUIRE(w.budget("Capped", automatic(), where) == 2);
+    std::int64_t now = t0;
+    auto r = looks(w, 600, full_use, now);
+    REQUIRE(r);
+    CHECK((r && r->probe == 2));
+    const budget::Under six{.ceiling = 6, .route = capped().route};
+    CHECK(w.budget("Capped", six, where) == 6);
+    r = w.tick("Capped", {.full = true, .busy = true, .probe = budget::Probe::trying}, std::chrono::seconds(1), ++now);
+    REQUIRE(r);
+    CHECK(r == learned::Window::Retune{.budget = 0, .probe = std::nullopt}); // the seats and the pool's limit as they are
+    CHECK_FALSE(w.tick("Capped", {.full = false, .busy = true, .probe = budget::Probe::none}, std::chrono::seconds(1), ++now));
+}
+
+TEST_CASE("the window: a try never used gives its claim back; none starts or is judged while another grab is connected there") {
+    Limits limits("grab-test-window-unused");
+    limits.put(learned_at(2, automatic(), t0 - 1));
+    const auto marks = std::make_shared<limit_mark::Marks>(limit_mark::file_for(limits.file));
+    limit_mark::Marks command(limit_mark::file_for(limits.file));
+    learned::Window w(limits.file, marks);
+    REQUIRE(w.budget("Capped", automatic(), where) == 2);
+    std::int64_t now = t0;
+    command.connected(place(where, "Capped"), true);
+    CHECK_FALSE(looks(w, 600, full_use, now)); // full use beside another grab: no try, and it counts for nothing
+    CHECK(limits.entry() == learned_at(2, automatic(), t0 - 1));
+    command.connected(place(where, "Capped"), false);
+    CHECK_FALSE(looks(w, 599, full_use, now));
+    auto r = looks(w, 1, full_use, now);
+    REQUIRE(r);
+    CHECK((r && r->budget == 3));
+    // Nothing wanted more before three were open (a small file): back at 2, the claim given back.
+    r = w.tick("Capped", {.full = false, .busy = false, .probe = budget::Probe::trying}, std::chrono::seconds(1), ++now);
+    REQUIRE(r);
+    CHECK(r == learned::Window::Retune{.budget = 2, .probe = std::nullopt});
+    CHECK(limits.entry() == learned_at(2, automatic(), t0 - 1));
+    CHECK(w.budget("Capped", automatic(), where) == 2);
+    // Again; three open at once, but another grab connected meanwhile: not judged, back at 2, the
+    // claim as written.
+    r = looks(w, 600, full_use, now);
+    REQUIRE(r);
+    const auto claimed = limits.entry();
+    command.connected(place(where, "Capped"), true);
+    r = w.tick("Capped", {.full = true, .busy = true, .probe = budget::Probe::worked}, std::chrono::seconds(1), ++now);
+    REQUIRE(r);
+    CHECK((r && r->budget == 2));
+    CHECK(limits.entry() == claimed);
+    CHECK(w.budget("Capped", automatic(), where) == 2);
+    command.connected(place(where, "Capped"), false);
 }

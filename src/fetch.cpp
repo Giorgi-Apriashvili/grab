@@ -17,6 +17,7 @@
 #include <format>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -274,13 +275,27 @@ budget::ServerPool& Connections::pool(const std::string& server) {
     return pools_.try_emplace(server, 8).first->second;
 }
 
+bool Connections::full_locked(const std::string& server, const budget::ServerPool& p) const {
+    if (p.total_active() < p.budget()) return false;
+    if (p.waited_for()) return true;
+    const auto it = wants_.find(server);
+    return it != wants_.end() && std::ranges::any_of(it->second, [&](const auto& w) { return w.second > p.active(w.first); });
+}
+
 void Connections::note_full(const std::string& server, const budget::ServerPool& p) {
-    if (p.total_active() < p.budget()) return;
-    bool more = p.waited_for();
-    if (const auto it = wants_.find(server); !more && it != wants_.end()) {
-        more = std::ranges::any_of(it->second, [&](const auto& w) { return w.second > p.active(w.first); });
-    }
-    if (more) ++full_uses_[server];
+    if (full_locked(server, p)) ++full_uses_[server];
+}
+
+bool Connections::full(const std::string& server) {
+    std::scoped_lock lock(mutex_);
+    const auto it = pools_.find(server);
+    return it != pools_.end() && full_locked(server, it->second);
+}
+
+bool Connections::busy(const std::string& server) {
+    std::scoped_lock lock(mutex_);
+    const auto it = pools_.find(server);
+    return it != pools_.end() && (it->second.total_active() > 0 || it->second.waited_for());
 }
 
 void Connections::configure(const std::string& server, int budget) {

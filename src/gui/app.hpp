@@ -9,6 +9,7 @@
 #include "folder_job.hpp"
 #include "gui_state.hpp"
 #include "json.hpp"
+#include "learned_limit.hpp"
 #include "local_name.hpp"
 #include "open_file.hpp"
 #include "pins.hpp"
@@ -711,16 +712,28 @@ private:
     void apply_formats() const;
     // The connection budget for a server (`ctx`, as grab.conf has it now): its ceiling, lowered to
     // what grab (or the command) learned under that ceiling and route (LIMITS.md 3.2), read from
-    // limits.json each time.
+    // limits.json each time, and to the window's own limit kept beside it; one more while the
+    // window tries one more (learned::Window::budget).
     [[nodiscard]] int connection_budget(const std::string& remote, const engine::Context& ctx);
     void on_budget_learned(const std::string& server, int budget); // any thread
     // After a transfer on `server` ended done: with no refusal since `refusals_before` and full use
     // since `full_before` (every connection in use with more wanted, fetch::Connections::full_uses)
     // and `pool_before` (the server's pool with its whole limit logged in, none turned away:
     // ssh::Pool::Usage), a learned limit is marked used fully, so the next command on it tries one
-    // more (LIMITS.md 3.4; the window's own tries come with chunk 2).
+    // more (LIMITS.md 3.4).
     void download_went_well(const std::string& server, std::uint64_t refusals_before, std::uint64_t full_before,
                             const ssh::Pool::Usage& pool_before);
+    // tick's look at each server used (learned::Window::tick): full use, the window's tries at one
+    // more starting and ending, the seats and the pool's limit following. UI thread.
+    void limits_tick();
+    // "serverForgetLimit" {name}: what grab learned of the server's connections goes (the window's
+    // card and the form's Forget), answered "limitForgotten" {name, ok, text}; the server list is
+    // posted again. Settings thread.
+    void forget_limit(const std::string& name);
+    // The window's Test on a seat of the server's own connections (LIMITS.md decision 4).
+    [[nodiscard]] server_ops::TestOn test_seat(const std::string& name);
+    // Reports the window's failed saves of limits.json, once (report_save).
+    void report_limits();
     // A download's row for the page; `position`: its place among the waiting ones (0: none).
     // Caller holds mutex_.
     [[nodiscard]] json::Value queue_item(const Item& item, int position) const;
@@ -947,6 +960,12 @@ private:
     mutable std::mutex pins_mutex_; // guards pins_; held through a change's write and its post
     pins::Pins pins_;
     std::filesystem::path limits_path_; // learned connection limits, shared with the command
+    // The two programs' marks beside it (LIMITS.md decision 5), held by pools_ while connected; and
+    // the window's learned limits, its own kept beside limits.json's (learned::Window; thread-safe,
+    // and read by post_servers).
+    std::shared_ptr<limit_mark::Marks> marks_;
+    mutable learned::Window limits_;
+    std::chrono::steady_clock::time_point limits_looked_{}; // UI thread: limits_tick's last look
     GuiState state_;
     std::vector<std::string> notices_; // UI thread: saved files set aside, told once the page is open
     std::string import_banner_;        // UI thread: the one-time notice after an import, until the page shows it
@@ -1031,7 +1050,7 @@ private:
     std::atomic<bool> settings_busy_{false};
     std::jthread settings_thread_;
 
-    // Guards items_, next_id_, next_gen_, parallel_, unders_, leftovers_, copy_undo_, auto_retry_.
+    // Guards items_, next_id_, next_gen_, parallel_, leftovers_, copy_undo_, auto_retry_.
     // Worker threads read parallel_ here rather than state_, which belongs to the UI thread.
     mutable std::mutex mutex_;
     std::condition_variable_any wake_;
@@ -1040,9 +1059,6 @@ private:
     int next_id_ = 1;
     int next_gen_ = 1;
     int parallel_ = 4;
-    // Each server's ceiling and route as its budget was last worked out: what a limit learned is
-    // kept with (LIMITS.md 3.2).
-    std::map<std::string, budget::Under> unders_;
     std::vector<SavedLeftover> leftovers_; // what uploads left on servers to undo (uploads.json)
     // What each copy running from Browse made and hasn't placed or removed yet, by its task's token
     // (files_undo): saved with leftovers_, never given to the cleaner while the copy runs.

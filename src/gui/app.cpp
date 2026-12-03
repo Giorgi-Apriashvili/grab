@@ -14,6 +14,7 @@
 #include "ini.hpp"
 #include "jump.hpp"
 #include "learned_limit.hpp"
+#include "limit_mark.hpp"
 #include "listing.hpp"
 #include "local_name.hpp"
 #include "log.hpp"
@@ -233,6 +234,8 @@ App::App(Host host, std::filesystem::path config_path, std::filesystem::path sta
       recent_path_(state_path_.parent_path() / "recent"),
       pins_path_(state_path_.parent_path() / "pins"),
       limits_path_(state_path_.parent_path() / "limits.json"),
+      marks_(std::make_shared<limit_mark::Marks>(limit_mark::file_for(limits_path_))),
+      limits_(limits_path_, marks_),
       connections_([this](const std::string& server, int budget) { on_budget_learned(server, budget); }) {
     if (auto saved = read_gui_state(state_path_); !saved) {
         set_aside("grab's settings", state_path_, saved.error(), "the defaults are used");
@@ -240,11 +243,16 @@ App::App(Host host, std::filesystem::path config_path, std::filesystem::path sta
         state_ = std::move(**saved);
     }
     parallel_ = state_.parallel;
-    // What a server's pool is turned away (LIMITS.md 3.3): every user of the server counts it, and a
+    // What a server's pool is turned away (LIMITS.md 3.3): the window's tries at one more hear it
+    // first (a try turned away is judged there), then every user of the server counts it, and a
     // limit the pool confirmed lowers the seats here too (on_budget_learned keeps it). Its pool wrote
-    // the log's line.
-    pools_.on_refusal(
-        [this](const std::string& server, const ssh::Report& report) { connections_.refused(server, report.verdict); });
+    // the log's line. Each pool holds the two programs' mark while it has connections (3.8).
+    pools_.mark(marks_);
+    pools_.on_refusal([this](const std::string& server, const ssh::Report& report) {
+        limits_.refused(server, report.verdict, learned::now());
+        connections_.refused(server, report.verdict);
+        report_limits();
+    });
     // Learned connection limits are in limits.json, shared with the command (G195); what gui.json
     // held before moves there once.
     if (std::error_code ec; !state_.server_limits.empty() && !std::filesystem::exists(limits_path_, ec)) {
@@ -783,9 +791,9 @@ void App::forget_server_previews(const std::string& server) {
 void App::forget_server(const std::string& server) {
     forget_server_previews(server);
     pools_.forget(server);
+    limits_.drop(server);
     {
         std::lock_guard lock(mutex_);
-        unders_.erase(server);
         // What uploads left there: the name may now lead to another account or host, where
         // nothing is grab's to remove.
         std::erase_if(leftovers_, [&](const SavedLeftover& l) { return l.server == server; });
@@ -1271,6 +1279,10 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
     } else if (type == "serverTest") {
         const std::string name = msg->string_of("name").value_or("");
         settings_task([this, name](std::stop_token stop) { test_server(name, stop); });
+    } else if (type == "serverForgetLimit") {
+        settings_task([this, name = std::make_shared<const std::string>(msg->string_of("name").value_or(""))](std::stop_token) {
+            forget_limit(*name);
+        });
     } else if (type.starts_with("files")) {
         files_message(type, *msg);
     } else if (type.starts_with("pins")) {
@@ -2532,7 +2544,6 @@ std::expected<server_ops::Env, std::string> App::load_env() const {
 
 void App::post_servers(const server_ops::Env& env) const {
     apply_log(env.cfg.defaults); // a hand edit of grab.conf's log keys reaches the window here
-    const auto learned = load_learned_limits(limits_path_);
     // Read once for every server's Edit offer below, not once per server.
     const auto store = passwords::load(env.passwords);
     Value items = Value::make_array();
@@ -2545,12 +2556,34 @@ void App::post_servers(const server_ops::Env& env) const {
         v.set("roots", std::move(roots));
         v.set("depth", num(s.max_depth));
         v.set("maxConnections", s.max_connections ? num(*s.max_connections) : Value{});
+        // Automatic's own number (14 on a Storage Box, else 12); what grab goes by now, and what it
+        // learned from refusals while that applies (LIMITS.md 3.9): limits.json's {limit, since}
+        // (since 0: by an older grab), the window's own kept beside it ("live": "shared" while
+        // another grab is connected there, "unsaved" when it couldn't be saved), or a try at one
+        // more from `limit` ("trying"); null when none.
+        v.set("autoConnections", num(s.default_connections));
         {
-            // The automatic value, lowered to what grab (or the command) learned from refusals.
-            const auto it = learned.find(s.name);
-            v.set("autoConnections",
-                  num(budget::effective_budget(std::nullopt, s.default_connections,
-                                               it == learned.end() ? std::nullopt : std::optional(it->second))));
+            Value learned;
+            int connections = budget::ceiling(s.max_connections, s.default_connections);
+            if (s.error.empty()) {
+                const auto shown = limits_.shown(s.name, server_ops::limit_under(s));
+                connections = shown.connections;
+                if (shown.live) {
+                    learned = Value::make_object();
+                    learned.set("limit", num(*shown.live));
+                    learned.set("since", num(0));
+                    learned.set("live", str(shown.live_shared ? "shared" : "unsaved"));
+                    learned.set("trying", Value::make_bool(false));
+                } else if (shown.learned) {
+                    learned = Value::make_object();
+                    learned.set("limit", num(shown.learned->limit));
+                    learned.set("since", num(static_cast<double>(shown.learned->since)));
+                    learned.set("live", str(""));
+                    learned.set("trying", Value::make_bool(shown.trying.has_value()));
+                }
+            }
+            v.set("connections", num(connections));
+            v.set("learned", std::move(learned));
         }
         v.set("error", str(s.error));
         v.set("host", str(s.host));
@@ -2805,6 +2838,15 @@ void App::apply_pending(Pending p, std::stop_token stop) {
     std::optional<std::string> secret;
     if (!p.secret.empty()) secret = p.secret.value();
     p.secret.wipe();
+    // The server's ceiling and route before this Save, for what grab learned of it (decision 1).
+    std::optional<budget::Under> under_before;
+    if (p.kind == Pending::Kind::edit) {
+        const auto list = server_ops::list_servers(*env);
+        if (const auto it = std::ranges::find(list, p.server.name, &server_ops::ServerInfo::name);
+            it != list.end() && it->error.empty()) {
+            under_before = server_ops::limit_under(*it);
+        }
+    }
     std::expected<std::string, std::string> done; // a note to show, when it worked
     {
         // The proxy's password too, typed or not: empty keeps the one saved for the same proxy
@@ -2831,14 +2873,17 @@ void App::apply_pending(Pending p, std::stop_token stop) {
     // server at another login also loses what grab learned for the old one (G122).
     if (p.moved) forget_server(p.server.name);
     else forget_server_previews(p.server.name);
-    // An explicit connection limit replaces whatever grab learned for this server.
-    if (p.server.max_connections) {
-        {
-            std::lock_guard lock(mutex_);
-            unders_.erase(p.server.name);
+    // What grab learned of its connections stays through a Save that keeps its number and route;
+    // another number (or route) drops it, so grab tries that one (decision 1).
+    if (p.kind != Pending::Kind::trust) {
+        if (auto now = load_env()) {
+            const auto list = server_ops::list_servers(*now);
+            if (const auto it = std::ranges::find(list, p.server.name, &server_ops::ServerInfo::name);
+                it != list.end() && it->error.empty()) {
+                limits_.saved(p.server.name, under_before, server_ops::limit_under(*it));
+                report_limits();
+            }
         }
-        report_save("the learned connection limits", save_learned_limit(limits_path_, p.server.name, std::nullopt),
-                    limits_unsaved_);
     }
 
     Value v = Value::make_object();
@@ -2855,7 +2900,9 @@ void App::test_server(const std::string& name, std::stop_token stop) {
     Value v = Value::make_object();
     v.set("type", str("serverTested"));
     v.set("name", str(name));
-    auto result = server_ops::test_connection(*env, name, stop);
+    // On a seat of the server's own connections, its login left there for Browse or the account
+    // check (LIMITS.md decision 4).
+    auto result = server_ops::test_connection(*env, name, stop, test_seat(name));
     if (stop.stop_requested()) return;
     // The test asked the find check again and saved its answer: the window's searches go by that
     // one now, not the one their pool kept. A login that works now also ends a failed login the
@@ -3918,6 +3965,7 @@ void App::tick() {
     release_viewer_seats();
     auto_retry_tick();
     update_tick();
+    limits_tick();
 }
 
 schedule::Applied App::current_limit(schedule::Dir dir, const schedule::Now& now) const {
@@ -4296,36 +4344,23 @@ void App::run_item(const std::shared_ptr<Item>& item, std::stop_token app_stop) 
 }
 
 int App::connection_budget(const std::string& remote, const engine::Context& ctx) {
-    // The command may have learned since; one learned under another ceiling or route doesn't apply.
-    const auto under = learned::under(ctx);
-    const auto learned = budget::applies(load_limit_entry(limits_path_, remote), under);
-    {
-        std::lock_guard lock(mutex_);
-        unders_[remote] = under;
-    }
-    // An adopted number (an older grab's) is tied to this ceiling and route at its first use, so a
-    // change of either drops it later, also one made by hand in grab.conf (3.2).
-    if (learned && learned->adopted) {
-        const auto saved = change_limit_entry(limits_path_, remote, [&](const std::optional<budget::Learned>& e) {
-            return budget::adopt(e, under);
-        });
-        report_save("the learned connection limits", saved.transform([](const auto&) {}), limits_unsaved_);
-    }
-    return learned ? learned->limit : under.ceiling;
+    // The command may have learned since; one learned under another ceiling or route doesn't apply,
+    // and the window's own limit (one it couldn't or shouldn't save) and its try at one more stay
+    // across its uses of the server (LIMITS.md 3.2, 3.4).
+    const int budget = limits_.budget(remote, learned::under(ctx), limit_mark::address(ctx.remote.host, ctx.remote.port));
+    report_limits();
+    return budget;
 }
 
 void App::on_budget_learned(const std::string& server, int budget) {
-    std::optional<budget::Under> under;
-    {
-        std::lock_guard lock(mutex_);
-        if (const auto it = unders_.find(server); it != unders_.end()) under = it->second;
-    }
-    if (!under) return; // its budget was never worked out here: nothing to keep a limit with
-    // Merged with what the file holds then (LIMITS.md 3.5): never above a lower number saved meanwhile.
-    const auto saved = change_limit_entry(limits_path_, server, [&](const std::optional<budget::Learned>& e) {
-        return budget::lowered(e, budget, *under, learned::now());
-    });
-    report_save("the learned connection limits", saved.transform([](const auto&) {}), limits_unsaved_);
+    // Merged with what the file holds then (LIMITS.md 3.5); kept as the window's own while another
+    // grab is connected there, or when it couldn't be written (learned::Window::lowered).
+    limits_.lowered(server, budget, learned::now());
+    report_limits();
+}
+
+void App::report_limits() {
+    if (const auto saved = limits_.take_saved()) report_save("the learned connection limits", *saved, limits_unsaved_);
 }
 
 void App::download_went_well(const std::string& server, std::uint64_t refusals_before, std::uint64_t full_before,
@@ -4336,16 +4371,80 @@ void App::download_went_well(const std::string& server, std::uint64_t refusals_b
         !pools_.usage(server).full_since(pool_before)) {
         return;
     }
-    std::optional<budget::Under> under;
-    {
-        std::lock_guard lock(mutex_);
-        if (const auto it = unders_.find(server); it != unders_.end()) under = it->second;
+    limits_.used_fully(server, learned::now());
+    report_limits();
+}
+
+void App::limits_tick() {
+    const auto now = std::chrono::steady_clock::now();
+    // About a second between looks; a longer gap (the PC asleep) counts as one look's.
+    const auto elapsed = limits_looked_ == std::chrono::steady_clock::time_point{}
+                             ? std::chrono::seconds(1)
+                             : std::min(std::chrono::duration_cast<std::chrono::seconds>(now - limits_looked_ +
+                                                                                       std::chrono::milliseconds(500)),
+                                        std::chrono::seconds(5));
+    limits_looked_ = now;
+    for (const auto& server : limits_.servers()) {
+        const auto pool = pools_.current(server);
+        // Full use (LIMITS.md 3.4): every seat taken with more wanted, and the pool with its whole
+        // limit logged in.
+        const learned::Window::Seen seen{.full = pool && connections_.full(server) && pool->logged_in() >= pool->limit(),
+                                         .busy = connections_.busy(server),
+                                         .probe = pool ? pool->probing() : budget::Probe::none};
+        const auto retune = limits_.tick(server, seen, elapsed, learned::now());
+        report_limits();
+        if (!retune) continue;
+        // A try starting (one more) or ending unused (back): the seats and the pool follow at once.
+        if (retune->budget > 0) connections_.configure(server, retune->budget);
+        if (!pool) continue;
+        if (retune->budget > 0) pool->set_limit(retune->budget);
+        if (retune->probe) pool->probe(*retune->probe);
+        else pool->end_probe();
     }
-    if (!under) return;
-    const auto saved = change_limit_entry(limits_path_, server, [&](const std::optional<budget::Learned>& e) {
-        return budget::applies(e, *under) ? budget::used_fully(e, *under, learned::now()) : e;
-    });
-    report_save("the learned connection limits", saved.transform([](const auto&) {}), limits_unsaved_);
+}
+
+server_ops::TestOn App::test_seat(const std::string& name) {
+    return [this, named = std::make_shared<const std::string>(name)](
+               const std::stop_token& stop) -> std::expected<server_ops::TestSeat, std::string> {
+        const std::string& server = *named;
+        auto ctx = engine::load_context(config_path_, server);
+        if (!ctx) return util::fail(ctx.error());
+        auto target = engine::ssh_target(*ctx);
+        if (!target) return util::fail(target.error());
+        connections_.configure(server, connection_budget(server, *ctx));
+        // A short user at High priority, as Browse's listing: a transfer above its share hands one
+        // back; a Test while transfers hold every seat waits for one.
+        auto seat = std::make_shared<fetch::Listing>(connections_, server, stop, 1);
+        if (seat->connections() == 0) return server_ops::TestSeat{.pool = nullptr, .seat = nullptr}; // stopped
+        return server_ops::TestSeat{.pool = pools_.get(server, *target, connections_.budget(server)), .seat = std::move(seat)};
+    };
+}
+
+void App::forget_limit(const std::string& name) {
+    auto env = load_env();
+    if (!env) return settings_error(env.error());
+    const auto list = server_ops::list_servers(*env);
+    const auto it = std::ranges::find(list, name, &server_ops::ServerInfo::name);
+    if (it == list.end()) return settings_error("no server called " + name);
+    const auto had = limits_.forget(name);
+    Value v = Value::make_object();
+    v.set("type", str("limitForgotten"));
+    v.set("name", str(name));
+    v.set("ok", Value::make_bool(had.has_value()));
+    v.set("text", str(had ? learned::forgot_text(name, server_ops::limit_under(*it).ceiling, *had)
+                          : std::format("Couldn't forget what grab learned about {}'s connections: {}", name, had.error())));
+    if (had) {
+        // Its seats and pool at the ceiling again at once, not only at its next use.
+        if (auto ctx = engine::load_context(config_path_, name)) {
+            connections_.configure(name, connection_budget(name, *ctx));
+            if (const auto pool = pools_.current(name)) {
+                pool->set_limit(connections_.budget(name));
+                pool->end_probe();
+            }
+        }
+    }
+    post(v);
+    post_servers(*env);
 }
 
 void App::run_file(const std::shared_ptr<Item>& item, const std::stop_token& item_stop) {

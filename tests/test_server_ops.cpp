@@ -7,6 +7,8 @@
 #include "config.hpp"
 #include "conn_budget.hpp"
 #include "engine.hpp"
+#include "fake_pool.hpp"
+#include "fetch.hpp"
 #include "file_list.hpp"
 #include "guard.hpp"
 #include "gui_state.hpp"
@@ -21,6 +23,7 @@
 #include "server_ops.hpp"
 #include "server_prompt.hpp"
 #include "servers.hpp"
+#include "sftp.hpp"
 #include "ssh.hpp"
 #include "ssh_pool.hpp"
 #include "util.hpp"
@@ -34,15 +37,20 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -2206,4 +2214,119 @@ TEST_CASE("proxies: the form's proxy fields are checked one by one, each problem
     CHECK(checked(Kind::socks5, "127.0.0.1", 9050, "alice", "fake-proxy-pw") == "fine");
     // Directly: the fields aren't looked at.
     CHECK(checked(Kind::none, "socks5://junk", -1, "a b") == "fine");
+}
+
+// ---- the window's Test on a seat of the server's own connections (LIMITS.md decision 4) ------
+
+namespace {
+
+// [m] at 127.0.0.1:1, max_connections 2, nothing the Test asks by command (no shell, searched by
+// walking), its key pinned: the Test is a login and its home folder listed, on a pool of in-memory
+// SFTP servers (fake_pool.hpp) the window would hand it (server_ops::TestOn).
+struct Seated {
+    Scratch s;
+    test::FakePool fake;
+    std::shared_ptr<ssh::Pool> pool;
+    fetch::Connections connections;
+    std::atomic<int> seats{0}; // the Test's seats given
+    Seated() {
+        s.write("grab.conf", "[grab]\n\n[m]\nhost = 127.0.0.1\nport = 1\nuser = me\nauth = agent\nshell_type = none\n"
+                             "find = walk\nmax_connections = 2\n");
+        Scratch::pins("[127.0.0.1]:1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n");
+        fake.home = "/home/me";
+        fake.dirs = {"/home/me"};
+        fake.latency = std::chrono::milliseconds(20);
+        pool = fake.pool(2);
+        connections.configure("m", 2);
+    }
+    // The window's seat: a short user at High priority, as Browse's listing (App::test_seat).
+    [[nodiscard]] server_ops::TestOn on() {
+        return [this](const std::stop_token& stop) -> std::expected<server_ops::TestSeat, std::string> {
+            auto seat = std::make_shared<fetch::Listing>(connections, "m", stop, 1);
+            if (seat->connections() == 0) return server_ops::TestSeat{.pool = nullptr, .seat = nullptr};
+            ++seats;
+            return server_ops::TestSeat{.pool = pool, .seat = std::move(seat)};
+        };
+    }
+};
+
+} // namespace
+
+TEST_CASE("the window's Test logs in anew on a seat of the server's pool, beside Browse and the account check never above the limit (decision 4)") {
+    Seated t;
+    const auto env = t.s.env();
+    // An idle connection a download left: the Test doesn't take it, it proves the login works now.
+    {
+        auto left = t.pool->acquire();
+        REQUIRE(left);
+    }
+    REQUIRE(t.pool->idle() == 1);
+    REQUIRE(t.fake.logins == 1);
+    const auto alone = server_ops::test_connection(env, "m", {}, t.on());
+    REQUIRE_MESSAGE(alone.has_value(), alone.error_or(""));
+    CHECK(alone->grab_ok == std::optional<bool>(true));
+    CHECK(t.seats == 1);
+    CHECK(t.fake.logins == 2);
+    CHECK(t.pool->idle() == 2); // its connection stays for the next user: no login for that one
+    CHECK_FALSE(t.connections.busy("m")); // its seat given back
+    t.pool->trim_idle(0);
+    // Right after Add: the Test (the save's own task, first), then Browse's listing and the account
+    // check the page asks as the server list comes. The Test and Browse take the 2 seats; the
+    // account check waits for one and takes a connection left there.
+    const int before = t.fake.logins;
+    const int seated = t.seats;
+    std::optional<bool> ok;
+    auto user = [&t, seated](std::chrono::milliseconds after, std::chrono::milliseconds hold) {
+        for (int i = 0; i < 1000 && t.seats == seated; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        std::this_thread::sleep_for(after);
+        const fetch::Listing seat(t.connections, "m", {}, 1);
+        auto lease = t.pool->acquire({}, ssh::interactive_retry);
+        CHECK(lease.has_value());
+        if (lease) CHECK(sftp::list((*lease)->sftp(), ".").has_value());
+        std::this_thread::sleep_for(hold);
+    };
+    t.fake.most_open = 0;
+    {
+        std::jthread test([&] {
+            const auto r = server_ops::test_connection(env, "m", {}, t.on());
+            if (r) ok = r->grab_ok;
+        });
+        std::jthread browse([&] { user(std::chrono::milliseconds(0), std::chrono::milliseconds(200)); });
+        std::jthread account([&] { user(std::chrono::milliseconds(30), std::chrono::milliseconds(0)); });
+    }
+    CHECK(ok == std::optional<bool>(true));
+    CHECK(t.fake.most_open <= 2);
+    CHECK(t.fake.logins - before <= 2); // the Test's and Browse's at most: never 3
+    CHECK(t.pool->open() <= 2);
+}
+
+TEST_CASE("the window's Test pressed while transfers hold every seat waits for one, and logs in only then") {
+    Seated t;
+    const auto env = t.s.env();
+    // A download on both seats (a single file over one connection more than it could use).
+    t.connections.join("m", 1);
+    REQUIRE(t.connections.acquire("m", 1, {}, false));
+    REQUIRE(t.connections.acquire("m", 1, {}, false));
+    auto a = t.pool->acquire();
+    auto b = t.pool->acquire();
+    REQUIRE((a && b));
+    std::optional<bool> ok;
+    {
+        std::jthread test([&] {
+            const auto r = server_ops::test_connection(env, "m", {}, t.on());
+            if (r) ok = r->grab_ok;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK(t.seats == 0);
+        CHECK(t.fake.logins == 2); // still waiting: no third connection
+        CHECK_FALSE(ok.has_value());
+        // A range ends: the download gives a seat and its connection back.
+        b.reset();
+        t.connections.release("m", 1);
+    }
+    CHECK(ok == std::optional<bool>(true));
+    CHECK(t.seats == 1);
+    CHECK(t.fake.most_open <= 2);
+    t.connections.release("m", 1);
+    t.connections.leave("m", 1);
 }
