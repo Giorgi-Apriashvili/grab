@@ -511,6 +511,10 @@ std::vector<SavedDownload> queue_from(const json::Value* doc) {
         d.local_name = v.string_of("localName").value_or("");
         if (const auto* e = v.find("expanded"); e != nullptr && e->kind == json::Value::Kind::boolean) d.expanded = e->boolean;
         if (auto r = v.string_of("nameReplace"); r && local::replace_problem(*r).empty()) d.name_replace = *r;
+        if (const auto* o = v.find("dirIsDest"); o != nullptr && o->kind == json::Value::Kind::boolean) {
+            d.dir_is_dest = o->boolean && d.mode == "folder"; // a file lands in dest under its name anyway
+        }
+        d.rule = v.string_of("rule").value_or("");
         if (const auto* t = v.find("total"); t != nullptr && t->kind == json::Value::Kind::number && t->number > 0) {
             d.total = static_cast<std::uint64_t>(t->number);
         }
@@ -731,6 +735,8 @@ std::string queue_to_json(const std::vector<SavedDownload>& items) {
         if (!d.local_name.empty()) v.set("localName", Value::make_string(d.local_name));
         if (d.expanded) v.set("expanded", Value::make_bool(*d.expanded));
         if (!d.name_replace.empty()) v.set("nameReplace", Value::make_string(d.name_replace));
+        if (d.dir_is_dest) v.set("dirIsDest", Value::make_bool(true));
+        if (!d.rule.empty()) v.set("rule", Value::make_string(d.rule));
         list.push(std::move(v));
     }
     // A folder's files are written straight as text, after its other keys: a 177,000-file folder

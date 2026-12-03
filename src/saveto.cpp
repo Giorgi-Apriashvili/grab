@@ -5,7 +5,9 @@
 #include "json.hpp"
 #include "local_name.hpp"
 #include "pins.hpp"
+#include "queue_row.hpp"
 #include "rclone_encoding.hpp"
+#include "remote.hpp"
 #include "sealed_file.hpp"
 #include "server_files.hpp"
 #include "util.hpp"
@@ -18,6 +20,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -359,6 +362,251 @@ bool follow(Rules& rules, std::string_view server, std::string_view home, std::s
     }
     list = std::move(kept);
     return true;
+}
+
+Folder folder_of(const Rule& rule, std::string_view below, bool is_dir, const local::Mapping& mapping) {
+    const std::filesystem::path to = util::path_from_utf8(rule.to);
+    if (below.empty()) return Folder{.dest = to, .dir_is_dest = is_dir};
+    const auto slash = below.rfind('/');
+    if (slash == std::string_view::npos) return Folder{.dest = to, .dir_is_dest = false};
+    return Folder{.dest = to / local::relative(below.substr(0, slash), mapping), .dir_is_dest = false};
+}
+
+namespace {
+
+// A pick's row as plan places it: no Keep-both or numbered name yet (App's placements give those).
+queue_row::Row row_of(const Pick& p, const Planned& d) {
+    return queue_row::Row{.direction = queue_row::Direction::down,
+                          .folder = p.folder,
+                          .server = p.server,
+                          .path = p.path,
+                          .dest = d.dest,
+                          .local_name = {},
+                          .source = {},
+                          .mapping = d.mapping,
+                          .dir_is_dest = d.dir_is_dest};
+}
+
+// The folders above a canonical path, nearest first ("a/b/c": "a/b", "a"; "/a/b": "/a"), with the
+// rest below each.
+std::vector<std::pair<std::string_view, std::string_view>> above(std::string_view at) {
+    std::vector<std::pair<std::string_view, std::string_view>> out;
+    for (auto slash = at.rfind('/'); slash != std::string_view::npos && slash > 0; slash = at.rfind('/', slash - 1)) {
+        out.emplace_back(at.substr(0, slash), at.substr(slash + 1));
+    }
+    return out;
+}
+
+// The text for a list of names: "a", "a and b", "a, b and c", "a, b, c and 2 more".
+std::string names_text(const std::vector<std::string>& names) {
+    constexpr std::size_t shown = 3;
+    std::string out;
+    const std::size_t n = std::min(names.size(), shown);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (i > 0) out += i + 1 == n && names.size() <= shown ? " and " : ", ";
+        out += names[i];
+    }
+    if (names.size() > shown) out += std::format(" and {} more", names.size() - shown);
+    return out;
+}
+
+// The drive or share a full folder is on, as the words name it ("E:", "\\nas\media") and its root
+// (E:\, \\nas\media\); nullopt when it is neither.
+std::optional<std::pair<std::string, std::filesystem::path>> drive_of(const std::filesystem::path& folder) {
+    const std::string s = util::path_to_utf8(folder);
+    const bool letter = s.size() >= 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':';
+    if (letter) {
+        const std::string name = std::format("{}:", static_cast<char>(s[0] >= 'a' ? s[0] - 'a' + 'A' : s[0]));
+        return std::pair{name, util::path_from_utf8(name + "\\")};
+    }
+    if (s.size() < 3 || !separator(s[0]) || !separator(s[1])) return std::nullopt;
+    std::vector<std::string_view> parts;
+    for (std::size_t at = 2; at <= s.size() && parts.size() < 2;) {
+        std::size_t end = at;
+        while (end < s.size() && !separator(s[end])) ++end;
+        if (end > at) parts.push_back(std::string_view(s).substr(at, end - at));
+        at = end + 1;
+    }
+    if (parts.size() < 2 || parts[0] == "?" || parts[0] == ".") return std::nullopt; // \\?\ and \\.\ forms
+    const std::string name = std::format(R"(\\{}\{})", parts[0], parts[1]);
+    return std::pair{name, util::path_from_utf8(name + "\\")};
+}
+
+// Whether the drive or share of `g`'s folder is there: its root is a folder. A root the account may
+// not read (rights on a folder of a share only) is there when a folder on the way to `g`'s is: only
+// a root not found (an unplugged drive, a share that doesn't answer) refuses.
+bool drive_there(const Going& g, const std::filesystem::path& root) {
+    std::error_code ec;
+    if (std::filesystem::is_directory(root, ec)) return true;
+    if (ec != std::errc::permission_denied) return false;
+    for (std::filesystem::path p = g.folder; !p.empty() && p != root && p != p.parent_path(); p = p.parent_path()) {
+        if (std::filesystem::is_directory(p, ec)) return true;
+    }
+    return false;
+}
+
+// Whose folder it is, for the words: ": the rule for downloads/tv saves to E:\Series", ": Save to
+// is E:\Downloads", or nothing for Download to….
+std::string whose(const Going& g) {
+    if (!g.rule.empty()) return std::format(": the rule for {} saves to {}", g.rule, g.rule_to);
+    if (g.once) return {};
+    return std::format(": Save to is {}", util::path_to_utf8(g.folder));
+}
+
+} // namespace
+
+Plan plan(std::span<const Pick> picks, const Request& r) {
+    Plan out;
+    out.picks.reserve(picks.size());
+    // The login folder a server's paths compare by: the one known now, else the server's kept one.
+    const auto home_for = [&](std::string_view server) {
+        const auto known = r.homes.find(server);
+        const std::string_view now = known == r.homes.end() ? std::string_view{} : std::string_view(known->second);
+        return r.rules == nullptr ? std::string(now) : home_of(*r.rules, server, now);
+    };
+    std::map<std::string, std::string, std::less<>> homes;
+    for (const Pick& p : picks) {
+        if (!homes.contains(p.server)) homes.emplace(p.server, home_for(p.server));
+    }
+    for (const Pick& p : picks) {
+        Planned d{.dest = r.dest, .dir_is_dest = false, .rule = {}, .rule_to = {}, .mapping = r.mapping, .part_of = {}};
+        std::optional<Covering> c;
+        if (!r.once && r.rules != nullptr) c = covering(*r.rules, p.server, p.path, homes.find(p.server)->second);
+        if (c) {
+            const Rule& rule = r.rules->find(p.server)->second.rules[c->index];
+            Folder f = folder_of(rule, c->below, p.folder, r.mapping);
+            // A row of this very pick in the list, begun under other names (Settings → Names since):
+            // its followed folder by those names, so the pick joins that row and its partial file.
+            for (const auto& o : r.live) {
+                if (o.direction != queue_row::Direction::down || o.server != p.server || o.path != p.path ||
+                    o.folder != p.folder || o.mapping == r.mapping) {
+                    continue;
+                }
+                const Folder then = folder_of(rule, c->below, p.folder, o.mapping);
+                Planned as_then = d;
+                as_then.dest = then.dest;
+                as_then.dir_is_dest = then.dir_is_dest;
+                as_then.mapping = o.mapping;
+                const bool numbered = !o.local_name.empty() && local::key(o.dest / "x") == local::key(then.dest / "x");
+                if (numbered || queue_row::key(row_of(p, as_then)) == queue_row::key(o)) {
+                    f = then;
+                    d.mapping = o.mapping;
+                    break;
+                }
+            }
+            d.dest = std::move(f.dest);
+            d.dir_is_dest = f.dir_is_dest;
+            d.rule = rule.folder;
+            d.rule_to = rule.to;
+        }
+        out.picks.push_back(std::move(d));
+    }
+
+    // Picks that land inside one another (SAVETO.md 3.7): the folder picks of this Download and the
+    // folders in the list, by server and canonical path.
+    std::map<std::pair<std::string, std::string>, std::vector<std::size_t>> folders; // -> picks
+    std::map<std::pair<std::string, std::string>, std::vector<std::size_t>> held;    // -> holders
+    std::vector<std::string> at(picks.size());
+    for (std::size_t i = 0; i < picks.size(); ++i) {
+        at[i] = server_files::canonical(picks[i].path, homes.find(picks[i].server)->second);
+        if (picks[i].folder) folders[{picks[i].server, at[i]}].push_back(i);
+    }
+    for (std::size_t h = 0; h < r.holders.size(); ++h) {
+        const auto& row = r.holders[h].row;
+        if (!homes.contains(row.server)) continue; // no pick on its server
+        held[{row.server, server_files::canonical(row.path, homes.find(row.server)->second)}].push_back(h);
+    }
+    for (std::size_t i = 0; i < picks.size(); ++i) {
+        if (folders.empty() && held.empty()) break;
+        const Pick& p = picks[i];
+        Planned& d = out.picks[i];
+        const auto mine = queue_row::key(row_of(p, d));
+        for (const auto& [up, rel] : above(at[i])) {
+            const std::pair<std::string, std::string> where{p.server, std::string(up)};
+            if (const auto it = folders.find(where); it != folders.end()) {
+                for (const std::size_t j : it->second) {
+                    if (j == i) continue;
+                    const auto theirs = queue_row::local_file(row_of(picks[j], out.picks[j]), rel);
+                    if (local::key(theirs) == mine) {
+                        d.part_of = remote_basename(picks[j].path);
+                        break;
+                    }
+                }
+            }
+            if (!d.part_of.empty()) break;
+            const auto it = held.find(where);
+            if (it == held.end()) continue;
+            for (const std::size_t h : it->second) {
+                const Holder& holder = r.holders[h];
+                if (local::key(queue_row::local_file(holder.row, rel)) != mine) continue;
+                // A file it won't fetch (skipped or failed), or a folder holding one: wanted after all.
+                const bool wanted = std::ranges::any_of(holder.not_fetched, [&](const std::string& f) {
+                    return f == rel || (p.folder && f.size() > rel.size() && f.starts_with(rel) && f[rel.size()] == '/');
+                });
+                if (wanted) continue;
+                d.part_of = remote_basename(holder.row.path);
+                break;
+            }
+            if (!d.part_of.empty()) break;
+        }
+    }
+    out.used_save_to = !r.once && std::ranges::any_of(out.picks, [](const Planned& d) { return d.rule.empty() && d.part_of.empty(); });
+    return out;
+}
+
+std::string part_of_text(std::span<const std::pair<std::string, std::string>> left) {
+    constexpr std::size_t shown = 3;
+    // By folder, in the order first named.
+    std::vector<std::pair<std::string, std::vector<std::string>>> by;
+    for (const auto& [name, folder] : left) {
+        auto it = std::ranges::find(by, folder, &std::pair<std::string, std::vector<std::string>>::first);
+        if (it == by.end()) it = by.insert(by.end(), {folder, {}});
+        it->second.push_back(name);
+    }
+    if (by.empty()) return {};
+    std::string out = "Not queued twice: ";
+    for (std::size_t k = 0; k < by.size() && k < shown; ++k) {
+        if (k > 0) out += "; ";
+        out += std::format("{} {} part of {}", names_text(by[k].second), by[k].second.size() == 1 ? "is" : "are", by[k].first);
+    }
+    if (by.size() > shown) out += std::format("; and picks in {} more folders", by.size() - shown);
+    return out + ".";
+}
+
+bool several_folders(std::span<const std::filesystem::path> folders) {
+    std::set<std::filesystem::path::string_type> keys;
+    for (const auto& f : folders) {
+        keys.insert(local::key(f.lexically_normal() / "x")); // "E:\Series\" is E:\Series
+        if (keys.size() > 1) return true;
+    }
+    return false;
+}
+
+std::optional<std::string> unusable(std::span<const Going> folders) {
+    std::map<std::string, bool> there;                   // by drive's name: whether its root is there
+    std::set<std::filesystem::path::string_type> asked; // folders already looked at
+    for (const Going& g : folders) {
+        const auto drive = drive_of(g.folder);
+        if (!drive) continue;
+        auto it = there.find(drive->first);
+        if (it == there.end()) it = there.emplace(drive->first, drive_there(g, drive->second)).first;
+        if (!it->second) {
+            const bool share = drive->first.starts_with('\\');
+            const std::string end = g.rule.empty() ? " Plug the drive in, or choose another folder." : " Plug the drive in, or use Download to….";
+            return std::format("{} {}, so nothing was queued{}.{}", drive->first, share ? "doesn't answer" : "isn't there", whose(g),
+                               share ? "" : end);
+        }
+        // The folder, or the nearest folder above it that is there: one that is a file is in the way.
+        if (!asked.insert(local::key(g.folder)).second) continue;
+        for (std::filesystem::path p = g.folder; !p.empty() && p != drive->second && p != p.parent_path(); p = p.parent_path()) {
+            std::error_code ec;
+            const auto st = std::filesystem::status(p, ec);
+            if (ec || !std::filesystem::exists(st)) continue;
+            if (std::filesystem::is_directory(st)) break;
+            return std::format("{} is a file, not a folder, so nothing was queued{}.", util::path_to_utf8(p), whose(g));
+        }
+    }
+    return std::nullopt;
 }
 
 } // namespace grab::saveto

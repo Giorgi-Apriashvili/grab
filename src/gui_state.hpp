@@ -252,6 +252,13 @@ struct SavedDownload {
     // names it started with. "" grab's look-alikes, as every download saved before 0.28 (since
     // 0.28; written only when set; one local::replace_problem refuses reads as "").
     std::string name_replace = {};
+    // A save-to rule's own folder: its files land in `dest` itself, not dest\<its name>
+    // (queue_row::Row::dir_is_dest; "dirIsDest", since 0.30, written only when set). An older grab
+    // reads the row without it: resumed there, it lands in dest\<its name>.
+    bool dir_is_dest = false;
+    // The folder of the save-to rule that chose `dest`, for showing ("rule", since 0.30, written
+    // only when set); "" Save to or Download to….
+    std::string rule = {};
     bool operator==(const SavedDownload&) const = default;
 };
 

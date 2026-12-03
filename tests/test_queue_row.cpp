@@ -9,9 +9,12 @@
 #include "queue_row.hpp"
 #include "util.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,7 +34,8 @@ queue_row::Row down_row(std::string path, std::filesystem::path dest, std::files
                           .dest = std::move(dest),
                           .local_name = std::move(local_name),
                           .source = {},
-                          .mapping = std::move(mapping)};
+                          .mapping = std::move(mapping),
+                          .dir_is_dest = false};
 }
 
 queue_row::Row up_row(std::string server, std::string path, std::filesystem::path source, bool folder = false) {
@@ -42,7 +46,16 @@ queue_row::Row up_row(std::string server, std::string path, std::filesystem::pat
                           .dest = {},
                           .local_name = {},
                           .source = std::move(source),
-                          .mapping = {}};
+                          .mapping = {},
+                          .dir_is_dest = false};
+}
+
+// A folder download row; `own`: a save-to rule's own folder, into `dest` itself.
+queue_row::Row folder_row(std::string path, std::filesystem::path dest, bool own = false) {
+    auto r = down_row(std::move(path), std::move(dest));
+    r.folder = true;
+    r.dir_is_dest = own;
+    return r;
 }
 
 } // namespace
@@ -225,4 +238,119 @@ TEST_CASE("queue rows: a download added to the list takes a row's starting names
     p = queue_row::place(down_row("/srv/x.mkv", dest), {up_row("Main", "/srv/x.mkv", "C:\\D\\x.mkv")});
     CHECK(p.local_name.empty());
     CHECK_FALSE(p.twin);
+}
+
+TEST_CASE("queue rows: a save-to rule's own folder downloaded writes into the rule's target itself (dir_is_dest)") {
+    // downloads/tv by its rule to E:\Series: its contents go into E:\Series, not E:\Series\tv.
+    const auto own = folder_row("downloads/tv", "E:\\Series", true);
+    CHECK(queue_row::local_of(own) == std::filesystem::path("E:\\Series"));
+    CHECK(queue_row::local_file(own, "Lioness S03/ep08.mkv") == std::filesystem::path("E:\\Series\\Lioness S03\\ep08.mkv"));
+    CHECK(queue_row::local_file(own, "a.mkv", "a (2).mkv") == std::filesystem::path("E:\\Series\\a (2).mkv"));
+    // Without the flag, as every folder: DEST\<its name>.
+    CHECK(queue_row::local_of(folder_row("downloads/tv", "E:\\Series")) == std::filesystem::path("E:\\Series\\tv"));
+    // One place however it is spelled, and the same as a folder named Series downloaded into E:\.
+    CHECK(queue_row::key(own) == queue_row::key(folder_row("downloads/tv", "e:\\SERIES\\", true)));
+    CHECK(queue_row::key(own) == queue_row::key(folder_row("/srv/Series", "E:\\")));
+    CHECK(queue_row::key(own) != queue_row::key(folder_row("downloads/tv", "E:\\Series")));
+    // A drive's root as the target.
+    CHECK(queue_row::local_file(folder_row("downloads/tv", "E:\\", true), "x.mkv") == std::filesystem::path("E:\\x.mkv"));
+    // A file is never one: it lands under its name.
+    auto file = down_row("downloads/tv/a.mkv", "E:\\Series");
+    file.dir_is_dest = true;
+    CHECK(queue_row::local_of(file) == std::filesystem::path("E:\\Series\\a.mkv"));
+
+    // Never numbered, though another row lands there: overlaps keeps the two apart. The same pick
+    // into the same target joins its row.
+    auto p = queue_row::place(own, {folder_row("/srv/Series", "E:\\")});
+    CHECK(p.local_name.empty());
+    CHECK_FALSE(p.twin);
+    p = queue_row::place(own, {folder_row("downloads/tv", "e:\\series", true)});
+    CHECK(p.twin);
+    CHECK(p.local_name.empty());
+    // A numbered row of the same pick in that folder isn't it: that one writes in E:\Series\tv (2).
+    auto numbered = folder_row("downloads/tv", "E:\\Series");
+    numbered.local_name = "tv (2)";
+    p = queue_row::place(own, {numbered});
+    CHECK_FALSE(p.twin);
+    CHECK(p.local_name.empty());
+}
+
+TEST_CASE("queue rows: rows that write in one place overlap: the same key, or a file or folder inside another's folder") {
+    // The same file however its folder is spelled.
+    CHECK(queue_row::overlaps(down_row("/a/x.bin", "D:\\Media\\"), down_row("/b/x.bin", "d:\\media")));
+    // A file in a folder row's directory (ep08.mkv by a rule into E:\Series\Lioness S03, and the
+    // Lioness S03 folder downloaded into E:\Series), either way round; deeper too.
+    const auto season = folder_row("/srv/tv/Lioness S03", "E:\\Series");
+    const auto ep = down_row("/srv/tv/Lioness S03/ep08.mkv", "E:\\Series\\Lioness S03");
+    CHECK(queue_row::overlaps(ep, season));
+    CHECK(queue_row::overlaps(season, ep));
+    CHECK(queue_row::overlaps(down_row("/x/deep.mkv", "E:\\Series\\Lioness S03\\Extras\\2"), season));
+    // A folder in a folder.
+    CHECK(queue_row::overlaps(folder_row("/srv/tv/Lioness S03/Extras", "E:\\Series\\Lioness S03"), season));
+    CHECK(queue_row::overlaps(folder_row("/srv/tv", "E:\\Series", true), season));
+    // By whole names: tv2 isn't inside tv, and two files side by side don't meet.
+    CHECK_FALSE(queue_row::overlaps(down_row("/a/f.mkv", "E:\\X\\tv2"), folder_row("/srv/tv", "E:\\X")));
+    CHECK_FALSE(queue_row::overlaps(down_row("/a/f.mkv", "E:\\X"), down_row("/a/g.mkv", "E:\\X")));
+    CHECK_FALSE(queue_row::overlaps(down_row("/a/tv.mkv", "E:\\X"), folder_row("/srv/tv", "E:\\X")));
+    // Case and a separator at the end don't matter, as Windows compares names.
+    CHECK(queue_row::overlaps(down_row("/a/ep08.mkv", "e:\\series\\lioness s03\\"), season));
+    CHECK(queue_row::overlaps(down_row("/a/ep08.mkv", "E:/Series/Lioness S03"), season));
+    // A rule's own folder against a file in its target, and not one beside it.
+    const auto own = folder_row("downloads/tv", "E:\\Series\\", true);
+    CHECK(queue_row::overlaps(down_row("/x/a.mkv", "E:\\Series"), own));
+    CHECK(queue_row::overlaps(own, down_row("/x/a.mkv", "e:\\series\\Show A")));
+    CHECK_FALSE(queue_row::overlaps(down_row("/x/a.mkv", "E:\\Series2"), own));
+    CHECK_FALSE(queue_row::overlaps(down_row("/x/a.mkv", "E:\\"), own));
+    // Two drives.
+    CHECK_FALSE(queue_row::overlaps(down_row("/a/ep08.mkv", "D:\\Series\\Lioness S03"), season));
+    // An upload meets only an upload of its own place on the server, never a download's folder.
+    CHECK_FALSE(queue_row::overlaps(up_row("Main", "/srv/tv/Lioness S03/a.mkv", "E:\\Series\\Lioness S03\\a.mkv"), season));
+    CHECK(queue_row::overlaps(up_row("Main", "/srv/x.mkv", "C:\\a\\x.mkv"), up_row("Main", "/srv/x.mkv", "D:\\b\\x.mkv")));
+    CHECK_FALSE(queue_row::overlaps(up_row("Main", "/srv/x", "C:\\x", true), up_row("Main", "/srv/x/y.mkv", "C:\\x\\y.mkv")));
+}
+
+TEST_CASE("queue rows: which rows write a file, so cancelling another row leaves its partial download for them") {
+    // ep08.mkv by a rule into E:\Series\Lioness S03, and the Lioness S03 folder into E:\Series:
+    // each writes the other's file.
+    const std::filesystem::path ep08 = R"(E:\Series\Lioness S03\ep08.mkv)";
+    const auto season = folder_row("/srv/tv/Lioness S03", "E:\\Series");
+    CHECK(queue_row::writes(down_row("/srv/tv/Lioness S03/ep08.mkv", "E:\\Series\\Lioness S03"), ep08));
+    CHECK(queue_row::writes(season, ep08));
+    CHECK(queue_row::writes(season, "e:\\series\\lioness s03\\Extras\\x.mkv"));
+    CHECK(queue_row::writes(folder_row("downloads/tv", "E:\\Series\\", true), ep08));
+    // Not a file beside it, another name, a folder named alike by whole names, or another drive.
+    CHECK_FALSE(queue_row::writes(down_row("/srv/tv/Lioness S03/ep09.mkv", "E:\\Series\\Lioness S03"), ep08));
+    CHECK_FALSE(queue_row::writes(folder_row("/srv/tv/Lioness", "E:\\Series"), ep08));
+    CHECK_FALSE(queue_row::writes(folder_row("/srv/tv/Lioness S03", "D:\\Series"), ep08));
+    // An upload never writes on this PC.
+    CHECK_FALSE(queue_row::writes(up_row("Main", "/srv/tv/Lioness S03/ep08.mkv", ep08), ep08));
+}
+
+TEST_CASE("queue rows: a queued row waits while a running row writes where it would, and starts once that one is through") {
+    const auto season = folder_row("/srv/tv/Lioness S03", "E:\\Series");
+    const auto ep = down_row("/srv/tv/Lioness S03/ep08.mkv", "E:\\Series\\Lioness S03");
+    const auto other = down_row("/srv/film/F.mkv", "E:\\Movies");
+    // The queued rows in order, and the one running (if any).
+    const auto start = [](const std::vector<queue_row::Row>& queued, const std::optional<queue_row::Row>& running,
+                          const std::function<bool(std::size_t)>& allowed = {}) {
+        const std::span<const queue_row::Row> runs = running ? std::span<const queue_row::Row>(&*running, 1) : std::span<const queue_row::Row>{};
+        return queue_row::next_free(queued.size(), allowed, [&](std::size_t k) { return queued[k]; }, runs);
+    };
+    // The file inside the running folder waits; the row behind it, writing elsewhere, goes first.
+    CHECK(start({ep}, {season}) == std::nullopt);
+    CHECK(start({ep, other}, {season}) == std::optional<std::size_t>(1));
+    // The folder waits while a file of its runs, and either goes once nothing runs there.
+    CHECK(start({season}, {ep}) == std::nullopt);
+    CHECK(start({ep, season}, {}) == std::optional<std::size_t>(0));
+    CHECK(start({season}, {other}) == std::optional<std::size_t>(0));
+    // A rule's own folder and a file in its target, from another server too.
+    auto from_main2 = down_row("/elsewhere/ep01.mkv", "E:\\Series\\Show A");
+    from_main2.server = "Main2";
+    CHECK(start({from_main2}, {folder_row("downloads/tv", "E:\\Series", true)}) == std::nullopt);
+    // What the window allows (its server's connections) is asked first; none allowed: none starts.
+    CHECK(start({ep, other}, {}, [](std::size_t k) { return k == 1; }) == std::optional<std::size_t>(1));
+    CHECK(start({ep, other}, {}, [](std::size_t) { return false; }) == std::nullopt);
+    CHECK(start({}, {season}) == std::nullopt);
+    // The same file into the same place, as before: one at a time.
+    CHECK(start({down_row("/b/x.bin", "d:\\media")}, {down_row("/a/x.bin", "D:\\Media\\")}) == std::nullopt);
 }

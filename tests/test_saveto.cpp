@@ -5,7 +5,9 @@
 // with a server's rules, and how rules follow grab's own renames and moves. Every path is made up.
 
 #include "json.hpp"
+#include "local_name.hpp"
 #include "pins.hpp"
+#include "queue_row.hpp"
 #include "saveto.hpp"
 #include "server_files.hpp"
 #include "util.hpp"
@@ -14,6 +16,7 @@
 
 #include <windows.h> // IWYU pragma: keep (umbrella header for the Win32 API)
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <expected>
@@ -27,6 +30,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -529,4 +533,290 @@ TEST_CASE("save-to rules: where a path is after grab's moves (pins::moved_path, 
     const auto canon = pins::ready(more, "/home/u");
     CHECK(canon == std::vector<pins::Ready>{{.from = "/home/u/a", .to = "z/a"}, {.from = "/home/u/a/b", .to = "q"}});
     CHECK(pins::moved_path("a/b/c", "/home/u", std::span<const pins::Ready>(canon)) == std::optional<std::string>("q/c"));
+}
+
+// ---- downloads by rule (chunk 1b) -----------------------------------------------------------------
+
+namespace {
+
+using Folder = saveto::Folder;
+namespace fs = std::filesystem;
+
+saveto::Pick pick(std::string path, bool folder = false, std::string server = "Main") {
+    return saveto::Pick{.server = std::move(server), .path = std::move(path), .folder = folder};
+}
+
+saveto::Request request(const Rules* rules, fs::path dest = "C:\\Downloads", bool once = false) {
+    return saveto::Request{.dest = std::move(dest), .once = once, .rules = rules, .homes = {}, .mapping = {}, .live = {}, .holders = {}};
+}
+
+queue_row::Row row(std::string path, fs::path dest, bool folder = false, std::string server = "Main", bool own = false) {
+    return queue_row::Row{.direction = queue_row::Direction::down,
+                          .folder = folder,
+                          .server = std::move(server),
+                          .path = std::move(path),
+                          .dest = std::move(dest),
+                          .local_name = {},
+                          .source = {},
+                          .mapping = {},
+                          .dir_is_dest = own};
+}
+
+// Each planned pick as (folder, dir_is_dest, rule, part_of).
+std::vector<std::tuple<std::string, bool, std::string, std::string>> shown(const saveto::Plan& p) {
+    std::vector<std::tuple<std::string, bool, std::string, std::string>> out;
+    for (const auto& d : p.picks) out.emplace_back(util::path_to_utf8(d.dest), d.dir_is_dest, d.rule, d.part_of);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("save-to rules: a pick under a rule lands below its target as on the server (decision 1), the rule's own folder into it") {
+    const Rule tv = rule("downloads/tv", "E:\\Series");
+    // SAVETO.md 3.3's table: a file and a folder in the rule's folder, a file in a subfolder, a deep
+    // file, and the rule's own folder (its contents into the target).
+    CHECK(saveto::folder_of(tv, "Show.S01E01.mkv", false) == Folder{.dest = "E:\\Series", .dir_is_dest = false});
+    CHECK(saveto::folder_of(tv, "Lioness S03", true) == Folder{.dest = "E:\\Series", .dir_is_dest = false});
+    CHECK(saveto::folder_of(tv, "Lioness S03/ep08.mkv", false) == Folder{.dest = "E:\\Series\\Lioness S03", .dir_is_dest = false});
+    CHECK(saveto::folder_of(tv, "a/b/c.mkv", false) == Folder{.dest = "E:\\Series\\a\\b", .dir_is_dest = false});
+    CHECK(saveto::folder_of(tv, "a/b", true) == Folder{.dest = "E:\\Series\\a", .dir_is_dest = false});
+    CHECK(saveto::folder_of(tv, "", true) == Folder{.dest = "E:\\Series", .dir_is_dest = true});
+    CHECK(saveto::folder_of(tv, "", false) == Folder{.dest = "E:\\Series", .dir_is_dest = false}); // a file there now
+    CHECK(saveto::folder_of(rule("tv", "E:\\"), "S/x.mkv", false) == Folder{.dest = "E:\\S", .dir_is_dest = false});
+
+    // Followed names as Windows can have them, by the download's mapping (as a folder download's
+    // subfolders): look-alikes or the Names character, a device name and an 8.3 shape with "_".
+    CHECK(saveto::folder_of(tv, "Q: A?/e.mkv", false).dest == fs::path(L"E:\\Series\\Q\uFF1A A\uFF1F"));
+    CHECK(saveto::folder_of(tv, "Q: A?/e.mkv", false, local::Mapping{.replace = "_"}).dest == fs::path("E:\\Series\\Q_ A_"));
+    CHECK(saveto::folder_of(tv, "CON/e.mkv", false).dest == fs::path("E:\\Series\\CON_"));
+    CHECK(saveto::folder_of(tv, "REPORT~1.DOC/e.mkv", false).dest == fs::path("E:\\Series\\REPORT~1_.DOC"));
+    // Nothing a server names climbs out of the target: "..", "C:" and "\" are plain names there.
+    CHECK(saveto::folder_of(tv, "../e.mkv", false).dest == fs::path(L"E:\\Series\\\uFF0E\uFF0E"));
+    CHECK(saveto::folder_of(tv, "C:/e.mkv", false).dest == fs::path(L"E:\\Series\\C\uFF1A"));
+    CHECK(saveto::folder_of(tv, "..\\..\\x/e.mkv", false).dest == fs::path(L"E:\\Series\\..\uFF3C..\uFF3Cx"));
+    // A path that climbs out of the rule's folder isn't under it at all: Save to (canonical).
+    const Rules rules{{"Main", Server{.home = {}, .rules = {tv}}}};
+    const auto r = request(&rules);
+    const auto climbed = saveto::plan(std::vector{pick("downloads/tv/../../etc/x.mkv")}, r);
+    CHECK(shown(climbed) == decltype(shown(climbed)){{"C:\\Downloads", false, "", ""}});
+
+    // Following subfolders makes paths longer: a deep tree meets the long-path check (util::too_long,
+    // which every target goes through before anything is written) sooner.
+    std::string deep;
+    for (int i = 0; i < 20; ++i) deep += std::format("folder number {:02}/", i);
+    const auto lands = saveto::folder_of(tv, deep + "ep.mkv", false);
+    CHECK(util::too_long(lands.dest / "ep.mkv", 0, false).has_value());
+    CHECK_FALSE(util::too_long(lands.dest / "ep.mkv", 0, true).has_value());
+}
+
+TEST_CASE("save-to rules: each pick's folder: Download to… beats rules, the deepest rule beats Save to, a pick under none keeps Save to") {
+    Rules rules{{"Main", Server{.home = {}, .rules = {rule("downloads/tv", "E:\\Series"), rule("downloads/tv/anime", "E:\\Anime")}}}};
+    const std::vector picks{pick("downloads/tv/Lioness S03/ep08.mkv"), pick("downloads/tv/anime/x/y.mkv"), pick("downloads/film/F.mkv"),
+                            pick("downloads", true), pick("downloads/tv/Show A", true)};
+    auto p = saveto::plan(picks, request(&rules));
+    CHECK(shown(p) == decltype(shown(p)){{"E:\\Series\\Lioness S03", false, "downloads/tv", ""},
+                                         {"E:\\Anime\\x", false, "downloads/tv/anime", ""},
+                                         {"C:\\Downloads", false, "", ""},
+                                         // a folder above a rule's goes whole to Save to
+                                         {"C:\\Downloads", false, "", ""},
+                                         {"E:\\Series", false, "downloads/tv", ""}});
+    CHECK(p.picks[0].rule_to == "E:\\Series");
+    CHECK(p.used_save_to); // remembered: a pick went to Save to
+    // The rule's own folder: into its target; the deeper rule's own folder into its own.
+    p = saveto::plan(std::vector{pick("downloads/tv", true), pick("downloads/tv/anime", true)}, request(&rules));
+    CHECK(shown(p) == decltype(shown(p)){{"E:\\Series", true, "downloads/tv", ""}, {"E:\\Anime", true, "downloads/tv/anime", ""}});
+
+    // Every pick by a rule: Save to isn't used, so the Download doesn't remember it.
+    p = saveto::plan(std::vector{pick("downloads/tv/a.mkv"), pick("downloads/tv/anime/b.mkv")}, request(&rules));
+    CHECK_FALSE(p.used_save_to);
+    // Download to… (once): every pick into its folder as it is, no rule, nothing remembered.
+    p = saveto::plan(picks, request(&rules, "D:\\Once", true));
+    for (const auto& d : p.picks) {
+        CHECK(d.dest == fs::path("D:\\Once"));
+        CHECK_FALSE(d.dir_is_dest);
+        CHECK(d.rule.empty());
+    }
+    CHECK_FALSE(p.used_save_to);
+    // No rules at all: Save to, as before rules.
+    p = saveto::plan(picks, request(nullptr));
+    CHECK(std::ranges::all_of(p.picks, [](const saveto::Planned& d) { return d.dest == fs::path("C:\\Downloads") && d.rule.empty(); }));
+
+    // All servers: each pick by its own server's rules (Main2 has none here: Save to).
+    p = saveto::plan(std::vector{pick("downloads/tv/a.mkv"), pick("downloads/tv/a.mkv", false, "Main2")}, request(&rules));
+    CHECK(shown(p) == decltype(shown(p)){{"E:\\Series", false, "downloads/tv", ""}, {"C:\\Downloads", false, "", ""}});
+    CHECK(p.used_save_to);
+    rules["Main2"] = Server{.home = {}, .rules = {rule("downloads/tv", "F:\\TV")}};
+    p = saveto::plan(std::vector{pick("downloads/tv/a.mkv"), pick("downloads/tv/a.mkv", false, "Main2")}, request(&rules));
+    CHECK(shown(p) == decltype(shown(p)){{"E:\\Series", false, "downloads/tv", ""}, {"F:\\TV", false, "downloads/tv", ""}});
+    CHECK_FALSE(p.used_save_to);
+
+    // A hit spelled from "/" under a rule made as a relative folder: by the login folder known now,
+    // else the one kept with the rules; with neither they don't meet.
+    const std::vector abs{pick("/home/u/downloads/tv/S/x.mkv")};
+    CHECK(shown(saveto::plan(abs, request(&rules)))[0] == std::tuple<std::string, bool, std::string, std::string>{"C:\\Downloads", false, "", ""});
+    auto known = request(&rules);
+    known.homes = {{"Main", "/home/u"}};
+    CHECK(saveto::plan(abs, known).picks[0].dest == fs::path("E:\\Series\\S"));
+    rules["Main"].home = "/home/u";
+    CHECK(saveto::plan(abs, request(&rules)).picks[0].dest == fs::path("E:\\Series\\S"));
+}
+
+TEST_CASE("save-to rules: a pick keeps the names its row in the list started with, its followed folder too, so it joins that row") {
+    const Rules rules{{"Main", Server{.home = {}, .rules = {rule("downloads/tv", "E:\\Series")}}}};
+    const local::Mapping under{.replace = "_"};
+    // Begun under the look-alikes into E:\Series\Q： A？; Settings → Names says '_' now.
+    const auto begun = row("downloads/tv/Q: A?/e:1.mkv", fs::path(L"E:\\Series\\Q\uFF1A A\uFF1F"));
+    auto r = request(&rules);
+    r.mapping = under;
+    const std::vector picks{pick("downloads/tv/Q: A?/e:1.mkv")};
+    // Without that row: today's names, a folder of its own.
+    auto p = saveto::plan(picks, r);
+    CHECK(p.picks[0].dest == fs::path("E:\\Series\\Q_ A_"));
+    CHECK(p.picks[0].mapping == under);
+    // With it: the row's names and folder, so placing it finds the row (its partial file goes on).
+    r.live = {begun};
+    p = saveto::plan(picks, r);
+    CHECK(p.picks[0].dest == begun.dest);
+    CHECK(p.picks[0].mapping == local::Mapping{});
+    const auto placed = queue_row::place(queue_row::Row{.direction = queue_row::Direction::down,
+                                                        .folder = false,
+                                                        .server = "Main",
+                                                        .path = picks[0].path,
+                                                        .dest = p.picks[0].dest,
+                                                        .local_name = {},
+                                                        .source = {},
+                                                        .mapping = p.picks[0].mapping,
+                                                        .dir_is_dest = false},
+                                         r.live);
+    CHECK(placed.twin);
+    // A row of another pick, or another server's, keeps nothing for it.
+    r.live = {row("downloads/tv/Q: A?/other.mkv", begun.dest), row("downloads/tv/Q: A?/e:1.mkv", begun.dest, false, "Main2")};
+    CHECK(saveto::plan(picks, r).picks[0].mapping == under);
+}
+
+TEST_CASE("save-to rules: a pick that lands where a folder of the same Download or one in the list puts it isn't queued twice") {
+    const Rules rules{{"Main", Server{.home = {}, .rules = {rule("downloads/tv", "E:\\Series")}}},
+                      {"Main2", Server{.home = {}, .rules = {rule("downloads/tv", "F:\\TV")}}}};
+    const auto season = pick("downloads/tv/Lioness S03", true);
+    const auto ep = pick("downloads/tv/Lioness S03/ep08.mkv");
+    // ep08.mkv picked with the folder that holds it: E:\Series\Lioness S03\ep08.mkv either way.
+    auto p = saveto::plan(std::vector{ep, season}, request(&rules));
+    CHECK(shown(p) == decltype(shown(p)){{"E:\\Series\\Lioness S03", false, "downloads/tv", "Lioness S03"},
+                                         {"E:\\Series", false, "downloads/tv", ""}});
+    // Deeper, and a folder inside a folder; the rule's own folder holds them all.
+    p = saveto::plan(std::vector{pick("downloads/tv/Lioness S03/Extras", true), pick("downloads/tv/Lioness S03/Extras/a/b.mkv"),
+                                 pick("downloads/tv", true)},
+                     request(&rules));
+    CHECK(shown(p) == decltype(shown(p)){{"E:\\Series\\Lioness S03", false, "downloads/tv", "tv"},
+                                         {"E:\\Series\\Lioness S03\\Extras\\a", false, "downloads/tv", "Extras"},
+                                         {"E:\\Series", true, "downloads/tv", ""}});
+    // Land apart: Download to… puts the file beside the folder, not in it; Save to likewise.
+    p = saveto::plan(std::vector{ep, season}, request(&rules, "D:\\Once", true));
+    CHECK(shown(p) == decltype(shown(p)){{"D:\\Once", false, "", ""}, {"D:\\Once", false, "", ""}});
+    CHECK(saveto::plan(std::vector{pick("x/S/e.mkv"), pick("x/S", true)}, request(&rules)).picks[0].part_of.empty());
+    // Another server's folder of the same name, another server's rule: apart.
+    p = saveto::plan(std::vector{ep, pick("downloads/tv/Lioness S03", true, "Main2")}, request(&rules));
+    CHECK(p.picks[0].part_of.empty());
+    CHECK(p.picks[0].dest == fs::path("E:\\Series\\Lioness S03"));
+
+    // A folder download in the list (queued, running or paused) holds it too: by the rule, or the
+    // rule's own folder; and as the server spells it from "/" with the login folder known.
+    auto r = request(&rules);
+    r.holders = {saveto::Holder{.row = row("downloads/tv/Lioness S03", "E:\\Series", true), .not_fetched = {}}};
+    CHECK(shown(saveto::plan(std::vector{ep}, r)) == decltype(shown(p)){{"E:\\Series\\Lioness S03", false, "downloads/tv", "Lioness S03"}});
+    r.holders = {saveto::Holder{.row = row("downloads/tv", "E:\\Series", true, "Main", true), .not_fetched = {}}};
+    CHECK(saveto::plan(std::vector{ep, season}, r).picks[1].part_of == "tv");
+    r.holders = {saveto::Holder{.row = row("/home/u/downloads/tv/Lioness S03", "E:\\Series", true), .not_fetched = {}}};
+    CHECK(saveto::plan(std::vector{ep}, r).picks[0].part_of.empty());
+    r.homes = {{"Main", "/home/u"}};
+    CHECK(saveto::plan(std::vector{ep}, r).picks[0].part_of == "Lioness S03");
+    // Not one it won't fetch (skipped or failed: picked again, it's wanted), nor a folder holding one.
+    r.holders[0].not_fetched = {"ep08.mkv"};
+    CHECK(saveto::plan(std::vector{ep}, r).picks[0].part_of.empty());
+    r.holders[0].not_fetched = {"Extras/a.mkv"};
+    p = saveto::plan(std::vector{ep, pick("downloads/tv/Lioness S03/Extras", true), pick("downloads/tv/Lioness S03/Extra", true)}, r);
+    CHECK(p.picks[0].part_of == "Lioness S03");
+    CHECK(p.picks[1].part_of.empty());
+    CHECK(p.picks[2].part_of == "Lioness S03"); // Extra isn't Extras
+    // Not where the folder in the list writes elsewhere (Save to, before the rule was made).
+    r.holders = {saveto::Holder{.row = row("downloads/tv/Lioness S03", "C:\\Downloads", true), .not_fetched = {}}};
+    CHECK(saveto::plan(std::vector{ep}, r).picks[0].part_of.empty());
+    // A pick of Save to that is left out doesn't make the Download remember Save to: here a rule's
+    // own folder queued into C:\Downloads before that rule went, and a file of it picked now.
+    r.holders = {saveto::Holder{.row = row("x", "C:\\Downloads", true, "Main", true), .not_fetched = {}}};
+    p = saveto::plan(std::vector{pick("x/e.mkv"), ep}, r);
+    CHECK(shown(p) == decltype(shown(p)){{"C:\\Downloads", false, "", "x"}, {"E:\\Series\\Lioness S03", false, "downloads/tv", ""}});
+    CHECK_FALSE(p.used_save_to);
+    // Under a flat Save to a file never lands inside its folder's download: both queued.
+    r.holders = {saveto::Holder{.row = row("x/S", "C:\\Downloads", true), .not_fetched = {}}};
+    p = saveto::plan(std::vector{pick("x/S/e.mkv")}, r);
+    CHECK(p.picks[0].part_of.empty());
+    CHECK(p.used_save_to);
+}
+
+TEST_CASE("save-to rules: the banner names the picks left out as part of a folder") {
+    using Left = std::vector<std::pair<std::string, std::string>>;
+    CHECK(saveto::part_of_text(Left{}).empty());
+    CHECK(saveto::part_of_text(Left{{"ep08.mkv", "Lioness S03"}}) == "Not queued twice: ep08.mkv is part of Lioness S03.");
+    CHECK(saveto::part_of_text(Left{{"ep08.mkv", "Lioness S03"}, {"x.mkv", "Film"}, {"ep09.mkv", "Lioness S03"}}) ==
+          "Not queued twice: ep08.mkv and ep09.mkv are part of Lioness S03; x.mkv is part of Film.");
+    CHECK(saveto::part_of_text(Left{{"a", "S"}, {"b", "S"}, {"c", "S"}, {"d", "S"}, {"e", "S"}}) ==
+          "Not queued twice: a, b, c and 2 more are part of S.");
+    CHECK(saveto::part_of_text(Left{{"a", "S"}, {"b", "S"}, {"c", "S"}}) == "Not queued twice: a, b and c are part of S.");
+    CHECK(saveto::part_of_text(Left{{"a", "1"}, {"b", "2"}, {"c", "3"}, {"d", "4"}, {"e", "5"}}) ==
+          "Not queued twice: a is part of 1; b is part of 2; c is part of 3; and picks in 2 more folders.");
+}
+
+TEST_CASE("save-to rules: a Download to a drive that isn't there, or to a file, is refused before anything is queued") {
+    const Dir d("grab-test-saveto-drives");
+    const fs::path base = d.dir;
+    {
+        std::ofstream(base / "Series.txt") << "x";
+    }
+    using Going = saveto::Going;
+    // A drive letter with nothing behind it here.
+    const auto missing = [] {
+        for (char c = 'Z'; c >= 'D'; --c) {
+            std::error_code ec;
+            if (!fs::exists(util::path_from_utf8(std::format("{}:\\", c)), ec)) return std::string(1, c);
+        }
+        return std::string();
+    }();
+    REQUIRE_FALSE(missing.empty());
+    // A folder that isn't there yet on a drive that is: made when the download starts.
+    CHECK_FALSE(saveto::unusable(std::vector{Going{.folder = base / "new" / "deeper", .rule = {}, .rule_to = {}, .once = false}}));
+    CHECK_FALSE(saveto::unusable(std::vector<Going>{}));
+    // An unplugged drive: whose folder it is, in the window's words; checked for every folder.
+    const fs::path gone = util::path_from_utf8(missing + ":\\Series\\Lioness S03");
+    const std::vector folders{Going{.folder = base, .rule = {}, .rule_to = {}, .once = false},
+                              Going{.folder = gone, .rule = "downloads/tv", .rule_to = missing + ":\\Series", .once = false}};
+    CHECK(saveto::unusable(folders) ==
+          std::optional<std::string>(std::format("{0}: isn't there, so nothing was queued: the rule for downloads/tv saves to {0}:\\Series. "
+                                                 "Plug the drive in, or use Download to….",
+                                                 missing)));
+    CHECK(saveto::unusable(std::vector{Going{.folder = util::path_from_utf8(missing + ":\\Downloads"), .rule = {}, .rule_to = {}, .once = false}}) ==
+          std::optional<std::string>(std::format("{0}: isn't there, so nothing was queued: Save to is {0}:\\Downloads. "
+                                                 "Plug the drive in, or choose another folder.",
+                                                 missing)));
+    CHECK(saveto::unusable(std::vector{Going{.folder = util::path_from_utf8(missing + ":\\x"), .rule = {}, .rule_to = {}, .once = true}}) ==
+          std::optional<std::string>(std::format("{}: isn't there, so nothing was queued. Plug the drive in, or choose another folder.", missing)));
+    // A folder that is a file, or lies below one.
+    const std::string file = util::path_to_utf8(base / "Series.txt");
+    CHECK(saveto::unusable(std::vector{Going{.folder = base / "Series.txt", .rule = "tv", .rule_to = file, .once = false}}) ==
+          std::optional<std::string>(std::format("{0} is a file, not a folder, so nothing was queued: the rule for tv saves to {0}.", file)));
+    CHECK(saveto::unusable(std::vector{Going{.folder = base / "Series.txt" / "S03", .rule = {}, .rule_to = {}, .once = false}}) ==
+          std::optional<std::string>(
+              std::format("{} is a file, not a folder, so nothing was queued: Save to is {}.", file, util::path_to_utf8(base / "Series.txt" / "S03"))));
+}
+
+TEST_CASE("save-to rules: the existing-file question names each file's folder only when the picks go to more than one") {
+    using Paths = std::vector<fs::path>;
+    CHECK_FALSE(saveto::several_folders(Paths{}));
+    CHECK_FALSE(saveto::several_folders(Paths{"E:\\Series"}));
+    // One folder however it is spelled: Save to typed with a separator at the end, and a rule's.
+    CHECK_FALSE(saveto::several_folders(Paths{"E:\\Series\\", "E:\\Series", "e:/series", "E:\\SERIES\\"}));
+    CHECK_FALSE(saveto::several_folders(Paths{"E:\\", "e:/"}));
+    CHECK(saveto::several_folders(Paths{"E:\\Series", "E:\\Series\\Lioness S03"}));
+    CHECK(saveto::several_folders(Paths{"E:\\Series", "D:\\Series"}));
+    CHECK(saveto::several_folders(Paths{"E:\\Series", "E:\\Series2"}));
 }

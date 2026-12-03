@@ -433,7 +433,8 @@ void App::run_upload_file(const std::shared_ptr<Item>& item, const std::stop_tok
                           .modified = r.clash->remote_mtime,
                           .mine = existing::Local{.size = r.clash->local_size, .modified = r.clash->local_mtime},
                           .kind = std::string(upload::kind_name(*r.clash)),
-                          .index = 0}},
+                          .index = 0,
+                          .folder = {}}},
                    1, taken);
         return;
     }
@@ -622,7 +623,8 @@ void App::run_upload_folder(const std::shared_ptr<Item>& item, const std::stop_t
                                   .modified = c.remote_mtime,
                                   .mine = existing::Local{.size = c.local_size, .modified = c.local_mtime},
                                   .kind = std::string(upload::kind_name(c)),
-                                  .index = w.index});
+                                  .index = w.index,
+                                  .folder = {}});
         }
         ask_upload(*item, std::move(asked), taken.count, taken);
     } else if (const auto o = folder::outcome(item->tree); o.failed > 0) {

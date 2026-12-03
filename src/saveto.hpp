@@ -13,7 +13,9 @@
 // In code this is "saveto"; the window's words say "save-to rule" (the speed schedule's rules are
 // schedule::Rule).
 
+#include "local_name.hpp"
 #include "pins.hpp"
+#include "queue_row.hpp"
 
 #include <cstddef>
 #include <expected>
@@ -24,6 +26,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace grab::saveto {
@@ -169,5 +172,97 @@ bool forget_server(Rules& rules, std::string_view server);
 // as pins::follow (pins::moved_path), its target kept. Two rules that end at one folder keep the
 // earlier. A copy moves nothing, and a delete keeps every rule. Whether a rule changed.
 bool follow(Rules& rules, std::string_view server, std::string_view home, std::span<const pins::Moved> moves);
+
+// ---- downloads by rule (SAVETO.md 3.3, 3.7) -----------------------------------------------------
+
+// Where a pick under a rule lands (decision 1: the server's folders below the rule's are followed):
+// the folder on this PC it goes into, under its own name as anywhere (a file as the file, a folder
+// as a folder with its tree). The rule's target with the pick's folders between the rule's folder
+// and the pick, each name as `mapping` makes it for Windows (local::relative: nothing a server
+// names climbs out of the target); the rule's own folder downloaded (a folder, `below` empty) is
+// the target itself, its contents in it (`dir_is_dest`). `below`: the pick's path below the rule's
+// folder (Covering::below).
+struct Folder {
+    std::filesystem::path dest;
+    bool dir_is_dest = false;
+    bool operator==(const Folder&) const = default;
+};
+[[nodiscard]] Folder folder_of(const Rule& rule, std::string_view below, bool is_dir, const local::Mapping& mapping = {});
+
+// One pick of a Download: a server file or folder (grab's form) on its server.
+struct Pick {
+    std::string server;
+    std::string path;
+    bool folder = false;
+};
+// A folder download in the list, queued, running or paused (a failed or finished one fetches
+// nothing more): its row, and the files it won't fetch (skipped or failed, relative to it as the
+// server names them), which picked again are wanted after all.
+struct Holder {
+    queue_row::Row row;
+    std::vector<std::string> not_fetched = {};
+};
+// What a Download goes by.
+struct Request {
+    std::filesystem::path dest; // Save to, or Download to…'s folder
+    // Download to… (or "This time"): every pick into `dest` as it is, whatever the rules.
+    bool once = false;
+    const Rules* rules = nullptr;
+    // The login folder each server's rules match by now (the window's, once Browse asked), by server.
+    std::map<std::string, std::string, std::less<>> homes = {};
+    local::Mapping mapping = {}; // the names Settings gives now
+    // The download rows in the list (not done or cancelled): a pick with a row of its own there
+    // keeps the names that row started with (queue_row::place), its followed folder too.
+    std::vector<queue_row::Row> live = {};
+    std::vector<Holder> holders = {};
+};
+// Where one pick goes.
+struct Planned {
+    std::filesystem::path dest;
+    bool dir_is_dest = false;
+    std::string rule = {};       // the folder of the rule that chose it; "" Save to or Download to…
+    std::string rule_to = {};    // that rule's target
+    local::Mapping mapping = {}; // the names it takes
+    // Left out: the name of the folder it is part of, picked in the same Download or a folder
+    // download in the list, where that folder puts it too ("" it is queued).
+    std::string part_of = {};
+};
+struct Plan {
+    std::vector<Planned> picks; // in the picks' order
+    bool used_save_to = false;  // a pick to be queued goes to Save to: the Download remembers its folder
+};
+// Each pick's folder (SAVETO.md 3.7): with `once`, `dest`; else the deepest rule covering it
+// (folder_of), else `dest` (Save to). A rule never decides for the files inside a folder pick: the
+// folder goes whole. A pick that lies below a folder of the same Download, or below a folder in
+// the list (`holders`), and lands where that folder puts it, is left out (`part_of`): two rows
+// would fetch it into one place. Not a file that folder won't fetch, nor a pick that lands apart
+// (Download to…, another rule). Nothing asked of a server or the disk.
+[[nodiscard]] Plan plan(std::span<const Pick> picks, const Request& r);
+
+// The banner's line for picks left out, each by its name and the folder it is part of: "Not queued
+// twice: ep08.mkv is part of Lioness S03." Several: "Not queued twice: ep08.mkv and ep09.mkv are
+// part of Lioness S03; x.mkv is part of Film." At most 3 names a folder ("and 2 more") and 3 folders.
+[[nodiscard]] std::string part_of_text(std::span<const std::pair<std::string, std::string>> left);
+
+// Whether a Download's picks go to more than one folder on this PC, however each is spelled
+// ("E:\Series\", "e:/series" and E:\Series are one): the existing-file question then names each
+// file's folder.
+[[nodiscard]] bool several_folders(std::span<const std::filesystem::path> folders);
+
+// A folder a Download goes to, and whose it is: a rule's (its folder and target), Save to's, or
+// Download to…'s (`once`).
+struct Going {
+    std::filesystem::path folder;
+    std::string rule = {};
+    std::string rule_to = {};
+    bool once = false;
+};
+// Why nothing of a Download can be queued, before anything is (SAVETO.md 3.7): a folder of it on a
+// drive that isn't there (an unplugged E:, a letter no longer mapped, a share that doesn't answer),
+// or one that is a file or lies below one; in the window's words, naming whose folder it is. Each
+// drive asked once. A folder not there yet on a drive that is will be made when its download starts.
+// nullopt when every folder can be used. Asks the disk (a share that doesn't answer waits as long
+// as Windows does).
+[[nodiscard]] std::optional<std::string> unusable(std::span<const Going> folders);
 
 } // namespace grab::saveto

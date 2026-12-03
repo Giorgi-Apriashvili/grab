@@ -357,6 +357,24 @@ TEST_CASE("a folder's local directory and its files' remote paths") {
     CHECK(folder::child_remote_path("", "b") == "b");
 }
 
+TEST_CASE("a job's directory: DEST\\<name>, its numbered name, or a save-to rule's own folder's DEST itself") {
+    folder::Job job;
+    job.remote_path = "downloads/tv";
+    job.dest = "E:\\Series";
+    CHECK(folder::job_dir(job) == std::filesystem::path("E:\\Series\\tv"));
+    job.local_name = "tv (2)";
+    CHECK(folder::job_dir(job) == std::filesystem::path("E:\\Series\\tv (2)"));
+    // The rule's own folder downloaded: its contents into the rule's target (SAVETO.md 3.3), never
+    // E:\Series\tv; a drive's root too.
+    job.local_name.clear();
+    job.dir_is_dest = true;
+    CHECK(folder::job_dir(job) == std::filesystem::path("E:\\Series"));
+    job.dest = "E:\\";
+    CHECK(folder::job_dir(job) == std::filesystem::path("E:\\"));
+    folder::File f = folder::make_file("Lioness S03/ep:08.mkv", 1, "");
+    CHECK(folder::target_of(folder::job_dir(job), f) == std::filesystem::path(L"E:\\Lioness S03\\ep\uFF1A08.mkv"));
+}
+
 TEST_CASE("a folder without a connection pool isn't listed") {
     folder::Job job;
     job.server = "Main";

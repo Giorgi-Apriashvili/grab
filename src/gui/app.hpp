@@ -23,6 +23,7 @@
 #include "server_files.hpp"
 #include "server_ops.hpp"
 #include "servers.hpp"
+#include "space.hpp"
 #include "speed.hpp"
 #include "ssh_pool.hpp"
 #include "ssh_read.hpp"
@@ -271,6 +272,9 @@ private:
         existing::Local mine;
         std::string kind = {}; // uploads only
         std::size_t index = 0; // a folder upload's file (Tree::files' index)
+        // A Download's file: the folder on this PC it goes into, when its picks go to more than
+        // one (save-to rules), so two files named alike are told apart; "" otherwise.
+        std::string folder = {};
     };
 
     // A download, or an upload (UPLOADS.md 5.10): both share the queue, its ids, its order and the
@@ -337,6 +341,11 @@ private:
         // download already in the list and its partial files keep their names. Uploads: the
         // look-alikes, unused.
         local::Mapping mapping;
+        // A save-to rule's own folder: its files land in `dest` itself (queue_row::Row::dir_is_dest;
+        // queue.json "dirIsDest"). And the folder of the rule that chose `dest`, for showing
+        // (queue.json "rule"); "" Save to or Download to….
+        bool dir_is_dest = false;
+        std::string rule;
         // A done file download: the server's copy it left (fetched, already there, or a copy an
         // earlier Keep both kept) and its size, which Open opens. Unset otherwise, and when Skip
         // kept the user's own file there.
@@ -473,35 +482,43 @@ private:
     void start_refresh(const std::string& server, bool asked = false);
     void on_list_refreshed(const std::string& server); // UI thread: shows the last search again
     void prune_lists();                                // drops lists of servers no longer configured
-    // Download (or Download to…): {dest, groups: [{remote, mode, items}], force, remember}. Unless
-    // `force`, a selection that won't fit on the drive, with what downloads already queued there
-    // still need, comes back as "spaceShort" instead of being queued.
+    // Download (or Download to…): {dest, once, rememberAs, groups: [{remote, mode, items}], existing,
+    // force} (SAVETO.md 3.7). Each pick goes to its own folder (saveto::plan): with `once`
+    // (Download to…) `dest`, else its save-to rule's, else `dest`, this server's Save to, which is
+    // remembered under `rememberAs` (a server, or '*' for All servers) when a pick used it. A
+    // folder on a drive that isn't there refuses the whole Download; unless `force`, a selection
+    // that won't fit on a drive, with what downloads already queued there still need, comes back
+    // as "spaceShort" instead of being queued.
     void enqueue(const json::Value& msg);
-    // What the selection in `groups` still needs on disk in `dest`: files less what is there
-    // already; folders as their server's saved list holds them (`partial` when it doesn't hold
-    // all of one).
-    struct Needed {
-        std::uint64_t bytes = 0;
-        bool partial = false;
+    // Where each item of a selection goes: its folder (saveto::plan) and the names it takes there
+    // (queue_row::place against the rows in the list: a number when another row lands on its name,
+    // or the row it joins). By (server, path, folder); an item that would land in its folder
+    // itself, or that is part of a folder, has none.
+    struct Placement {
+        queue_row::Placed placed;
+        std::filesystem::path dest;
+        bool dir_is_dest = false;
+        std::string rule;
     };
-    // Where each item of a selection in `dest` goes (queue_row::place against the rows in the
-    // list): the names it takes, a number when another row lands on its name, or the row it joins.
-    // By (server, path, folder); an item that would land in `dest` itself has none.
-    using Placements = std::map<std::tuple<std::string, std::string, bool>, queue_row::Placed>;
-    [[nodiscard]] Placements placements_for(const json::Value& groups, const std::filesystem::path& dest);
+    using Placements = std::map<std::tuple<std::string, std::string, bool>, Placement>;
+    // The picks of `groups` as saveto::plan takes them, in the groups' order: (server, path, folder).
+    [[nodiscard]] static std::vector<saveto::Pick> picks_of(const json::Value& groups);
+    // Each pick's folder by the rules as they are now (the page's answer is never trusted for it).
+    [[nodiscard]] saveto::Plan plan_for(const std::vector<saveto::Pick>& picks, const std::filesystem::path& dest, bool once);
+    [[nodiscard]] Placements placements_for(const std::vector<saveto::Pick>& picks, const saveto::Plan& plan);
     // The row an item of the selection makes as `placed` says; none when it has no placement.
     [[nodiscard]] static std::optional<queue_row::Row> placed_row(const Placements& placed, const std::string& remote,
-                                                                  const std::string& path, bool folder,
-                                                                  const std::filesystem::path& dest);
-    // `placed`: the names the selection's downloads take (placements_for).
-    [[nodiscard]] Needed needed_for(const json::Value& groups, const std::filesystem::path& dest,
-                                    const Placements& placed);
-    // The files of the selection that would replace a different file in `dest` (folders as their
-    // server's saved list holds them), named as `placed` says: up to `shown` of them, and how many
-    // in all. `covered` gets the items (server, path) with such files whose all are known: files,
-    // and folders the list holds completely.
-    std::vector<Asked> conflicts_for(const json::Value& groups, const std::filesystem::path& dest,
-                                     const Placements& placed, std::size_t shown, std::size_t& count,
+                                                                  const std::string& path, bool folder);
+    // What each item of the selection in `groups` still needs on disk in its folder: files less
+    // what is there already; folders as their server's saved list holds them (`partial` when it
+    // doesn't hold all of one). `placed`: the names the selection's downloads take (placements_for).
+    [[nodiscard]] std::vector<space::Need> needed_for(const json::Value& groups, const Placements& placed);
+    // The files of the selection that would replace a different file in their folders (folders as
+    // their server's saved list holds them), named as `placed` says: up to `shown` of them, and how
+    // many in all; with the folder of each when they go to more than one. `covered` gets the items
+    // (server, path) with such files whose all are known: files, and folders the list holds
+    // completely.
+    std::vector<Asked> conflicts_for(const json::Value& groups, const Placements& placed, std::size_t shown, std::size_t& count,
                                      std::set<std::pair<std::string, std::string>>* covered = nullptr);
     // How downloads added now name their files: [grab] name_replace as grab.conf has it (the
     // look-alikes when it can't be read: the download then fails on it anyway).
@@ -684,6 +701,10 @@ private:
     // Another row, not over, for the same server file into the same place (compared as Windows
     // names it): it shares `item`'s partial download. Caller holds mutex_.
     [[nodiscard]] std::shared_ptr<Item> twin_of(const Item& item) const;
+    // Whether another download row, not over, writes `file` (queue_row::writes): with save-to rules
+    // a file row and the folder row holding it share that file's partial download, so cancelling
+    // or skipping in one leaves it for the other. Caller holds mutex_.
+    [[nodiscard]] bool written_by_another(const Item& item, const std::filesystem::path& file) const;
     // Files the running downloads but `except` download right now, as "At once" counts them: a
     // file is one, a folder the files it runs (at least one). Caller holds mutex_.
     [[nodiscard]] int files_in_use(const Item* except = nullptr) const;

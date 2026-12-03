@@ -688,6 +688,7 @@ fs::path target_of(const fs::path& dir, const File& f, const local::Mapping& map
 }
 
 fs::path job_dir(const Job& job) {
+    if (job.dir_is_dest) return job.dest;
     return job.local_name.empty() ? local_dir(job.dest, job.remote_path, job.mapping) : job.dest / job.local_name;
 }
 
@@ -700,12 +701,14 @@ std::string child_remote_path(const std::string& folder, const std::string& rel)
 }
 
 void discard_partials(const std::string& remote_path, const fs::path& dir, const Tree& tree,
-                      std::string_view rclone_remote, const local::Mapping& mapping) {
+                      std::string_view rclone_remote, const local::Mapping& mapping,
+                      const std::function<bool(const fs::path&)>& keep) {
     const auto reserved = reserved_names(dir, tree, mapping);
     for (const auto& f : tree.files) {
-        if (f.big && f.status != State::done) {
-            fetch::discard(target_of(dir, f, mapping), child_remote_path(remote_path, f.path), reserved, rclone_remote);
-        }
+        if (!f.big || f.status == State::done) continue;
+        const auto target = target_of(dir, f, mapping);
+        if (keep && keep(target)) continue;
+        fetch::discard(target, child_remote_path(remote_path, f.path), reserved, rclone_remote);
     }
 }
 

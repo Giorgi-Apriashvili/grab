@@ -4500,13 +4500,16 @@ function download(hits, to = null) {
   }
   if (!groups.size) return;
   if (!to) state.destinations[state.remote] = dest;
-  // One request: the backend checks the free space for all of it (see onSpaceShort).
-  send({ type: 'enqueue', dest, groups: [...groups.values()], remember: !to });
+  // One request: the backend gives each pick its folder (a save-to rule's, else this Save to) and
+  // checks the free space for all of it (see onSpaceShort). Download to… goes there this once
+  // (`once`); otherwise Save to is remembered for the picker's choice, a server or All servers
+  // ('*', never each pick's server), when a pick goes to it (SAVETO.md 3.7, 3.10).
+  lastDownload = { dest, once: !!to, ...(to ? {} : { rememberAs: state.remote }), groups: [...groups.values()] };
+  send({ type: 'enqueue', ...lastDownload });
   if (state.remote === ALL) send({ type: 'prefs', remote: ALL }); // stay on All servers next time
-  lastDownload = { dest, groups: [...groups.values()], remember: !to };
 }
 
-let lastDownload = null; // the last Download, to send again with "Download anyway"
+let lastDownload = null; // the last Download, to send again with "Download anyway" or the existing-file answer
 
 // The selection won't fit on its drive (with what downloads already queued there still need):
 // nothing was queued; "Download anyway" queues it without the check.
@@ -4521,7 +4524,7 @@ function onSpaceShort(msg) {
       ` about ${esc(fmtSize(msg.need))}${esc(atLeast)}${esc(queued)}. ${esc(msg.drive)} has ${esc(fmtSize(msg.free))} free.</p>` +
       '<p class="muted">Free some space first, or download anyway if you’ll make room before it’s needed.</p>',
     ok: 'Download anyway',
-    onOk: () => send({ type: 'enqueue', dest: d.dest, groups: d.groups, remember: d.remember, existing: d.existing, force: true }),
+    onOk: () => send({ type: 'enqueue', ...d, force: true }),
   });
 }
 
@@ -4552,7 +4555,7 @@ function onExisting(msg) {
   if (!d) return;
   existingDialog(msg.ask, (choice) => {
     d.existing = choice;
-    send({ type: 'enqueue', dest: d.dest, groups: d.groups, remember: d.remember, existing: choice });
+    send({ type: 'enqueue', ...d });
   });
 }
 

@@ -7280,6 +7280,38 @@ try {
     showBanner('');
     check('save-to: nothing is sent to the backend by any of this', sent.filter((m) => m.type.startsWith('saveTo')), []);
 
+    // A Download says whose Save to it used (SAVETO.md 3.7, 3.10's first quirk): under All servers
+    // its folder is All servers' own ('*'), never each server's of its picks; the backend
+    // remembers it only for picks that went to Save to. Download to… is this once ('once') and
+    // remembers nothing. The answers to the space and existing-file questions send the same.
+    const queueWas = state.queue;
+    state.queue = [];
+    const picks = [{ remote: 'Main', path: 'tv/a.mkv', name: 'a.mkv', size: 1 }, { remote: 'Main2', path: 'film/b.mkv', name: 'b.mkv', size: 2 }];
+    const enqueued = () => sent.filter((m) => m.type === 'enqueue').map((m) => [m.dest, m.once, m.rememberAs, 'remember' in m, m.groups.length,
+      m.existing, m.force]);
+    state.remote = ALL;
+    $('#dest').value = 'C:\\All';
+    sent.length = 0;
+    download(picks);
+    check('save-to: a Download under All servers remembers its Save to as All servers\', not as each pick\'s server\'s (3.10)',
+      enqueued(), [['C:\\All', false, '*', false, 2, undefined, undefined]]);
+    sent.length = 0;
+    onSpaceShort({ type: 'spaceShort', drive: 'C:', need: 3, queued: 0, free: 1 });
+    $('#modal-ok').click();
+    onExisting({ type: 'existing', ask: { count: 1, files: [{ name: 'a.mkv', size: 1, modified: 0, mineSize: 9, mineModified: 0 }] } });
+    [...document.querySelectorAll('#modal .modal-extra')].find((x) => x.textContent === 'Skip').click();
+    check('save-to: Download anyway and the existing-file answer send the same Download again, once and rememberAs with it',
+      enqueued(), [['C:\\All', false, '*', false, 2, undefined, true], ['C:\\All', false, '*', false, 2, 'skip', undefined]]);
+    state.remote = 'Main';
+    sent.length = 0;
+    download(picks.slice(0, 1), 'D:\\Once');
+    check('save-to: Download to… goes this once and remembers no Save to', enqueued(), [['D:\\Once', true, undefined, false, 1, undefined, undefined]]);
+    sent.length = 0;
+    download(picks.slice(0, 1));
+    check('save-to: a Download on one server names that server', enqueued(), [['C:\\All', false, 'Main', false, 1, undefined, undefined]]);
+    state.queue = queueWas;
+    showBanner('');
+
     state.destinations = destinationsWas;
     state.recentLoaded = recentWas;
     split.loaded = splitWas;

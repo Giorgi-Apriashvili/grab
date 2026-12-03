@@ -210,13 +210,16 @@ struct Outcome {
                                               const local::Mapping& mapping = {});
 [[nodiscard]] std::string child_remote_path(const std::string& folder, const std::string& rel);
 struct Job;
-// A job's local directory: local_dir, or DEST\<job.local_name> when it has one.
+// A job's local directory: local_dir, or DEST\<job.local_name> when it has one, or DEST itself
+// with Job::dir_is_dest.
 [[nodiscard]] std::filesystem::path job_dir(const Job& job);
 
 // Deletes what a cancelled folder (`remote_path`) leaves behind: its big files' partial
-// downloads, grab's by their records. Finished files stay; a small file is only written whole.
+// downloads, grab's by their records. Finished files stay; a small file is only written whole; so
+// does one whose target `keep` names (another download writes it and goes on from that partial).
 void discard_partials(const std::string& remote_path, const std::filesystem::path& dir, const Tree& tree,
-                      std::string_view rclone_remote = {}, const local::Mapping& mapping = {});
+                      std::string_view rclone_remote = {}, const local::Mapping& mapping = {},
+                      const std::function<bool(const std::filesystem::path&)>& keep = {});
 
 enum class Event {
     progress,   // bytes moved; frequent, so throttle what it triggers
@@ -241,6 +244,9 @@ struct Job {
     // The local folder's name instead of the server's, e.g. "Season 1 (2)" when another pick of
     // the same command has that name too; empty: the server's (local_dir).
     std::filesystem::path local_name;
+    // The folder's files land in DEST\... itself, not DEST\<folder name>\...: a save-to rule's own
+    // folder, whose contents go into the rule's target (SAVETO.md 3.3).
+    bool dir_is_dest = false;
     // Replace: different files already there may be replaced. Otherwise none is: conflicts were
     // answered before run() (skipped, or a second copy), and one that appears meanwhile fails.
     existing::Choice existing = existing::Choice::ask;

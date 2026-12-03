@@ -713,9 +713,72 @@ TEST_CASE("unfinished uploads and what they left on servers round-trip through u
                                                              .existing = {},
                                                              .local_name = {},
                                                              .expanded = {},
-                                                             .name_replace = {}}};
+                                                             .name_replace = {},
+                                                             .dir_is_dest = false,
+                                                             .rule = {}}};
     CHECK(queue_to_json(downloads) ==
           R"([{"remote":"Main","mode":"file","path":"/a.mkv","name":"a.mkv","dest":"E:\\TV","total":5,"priority":"normal"}])");
+}
+
+TEST_CASE("queue.json keeps a save-to rule's own folder (dirIsDest) and its rule, each only when set; an older entry reads as before") {
+    // A rule's own folder downloaded: its contents go into the rule's target (SAVETO.md 3.3), and
+    // the rule that chose a row's folder is kept for showing.
+    const SavedDownload own{.remote = "Main",
+                            .mode = "folder",
+                            .path = "downloads/tv",
+                            .name = "tv",
+                            .dest = "E:\\Series",
+                            .total = 0,
+                            .files = {},
+                            .priority = "normal",
+                            .resume = false,
+                            .space_ok = false,
+                            .existing = {},
+                            .local_name = {},
+                            .expanded = {},
+                            .name_replace = {},
+                            .dir_is_dest = true,
+                            .rule = "downloads/tv"};
+    auto ep = own;
+    ep.mode = "file";
+    ep.path = "downloads/tv/S03/ep08.mkv";
+    ep.name = "ep08.mkv";
+    ep.dest = "E:\\Series\\S03";
+    ep.total = 9;
+    ep.dir_is_dest = false;
+    auto plain = ep;
+    plain.remote = "Main2";
+    plain.path = "x.mkv";
+    plain.name = "x.mkv";
+    plain.dest = "C:\\Downloads";
+    plain.total = 3;
+    plain.rule.clear();
+    std::vector<SavedDownload> q{own, ep, plain};
+    const auto text = queue_to_json(q);
+    CHECK(parse_queue(text) == q);
+    CHECK(text.find(R"("dirIsDest":true)") != std::string::npos);
+    CHECK(text.find(R"("rule":"downloads/tv")") != std::string::npos);
+    // Only when set: Save to's row has neither key, as an older grab wrote it.
+    const auto third = parse_queue(text)[2];
+    CHECK_FALSE(third.dir_is_dest);
+    CHECK(third.rule.empty());
+    CHECK(queue_to_json({q[2]}) ==
+          R"([{"remote":"Main2","mode":"file","path":"x.mkv","name":"x.mkv","dest":"C:\\Downloads","total":3,"priority":"normal"}])");
+    // An entry from before 0.30 reads as it did; a file's dirIsDest means nothing (it lands in
+    // dest under its name anyway), and a key of another kind is ignored.
+    const auto old = parse_queue(R"([{"remote":"a","mode":"folder","path":"/x","dest":"C:\\d"}])");
+    REQUIRE(old.size() == 1);
+    CHECK_FALSE(old[0].dir_is_dest);
+    CHECK(old[0].rule.empty());
+    CHECK_FALSE(parse_queue(R"([{"remote":"a","path":"/x","dest":"C:\\d","dirIsDest":true}])")[0].dir_is_dest);
+    CHECK_FALSE(parse_queue(R"([{"remote":"a","mode":"folder","path":"/x","dest":"C:\\d","dirIsDest":"yes","rule":7}])")[0].dir_is_dest);
+    CHECK(parse_queue(R"([{"remote":"a","mode":"folder","path":"/x","dest":"C:\\d","dirIsDest":"yes","rule":7}])")[0].rule.empty());
+}
+
+TEST_CASE("gui.json keeps All servers' Save to under '*' beside each server's (SAVETO.md 3.10)") {
+    GuiState s;
+    s.destinations = {{"*", "D:\\All"}, {"Main", "E:\\Main"}, {"Main2", "F:\\Main2"}};
+    CHECK(parse_gui_state(gui_state_to_json(s)).destinations == s.destinations);
 }
 
 TEST_CASE("downloads and uploads come back in their order: uploads at their places, downloads between") {
