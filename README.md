@@ -35,10 +35,10 @@ connections, building and releasing) is in the full documentation,
   up the server's name, and grab never goes around it; through a jump host the server's own
   session stays encrypted end to end.
 - **Several connections, resumable.** A file comes in byte ranges over the server's connection
-  budget (14 on Hetzner Storage Boxes, 12 elsewhere) into `<name>.grabpart`, renamed when
-  complete. A folder is listed once; its files of 2 MiB and more come the same way, smaller ones
-  beside them on every free connection. A file already there, with the same size and not older
-  than the server's copy, is not fetched again.
+  budget (14 on Hetzner Storage Boxes, 12 elsewhere, or fewer once the server has shown it takes
+  fewer) into `<name>.grabpart`, renamed when complete. A folder is listed once; its files of 2
+  MiB and more come the same way, smaller ones beside them on every free connection. A file
+  already there, with the same size and not older than the server's copy, is not fetched again.
 - **The window.** `grab-gui.exe` (the **grab** Start-menu entry) is a window over the same
   engine, laid out like Explorer: browse and search a server's folders, preview images, text
   files and PDFs, play videos and audio in your own player streamed from the server, and follow

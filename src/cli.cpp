@@ -57,8 +57,9 @@ Commands:
                        $EDITOR, else notepad. The file is created from the example if missing.
   server list          the configured servers: login, how it logs in, whether a password is
                        saved, lookup method, whether its host key is pinned, the proxy or
-                       jump host it goes through, the servers that go through it, and why
-                       grab doesn't connect to one it can't use
+                       jump host it goes through, the servers that go through it, a
+                       connection limit grab learned, and why grab doesn't connect to one it
+                       can't use
   server add [NAME]    set up a server step by step (host, login, proxy or jump host, host
                        key, search roots); writes grab.conf (passwords to grab's encrypted
                        store), then tests it. A proxy is SOCKS5 or HTTP, with or without a

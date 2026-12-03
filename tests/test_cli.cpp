@@ -218,6 +218,9 @@ TEST_CASE("grab server: list, add [NAME], and edit, test, trust, remove and forg
     CHECK(usage().find("grab server [list | add [NAME] | edit NAME | test NAME | trust NAME | remove NAME |\n"
                        "               forget-limit NAME]") !=
           std::string::npos);
+    // server list names a learned connection limit (LIMITS.md 3.9).
+    CHECK(usage().find("the servers that go through it, a\n                       connection limit grab learned") !=
+          std::string::npos);
     CHECK(usage().find("rclone.conf with") == std::string::npos);
     // After `--`, a server's NAME too.
     CHECK(parse_args(args({"server", "test", "--", "-odd"}))->opts.server_args == std::vector<std::string>{"test", "-odd"});

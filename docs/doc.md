@@ -813,28 +813,87 @@ them.
     complete on disk are not fetched again.
 - **Connections per server:** every download from a server shares that server's connection
   budget.
-  - The budget is 14 for Hetzner Storage Boxes and 12 elsewhere. Set it per server in
-    Settings, or as `max_connections` in grab.conf.
+  - The budget is 14 for Hetzner Storage Boxes and 12 elsewhere (automatic). Set it per server
+    in Settings, or as `max_connections` in grab.conf. Once the server has shown that it takes
+    fewer, grab goes by that lower number, never above yours (the limit grab learns, below).
   - A lone download uses the whole budget; several split it fairly. A small file that can
     only use one connection lends the rest to the others.
   - The budget is a hard limit: with more downloads queued for a server than it has
     connections, the window starts only that many, and the rest wait their turn. Each file's
-    first look at the server (its size and date) takes one of them too.
+    first look at the server (its size and date) takes one of them too, and so do Browse,
+    searches, Verify, changes on the server, the account check and the server's Test in
+    Settings. When downloads hold all of them, the Test waits for one as Browse does (a download
+    above its share steps aside for it), and it leaves the one it logged in on for Browse and the
+    account check after it: adding a server with `max_connections` 2 logs in twice at most.
   - Play takes up to 8 connections of a Storage Box's budget (2 elsewhere), ahead of
     downloads, while a video plays (see Previews). Previews take one connection of the budget,
     ahead of downloads, and only free ones beyond it.
-  - If a server refuses a connection while others of grab's get data, grab lowers that server's
-    budget and remembers it (in `limits.json` next to
-    gui.json, shared with the `grab` command). Each download from that server that ends
-    without a refusal raises it by one again, back to the default, so a drop caused by a
-    passing hiccup wears off.
+  - **The limit grab learns.** A server that takes fewer connections than the budget turns the
+    others away. grab takes that for the server's limit only when a login is turned away while
+    some of grab's connections to the server are open and no other login of grab's is
+    connecting, and the next one is turned away the same way with no more open: grab then uses
+    as many as were open and says so once ("grab: Box turned away a connection with 4 open,
+    twice: using 4 from now on"; the window in its log). Whatever was turned away teaches:
+    a download or upload, Browse, a search or list, a preview, Play, Verify or the window's Test.
+    The limit is kept in `limits.json` beside gui.json, which the window and the `grab` command
+    share, and the next run starts from it, with no refusal. It never goes above your
+    `max_connections`.
+  - **What teaches nothing,** and only slows grab's logins to that server down:
+    - a login turned away while other logins of grab's were connecting;
+    - the server's login gate: the words "Not allowed at this time" or "Exceeded MaxStartups"
+      before it closes, or a connection closed before the server's hello by a server whose
+      earlier logins said it is OpenSSH (most Linux servers). Before the login, OpenSSH turns
+      connections away only to hold back logins in progress or an address it is penalising,
+      never for the sessions that are open, so a busy login gate never lowers the limit;
+    - a refusal with none of grab's connections to the server open (the server is busy with
+      others', below), also a proxy or jump host that turns grab away then (see
+      [Through a proxy](#through-a-proxy)).
+    After either of the first two, grab logs in one at a time until 4 logins have worked, and
+    for 10 minutes after a second such refusal. A refused login, a changed host key or a server
+    that can't be reached is no refusal of this kind: it teaches nothing and holds nothing back
+    (it fails, or is tried again, as before). While connections are open, a refusal that taught
+    nothing (the first two above, and the first of the two refusals that teach a limit) holds
+    grab's next logins to that server back 1, 2, 4, 8, 15, 30, then 60 seconds as refusals
+    follow each other; the open connections go on meanwhile, and a login that works ends it.
+    After 5 minutes of that grab says once, for example "grab: Main still drops new
+    connections; 4 are open and working. If Main limits connections, write max_connections = 4
+    for it" (the window in its log).
+  - **Going back up.** When grab has had every connection of a learned limit open, wanted more,
+    and nothing was turned away, it tries one more: the command at the start of its next run,
+    the window after 10 minutes of such use. The first try is due an hour after the limit was
+    learned. A try that works is the new limit, and the next try comes with the next such use
+    (in the window a minute of it); a try turned away (one refused login, two at most) goes
+    back to the number that worked at once, and the next one waits an hour, then 2, 4 ...
+    hours, at most a week.
+    Back at your number (or automatic), nothing learned is left.
+  - **Forget**, beside a learned limit on the server's card in Settings (and in Edit's hint), or
+    `grab server forget-limit NAME`, drops it: the next use starts from your number (or
+    automatic) again. Writing another `max_connections`, another user, host or port, or another
+    proxy or jump host drops it too, also when grab.conf is edited by hand; saving the server
+    unchanged, Test and Trust keep it.
+  - **Where it shows:** the server's card ("up to 4 download connections (Box took no more on
+    2026-11-28; automatic 14 · Forget)", "yours is 6" under your own number, "trying one more
+    than the 4 learned on 2026-11-28" while the window tries), Edit's hint under Connections
+    ("blank = automatic (14; grab uses 4, learned on 2026-11-28 · Forget)"), `grab server list`
+    (", up to 4 connections (learned 2026-11-28)"), `grab server test` ("Connections: up to 4,
+    learned 2026-11-28 from refusals (automatic 14). grab server forget-limit Box tries 14
+    again."), `-v` ("grab: up to 4 connections to Box (learned 2026-11-28; automatic 14)") and
+    the log. A number an older grab learned says "learned earlier".
   - A server that refuses everything is full with something else's connections: grab asks
     again one connection at a time, 1, 2, 4, 8, then 15 seconds apart, and after 5 minutes
     without any data the download fails ("the server keeps refusing connections"); Retry or
     Resume picks it up again. A refused login or a changed host key stops the download at
     once with the server's message, instead of trying again.
-  - The window and a `grab` command running at the same time each use the whole budget; only
-    what they learn is shared.
+  - **The window and a `grab` command at the same time** each have their own connections, each
+    up to the budget. While one of them is connected to a server, what the other is turned away
+    there isn't remembered, and neither tries one more: what is left beside the first one's
+    connections isn't the server's limit. The other goes by the lower number only for now (-v:
+    "grab: Box turned away a connection with 2 open while another grab is connected to it: using
+    2 for now, not remembered"; the card: "for now (Box took no more while another grab was
+    connected to it: not remembered ...)"), the window until the other one is gone. Two of your
+    servers at one address count the same way, a Storage Box account and its sub-accounts too
+    (Box and Box.Guest used at once). What one of them learns alone, the other reads at its
+    next use of the server.
   - Measured on a Storage Box, where each connection is capped at about 2.5 MB/s: 1
     connection gives 2.5 MB/s, 8 give about 14 MB/s, and 14 about 19 MB/s. rclone's `copyto`
     (grab 0.19) reached about 5 MB/s.
@@ -1236,9 +1295,11 @@ the window is open (Servers at first).
   usable" and why on its card (see [Servers grab won't connect to](#servers-grab-wont-connect-to)),
   a server with a proxy says which ("· through the SOCKS5 proxy 127.0.0.1:9050"), one with a jump
   host names it ("· through Main") and a jump host the servers that go through it ("· jump host for
-  Box, Lab"), a server's own connection keys show on its card ("bind 10.0.0.2"), and the
-  settings' one-time notes (see [Notes about settings](#notes-about-settings)) show once in the
-  notice above the search.
+  Box, Lab"), a server's own connection keys show on its card ("bind 10.0.0.2"), so do the
+  connections grab goes by ("up to 12 download connections (automatic)"), with **Forget** beside
+  a limit grab learned from the server's refusals (see Connections per server, under
+  [GUI](#gui)), and the settings' one-time notes (see
+  [Notes about settings](#notes-about-settings)) show once in the notice above the search.
 - **The form** (Add or Edit) is a page of its own, "Servers › Add a server" or "Servers › Edit
   Main", with Save and Cancel. It stays as you typed it while you look at another category; Esc
   or ← Back cancels it, from any category. It holds the login, the route (the Connect row:
@@ -1462,6 +1523,7 @@ grab server edit NAME        # the same questions, with the current answers as d
 grab server test NAME        # log in as downloads, searches and verification do
 grab server trust NAME       # pin a server's host key (for servers imported without one)
 grab server remove NAME
+grab server forget-limit NAME  # forget the connection limit grab learned from its refusals
 ```
 
 Each server is a section of grab.conf with its connection details:
@@ -1518,8 +1580,9 @@ the window's pins (see [Quick access](#quick-access)) go by it. Enter keeps the 
 only while user, host and port stay the same: for another login it asks again, so a password
 never goes to a machine or account it wasn't typed for. A new host or port shows the host key to
 trust first; a new user, host or port also drops what grab learned about the old one (its
-connection limit, the window's timings, the shell and checksum commands). A section without
-connection details is filled in the same way.
+connection limit, the window's timings, the shell and checksum commands). Another proxy or jump
+host drops the learned connection limit too; `max_connections` stays as it is (see Connections
+per server, under [GUI](#gui)). A section without connection details is filled in the same way.
 
 `grab server remove NAME`, like Remove in Settings, takes the server's section out of grab.conf
 and deletes its saved password, its file list, what grab learned about it and its pins in the
@@ -1533,10 +1596,14 @@ file's `passphrase saved`), how it is searched (`search with find or by listing 
 that are set (`bind 10.0.0.2`), a proxy it goes through (`through the SOCKS5 proxy
 127.0.0.1:9050 (in grab.conf)`), a jump host it goes through (`through the jump host Main`), and
 for a jump host the servers that go through it (`jump host for Box`, with `(jump host only)` for
-one used only as a jump host). A server grab won't connect to gets a second line saying why
-(see [Servers grab won't connect to](#servers-grab-wont-connect-to)).
+one used only as a jump host), and a connection limit grab learned from the server's refusals,
+while it applies (`up to 4 connections (learned 2026-11-28)`). A server grab won't connect to
+gets a second line saying why (see [Servers grab won't connect to](#servers-grab-wont-connect-to)).
 `grab server test NAME` prints what Test in Settings shows, and repeats the server's
-[notes about settings](#notes-about-settings):
+[notes about settings](#notes-about-settings). It logs in on a connection of its own, as
+`grab server add` does, and a learned limit gets a line of its own ("Connections: up to 4,
+learned 2026-11-28 from refusals (automatic 14). grab server forget-limit box tries 14
+again."):
 
 ```
 Testing box (u123456@u123456.your-storagebox.de:23) ...
@@ -1551,6 +1618,12 @@ A server with a proxy says so on the first line (`Testing box (u123456@u123456.y
 through the SOCKS5 proxy 127.0.0.1:9050 ...`), and so does one with a jump host (`Testing Lab
 (bob@10.0.0.5:22) through the jump host Main (alice@files.example.com:22) ...`). A server
 grab won't connect to shows `not usable: ...` with the reason instead, and nothing is tried.
+
+`grab server forget-limit NAME`, like Forget on the server's card in Settings, drops the
+connection limit grab learned from the server's refusals, so the next run starts from its
+`max_connections` (or automatic) again: "Forgot what grab learned about box's connections: up to
+14 again". Nothing to forget says so ("grab had learned nothing about box's connections: up to
+14 already"). It connects to nothing.
 
 Passwords and passphrases are never shown and never put on a command line.
 - grab keeps them in its own store, `passwords` in `%APPDATA%\grab` (a configuration elsewhere
@@ -1640,6 +1713,15 @@ proxy = socks5://alice@127.0.0.1:1080
   fails the connection at once, with no retries within that download, search, list or Browse; the
   next one asks the proxy again. Previews and Play wait for Test, Trust or a save in Settings
   before they try that server again, as for a wrong server password.
+- **A proxy that turns a connection away** while grab has others open to the server through it
+  may only be full: that counts as the server turning it away, which can teach the server's
+  limit (see Connections per server, under [GUI](#gui)). With none of grab's open there, nor one
+  of its logins beside it getting through, it fails the connection at once, as above ("the
+  proxy doesn't allow connections to 10.0.0.5:22 (company proxies often allow only port 443)").
+  While another grab is connected to that server, it says so instead ("the proxy turned the
+  connection away while another grab is connected to this server and holds its connections (the
+  proxy may let no more through): try again once that grab is done"), and the next preview or
+  Play asks the proxy again, with no Test needed.
 - **The proxy's password** lives in grab's password store, never in grab.conf: a `proxy` line with
   a password in it refuses the server ("keep the proxy's password in grab's store, not grab.conf:
   take it out of the line, then Edit Box and type it there"). It is kept with the proxy's
@@ -1796,7 +1878,11 @@ jump = Main
   (a wrong password, a changed key) isn't tried again for any server behind it until a Test, Trust
   or save of the jump host or of a server through it. After a server's last connection the login
   stays 30 seconds; a `grab` command ends it when it ends. The server's own connection count
-  (`max_connections`) is as before.
+  (`max_connections`) is as before. A limit grab learns for the server is kept with its route:
+  through another jump host, or none, it starts from the server's own number again. The jump
+  host turning its own login away never teaches it; its "no room for another forwarded
+  connection" counts as any refusal does (see Connections per server, under [GUI](#gui)), as the
+  server's limit on that route.
 - **When that login drops,** every connection of that server drops with it ("the connection to the
   jump host Main was lost"), and downloads and uploads try again and go on, as after any dropped
   connection.
@@ -2301,7 +2387,8 @@ grab config [-c PATH]
 - Dot-directories are skipped during the search unless `skip_hidden = false` or the
   target itself starts with a dot.
 - Downloads use the same engine as the window: a file in byte ranges over the server's
-  connection budget (`max_connections`; 14 on Storage Boxes, 12 elsewhere), a folder listed
+  connection budget (`max_connections`; 14 on Storage Boxes, 12 elsewhere; or the lower limit
+  grab learned from the server's refusals, which `-v` names), a folder listed
   once with files of 2 MiB and more fetched the same way and smaller ones on every free
   connection. Picks run one after another, each with the whole budget.
   - Progress is one line, redrawn in place:
@@ -2654,7 +2741,7 @@ its own row in Settings → Edit, Connect.
 
 | key               | default | what |
 |-------------------|---------|------|
-| `max_connections` | blank = automatic: 14 on Storage Boxes, 12 elsewhere | how many connections downloads (and walks) may hold to the server at once, all downloads together; 1–64. Also in Settings → Edit. Automatic is lowered when the server refuses connections and raised again by clean downloads |
+| `max_connections` | blank = automatic: 14 on Storage Boxes, 12 elsewhere | how many connections downloads (and walks) may hold to the server at once, all downloads together; 1–64. Also in Settings → Edit. grab goes by a lower limit it learned from the server's refusals, never a higher one; writing another number drops what was learned (see Connections per server, under [GUI](#gui)) |
 | `proxy`           | blank = directly, unless grab's store keeps a proxy for the server (Directly in Edit drops it) | `socks5://[user@]host:port` or `http://[user@]host:port`: every connection to the server goes through that proxy, never around it (see [Through a proxy](#through-a-proxy)) |
 | `jump`            | blank = no jump host | the name of another saved server: every connection to this one goes through a login there, never around it; never beside `proxy` or this section's `bind` (see [Through a jump host](#through-a-jump-host)) |
 | `jump_only`       | `false` | `true`: the server is used only as other servers' jump host, kept out of searches, downloads, Browse and All servers, and never the default server; its Test only logs in |
@@ -2704,8 +2791,9 @@ answers) and `grab upload`'s look at the folder ("Couldn't reach Main: …").
 - Never tried again: a refused login (a wrong password, a changed host key: servers may ban an
   address after a few failed logins), a file that isn't there, a server without SFTP.
 - A server that refuses connections because it is full is asked again 1, 2, 4, 8, then 15
-  seconds apart, for up to 5 minutes, and that isn't counted against `retries` (see Connections
-  per server, under [GUI](#gui)).
+  seconds apart, for up to 5 minutes, and that isn't counted against `retries`; beside grab's
+  own open connections there its refusals hold the next logins back instead, and may teach its
+  limit (see Connections per server, under [GUI](#gui)).
 - The window can also try a failed download or upload again by itself, minutes later: see
   "Try failed transfers again by themselves" in Settings → Connection, under [Settings](#settings).
 
@@ -2744,8 +2832,9 @@ The rest is grab's, with nothing to set:
   by themselves after 15 to 60 seconds without use (Play keeps its own up to five minutes, see
   Previews). A command the server works on quietly (find, md5sum over a big folder) gets a
   keepalive every 15 s, and the link counts as lost only after 45 s without an answer.
-- **Fewer connections:** a server that refuses connections gets fewer (see Connections per
-  server, under [GUI](#gui)).
+- **Fewer connections:** a server that turns connections away twice beside some of grab's that
+  are open gets that many from then on, and one more is tried now and then; a busy login gate
+  teaches nothing (see Connections per server, under [GUI](#gui)).
 - **Checking:** SSH protects the bytes in flight. To compare downloads with the server's copy
   end to end, turn on Verify downloads (or `--verify`).
 
@@ -2773,18 +2862,22 @@ write it, into the same file.
 - **What is logged** by both programs: each one's start and stop (its version and grab.conf; for
   the command what it was asked to do, with `-r`, an upload's local files, `-> DEST` and `-n`, but
   never the search words, and at the end its exit code); logins (the server, user@host:port,
-  directly or through which proxy or jump host, and "ok in 0.6 s" with what was agreed, or
-  "failed" with the kind of failure and grab's words; a jump host's own login as "jump host Main
-  for Lab", and "lost" when it drops); downloads and uploads (their start with the server, the path
+  directly or through which proxy or jump host, and "ok in 0.6 s" with what was agreed and the
+  server's hello ("SSH-2.0-OpenSSH_10.6"), or "failed" with the kind of failure and grab's words;
+  a jump host's own login as "jump host Main for Lab", and "lost" when it drops); each login a
+  server turned away, as `connections` lines (what it taught, "turned away: learned", in the words
+  `-v` uses, what grab knew then, "4 open · alone · the server · before its hello", and the
+  error), with what grab didn't remember ("not remembered", another grab being connected there)
+  and its tries at one more ("trying", "try worked", "try failed"); downloads and uploads (their
+  start with the server, the path
   and where it goes, and how they ended, with the error, Verify's result and "to be tried again
   by itself" where there is one: in the window done, failed, paused, cancelled or skipped; from
   the command done, failed, stopped, skipped or quit (an upload: done, skipped, stopped or
   failed), with the seconds); servers added (with how they log in: password, ssh-agent, key file,
   key in grab's store), edited, removed, trusted and tested; and update checks with what they
   found. The window adds servers made default, its changes to files on servers (rename, move,
-  copy, delete, new folder) and their results, file list refreshes, a connection limit learned
-  from a server's refusals ("refused: using 2"), and the changes to grab.conf's `[grab]` made in
-  Settings.
+  copy, delete, new folder) and their results, file list refreshes, and the changes to
+  grab.conf's `[grab]` made in Settings.
 - **Never written:** passwords, passphrases, proxy passwords and keys, or anything from grab's
   password store; nothing can turn that on. Searches aren't logged at all, nor are the window's own
   settings (Appearance, Checksums, Files at once, the update check, folders and formats, trying

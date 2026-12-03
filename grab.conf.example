@@ -77,8 +77,8 @@ search_roots = /home/alice
 # How deep below each root `find` may look (find -maxdepth).
 max_depth = 4
 # Connections downloads may open to this server at once, shared by all downloads from it.
-# Blank = automatic: 14 on Hetzner Storage Boxes, 12 elsewhere, lowered when the server
-# refuses connections.
+# Blank = automatic: 14 on Hetzner Storage Boxes, 12 elsewhere. grab goes by a lower limit it
+# learned from the server's refusals, never a higher one; another number here drops it.
 max_connections =
 # Used only as other servers' jump host (jump below): kept out of searches, downloads and the
 # window's Browse and All servers, never the default server; its Test only logs in. Blank = false.
