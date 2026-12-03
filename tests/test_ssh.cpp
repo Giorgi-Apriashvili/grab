@@ -393,7 +393,11 @@ TEST_CASE("ssh: a server's words before it turns grab away are kept, also when i
         CHECK(e.before_hello);
         if (e.said == "Not allowed at this time") ++whole;
     }
-    CHECK(whole == 20);
+    // Nearly always whole, but the reset can still beat grab's first read on a busy machine (CI
+    // lost 1 in 20 once): the words are a sign, never what a rule rests on (LIMITS.md 3.3). One
+    // byte at a time keeps almost none, so this still tells the two apart.
+    MESSAGE("the gate's words arrived whole in ", whole, " of 20");
+    CHECK(whole >= 15);
     // The same words and a clean close.
     OneShotServer polite("", Shot::words_then_close);
     const auto said = failure(polite);
