@@ -58,6 +58,10 @@ connections, building and releasing) is in the full documentation,
 - **Quick access.** Pin the folders you go back to, per server: a button beside the window's
   address bar lists them, Ctrl+D pins the open folder and Alt+1 to Alt+9 open the first nine.
   Pins stay on your PC, encrypted, and follow grab's own renames and moves.
+- **Save-to rules.** Tell grab once that a server folder always downloads to a folder of yours
+  (downloads/tv on Main → E:\Series): right-click it in the window's Browse, or add it in
+  Settings. The server's folders below it follow under it, the Save to field shows where each
+  download goes, and the `grab` command goes by the rules when it is given no `DEST`.
 - **Settings in categories.** The window's Settings lists Servers, Connection, Transfers,
   Interface, Language, Updates, Logging and About, with a Find box: timeouts and tries for every
   server, dates and sizes your way, and more. **Logging to a file** is one of them, off by
@@ -120,7 +124,8 @@ before that check passes. The window offers the same update. More in
 
    With several matches, answer `3`, `1-5,8`, `a` for all, Enter for `[1]`, or `q`. One live
    line shows the progress; Ctrl+C stops and keeps the partial files, and the same command again
-   continues. Without `DEST`, grab asks where to save after you have picked.
+   continues. Without `DEST`, grab asks where to save after you have picked, unless a save-to
+   rule made in the window already says where.
 
 3. **Open the window:** the **grab** Start-menu entry (`grab-gui.exe`). Pick a server, click
    through its folders or search them, select rows, choose where to save, and Download.
@@ -151,11 +156,12 @@ grab [-s|--file | -f|--folder] TARGET [DEST] [options]
   `TARGET` containing `*`, `?` or `[` is a glob instead, also case-insensitive; one containing
   `/` is a path, absolute or relative to the login home, checked as-is. Without `-s` or `-f`,
   grab looks for files.
-- `DEST` is the local parent directory and is created if missing. Without it, grab asks where
-  to save after you have picked.
-- A different file already in `DEST` (another size, or older than the server's) is never
-  replaced without asking: `[r]eplace, [k]eep both, [s]kip, [q]uit`. `--existing` answers in
-  advance.
+- `DEST` is the local parent directory and is created if missing. Without it, picks inside a
+  server folder with a save-to rule go to the rule's folder, and grab asks where the others go
+  after you have picked. A `DEST` always wins: `grab NAME .` saves into the current folder.
+- A different file already where a download goes (another size, or older than the server's) is
+  never replaced without asking: `[r]eplace, [k]eep both, [s]kip, [q]uit`. `--existing` answers
+  in advance.
 - Without `--limit`, grab follows the speed schedule set in the window; `--limit off` downloads
   without a limit.
 - `grab upload LOCAL... [-r SERVER] REMOTE_DIR` sends files and folders the other way, into a
@@ -202,6 +208,7 @@ PATH. More in [Build](docs/doc.md#build) and [From source](docs/doc.md#from-sour
 - [GUI](docs/doc.md#gui): the window's folders, search and filters, previews and Play,
   downloads, the queue, priorities, speed limit and schedule, Verify downloads, connections per
   server, updates, [Quick access](docs/doc.md#quick-access),
+  [save-to rules](docs/doc.md#save-to-rules),
   [changing files on the server](docs/doc.md#changing-files-on-the-server),
   [Settings](docs/doc.md#settings) by category
 - [Configure](docs/doc.md#configure): servers, logins, grab's password store and host keys,

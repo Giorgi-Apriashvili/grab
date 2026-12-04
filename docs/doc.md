@@ -13,6 +13,7 @@ This is grab's full documentation; [README.md](../README.md) is the short introd
   - [From source](#from-source)
 - [GUI](#gui)
   - [Quick access](#quick-access)
+  - [Save-to rules](#save-to-rules)
   - [Changing files on the server](#changing-files-on-the-server)
   - [Settings](#settings)
 - [Configure](#configure)
@@ -219,9 +220,9 @@ installed exe has no VC redistributable dependency.
 `grab-gui.exe` (the **grab** Start-menu entry) is a window over the same engine, laid out like
 Explorer: pick a server, click through its folders or search them, select rows (click,
 Shift/Ctrl-click, arrows, Ctrl+A), choose where to save, and follow the download queue with
-live progress. It reads the same grab.conf and remembers the last server, the destination per
-server, the rows' sort, the window's place and size, the height Downloads takes and the Downloads
-table's sort and column widths in `%APPDATA%\grab\gui.json`. Should that file ever be damaged, the window starts with the
+live progress. It reads the same grab.conf and remembers the last server, the Save-to folder per
+server (and All servers' own), the rows' sort, the window's place and size, the height Downloads
+takes and the Downloads table's sort and column widths in `%APPDATA%\grab\gui.json`. Should that file ever be damaged, the window starts with the
 defaults, keeps the old file as `gui.json.bad-<date>-<time>` and says so; the command line,
 which follows Verify downloads and the speed schedule from it, says so too and goes on without
 them.
@@ -307,6 +308,11 @@ them.
   restarts. The button between ↑ and the address bar lists the server's pins; Ctrl+D pins the
   open folder, Alt+1 to Alt+9 open the first nine, and the right-click menus of folders and
   crumbs pin and unpin. All of it is in [Quick access](#quick-access).
+- **Save-to rules:** a server folder whose downloads always go to one folder on this PC
+  (downloads/tv on Main → E:\Series), the server's folders below it following under it. Right-click
+  the folder for **Always save tv to…**, or list them in Settings → Transfers; the Save to field
+  then shows where the selection goes, with a "Rule" tag. All of it is in
+  [Save-to rules](#save-to-rules).
 - **Search** (the box beside the address bar):
   - Typing filters the folder at once. Enter searches the folder and every folder below it,
     folders and files together; at a server's top that is the whole server. The address bar
@@ -340,8 +346,9 @@ them.
     starts empty.
 - **All servers** (at the top of the server picker) starts with one folder per server, and a
   search there covers every server's list at once. Results show their server, and Download
-  sends each pick to its own server, into the same Save-to folder. Two picks with the same name
-  aren't downloaded into one folder. A server used only as a jump host isn't in the picker or
+  sends each pick to its own server, into All servers' own Save-to folder, or by its server's
+  save-to rules into a folder of their own. Two picks with the same name aren't downloaded into
+  one folder. A server used only as a jump host isn't in the picker or
   All servers (see [Through a jump host](#through-a-jump-host)).
 - **File icons:** each file shows its type by icon and colour: video, audio, image, text
   (`.nfo`, subtitles, logs), PDF and other documents (e-books, Office), archives (including split
@@ -422,17 +429,26 @@ them.
     Storage Box's `/` isn't).
   - Double-click on any other file still downloads it; Enter and the Download button always
     download. Right-click has Play or Preview first; Ctrl+Space ticks a row's checkbox.
-- **Download** takes any mix of folders and files. "Choose…" picks the Save-to folder.
-  - **Free space is checked first.** What the selection still needs on the Save-to drive
-    (files less what's already there, folders as the file list holds them), plus what the
-    downloads already queued for that drive still need, is compared with the free space. If it
+- **Download** takes any mix of folders and files. Each pick goes to its server's Save-to folder,
+  the field in Browse's footer ("Choose…" picks it), or by a save-to rule to a folder of its own
+  (see [Save-to rules](#save-to-rules)); the field shows where the selection goes.
+  - **Free space is checked first,** on each drive the picks go to. What the selection still
+    needs there (files less what's already there, folders as the file list holds them), plus what
+    the downloads already queued for that drive still need, is compared with its free space. If it
     won't fit, a dialog says so before anything is queued: "Not enough space on E:", with the
-    numbers, and Download anyway or Cancel.
+    numbers, and Download anyway or Cancel. Picks going to several drives get a line for each one
+    short of space ("Not enough space on C: and E:"), and Download anyway goes past them all.
+  - **A folder that can't be used refuses the Download:** when a folder it goes to (a rule's,
+    Save to or Download to…) is on a drive that isn't there (an unplugged E:, a letter no longer
+    mapped), on a share that doesn't answer, or is a file, nothing is queued, and the banner says
+    why: "E: isn't there, so nothing was queued: Save to is E:\Downloads. Plug the drive in, or
+    choose another folder." A missing folder on a drive that is there is made when the download
+    starts.
   - A folder deeper than the file list is checked once it's listed, before anything is fetched:
     if it can't fit, it waits paused with the reason. Resume goes ahead (after freeing space,
     or anyway).
   - **Server names become safe Windows names,** the way rclone writes them, so nothing lands
-    outside the Save-to folder, whatever a file is called on the server (`..\x`, `C:\x`,
+    outside the folder it goes to, whatever a file is called on the server (`..\x`, `C:\x`,
     `\\host\share\x`). `\ : * ? " < > |` become look-alikes (`＼ ： ＊ ？ ＂ ＜ ＞ ｜`), control
     characters `␀`–`␟`, a trailing space or dot `␠` or `．`; a server name that already holds
     rclone's look-alikes keeps them as rclone does (`AC／DC`). Windows device names get an
@@ -441,7 +457,8 @@ them.
     Bidi controls, which make a name read backwards (`invoice` + U+202E + `fdp.exe` shows as
     `invoiceexe.pdf`), are left out of the saved name (`invoicefdp.exe`) and show as `⟨U+202E⟩` in
     the window and its notifications. A folder like `Mission: Impossible (1996)` lands in one
-    `Mission： Impossible (1996)`, also when the Save-to folder's own name has such characters.
+    `Mission： Impossible (1996)`, also when the folder it goes to has such characters in its own
+    name.
     Settings → Transfers can put one character of your choice (such as `_`) in place of the
     reserved and control characters instead, at a cost (see [Settings](#settings)).
   - **Names that are one on Windows** in a server folder (`README` and `readme`, folders `Docs`
@@ -454,8 +471,9 @@ them.
     registry; many PCs have it). Where they're off, a file whose path would be too long fails
     at once, saying so, instead of failing midway or being missed on the next run.
   - **A different file already there is never replaced without asking.** When a file of the
-    download is already in the Save-to folder with another size, or older than the server's,
-    grab asks first, listing yours and the server's: **Replace**, **Keep both** (the new one is
+    download is already where it goes with another size, or older than the server's, grab asks
+    first, listing yours and the server's (with "in <folder>" dimmed under each name when the
+    picks go to several folders): **Replace**, **Keep both** (the new one is
     saved as "name (2).ext", as Explorer does) or **Skip** (yours stays; that file isn't
     downloaded). Files, and folders the file list holds, are asked about before anything is
     queued, and the answer covers the files the question listed. A folder the file list holds
@@ -480,17 +498,19 @@ them.
   [Changing files on the server](#changing-files-on-the-server).
 - **Right-click menus:**
   - **On a row:** Open (folders), Pin to Quick access or Unpin from Quick access (one folder),
-    Download, Download to… (pick a folder for this download only; Save to stays), Open folder
-    location (search results), Cut, Copy, Paste (into a folder row; on a file row Paste into
+    Download, Download to… (pick a folder for this download only; Save to and the save-to rules
+    stay), Always save *folder* to…, or Change where *folder* saves… and Stop saving *folder*
+    to *its folder on this PC* (one folder, see [Save-to rules](#save-to-rules)), Open folder location (search
+    results), Cut, Copy, Paste (into a folder row; on a file row Paste into
     *the open folder*), Rename… and Delete…, Upload files here… and Upload folder here… (one
     folder; on other rows Upload files to *folder*… and Upload folder to *folder*…, into the
     folder that is open), Copy path (the server path), Copy name and Properties. With several
     rows selected, they act on all of them (Rename and Properties on one at a time). The list's
-    empty part has Pin to Quick access (or Unpin) for the open folder, then Paste, New folder…,
-    the upload entries and Properties for it.
+    empty part has Pin to Quick access (or Unpin) and Always save … to… (or Change and Stop) for
+    the open folder, then Paste, New folder…, the upload entries and Properties for it.
   - **On a crumb** of the address bar (a folder's): Pin to Quick access or Unpin from Quick
-    access, Copy path and Edit address (Ctrl+L); the server's crumb, All servers and "Search
-    results for …" have Edit address only.
+    access, Always save … to… (or Change and Stop), Copy path and Edit address (Ctrl+L); the
+    server's crumb, All servers and "Search results for …" have Edit address only.
   - **On a pin** in Quick access: Open, Rename…, Move up, Move down, Copy path, Unpin from Quick
     access and Unpin all on *server*… (see [Quick access](#quick-access)).
   - **On a download:** Open (a finished file download: the file in its app) or Open folder (a
@@ -513,7 +533,9 @@ them.
     its menu, and in Quick access the highlighted pin's.
 - **The Downloads table** has a row per download, and one per upload: "↑ holiday → Main:/srv/tv",
   Uploading while it runs, its speed what the server acknowledged; the head adds "· 1 uploading"
-  while uploads run. Fixed columns: Name (with where it goes),
+  while uploads run. Fixed columns: Name (with where it goes; its tooltip has the server's path
+  and where it lands on this PC, and the save-to rule that chose that folder: ", by the rule for
+  downloads/tv"),
   Status, Progress, Size, Speed, ETA, Priority (on unfinished downloads and on the unfinished
   files of a folder) and two buttons. Numbers keep one format ("85.7
   MiB / 8.0 GiB", "12.3 MiB/s", "5:12", a whole percent) and every column keeps its width, so
@@ -1096,6 +1118,156 @@ pin lists its folder, from the file list when the list holds it.
     in the file, hidden, until a server of that name is added again, which drops them.
 - **In the window only.** `grab` has no pin commands; a pin's Copy path gives its path for one.
 
+### Save-to rules
+
+A save-to rule sends the downloads from one folder of a server to one folder on this PC, every
+time: "downloads/tv on Main → E:\Series". Downloads outside every rule go to Save to, the server's
+folder in Browse's footer, as before. Rules are per server and kept on this PC only; making,
+changing and matching them never asks the server anything. The window and the `grab` command
+both go by them (the command when it is given no `DEST`, see [Usage](#usage)).
+
+- **Making one in Browse:** right-click a folder and choose **Always save tv to…**: a folder row
+  (after Download to…), a folder in search results (a rule of its own server, under All servers
+  too), the list's empty part (the open folder) or a folder's crumb in the address bar (both
+  beside Pin to Quick access). The Windows folder picker opens, titled "Always save downloads from
+  tv to", where tv's downloads go now (by a rule over it, else Save to); OK makes the rule, and
+  Cancel nothing. The footer says "Downloads from tv now go to E:\Series · Undo" for 8 seconds.
+  - On a folder with a rule of its own the menu has **Change where tv saves…** (the picker again,
+    at the rule's folder) and **Stop saving tv to E:\Series**, which never asks: "Downloads from
+    tv go to Save to again · Undo".
+  - A long name is cut in the middle in the menu ("Always save Lioness.S0…4-WEB-GRP to…"); the
+    picker's title and the footer have it whole.
+  - Folders only: files, a server's top, the login folder (`~`), `/`, All servers' top and search
+    results' empty part have none, since Save to is the whole server's folder. Folders of a
+    read-only server (Box.Guest) can have one: a rule changes nothing on the server.
+- **In Settings → Transfers,** **Save-to rules** lists every rule under its server, the servers
+  in grab.conf's order and their rules by folder: "downloads/tv → E:\Series" (hover for the whole
+  paths), with **Change…** (the folder picker) and **✕**, which stops it, with Undo in the line
+  under the list. With none it says "No rules yet. Right-click a folder in Browse and choose Always
+  save … to…, or add one here." Find a setting finds it ("destination", "folder", "always"...).
+  - **Add a rule** asks for the **Server** (those Browse lists, read-only ones too; not one used
+    only as a jump host, which nothing downloads from), the **Folder on the server** as Browse's
+    address bar takes it (`downloads/tv` below the login folder, `/srv/media/tv` from the server's
+    top, `~/downloads/tv`, or `Main:downloads/tv` as the address bar shows it under All servers)
+    and **Save to on this PC**, typed or picked with **Choose…**. Enter adds and Esc cancels; a
+    refusal shows beside the box it is about.
+- **Where a pick lands:** in the rule's folder on this PC, below it in the server's folders
+  between the rule's folder and the pick, so one episode now and its whole season later end up in
+  one place, and the season then skips the episode already there. With the rule downloads/tv →
+  E:\Series:
+  - `downloads/tv/Show.S01E01.mkv` lands as `E:\Series\Show.S01E01.mkv`;
+  - `downloads/tv/Lioness S03/ep08.mkv` as `E:\Series\Lioness S03\ep08.mkv`;
+  - the folder `downloads/tv/Lioness S03` as `E:\Series\Lioness S03\…`;
+  - the folder `downloads/tv` itself puts what it holds into `E:\Series` (not `E:\Series\tv`).
+  - The server's folder names become Windows names as a folder download's do (look-alikes, or the
+    character Settings → Transfers sets), so nothing lands outside the rule's folder. Following
+    them makes paths longer: where Windows' long paths are off, a file whose path would pass 260
+    characters fails at once, saying so (see Download, under [GUI](#gui)). The folders on this PC
+    are made when the download starts.
+- **The deepest rule wins:** with rules for downloads/tv and downloads/tv/anime, a pick in
+  downloads/tv/anime goes by the second. A rule covers its folder and everything below it, by
+  whole names (downloads/tv doesn't cover downloads/tvshows), with case mattering, and by the path
+  as written: links aren't followed. `downloads/tv` and `/home/you/downloads/tv` are one folder
+  once grab knows the login folder: Browse learns it when it opens the server, and grab keeps it
+  with the server's rules, so search results and the `grab` command match by it too. A folder has
+  one rule however it is spelled ("tv already saves to E:\Series."); two made in two spellings
+  before grab knew the login folder turn out to be one, and the one made first decides.
+  - **The order:** Download to… (or This time, below), then the deepest rule, then Save to.
+- **A rule decides for a pick, not for what is inside a folder you pick:** a folder downloads
+  whole, to one place. `downloads` downloaded whole goes to Save to with tv inside it, and
+  downloads/tv downloaded whole puts its anime folder in E:\Series\anime, even when
+  downloads/tv/anime has a rule of its own.
+- **The Save to field shows where the selection goes,** as it changes:
+  - Under a rule it holds the rule's folder with the server's folders below it, and a **Rule** tag
+    in front of it: "Save to [Rule] E:\Series\Lioness S03". The tag's tooltip names the rule
+    ("Save-to rule for downloads/tv on Main: E:\Series. Click to see your rules."), and a click on
+    it opens Settings → Transfers with that rule outlined (with several rules, the list).
+  - With nothing picked it shows where a file of the open folder would go; in search results, and
+    at the top of a server with several search folders, Save to.
+  - Picks going to several folders (a search across folders, All servers, some picks under no
+    rule) leave it empty, saying "2 folders (by rule)", with the Rule tag when one rule sends them
+    all. Its tooltip names each folder and why, up to 10 ("E:\Series\Lioness S03, by the rule for
+    downloads/tv", "C:\Users\you\Downloads, Save to").
+  - It shows the followed folders by the server's names. One Windows can't take (with a `:` or a
+    `?`, say) is saved under its look-alike, which the Downloads row shows.
+  - **This time:** typing in the field, or Choose…, while it shows a rule's folder or several
+    folders, turns the tag into **This time ×**: the next Download goes there, all of it, once,
+    and neither the rules nor Save to change. × or Esc in the field takes it back, and so does
+    going to another folder or search; a Download uses it up. Choose… is then titled "Choose a
+    folder for this download only", and its picker "Download to".
+  - Outside every rule the field is the server's Save to, as before: Choose… and typing change it,
+    and a Download remembers it. A Download that goes only by rules, Download to… or This time
+    never changes Save to.
+- **All servers and search results:** each pick goes by its own server's rules, and the rest to
+  Save to (All servers' own under All servers, where the field's tooltip names each rule's server:
+  "by the rule for downloads/tv on Main").
+- **Downloads already in the list keep their folder** when a rule is made, changed or stopped:
+  queued, paused and failed ones go on from their partial files where they are. A file downloaded
+  again after the change goes to the new folder and starts over there; a partial file of it left
+  in the old folder stays.
+- **Nothing is downloaded twice into one place.** With rules, a file and the folder that holds it
+  can land in the same place (ep08.mkv picked alone, and Lioness S03 picked whole):
+  - A pick isn't queued again when a folder picked in the same Download, or a folder download
+    already in the list (queued, running or paused), puts it in the same place; the banner says
+    "Not queued twice: ep08.mkv is part of Lioness S03." A file that folder download skipped, or
+    that failed in it, is queued as a download of its own, since that download won't fetch it.
+  - Two downloads that write in one place never run at once: one waits Queued while the other
+    runs, then finds what the other wrote ("already there, nothing fetched"). Cancelling one of
+    them, or skipping a file in it, keeps the partial file the other goes on from.
+- **A drive that isn't there refuses the Download** (see Download, under [GUI](#gui)): "E: isn't
+  there, so nothing was queued: the rule for downloads/tv saves to E:\Series. Plug the drive in,
+  or use Download to…". grab never falls back to Save to by itself. A rule can be made for a drive
+  that isn't there now; only a Download asks for it. **Free space** is checked on each drive the
+  picks go to.
+- **grab's own changes carry rules:** renaming a folder that has a rule in Browse, or moving it
+  with Cut and Paste (to Keep both's "tv (2)" too), takes its rule, and the rules of folders
+  inside it, to the new place; a copy leaves them. **A delete keeps the rule** (unlike a pin):
+  when the folder is made again (by a torrent client, say), its downloads go by the rule again,
+  and meanwhile the rule does nothing. Changes made outside grab aren't followed.
+- **Servers:** Remove (in Settings, or `grab server remove`) drops the server's rules, and the
+  Remove dialog says so ("…its save-to rules and what grab learned about it are deleted…"). Edit
+  keeps them, also when the host, port or user changes (only the login folder kept with them goes,
+  until Browse opens the server again). A server added under an old name starts with no rules,
+  also when an older grab's Remove left some under it. A section renamed in grab.conf by hand
+  hides its rules; they come back if the name does.
+- **Limits:** at most 100 rules per server ("A server holds 100 save-to rules: remove one
+  first."). A server folder can be up to 4 KiB, UTF-8 without control characters, and never the
+  whole server ("That's the whole server: Save to in Browse decides for it."). The folder on this
+  PC is a full path, `X:\…` or `\\server\share\…`, up to 4 KiB: no `\\?\` or `\\.\` form, none of
+  `< > " | ? *` or a control character, no `:` but the drive's, no part that is a device name
+  (CON, NUL) or ends in a period or a space, and not a file. It doesn't have to be there yet. The
+  folder picker gives only good ones; a typed one is refused when the rule is made: `"E:\Series?"
+  can't be a folder on this PC: a name can't hold ?`.
+- **Where they're kept:** `%APPDATA%\grab\saveto`, beside the pins (a configuration elsewhere keeps
+  its own, see [grab.conf](#grabconf)), encrypted for your Windows account (DPAPI) as the pins are,
+  with each server's login folder as grab last learned it. It can't be read or edited by hand, and
+  another Windows account can't read it, nor your own on another PC. The file goes when the last
+  rule does.
+  - A rules file that can't be read (damaged, or another account's) is kept as
+    `saveto.bad-<date>-<time>`, the rules start empty, and the window says so once: "The save-to
+    rules couldn't be read (…), so they start empty; the old file is kept as …". One that can't be
+    opened at all (another program holding it) is left as it is, and no rule can be changed until
+    it can be read.
+  - A rules file of a newer grab is shown and never written over: each change says "These rules
+    were saved by a newer grab: update grab to change them."
+  - A download with the `grab` command (and `grab server list`) only reads the file: one it can't
+    read is a note ("grab: note: the save-to rules couldn't be read (…); going on without them"),
+    and it downloads as if there were no rules. `grab server remove`, `add` and an `edit` to another
+    login change it as said under Servers, and set a file they can't read aside as the window does.
+- **Older grabs** (0.29 and before) don't read the file: after going back to one, downloads go to
+  Save to again, and the rules come back with the next update. An older `grab server remove`
+  leaves that server's rules in the file, hidden, until a server of that name is added again,
+  which drops them. A download of a rule's own server folder (downloads/tv, into E:\Series) is
+  marked `"dirIsDest"` in queue.json: an older grab that resumes it puts it in E:\Series\tv
+  instead, and drops the mark when it saves queue.json, so the download stays there after
+  updating again. Other downloads keep their folders either way.
+- **On the command line,** `grab NAME` without `DEST` sends the picks under a rule to their rule's
+  folders and asks only about the rest; a `DEST` always wins, and `grab NAME .` saves into the
+  current folder (see [Usage](#usage)). `grab server list` shows each server's rules. Rules are
+  made only in the window: there are no rule commands, and no switch to ignore them (a `DEST` does
+  that).
+- Uploads aren't affected, and Play and previews save nothing.
+
 ### Changing files on the server
 
 Browse can change a server's own files too: rename them, make folders, move and copy them within
@@ -1173,9 +1345,10 @@ choose so.
   "..", or holding a /) is said as you type. A name already taken says so ("notes.txt is
   already taken in /srv") and keeps the dialog open: Rename never replaces anything. A folder
   renames at once, whatever it holds. Afterwards Browse picks the renamed item or the new folder.
-- **Pinned folders follow:** a folder in [Quick access](#quick-access) that you rename or move
-  (with Keep both's new name too), or that holds pinned folders, takes its pins along to the new
-  place; a copy leaves them. A delete unpins what it deletes (below).
+- **Pinned folders and save-to rules follow:** a folder in [Quick access](#quick-access) or with a
+  [save-to rule](#save-to-rules) that you rename or move (with Keep both's new name too), or that
+  holds such folders, takes its pins and rules along to the new place; a copy leaves them. A
+  delete unpins what it deletes (below), and keeps the save-to rules.
 - **Delete** asks first: "Delete holiday?", the first names, what goes ("1,204 files, 3 links and
   25 folders · 3.2 GiB"; folders are counted first, with their progress) and "From Main, for
   good: a server has no Recycle Bin to bring it back from." Delete is red, and Cancel has the
@@ -1280,7 +1453,8 @@ the window is open (Servers at first).
   own (for a grab.conf key, its line is removed). Only the server form has a Save and Cancel.
 - **Find a setting**, the box above the list (Ctrl+F in Settings), lists up to 10 settings as you
   type: those whose name or category match first, then those whose hint or other words for them
-  do (timeout, SSL, cipher, retry, reconnect, KiB, proxy, jump host, theme, log, version...),
+  do (timeout, SSL, cipher, retry, reconnect, KiB, proxy, jump host, destination, theme, log,
+  version...),
   each as "Connection › Give up if nothing comes for". ↑/↓ and Enter, or a click, open the
   setting's page with the setting outlined for 2 seconds, and the box empties. Nothing found says "No
   setting matches “xyz”". Open grab.conf is found as "Advanced › Open grab.conf".
@@ -1290,14 +1464,15 @@ the window is open (Servers at first).
   Esc empties Find when it holds text, else cancels an open server form, else closes Settings;
   ← Back, Alt+← and the keyboard's Browser Back key do the same, and Ctrl+, closes Settings too.
 - **Links into Settings:** Add server in an empty Browse opens Servers with the form, the notice
-  after an import of servers opens Servers, and the status bar's speed schedule hint opens
-  Transfers at the schedule.
+  after an import of servers opens Servers, the status bar's speed schedule hint opens
+  Transfers at the schedule, and the Save to field's Rule tag opens Transfers at the save-to rule.
 
 **Servers**
 
 - **The servers**, managed as `grab server` does: Add server (at the page's top right), and on
   each server's card Test, Trust…, Edit, Make default and Remove (Remove drops the server's pins
-  in Quick access too, and its dialog says so; Edit keeps them). Adding a server, or changing its
+  in Quick access and its save-to rules too, as its dialog says, and its Save-to folder; Edit
+  keeps them all). Adding a server, or changing its
   address, shows the host key fingerprints and writes nothing until you trust them. A saved
   password stays with the user, host and port it was typed for: changing any of them asks for it
   again. A server without connection details (one grab couldn't import, see
@@ -1424,6 +1599,8 @@ server's own value (Servers, Edit), then these, then grab's own.
   `grab` command stops and says so). The file being downloaded gets its full size at the start,
   as a sparse file that fills as the data arrives, so nothing waits for Windows to write zeros and
   there's nothing to preallocate.
+- **Save-to rules:** each server folder whose downloads always go to one folder on this PC, under
+  its server, with Change…, ✕ and Add a rule (see [Save-to rules](#save-to-rules)).
 - **Speed schedule:** the times that cap the speeds (see Speed schedule, under [GUI](#gui)).
 
 **Interface**
@@ -1586,19 +1763,22 @@ Then it:
 
 `grab server edit NAME` asks the same questions with the current answers in brackets; Enter
 keeps one. The name stays, since partial downloads, file lists, limits, the saved password and
-the window's pins (see [Quick access](#quick-access)) go by it. Enter keeps the saved password
+the window's pins and save-to rules (see [Quick access](#quick-access) and
+[Save-to rules](#save-to-rules)) go by it. Enter keeps the saved password
 only while user, host and port stay the same: for another login it asks again, so a password
 never goes to a machine or account it wasn't typed for. A new host or port shows the host key to
 trust first; a new user, host or port also drops what grab learned about the old one (its
-connection limit, the window's timings, the shell and checksum commands). Another proxy or jump
+connection limit, the window's timings, the shell and checksum commands, the login folder kept
+with its save-to rules; the rules stay). Another proxy or jump
 host drops the learned connection limit too; `max_connections` stays as it is (see Connections
 per server, under [GUI](#gui)). A section without connection details is filled in the same way.
 
 `grab server remove NAME`, like Remove in Settings, takes the server's section out of grab.conf
-and deletes its saved password, its file list, what grab learned about it and its pins in the
-window's Quick access, and its host keys unless another server uses that address. Files you
-downloaded stay where they are. A server added again under that name starts with no pins. For a
-server others go through, it first names them (see [Through a jump host](#through-a-jump-host)).
+and deletes its saved password, its file list, what grab learned about it, its pins in the
+window's Quick access, its save-to rules and its Save-to folder, and its host keys unless another
+server uses that address. Files you downloaded stay where they are. A server added again under
+that name starts with no pins, rules or Save-to folder. For a server others go through, it first
+names them (see [Through a jump host](#through-a-jump-host)).
 
 `grab server list` shows each server's login (`password saved` or `no password saved`, a key
 file's `passphrase saved`), how it is searched (`search with find or by listing folders`),
@@ -1608,7 +1788,10 @@ that are set (`bind 10.0.0.2`), a proxy it goes through (`through the SOCKS5 pro
 for a jump host the servers that go through it (`jump host for Box`, with `(jump host only)` for
 one used only as a jump host), and a connection limit grab learned from the server's refusals,
 while it applies (`up to 4 connections (learned 2026-11-28)`). A server grab won't connect to
-gets a second line saying why (see [Servers grab won't connect to](#servers-grab-wont-connect-to)).
+gets a second line saying why (see [Servers grab won't connect to](#servers-grab-wont-connect-to)),
+and a server with [save-to rules](#save-to-rules) a line with them, in the order they were made
+(`save-to rules: downloads/tv -> E:\Series; downloads/film -> E:\Movies`); a rules file that
+can't be read is a note on stderr instead.
 `grab server test NAME` prints what Test in Settings shows, and repeats the server's
 [notes about settings](#notes-about-settings). It logs in on a connection of its own, as
 `grab server add` does, and a learned limit gets a line of its own ("Connections: up to 4,
@@ -1928,8 +2111,8 @@ jump = Main
   true` in its section, or `grab server edit`'s question, asked of a server others go through or
   one that is jump-only already ("Only a jump host for other servers (kept out of searches and
   downloads)? [y/N]"). Such a server is left out of the window's server picker, Browse, All
-  servers and their searches, list refreshes and Quick access (its pins stay in the pins file and
-  come back when the switch is off). It is never the default server: Make default isn't offered,
+  servers and their searches, list refreshes, Quick access and Settings' Save-to rules (its pins
+  and rules stay in their files and come back when the switch is off). It is never the default server: Make default isn't offered,
   making the default server jump-only moves `default_remote` to the next server that isn't, and a
   `default_remote` written by hand that names one is an error. With no `default_remote`, a run
   without `-r` uses the only server that isn't jump-only. `-r` refuses it, for downloads,
@@ -2170,7 +2353,7 @@ and before ignore them without a word, and don't read a server's `bind`, `connec
 All keys and their defaults are documented in [grab.conf.example](../grab.conf.example).
 The config path can be overridden with `--config PATH` or the `GRAB_CONFIG` env var.
 grab-gui then runs one window per configuration folder, and each configuration other than the
-default keeps its own window settings, queue, recent searches and pins in
+default keeps its own window settings, queue, recent searches, pins and save-to rules in
 `%APPDATA%\grab\configs\<folder>-<id>` and its file lists in
 `%LOCALAPPDATA%\grab\lists\<folder>-<id>` (the command reads the same), and its saved passwords
 there too, since two configurations can have servers of the same name; its log goes, by default,
@@ -2380,10 +2563,37 @@ grab config [-c PATH]
 - `DEST` is the local parent directory and is created if missing. Both modes write
   `DEST\<name>`: folder mode recreates the folder there and copies its contents into it,
   file mode writes the single file. `grab -f releases E:\Backup` yields `E:\Backup\releases\...`.
-- `DEST` is optional. Without it, grab asks where to save after you have picked. Enter
-  means the current directory, and a pasted path in quotes is fine. With no terminal to
-  ask on (piped or redirected input, scheduled tasks), a missing `DEST` is an error before
-  any search runs.
+- `DEST` is optional. Without it, the picks inside a server folder that has a
+  [save-to rule](#save-to-rules) go to the rule's folder, below it in the server's folders, as
+  the window's downloads do: with the rule `downloads/tv` → `E:\Series`,
+  `downloads/tv/Show/ep1.mkv` lands as `E:\Series\Show\ep1.mkv`, and `downloads/tv` itself
+  (with `-f`) puts what it holds into `E:\Series`. grab says where, once per folder: `Saving to
+  E:\Series\Show (save-to rule for downloads/tv)`. It asks where the other picks go after you
+  have picked: `Save to folder (Enter = <the current directory>):`, or `Save the other 2 to
+  folder (…):` when some went by rules. Enter means the current directory, and a pasted path in
+  quotes is fine. The rules' folders are made after that question (never with `-n`), as `DEST`
+  is.
+  - A `DEST` always wins, and the rules aren't read then: `grab NAME .` saves into the current
+    directory.
+  - With no terminal to ask on (piped or redirected input, scheduled tasks), a missing `DEST` is
+    an error before any search runs for a server without rules (exit code `1`). For a server with
+    rules grab searches first and goes on when every pick has a rule, so a script can download by
+    them; when one hasn't, it stops before fetching anything (exit code `1`): `no DEST given, 1
+    pick has no save-to rule, and there is no terminal to ask; pass DEST, e.g. grab NAME
+    E:\Downloads`. The rules file is encrypted for your Windows account, so a task that runs as
+    another account (or SYSTEM) gets the note below and the missing-DEST error (exit code `1`).
+  - A rule's folder on a drive that isn't there, or one that is a file, stops the run before
+    anything is fetched (exit code `2`): `grab: error: E: isn't there, so nothing was downloaded:
+    the rule for downloads/tv saves to E:\Series. Plug the drive in, or pass DEST to save
+    elsewhere.`
+  - The rules are the window's (Browse's menus, Settings → Transfers), read and never written. A
+    rules file that can't be read is a note, `grab: note: the save-to rules couldn't be read (…);
+    going on without them`, and the run goes on as for a server without rules. A path `TARGET`
+    spelled from `/` goes by a rule made below the login folder through the login folder kept with
+    the rules.
+  - Picks run one after another, so two that land in one place (a folder picked with a folder
+    that holds it, under one rule) never write at once: the later one finds the earlier one's files
+    there and doesn't fetch them again.
 - `grab config`, `grab update`, `grab server` and `grab upload` are commands, as the first word
   only. To search for a file or folder literally named so, add `-s` or `-f` first:
   `grab -f upload E:\Backup`.
@@ -2409,18 +2619,22 @@ grab config [-c PATH]
     speed within about a second, and in the ETA as in the window (at once for a limit below the
     folder's speed).
     When stderr is not a console (a log file, a script), only the start and end lines appear.
-  - Free space is checked before fetching: the files picked together, and each folder right
-    after it's listed. If it won't fit, grab stops with `grab: error: not enough free space on
-    E: (48.2 GiB needed, 31.0 GiB free)` (exit code `6`), keeping any partial files.
+  - Free space is checked before fetching: the files picked together, on each drive they go to,
+    and each folder right after it's listed. If it won't fit, grab stops with `grab: error: not
+    enough free space on E: (48.2 GiB needed, 31.0 GiB free)`, a line for each drive short of
+    space (exit code `6`), keeping any partial files.
   - Ctrl+C stops cleanly and keeps the partial files: `stopped at 35%; run the same command
     again to continue`. A second Ctrl+C ends grab at once.
-  - A file already in DEST with the same size, and not older than the server's copy, is not
-    fetched again (`already there, nothing fetched`); in a folder, the same goes per file.
+  - A file already where it goes (in DEST, or a rule's folder) with the same size, and not older
+    than the server's copy, is not fetched again (`already there, nothing fetched`); in a folder,
+    the same goes per file.
   - Server names become safe Windows names, as in the window (see [GUI](#gui)): nothing lands
-    outside DEST. With `name_replace` set in `[grab]` (Settings → Transfers), its character takes
-    the place of the reserved and control characters, as in the window's downloads.
-  - A different file already in DEST (another size, or older than the server's) is never
-    replaced without asking. grab lists them, yours and the server's, and asks:
+    outside the folder it goes to. With `name_replace` set in `[grab]` (Settings → Transfers), its
+    character takes the place of the reserved and control characters, as in the window's
+    downloads.
+  - A different file already where it goes (another size, or older than the server's) is never
+    replaced without asking. grab lists them, yours and the server's (with `in <folder>` under
+    each when the picks go to several folders), and asks:
     `[r]eplace, [k]eep both, [s]kip, [q]uit` (Keep both saves `name (2).ext`). Picked files are
     asked about together before fetching any, each folder once it's listed; an answer goes for
     what that question listed. With several picks, `R`, `K` or `S` (capital) answers every later
@@ -2429,8 +2643,9 @@ grab config [-c PATH]
     ask on, grab stops with exit code `6` and replaces nothing unless `--existing` is given.
   - Keep both doesn't download again what an earlier Keep both kept: a numbered copy that is
     already the server's file counts as there (`already there as movie (2).mkv`).
-  - Picks with the same name (`sample.txt` in two server folders, three `Season 1` folders) land
-    under numbered names in pick order: `sample (2).txt`, `Season 1 (2)`.
+  - Picks with the same name going into one folder (`sample.txt` in two server folders, three
+    `Season 1` folders) land under numbered names in pick order: `sample (2).txt`,
+    `Season 1 (2)`.
   - `--limit` caps all connections together, exactly.
   - `--verify` (or the window's Verify downloads setting) checks each download against the
     server's MD5 afterwards: `checksum verified (MD5) in 0:02`. A copy that differs is deleted
@@ -2470,6 +2685,10 @@ grab config [-c PATH]
   on 2026-11-03)"), each SFTP read and command it sends (`+ sftp read ... --offset 0 --count
   1048576`, `+ exec md5sum -z ...`), and the server's
   [notes about settings](#notes-about-settings) again.
+- `-n` shows where each pick would go and makes no folder. In a run that goes by save-to rules
+  each line says why: `grab: would fetch file Main:downloads/tv/Show/ep1.mkv (350.0 MiB)  ->
+  E:\Series\Show\ep1.mkv  (save-to rule for downloads/tv; up to 12 connections)`, or `(no save-to
+  rule; up to 12 connections)` for a pick that goes to the folder asked for.
 - `-n` lists, under a folder's line, each of its files that is saved under another name than the
   server's: `grab:   a?b.txt is saved as "a？b.txt"`, ending with ": another file of the
   folder has its name on Windows" when it is numbered.
@@ -2871,16 +3090,18 @@ write it, into the same file.
   ```
 - **What is logged** by both programs: each one's start and stop (its version and grab.conf; for
   the command what it was asked to do, with `-r`, an upload's local files, `-> DEST` and `-n`, but
-  never the search words, and at the end its exit code); logins (the server, user@host:port,
-  directly or through which proxy or jump host, and "ok in 0.6 s" with what was agreed and the
-  server's hello ("SSH-2.0-OpenSSH_10.6"), or "failed" with the kind of failure and grab's words;
-  a jump host's own login as "jump host Main for Lab", and "lost" when it drops); each login a
-  server turned away, as `connections` lines (what it taught, "turned away: learned", in the words
+  never the search words; then, when save-to rules chose some picks' folders, a `download` line
+  with `-> by rules`, the server and `2 of 3 picks`; and at the end its exit code); logins (the
+  server, user@host:port, directly or through which proxy or jump host, and "ok in 0.6 s" with
+  what was agreed and the server's hello ("SSH-2.0-OpenSSH_10.6"), or "failed" with the kind of
+  failure and grab's words; a jump host's own login as "jump host Main for Lab", and "lost" when
+  it drops); each login a server turned away, as `connections` lines (what it taught, "turned away: learned", in the words
   `-v` uses, what grab knew then, "4 open · alone · the server · before its hello", and the
   error), with what grab didn't remember ("not remembered", another grab being connected there)
   and its tries at one more ("trying", "try worked", "try failed"); downloads and uploads (their
   start with the server, the path
-  and where it goes, and how they ended, with the error, Verify's result and "to be tried again
+  and where it goes, with `rule=downloads/tv` when a save-to rule chose the folder, and how they
+  ended, with the error, Verify's result and "to be tried again
   by itself" where there is one: in the window done, failed, paused, cancelled or skipped; from
   the command done, failed, stopped, skipped or quit (an upload: done, skipped, stopped or
   failed), with the seconds); servers added (with how they log in: password, ssh-agent, key file,
@@ -2970,6 +3191,9 @@ src/existing.*  a different file already there: replace, keep both ("name (2).ex
 src/file_type.* file kinds by extension (as the window's icons and filters), --type/--min-size
 src/browse.*    browse mode: a server's folders from its file list, deeper ones live
 src/pins.*      Quick access: the window's pinned folders, sealed; grab's own changes carry them
+src/saveto.*    save-to rules: matching, where a pick lands, the sealed file, refusals' words
+src/sealed_file.* the sealed-file code pins and save-to rules share: load, update, set aside
+src/cli_dest.*  where the command's downloads go: DEST, the save-to rules, the question
 src/file_list.* saved file lists: fetch, search, freshness, the .list files
 src/secrets.*   0.19's 'secrets' store, read by the import; rclone's obscured form
 src/ui_origin.* what the window may show and whose messages count (exact addresses)
