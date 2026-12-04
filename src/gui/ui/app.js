@@ -286,7 +286,7 @@ function renderRemotes() {
 function renderRemoteInfo() {
   const info = $('#remote-info');
   const r = currentRemote();
-  $('#dest').value = state.destinations[state.remote] || state.defaultDest;
+  renderDest(); // this server's Save to, or where its rules send the selection
   if (state.remote === ALL) {
     info.hidden = false;
     info.classList.remove('error');
@@ -544,7 +544,9 @@ function renderSummary() {
   let text = state.resultNote || '';
   if (sel.length) text += `${text ? ' · ' : ''}${sel.length} selected${bytes ? ` (${fmtSize(bytes)}${unknown ? '+' : ''})` : ''}`;
   $('#summary').textContent = bidiVisible(text);
-  const count = selectedHits().length;
+  const picks = selectedHits();
+  const count = picks.length;
+  renderDest(picks); // the Save to field follows the selection (SAVETO.md 3.6)
   const btn = $('#download');
   btn.disabled = count === 0 || !state.remote;
   btn.textContent = count > 1 ? `Download ${count}` : 'Download';
@@ -2479,6 +2481,7 @@ function takeSaveTo(from) {
   const s = from && from.servers;
   state.saveTo = s && typeof s === 'object' && !Array.isArray(s) ? s : {};
   renderSaveToList();
+  renderDest(); // where the selection goes, by these
 }
 
 const saveToRules = (server) => {
@@ -2539,11 +2542,12 @@ function saveToEntries(server, folder) {
 }
 
 // The folder picker for the rule of `folder` on `server`, titled by it, starting at the rule's folder
-// (`to`, a change) or else at where its downloads go now, Save to. OK makes or changes the rule
-// ("folderPicked"); Cancel does nothing. `where`: whose line says the outcome.
+// (`to`, a change) or else at where its downloads go now: by the rule over it, else Save to
+// (saveToStart). OK makes or changes the rule ("folderPicked"); Cancel does nothing. `where`: whose
+// line says the outcome.
 function pickSaveTo(server, folder, to = '', where = 'ops') {
   saveTo.picking = { server, folder, to, where };
-  send({ type: 'pickFolder', current: to || $('#dest').value.trim() || state.defaultDest, purpose: 'saveToRule', folder });
+  send({ type: 'pickFolder', current: to || saveToStart(server, folder), purpose: 'saveToRule', folder });
 }
 
 // The picker's folder: the rule made, or (it had one) its folder changed; the same one changes nothing.
@@ -2844,6 +2848,242 @@ function pickedSaveToTarget(path) {
   $('#sr-to').value = path;
   showSaveToWhy('to', '');
   $('#sr-to').focus();
+}
+
+// ---- where a download goes: the rules' twin and the Save to field (SAVETO.md 3.6, 3.7, chunk 2b) ----
+// The Save to field shows where the selection goes; with nothing to download, where a file of the
+// open folder would go (Save to at a top and in search results). Under a save-to rule it holds the
+// rule's folder with the server's folders below it, under the server's own names (only the backend
+// makes Windows' names: the Downloads row shows the real one), and a "Rule" tag that shows the rule
+// in Settings; picks going to several folders leave it empty, "2 folders (by rule)", its title
+// saying each and why. Typing or Choose… there makes "This time ×": the next Download goes there,
+// once, whatever the rules, and neither a rule nor Save to changes; ×, Esc, or another folder or
+// search takes it back. Outside every rule the field is this server's Save to, as before rules:
+// Choose… and typing change it. Save to itself lives in state.destinations, never in the field's
+// text. The page matches as saveto::covering does (tests/saveto-cases.json is the case table of
+// both), by the login folder the backend sends with the rules; the backend decides at Download.
+
+// `once`: "This time" ({ folder: as typed or picked, at: destPlace() it is for }), else null;
+// `choosing`: the place Choose… asked the picker for "This time" from ('' none); `shown`: what the
+// field shows now (destView()).
+const destField = { once: null, choosing: '', shown: null };
+const FOLDERS_SHOWN = 10; // folders the several-folders title names, at most
+
+// Whether canonical `path` is below canonical `folder` by whole names (browse::is_below).
+function serverBelow(path, folder) {
+  if (!folder) return !!path && !path.startsWith('/');
+  if (folder === '/') return path.length > 1 && path.startsWith('/');
+  return path.length > folder.length + 1 && path.startsWith(folder) && path[folder.length] === '/';
+}
+
+// `server`'s rules ready to match: their folders as canonical spells them by the login folder they
+// match by, worked out once per list and login folder (a Ctrl+A over 10 000 hits stays instant);
+// null for a server without rules.
+const saveToReady = new Map();
+function saveToPrepared(server) {
+  const rules = saveToRules(server);
+  if (!rules.length) return null;
+  const home = saveToHome(server);
+  let p = saveToReady.get(server);
+  if (!p || p.rules !== rules || p.home !== home) {
+    p = { rules, home, login: serverCanonical('', home), folders: rules.map((r) => serverCanonical(r.folder, home)) };
+    saveToReady.set(server, p);
+  }
+  return p;
+}
+
+// `server`'s rule covering `path` (grab's form), as saveto::covering finds it: the deepest whose
+// folder is the path or holds it by whole names, the first made of two that are one folder, never
+// one that is the whole server. { index, rule, below: the path below the rule's folder ('' the
+// folder itself) }, else null.
+function saveToCovering(server, path) {
+  const p = saveToPrepared(server);
+  if (!p) return null;
+  const at = serverCanonical(path, p.home);
+  let best = null;
+  let depth = 0; // the best's canonical folder's length
+  for (let i = 0; i < p.folders.length; ++i) {
+    const f = p.folders[i];
+    if (!f || f === '/' || f === p.login) continue; // the whole server, never a rule's
+    if (best && f.length <= depth) continue; // the first of two that are one folder decides
+    if (at === f) best = { index: i, rule: p.rules[i], below: '' };
+    else if (serverBelow(at, f)) best = { index: i, rule: p.rules[i], below: at.slice(f.length + 1) };
+    else continue;
+    depth = f.length;
+  }
+  return best;
+}
+
+// `folder` on this PC with the server's folders `rel` ("a/b", '' none) below it.
+function localBelow(folder, rel) {
+  if (!rel) return folder;
+  return `${folder}${/[\\/]$/.test(folder) ? '' : '\\'}${rel.split('/').join('\\')}`;
+}
+
+// The folder a pick goes to by `rule` (decision 1, saveto::folder_of): the rule's folder with the
+// server's folders between the rule's and the pick; a pick right in the rule's folder, or the rule's
+// own folder (its files go into the rule's folder), the rule's folder itself.
+function ruleFolder(rule, below) {
+  const slash = below.lastIndexOf('/');
+  return slash < 0 ? rule.to : localBelow(rule.to, below.slice(0, slash));
+}
+
+// Save to: the server picker's choice's (a server's, or All servers' '*'); one emptied by typing stays
+// empty (a Download then asks for a folder, as before rules).
+const saveToNow = () => state.destinations[state.remote] ?? (state.defaultDest || '');
+
+// A pick's save-to rule and the folder it goes to by it ({ server, rule, folder, key: placeKey of
+// it }), else null (Save to); kept with the hit while its server's rules and its path stay.
+const pickRuled = new WeakMap();
+function ruleOfPick(h) {
+  const server = h.remote;
+  const p = server ? saveToPrepared(server) : null;
+  if (!p) return null;
+  let c = pickRuled.get(h);
+  if (!c || c.p !== p || c.path !== h.path) {
+    const cov = saveToCovering(server, h.path);
+    const folder = cov ? ruleFolder(cov.rule, cov.below) : '';
+    c = { p, path: h.path, at: cov ? { server, rule: cov.rule, folder, key: placeKey(folder) } : null };
+    pickRuled.set(h, c);
+  }
+  return c.at;
+}
+
+// Where Browse is, for "This time": the server picked, the folder open, the search shown.
+function destPlace() {
+  const b = state.browse;
+  return JSON.stringify([state.remote, b.server, b.top ? null : b.path, b.under ? state.searchId : 0]);
+}
+
+// Where the picks go (`hits`; none: a file of the open folder): { kind: 'save' (Save to, no rule),
+// 'rule' (one folder, by a rule) or 'several' (folders, by rules and Save to), value: the field's
+// text, rules: the rules the "Rule" tag stands for ({ server, rule }; none: no tag), places: [{ folder,
+// rules: [{ server, rule }], saveTo }] }; 'once' over any of them while "This time" is set
+// (`behind`: what it stands in front of).
+function destView(hits) {
+  const saveTo = saveToNow();
+  const places = new Map(); // placeKey -> { folder, rules: Map, saveTo }
+  const place = (key, folder) => {
+    let e = places.get(key);
+    if (!e) places.set(key, (e = { folder, rules: new Map(), saveTo: false }));
+    return e;
+  };
+  let saved = false; // a pick goes to Save to
+  if (hits.length && !Object.keys(state.saveTo).length) {
+    saved = true; // no rules at all: Save to, without a look at each pick
+  } else if (hits.length) {
+    for (const h of hits) {
+      const at = ruleOfPick(h);
+      if (at) place(at.key, at.folder).rules.set(`${at.server}\n${at.rule.folder}`, at);
+      else saved = true;
+    }
+  } else {
+    // A file of the open folder: by the rule over the folder, else Save to.
+    const b = state.browse;
+    // Not the made-up top of several search roots, nor search results; a server's one root opened
+    // as its top is a real folder.
+    const cov = b.server && !b.under && !(b.top && b.severalRoots) ? saveToCovering(b.server, b.path) : null;
+    if (cov) {
+      const folder = localBelow(cov.rule.to, cov.below);
+      place(placeKey(folder), folder).rules.set(`${b.server}\n${cov.rule.folder}`, { server: b.server, rule: cov.rule });
+    } else {
+      saved = true;
+    }
+  }
+  if (saved && places.size) place(placeKey(saveTo), saveTo).saveTo = true;
+  const list = [...places.values()].map((e) => ({ folder: e.folder, rules: [...e.rules.values()], saveTo: e.saveTo }));
+  const ruled = new Map(list.flatMap((e) => e.rules.map((r) => [`${r.server}\n${r.rule.folder}`, r])));
+  let view;
+  if (!list.length) {
+    view = { kind: 'save', value: saveTo, rules: [], places: [] };
+  } else {
+    // The tag: one folder by rules (one, or several rules sending their picks there), or several
+    // folders by one and the same rule; with Save to among them the title says why instead.
+    const one = list.length === 1;
+    view = { kind: one ? 'rule' : 'several', value: one ? list[0].folder : '',
+      rules: !saved && (one || ruled.size === 1) ? [...ruled.values()] : [], places: list };
+  }
+  const once = destField.once;
+  if (once && once.at !== destPlace()) destField.once = null; // another folder or search
+  if (!destField.once) return view;
+  return { kind: 'once', value: destField.once.folder, rules: [], places: [], behind: view };
+}
+
+// Why a place gets picks: "by the rule for downloads/tv" (with its server under All servers or when
+// two servers' rules meet there), "Save to", or both.
+function placeWhy(e) {
+  const servers = new Set(e.rules.map((r) => r.server));
+  const named = state.remote === ALL || servers.size > 1;
+  const rules = e.rules.map((r) => `${r.rule.folder}${named ? ` on ${r.server}` : ''}`);
+  const by = rules.length ? `by the rule${rules.length > 1 ? 's' : ''} for ${rules.length > 1
+    ? `${rules.slice(0, -1).join(', ')} and ${rules[rules.length - 1]}` : rules[0]}` : '';
+  return [by, e.saveTo ? 'Save to' : ''].filter(Boolean).join(', and ');
+}
+
+// The field as destView() says (`hits`: the picks, selectedHits()).
+function renderDest(hits = selectedHits()) {
+  const v = destView(hits);
+  destField.shown = v;
+  const input = $('#dest');
+  // Save to being typed stays as typed (its spaces at the ends too) until the field is left, while
+  // it is still this Save to (the keys can stay in the field while Browse goes to another server).
+  const typing = document.activeElement === input && v.kind === 'save' && input.value.trim() === v.value;
+  if (!typing && input.value !== v.value) input.value = v.value;
+  input.placeholder = v.kind === 'several' ? `${v.places.length} folders (by rule)` : '';
+  let title = '';
+  if (v.kind === 'once') title = 'This time only: the rule and Save to stay as they are.';
+  else if (v.kind !== 'save') {
+    const lines = v.places.slice(0, FOLDERS_SHOWN).map((e) => `${e.folder}, ${placeWhy(e)}`);
+    if (v.places.length > FOLDERS_SHOWN) lines.push(`…and ${v.places.length - FOLDERS_SHOWN} more folders`);
+    title = bidiVisible(lines.join('\n'));
+  }
+  input.title = title;
+  const tag = $('#dest-rule');
+  const rules = v.rules;
+  tag.hidden = !rules.length;
+  const named = rules.map((r) => `${r.rule.folder} on ${r.server}`);
+  tag.title = !rules.length ? ''
+    : rules.length === 1 ? bidiVisible(`Save-to rule for ${named[0]}: ${rules[0].rule.to}. Click to see your rules.`)
+      : bidiVisible(`Save-to rules for ${named.slice(0, -1).join(', ')} and ${named[named.length - 1]}. Click to see your rules.`);
+  $('#dest-once').hidden = v.kind !== 'once';
+  const back = v.kind !== 'once' ? '' : v.behind.kind === 'save' ? 'Back to Save to'
+    : v.behind.kind === 'rule' ? 'Back to the rule’s folder' : 'Back to the rules’ folders';
+  $('#dest-once-clear').title = back;
+  $('#dest-once-clear').setAttribute('aria-label', `Clear This time: ${back.toLowerCase()}`);
+  $('#choose-dest').title = v.kind === 'save' ? 'Choose the folder to save to' : 'Choose a folder for this download only';
+  $('.field.dest').classList.toggle('tagged', v.kind === 'once' || !!rules.length);
+}
+
+// "This time" taken back: where the picks go shows again.
+function clearThisTime(focus = true) {
+  destField.once = null;
+  renderDest();
+  if (focus) $('#dest').focus();
+}
+
+// The "Rule" tag: Settings → Transfers with that rule outlined for a while and the keys on its
+// Change…; the list outlined when it isn't there (taken back meanwhile).
+function showSaveToRule(server, folder) {
+  openSettings(false, 'transfers');
+  const k = saveTo.rows.findIndex((r) => r.server === server && r.folder === folder);
+  const row = k >= 0 ? $(`#saveto-list .saveto-rule[data-k="${k}"]`) : null;
+  if (!row) {
+    revealSetting('saveto-panel');
+    return;
+  }
+  clearTimeout(settings.foundTimer);
+  for (const x of document.querySelectorAll('#settings-view .found')) x.classList.remove('found');
+  row.classList.add('found');
+  settings.foundTimer = setTimeout(() => row.classList.remove('found'), FOUND_MS);
+  row.querySelector('[data-act="change"]').focus({ preventScroll: true });
+  row.scrollIntoView({ block: 'nearest' });
+}
+
+// Where `folder`'s downloads go now, the picker's start for its rule: a file of it by the rule over
+// it (the outer rule's folder with the server's folders below it), else Save to.
+function saveToStart(server, folder) {
+  const cov = saveToCovering(server, folder);
+  return cov ? localBelow(cov.rule.to, cov.below) : saveToNow() || state.defaultDest || '';
 }
 
 // The pins as the backend has them now: in every init, and after every change ("pins"); its
@@ -3430,11 +3670,12 @@ document.addEventListener('wheel', () => closeMenu(), { passive: true });
 window.addEventListener('blur', () => closeMenu());
 window.addEventListener('resize', () => closeMenu());
 
-// Download to...: the folder picker first (from the Save-to folder); Save to itself stays.
+// Download to...: the folder picker first (from where the field says the picks go, else Save to);
+// Save to and the rules stay.
 let downloadToPicks = null;
 function downloadTo(picks) {
   downloadToPicks = picks;
-  send({ type: 'pickFolder', current: $('#dest').value.trim(), purpose: 'downloadTo' });
+  send({ type: 'pickFolder', current: $('#dest').value.trim() || saveToNow(), purpose: 'downloadTo' });
 }
 
 function onFolderPicked(msg) {
@@ -3453,8 +3694,16 @@ function onFolderPicked(msg) {
     pickedSaveToTarget(msg.path);
     return;
   }
-  $('#dest').value = msg.path;
+  // Choose… under a rule: "This time", for the place it was asked from (none once Browse moved on:
+  // destView), SAVETO.md 3.6.
+  if (msg.purpose === 'thisTime') {
+    if (destField.choosing) destField.once = { folder: msg.path, at: destField.choosing };
+    destField.choosing = '';
+    renderDest();
+    return;
+  }
   state.destinations[state.remote] = msg.path;
+  renderDest();
 }
 
 function copyText(lines) {
@@ -3964,6 +4213,7 @@ function onFilesAccount(msg) {
       copyData: msg.copyData !== false });
   }
   renderQuick(); // the login folder's real path: a pin spelled another way is the open folder too
+  renderDest(); // ... and a rule spelled another way covers the selection
 }
 
 // Why nothing may change on `server`, or '': statvfs says its file system is read-only for this
@@ -4856,86 +5106,130 @@ function opsKey(ev) {
 
 // ---- downloads ---------------------------------------------------------------------------
 
-// To the Save-to folder, or with `to` (Download to...) to that folder this once.
+// Each pick to its folder (SAVETO.md 3.7): with `to` (Download to…) or "This time" that folder,
+// this once; else its save-to rule's (the page's twin: the backend decides for real); else Save to.
 // A folder as Windows names it, for telling two downloads to one place: one kind of separator,
 // none at the end, case ignored ("D:\Media\" and "d:/media" are one folder).
 const placeKey = (dest) => dest.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
 
 function download(hits, to = null) {
   if (!hits.length) return;
-  const dest = to || $('#dest').value.trim();
-  if (!/^[a-zA-Z]:[\\/]|^\\\\[^\\]/.test(dest)) {
-    showBanner(dest ? `“${dest}” is not a full folder path. Use something like C:\\Users\\you\\Downloads, or pick one with Choose.`
-                    : 'Choose a folder to save to.');
-    $('#dest').focus();
-    return;
+  const thisTime = !to && !!destField.once && destField.once.at === destPlace();
+  const isOnce = !!to || thisTime;
+  const once = to || (thisTime ? destField.once.folder.trim() : '');
+  const saveTo = saveToNow();
+  const folders = hits.map((h) => {
+    if (isOnce) return once;
+    const at = ruleOfPick(h);
+    return at ? at.folder : null; // null: Save to
+  });
+  // A full path wherever one is used: Save to only when a pick goes there, "This time" always.
+  if (isOnce || folders.includes(null)) {
+    const dest = isOnce ? once : saveTo;
+    if (!/^[a-zA-Z]:[\\/]|^\\\\[^\\]/.test(dest)) {
+      showBanner(dest ? `“${dest}” is not a full folder path. Use something like C:\\Users\\you\\Downloads, or pick one with Choose.`
+                      : 'Choose a folder to save to.');
+      $('#dest').focus();
+      return;
+    }
   }
   showBanner('');
   // Skip anything already waiting or running for the same place, and two downloads into the same
-  // file (the same name from two servers under All servers): they would write it at once.
+  // file (the same name from two servers under All servers, or into one rule's folder): they would
+  // write it at once. Each pick by its own folder: two of one name going to two folders are fine.
   const active = state.queue.filter((q) => ['queued', 'running', 'paused'].includes(q.status));
   const busy = new Set(active.map((q) => `${q.remote}|${q.path}|${placeKey(q.dest)}`));
   const targets = new Set(active.map((q) => `${placeKey(q.dest)}|${q.name.toLowerCase()}`));
   const clashes = [];
+  let savedTo = false; // a pick queued here goes to Save to
   // Each hit goes to its own server's queue (they differ under All servers).
   const groups = new Map();
-  for (const h of hits) {
-    if (busy.has(`${h.remote}|${h.path}|${placeKey(dest)}`)) continue;
-    const target = `${placeKey(dest)}|${h.name.toLowerCase()}`;
-    if (targets.has(target)) { clashes.push(h.name); continue; }
+  hits.forEach((h, k) => {
+    const folder = placeKey(folders[k] ?? saveTo);
+    if (busy.has(`${h.remote}|${h.path}|${folder}`)) return;
+    const target = `${folder}|${h.name.toLowerCase()}`;
+    if (targets.has(target)) { clashes.push(h.name); return; }
     targets.add(target);
+    if (folders[k] === null) savedTo = true;
     // Folders and files mix: each goes as its own kind of download.
     const mode = h.dir ? 'folder' : 'file';
     const key = `${h.remote}|${mode}`;
     if (!groups.has(key)) groups.set(key, { remote: h.remote, mode, items: [] });
     groups.get(key).items.push({ path: h.path, name: h.name, size: h.size, modified: h.modified });
-  }
+  });
   if (clashes.length) {
     showBanner(`Not downloaded again into the same folder: ${clashes.join(', ')}. ` +
       'A download to that name is already in the queue; pick another folder for the other copy.');
   }
   if (!groups.size) return;
-  if (!to) state.destinations[state.remote] = dest;
-  // One request: the backend gives each pick its folder (a save-to rule's, else this Save to) and
-  // checks the free space for all of it (see onSpaceShort). Download to… goes there this once
-  // (`once`); otherwise Save to is remembered for the picker's choice, a server or All servers
-  // ('*', never each pick's server), when a pick goes to it (SAVETO.md 3.7, 3.10).
-  lastDownload = { dest, once: !!to, ...(to ? {} : { rememberAs: state.remote }), groups: [...groups.values()] };
+  // One request: the backend gives each pick its folder (a save-to rule's, else Save to) from its own
+  // rules and checks the free space for all of it, per drive (see onSpaceShort). Download to… and
+  // "This time" go to their folder this once (`once`); otherwise Save to is remembered for the
+  // picker's choice, a server or All servers ('*', never each pick's server), when a pick goes to it
+  // (`rememberAs`, SAVETO.md 3.7, 3.10): a Download that goes only by rules changes no Save to.
+  lastDownload = { dest: isOnce ? once : saveTo, once: isOnce, ...(savedTo ? { rememberAs: state.remote } : {}), groups: [...groups.values()] };
   send({ type: 'enqueue', ...lastDownload });
   if (state.remote === ALL) send({ type: 'prefs', remote: ALL }); // stay on All servers next time
+  if (thisTime) clearThisTime(false); // a Download uses it up
 }
 
 let lastDownload = null; // the last Download, to send again with "Download anyway" or the existing-file answer
 
 // The selection won't fit on its drive (with what downloads already queued there still need):
-// nothing was queued; "Download anyway" queues it without the check.
+// nothing was queued; "Download anyway" queues it without the check. Picks going to folders on
+// several drives (save-to rules, SAVETO.md 3.7): every drive short of space, a line each
+// (`drives`: [{ drive, need, queued, free, partial }]); one is said as before rules.
 function onSpaceShort(msg) {
   const d = lastDownload;
   if (!d) return;
+  const many = d.groups.reduce((n, g) => n + g.items.length, 0) > 1;
+  const later = '<p class="muted">Free some space first, or download anyway if you’ll make room before it’s needed.</p>';
+  const onOk = () => send({ type: 'enqueue', ...d, force: true });
+  // In the drives' order (C: before Y:), not the picks' the backend lists them in.
+  const drives = Array.isArray(msg.drives) && msg.drives.length > 1
+    ? [...msg.drives].sort((a, b) => String(a.drive).localeCompare(String(b.drive), undefined, { sensitivity: 'base' })) : null;
+  if (drives) {
+    const names = drives.map((x) => x.drive);
+    const all = `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+    const line = (x) => `<li>${esc(x.drive)} has ${esc(fmtSize(x.free))} free; ${many ? 'they need' : 'it needs'} about ` +
+      `${esc(fmtSize(x.need))}${x.partial ? ' (at least)' : ''} there` +
+      `${x.queued > 0 ? `, and downloads already queued there still need ${esc(fmtSize(x.queued))}` : ''}.</li>`;
+    const atLeast = drives.some((x) => x.partial) ? '<p class="muted">At least: the file list doesn’t hold all of a folder.</p>' : '';
+    showModal({
+      title: `Not enough space on ${all}`,
+      html: `<p>${many ? 'These downloads need' : 'This download needs'} more space than ${esc(all)} have free:</p>` +
+        `<ul class="space-drives">${drives.map(line).join('')}</ul>${atLeast}${later}`,
+      ok: 'Download anyway',
+      onOk,
+    });
+    return;
+  }
   const queued = msg.queued > 0 ? `, and downloads already queued there still need ${fmtSize(msg.queued)}` : '';
   const atLeast = msg.partial ? ' (at least: the file list doesn’t hold all of a folder)' : '';
   showModal({
     title: `Not enough space on ${msg.drive}`,
-    html: `<p>${d.groups.reduce((n, g) => n + g.items.length, 0) > 1 ? 'These downloads need' : 'This download needs'}` +
-      ` about ${esc(fmtSize(msg.need))}${esc(atLeast)}${esc(queued)}. ${esc(msg.drive)} has ${esc(fmtSize(msg.free))} free.</p>` +
-      '<p class="muted">Free some space first, or download anyway if you’ll make room before it’s needed.</p>',
+    html: `<p>${many ? 'These downloads need' : 'This download needs'}` +
+      ` about ${esc(fmtSize(msg.need))}${esc(atLeast)}${esc(queued)}. ${esc(msg.drive)} has ${esc(fmtSize(msg.free))} free.</p>${later}`,
     ok: 'Download anyway',
-    onOk: () => send({ type: 'enqueue', ...d, force: true }),
+    onOk,
   });
 }
 
 // Different files already where a download goes (another size, or older than the server's):
 // replace them, keep both (the new one as "name (2).ext"), or skip them and keep yours.
-// `ask`: {count, files: [{name, size, modified, mineSize, mineModified}]}.
+// `ask`: {count, files: [{name, size, modified, mineSize, mineModified, folder?}]}; `folder` when the
+// picks go to several folders (save-to rules, SAVETO.md 3.7), dimmed under the name.
 function existingDialog(ask, onChoice) {
   const when = (sec) => (fmtDate(sec) ? ` · ${esc(fmtDate(sec))}` : '');
-  const rows = ask.files.map((f) => `<tr><td>${esc(f.name)}</td><td>${esc(fmtSize(f.mineSize))}${when(f.mineModified)}</td>` +
+  const where = (f) => (f.folder ? `<span class="ex-folder">in ${esc(f.folder)}</span>` : '');
+  const rows = ask.files.map((f) => `<tr><td>${esc(f.name)}${where(f)}</td><td>${esc(fmtSize(f.mineSize))}${when(f.mineModified)}</td>` +
     `<td>${esc(fmtSize(f.size))}${when(f.modified)}</td></tr>`).join('');
   const more = ask.count > ask.files.length ? `<p class="muted">…and ${ask.count - ask.files.length} more.</p>` : '';
   const one = ask.count === 1;
+  const folders = ask.files.some((f) => f.folder);
   showModal({
     title: one && ask.files.length ? `“${ask.files[0].name}” is already there` : `${ask.count} files are already there`,
-    html: `<p>${one ? 'A different file of that name is' : 'Different files of those names are'} already in the folder:</p>` +
+    html: `<p>${one ? 'A different file of that name is' : 'Different files of those names are'} already ${folders ? 'there' : 'in the folder'}:</p>` +
       `<table class="existing"><tr><th></th><th>Yours</th><th>The server’s</th></tr>${rows}</table>${more}` +
       `<p class="muted">Keep both saves the new ${one ? 'one' : 'ones'} as “name (2)”. Skip keeps yours and doesn’t download ${one ? 'it' : 'them'}.</p>`,
     ok: 'Replace',
@@ -5660,7 +5954,9 @@ function dlView(q) {
     icon: [q.name, q.mode === 'folder'],
     text: `${up ? '↑ ' : ''}${q.name}${q.mode === 'folder' ? '/' : ''}`,
     dest: up ? `→ ${q.remote}:${q.into || '~'}` : `→ ${q.dest}`,
-    nameTip: up ? `${q.source}\n→ ${q.remote}:${q.path}` : `${q.remote}:${q.path}\n→ ${q.local || q.dest}`,
+    // A download a save-to rule placed names it (SAVETO.md 3.6).
+    nameTip: up ? `${q.source}\n→ ${q.remote}:${q.path}`
+      : `${q.remote}:${q.path}\n→ ${q.local || q.dest}${q.rule ? `, by the rule for ${q.rule}` : ''}`,
     word,
     wordCls: st === 'failed' ? 'bad' : '',
     statusTip: tip.join('\n'),
@@ -10627,8 +10923,44 @@ $('#results').addEventListener('keydown', (ev) => {
 });
 
 $('#download').addEventListener('click', () => download(selectedHits()));
-$('#choose-dest').addEventListener('click', () => send({ type: 'pickFolder', current: $('#dest').value.trim() }));
-$('#dest').addEventListener('change', (ev) => { state.destinations[state.remote] = ev.target.value.trim(); });
+// The Save to field (SAVETO.md 3.6): outside the rules Choose… and typing change this server's Save
+// to; while the field shows where rules send the picks, they make "This time" instead.
+$('#choose-dest').addEventListener('click', () => {
+  if (destField.shown && destField.shown.kind !== 'save') {
+    destField.choosing = destPlace();
+    send({ type: 'pickFolder', current: $('#dest').value.trim() || saveToNow(), purpose: 'thisTime' });
+  } else {
+    send({ type: 'pickFolder', current: $('#dest').value.trim() });
+  }
+});
+$('#dest').addEventListener('input', (ev) => {
+  if (destField.shown && destField.shown.kind !== 'save') {
+    destField.once = { folder: ev.target.value, at: destPlace() };
+    renderDest();
+  } else {
+    state.destinations[state.remote] = ev.target.value.trim();
+  }
+});
+$('#dest').addEventListener('change', (ev) => {
+  if (!destField.shown || destField.shown.kind === 'save') state.destinations[state.remote] = ev.target.value.trim();
+});
+$('#dest').addEventListener('keydown', (ev) => {
+  if (ev.key !== 'Escape' || !destField.shown || destField.shown.kind !== 'once') return;
+  ev.preventDefault();
+  ev.stopPropagation(); // not a search's Esc too
+  clearThisTime();
+});
+$('#dest-once-clear').addEventListener('click', () => clearThisTime());
+$('#dest-rule').addEventListener('click', () => {
+  const rules = destField.shown ? destField.shown.rules : [];
+  if (rules.length === 1) {
+    showSaveToRule(rules[0].server, rules[0].rule.folder);
+  } else if (rules.length) {
+    // Several rules: the list, outlined.
+    openSettings(false, 'transfers');
+    revealSetting('saveto-panel');
+  }
+});
 $('#clear-finished').addEventListener('click', () => send({ type: 'clearFinished' }));
 $('#dl-show').addEventListener('change', (ev) => setDlShow(ev.target.value));
 $('#dl-go').addEventListener('click', goToRunning);

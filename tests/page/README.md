@@ -30,12 +30,18 @@ Browse's changes on a server, Quick access's pinned folders (the button and its 
 under All servers, its keys and ARIA, Pin and Unpin in every menu, Ctrl+D and Alt+1-9, Undo,
 Rename, Unpin all and its question, reordering by keys and by a drag kept apart from Explorer's drops, the pins in the address
 field's list, a pin that didn't open with Unpin, the Delete and Remove dialogs' words, 100 pins),
-the address field's error shown while it is open, and timing budgets for 10,000 and 177,191 files. It stubs what the host would send and records what the page sends back.
+the address field's error shown while it is open, the save-to rules (made in Browse's menus and
+Settings → Transfers; the page's matching by the case table the backend's tests read too; the Save
+to field's Rule tag, "This time" and several folders; Download by them, the space dialog for
+several drives and the existing-file dialog's folders), and timing budgets for 10,000 and 177,191
+files. It stubs what the host would send and records what the page sends back.
 
 `run_page_test.ps1` copies the page into a scratch folder with `test.js` loaded after `app.js`
 (and the Content-Security-Policy meta removed: its `script-src 'self'` does not cover a `file://`
-page), opens it in a headless Microsoft Edge with a profile of its own on a free DevTools port,
-waits for the results, closes that Edge and prints the failures, the `INFO` lines and one summary
+page), with the save-to rules' case table `tests/saveto-cases.json` before `test.js` as
+`saveto-cases.js`, a script that sets `window.SAVETO_CASES` (a `file://` page can't fetch a file;
+`test_saveto.cpp` reads the same table), opens it in a headless Microsoft Edge with a profile of
+its own on a free DevTools port, waits for the results, closes that Edge and prints the failures, the `INFO` lines and one summary
 line. Nothing is built.
 
 ## Run

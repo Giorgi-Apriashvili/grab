@@ -1,6 +1,7 @@
 #Requires -Version 7
 # Page-logic checks for the window (see README.md): copies the page (src/gui/ui) into a scratch
-# folder with test.js loaded after app.js and the CSP meta removed, opens it in a headless Microsoft
+# folder with test.js loaded after app.js (and the save-to rules' case table, tests/saveto-cases.json,
+# as a script before it) and the CSP meta removed, opens it in a headless Microsoft
 # Edge with a profile of its own on a free DevTools port, reads the results (#test-out) over
 # DevTools, then closes that Edge (only the processes started with this profile).
 # Prints the failures, the INFO lines and one summary line. Exit code: 0 every check passed,
@@ -107,11 +108,15 @@ try {
     New-Item -ItemType Directory -Force $page | Out-Null
     Get-ChildItem -LiteralPath $ui | Copy-Item -Destination $page -Recurse
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'test.js') -Destination $page
+    # The save-to rules' case table (tests/saveto-cases.json, which test_saveto.cpp reads too) as a
+    # script that sets one global: a file:// page can't fetch a file (SAVETO.md 3.13).
+    $cases = [IO.File]::ReadAllText([IO.Path]::Combine($PSScriptRoot, '..', 'saveto-cases.json'))
+    [IO.File]::WriteAllText((Join-Path $page 'saveto-cases.js'), "window.SAVETO_CASES = $cases;`n", [Text.UTF8Encoding]::new($false))
     $html = [IO.File]::ReadAllText((Join-Path $ui 'index.html'))
     $html = $html -replace '<meta http-equiv="Content-Security-Policy"[^>]*>', ''
     $appTag = '<script src="app.js"></script>'
     if (-not $html.Contains($appTag)) { throw "src/gui/ui/index.html has no $appTag" }
-    $html = $html.Replace($appTag, "$appTag`n<script src=`"test.js`"></script>")
+    $html = $html.Replace($appTag, "$appTag`n<script src=`"saveto-cases.js`"></script>`n<script src=`"test.js`"></script>")
     [IO.File]::WriteAllText((Join-Path $page 'index.html'), $html, [Text.UTF8Encoding]::new($false))
     $url = ([Uri](Join-Path $page 'index.html')).AbsoluteUri
 

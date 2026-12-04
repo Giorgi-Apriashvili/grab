@@ -9,8 +9,8 @@
 // 1; Settings → Connection, the server form's Connection group and auto-retry's rows, chunk 2a;
 // Settings → Logging, chunk 4; Settings → Language, Updates' last check and About, chunk 5; a removed
 // server's Save to and the save-to rules taken from the backend, SAVETO.md chunk 1a; making save-to
-// rules in Browse's menus and Settings → Transfers, chunk 2a), run in headless Edge by
-// run_page_test.ps1.
+// rules in Browse's menus and Settings → Transfers, chunk 2a; where downloads go by them, shown in the
+// Save to field and sent, chunk 2b), run in headless Edge by run_page_test.ps1.
 const out = [];
 window.pageTestOut = out; // read by run_page_test.ps1 when test.js never finishes, to name where it stopped
 let failed = 0;
@@ -7297,7 +7297,7 @@ try {
     const enqueued = () => sent.filter((m) => m.type === 'enqueue').map((m) => [m.dest, m.once, m.rememberAs, 'remember' in m, m.groups.length,
       m.existing, m.force]);
     state.remote = ALL;
-    $('#dest').value = 'C:\\All';
+    state.destinations[ALL] = 'C:\\All'; // Save to lives in the page's state, not in the field's text (chunk 2b)
     sent.length = 0;
     download(picks);
     check('save-to: a Download under All servers remembers its Save to as All servers\', not as each pick\'s server\'s (3.10)',
@@ -7310,12 +7310,13 @@ try {
     check('save-to: Download anyway and the existing-file answer send the same Download again, once and rememberAs with it',
       enqueued(), [['C:\\All', false, '*', false, 2, undefined, true], ['C:\\All', false, '*', false, 2, 'skip', undefined]]);
     state.remote = 'Main';
+    state.destinations.Main = 'C:\\Main';
     sent.length = 0;
     download(picks.slice(0, 1), 'D:\\Once');
     check('save-to: Download to… goes this once and remembers no Save to', enqueued(), [['D:\\Once', true, undefined, false, 1, undefined, undefined]]);
     sent.length = 0;
     download(picks.slice(0, 1));
-    check('save-to: a Download on one server names that server', enqueued(), [['C:\\All', false, 'Main', false, 1, undefined, undefined]]);
+    check('save-to: a Download on one server names that server', enqueued(), [['C:\\Main', false, 'Main', false, 1, undefined, undefined]]);
     state.queue = queueWas;
     showBanner('');
 
@@ -7351,7 +7352,7 @@ try {
     const saveToWas = state.saveTo;
     const pinsWas = quick.pins;
     const serversWas = settings.servers;
-    const destWas = $('#dest').value;
+    const destinationsWas = { ...state.destinations };
     const sentOf = (type) => sent.filter((m) => m.type === type);
     const lastOf = (type) => sentOf(type).pop();
     const labels = (items) => items.map((m) => (m === '-' ? '-' : m.heading ? `# ${m.heading}` : `${m.label}${m.disabled ? ' (off)' : ''}`));
@@ -7403,7 +7404,7 @@ try {
     ops.accounts.set('Box.Guest', { readOnly: true, free: null, home: '/home/g', copyData: true });
     quick.pins = {};
     takeSaveTo({ servers: tvRule() });
-    $('#dest').value = 'C:\\Downloads';
+    state.destinations.Main = 'C:\\Downloads'; // Save to: the page's state, which the field shows (chunk 2b)
     quiet();
     reset();
 
@@ -7879,7 +7880,7 @@ try {
 
     closeSettings();
     quiet();
-    $('#dest').value = destWas;
+    state.destinations = destinationsWas;
     settings.servers = serversWas;
     quick.pins = pinsWas;
     state.saveTo = saveToWas;
@@ -7891,6 +7892,448 @@ try {
     state.remote = remoteWas;
     state.selected = new Set();
     state.cursor = -1;
+    renderRows();
+    renderBrowseBar();
+    sent.length = 0;
+  }
+
+  // ---- save-to rules (SAVETO.md, chunk 2b): where a download goes, shown and sent -------------------
+  // The page's matching agrees with the backend's through one case table (tests/saveto-cases.json,
+  // which run_page_test.ps1 gives as SAVETO_CASES), by the login folder the backend sends with the
+  // rules. The Save to field: the rule's folder with the server's folders followed and the Rule tag,
+  // for the selection and for the open folder; "2 folders (by rule)" with each and why in its title;
+  // "This time ×" from typing and from Choose…, its ×, Esc and its end on leaving the folder or at a
+  // Download; outside the rules Save to as before (typed and chosen); Save to unchanged behind it;
+  // the tag opens Settings at the rule. download(): each pick by its own folder (the busy and clash
+  // checks, the full-path check only where Save to is used, rememberAs only then, once). The space
+  // dialog for two drives, the existing-file dialog's folders, the Downloads row's tooltip, the
+  // picker's start under an outer rule, 10 000 picks at once, the theme's colours.
+  {
+    const b = state.browse;
+    const browseWas = { ...b };
+    const hitsWas = state.hits;
+    const remotesWas = state.remotes;
+    const remoteWas = state.remote;
+    const saveToWas = state.saveTo;
+    const destinationsWas = { ...state.destinations };
+    const queueWas = state.queue;
+    const lastWas = lastDownload;
+    const sentOf = (type) => sent.filter((m) => m.type === type);
+    const lastOf = (type) => sentOf(type).pop();
+    const field = () => ({ value: $('#dest').value, placeholder: $('#dest').placeholder, title: $('#dest').title,
+      rule: $('#dest-rule').hidden ? null : $('#dest-rule').title, once: !$('#dest-once').hidden });
+    const enqueued = () => sentOf('enqueue').map((m) => [m.dest, m.once, m.rememberAs, m.groups.flatMap((g) => g.items.map((it) => it.path))]);
+    const quiet = () => {
+      sent.length = 0;
+      destField.once = null;
+      destField.choosing = '';
+      if (modal) closeModal(false);
+      showBanner('');
+    };
+    const open = (server, path, items, more = {}) => {
+      Object.assign(b, { inited: true, server, path, top: false, under: null, loading: false, error: '', uploadable: true, severalRoots: false,
+        typed: null, crumbs: path.split('/').filter(Boolean).map((n, i, a) => ({ name: n, path: a.slice(0, i + 1).join('/') })),
+        items: items.map((it) => ({ ...it, remote: server })), pendingSelect: null, ...more });
+      state.hits = b.items.slice();
+      state.selected = new Set();
+      state.cursor = -1;
+      renderRows();
+      renderBrowseBar();
+    };
+    const pick = (...idx) => {
+      state.selected = new Set(idx);
+      state.cursor = idx.length ? idx[0] : -1;
+      renderRows();
+    };
+    const type = (text) => {
+      $('#dest').focus();
+      $('#dest').value = text;
+      $('#dest').dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const tv = { folder: 'downloads/tv', to: 'E:\\Series' };
+    const anime = { folder: 'downloads/anime', to: 'E:\\Anime' };
+    const lioness = [{ name: 'ep07.mkv', path: 'downloads/tv/Lioness S03/ep07.mkv', size: 5 },
+      { name: 'ep08.mkv', path: 'downloads/tv/Lioness S03/ep08.mkv', size: 7 }];
+    const downloads = [{ name: 'tv', path: 'downloads/tv', dir: true }, { name: 'film', path: 'downloads/film', dir: true },
+      { name: 'a.mkv', path: 'downloads/a.mkv', size: 3 }];
+    state.remotes = [{ name: 'Main', host: 'h', user: 'u' }, { name: 'Main2', host: 'h', user: 'u' }];
+    state.remote = 'Main';
+    state.queue = [];
+    ops.accounts.clear();
+    quiet();
+
+    // The case table, through the page's twin with the login folder saveTo gives (the login folder
+    // known now, else the one kept with the rules: saveto::home_of on the backend).
+    const cases = (window.SAVETO_CASES && Array.isArray(window.SAVETO_CASES.cases)) ? window.SAVETO_CASES.cases : [];
+    check('save-to: the case table shared with test_saveto.cpp is here (run_page_test.ps1 writes it as saveto-cases.js)', cases.length >= 29, true);
+    for (const c of cases) {
+      takeSaveTo({ servers: { T: { home: c.home || c.kept, rules: c.rules.map((folder, i) => ({ folder, to: `E:\\R${i}` })) } } });
+      const cov = saveToCovering('T', c.path);
+      check(`save-to: case: ${c.what}`, cov && [cov.index, cov.below], c.wins === null ? null : [c.wins, c.below]);
+    }
+    // The login folder from init: init clears the accounts, so only the rules' own `home` matches a
+    // hit spelled from '/' with a rule made relative (and one made from '/' covers a relative path).
+    const initWith = (servers) => onInit({ type: 'init', version: 't', remotes: state.remotes, remote: 'Main', destinations: {},
+      defaultDest: 'C:\\Downloads', theme: state.theme, sort: sortToSave(state.sort), pins: {}, saveTo: { servers } });
+    state.destinations = {}; // Save to: the Downloads folder of the inits below
+    initWith({ Main: { home: '/home/u', rules: [tv] } });
+    const fromInit = ruleOfPick({ remote: 'Main', path: '/home/u/downloads/tv/Show/x.mkv', name: 'x.mkv' });
+    initWith({ Main: { home: '/home/u', rules: [{ folder: '/home/u/downloads/tv', to: 'E:\\Series' }] } });
+    const fromSlash = ruleOfPick({ remote: 'Main', path: 'downloads/tv/Show/x.mkv', name: 'x.mkv' });
+    initWith({ Main: { home: '', rules: [tv] } });
+    const slashHit = { remote: 'Main', path: '/home/u/downloads/tv/Show/x.mkv', name: 'x.mkv' };
+    const noHome = ruleOfPick(slashHit);
+    open('Main', '/home/u/downloads/tv/Show', []); // the field: Save to while the login folder isn't known
+    const fieldBefore = $('#dest').value;
+    onFilesAccount({ type: 'filesAccount', server: 'Main', readOnly: false, home: '/home/u' });
+    const learned = ruleOfPick(slashHit);
+    check('save-to: the login folder from init: a pick spelled from "/" under a relative rule, a relative one under a rule from "/"; none without it, until Browse learns it (the field follows at once)',
+      [fromInit && fromInit.folder, fromSlash && fromSlash.folder, noHome, learned && learned.folder, fieldBefore, $('#dest').value],
+      ['E:\\Series\\Show', 'E:\\Series\\Show', null, 'E:\\Series\\Show', 'C:\\Downloads', 'E:\\Series\\Show']);
+    ops.accounts.clear();
+    sent.length = 0;
+    state.remote = 'Main';
+    state.destinations = { Main: 'C:\\Downloads', [ALL]: 'C:\\All' };
+    takeSaveTo({ servers: { Main: { home: '/home/u', rules: [tv] } } });
+
+    // The field in a folder under the rule: where a file of it goes with nothing picked, the same
+    // for a pick; the server's folders followed; the tag titled by the rule. Save to stays behind.
+    open('Main', 'downloads/tv/Lioness S03', lioness);
+    const ruleTitle = 'Save-to rule for downloads/tv on Main: E:\\Series. Click to see your rules.';
+    const inLioness = { value: 'E:\\Series\\Lioness S03', placeholder: '', title: 'E:\\Series\\Lioness S03, by the rule for downloads/tv',
+      rule: ruleTitle, once: false };
+    const nothingPicked = field();
+    pick(1);
+    check('save-to: the field under a rule: the rule\'s folder with the server\'s folders below it and the Rule tag, for the open folder and a pick',
+      [nothingPicked, field(), state.destinations.Main], [inLioness, inLioness, 'C:\\Downloads']);
+    open('Main', 'downloads/tv/Show: Part 1?.', [{ name: 'e.mkv', path: 'downloads/tv/Show: Part 1?./e.mkv', size: 1 }]);
+    check('save-to: ... the followed folders under the server\'s names (only the backend makes Windows\' names)', field().value,
+      'E:\\Series\\Show: Part 1?.');
+    // Outside the rules: Save to, as before; the rule's own folder picked: its folder; tv and film: two folders.
+    open('Main', 'downloads', downloads);
+    const outside = field();
+    pick(1);
+    const film = field();
+    pick(0);
+    const tvItself = field();
+    pick(0, 1);
+    check('save-to: the field: Save to outside the rules; the rule\'s own folder picked goes into its folder; a rule\'s pick and Save to\'s: "2 folders (by rule)", each and why in its title',
+      [outside, film, tvItself, field()],
+      [{ value: 'C:\\Downloads', placeholder: '', title: '', rule: null, once: false }, { value: 'C:\\Downloads', placeholder: '', title: '', rule: null, once: false },
+        { value: 'E:\\Series', placeholder: '', title: 'E:\\Series, by the rule for downloads/tv', rule: ruleTitle, once: false },
+        { value: '', placeholder: '2 folders (by rule)', title: 'E:\\Series, by the rule for downloads/tv\nC:\\Downloads, Save to', rule: null, once: false }]);
+    // Search results under All servers: each hit by its own server's rules; none picked: Save to.
+    takeSaveTo({ servers: { Main: { home: '/home/u', rules: [tv, anime] } } });
+    state.remote = ALL;
+    open('Main', 'downloads', []);
+    b.under = { query: 'x', path: '', all: true, whole: true, name: 'All servers' };
+    state.hits = [{ name: 'x.mkv', path: 'downloads/tv/Show/x.mkv', remote: 'Main', size: 1 }, { name: 'y.mkv', path: 'downloads/anime/y.mkv', remote: 'Main', size: 1 },
+      { name: 'z.mkv', path: 'downloads/tv/Show/z.mkv', remote: 'Main2', size: 1 }];
+    state.selected = new Set();
+    state.cursor = -1;
+    renderRows();
+    const noneHit = field();
+    pick(0, 1, 2);
+    const three = field();
+    pick(0, 1);
+    check('save-to: search results under All servers: Save to with none picked; picks under two rules and Main2\'s (no rules) Save to: each folder and why',
+      [noneHit.value, three.placeholder, three.title, three.value, field().placeholder, field().rule],
+      ['C:\\All', '3 folders (by rule)', 'E:\\Series\\Show, by the rule for downloads/tv on Main\nE:\\Anime, by the rule for downloads/anime on Main\nC:\\All, Save to',
+        '', '2 folders (by rule)', null]);
+    state.remote = 'Main';
+    takeSaveTo({ servers: { Main: { home: '/home/u', rules: [tv] } } });
+
+    // "This time": typing over the rule's folder; neither Save to nor the rule changes, nothing sent;
+    // a Download uses it up (once, no rememberAs), then the rule shows again.
+    open('Main', 'downloads/tv/Lioness S03', lioness);
+    pick(1);
+    const rulesBefore = state.saveTo;
+    type('D:\\Once');
+    const typed = field();
+    const onceClear = $('#dest-once-clear');
+    const xWords = [onceClear.title, onceClear.getAttribute('aria-label')];
+    // Edge sends `change` when the field is left, as a click on Download does: Save to stays.
+    $('#dest').dispatchEvent(new Event('change', { bubbles: true }));
+    download(selectedHits());
+    check('save-to: typing under a rule: "This time ×" (the Rule tag gone), Save to and the rules as they were, no change sent; its × names where it goes back',
+      [typed, state.destinations.Main, state.saveTo === rulesBefore, sent.filter((m) => m.type.startsWith('saveTo')), xWords],
+      [{ value: 'D:\\Once', placeholder: '', title: 'This time only: the rule and Save to stay as they are.', rule: null, once: true }, 'C:\\Downloads', true, [],
+        ['Back to the rule’s folder', 'Clear This time: back to the rule’s folder']]);
+    check('save-to: ... a Download goes there once, remembering no Save to, and uses it up', [enqueued(), field(), state.destinations.Main],
+      [[['D:\\Once', true, undefined, ['downloads/tv/Lioness S03/ep08.mkv']]], inLioness, 'C:\\Downloads']);
+    // Choose… under the rule: the picker for this download only, from the folder shown; the answer
+    // sets "This time" for that folder, but not once Browse moved on.
+    sent.length = 0;
+    $('#choose-dest').click();
+    const chooseAsk = lastOf('pickFolder');
+    const chooseTitle = $('#choose-dest').title;
+    onFolderPicked({ type: 'folderPicked', path: 'D:\\Picked', purpose: 'thisTime' });
+    $('#dest').dispatchEvent(new Event('change', { bubbles: true }));
+    const chosen = [field().value, field().once, state.destinations.Main];
+    $('#dest-once-clear').click();
+    const afterX = [field(), document.activeElement === $('#dest')];
+    check('save-to: Choose… under a rule: the picker from the folder shown, for this download; its folder "This time"; × takes it back, the keys in the field',
+      [chooseAsk, chooseTitle, chosen, afterX],
+      [{ type: 'pickFolder', current: 'E:\\Series\\Lioness S03', purpose: 'thisTime' }, 'Choose a folder for this download only',
+        ['D:\\Picked', true, 'C:\\Downloads'], [inLioness, true]]);
+    $('#choose-dest').click();
+    open('Main', 'downloads/tv', [{ name: 'S1', path: 'downloads/tv/S1', dir: true }]);
+    onFolderPicked({ type: 'folderPicked', path: 'D:\\Late', purpose: 'thisTime' });
+    const late = field().once;
+    open('Main', 'downloads/tv/Lioness S03', lioness);
+    type('D:\\Esc');
+    $('#dest').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    const afterEsc = field();
+    type('D:\\Left');
+    open('Main', 'downloads/tv', [{ name: 'S1', path: 'downloads/tv/S1', dir: true }]);
+    const leftFolder = field();
+    open('Main', 'downloads/tv/Lioness S03', lioness);
+    type('D:\\Searched');
+    b.under = { query: 'ep', path: 'downloads/tv/Lioness S03', all: false, whole: false, name: 'Lioness S03' };
+    state.searchId += 1;
+    renderRows();
+    const searched = field().once;
+    check('save-to: "This time" goes with Esc, with another folder or a search, and a picker answered after Browse moved on sets none',
+      [late, afterEsc, leftFolder.once, leftFolder.value, searched], [false, inLioness, false, 'E:\\Series', false]);
+    // The full-path check where it is used: "This time" always; Save to only when a pick goes there.
+    open('Main', 'downloads/tv/Lioness S03', lioness);
+    pick(1);
+    sent.length = 0;
+    type('Once');
+    download(selectedHits());
+    const badOnce = [sentOf('enqueue').length, $('#banner').textContent, field().once];
+    quiet();
+    state.destinations.Main = 'not a path';
+    open('Main', 'downloads/tv/Lioness S03', lioness);
+    pick(1);
+    download(selectedHits());
+    const byRule = enqueued();
+    sent.length = 0;
+    open('Main', 'downloads', downloads);
+    pick(0, 1);
+    download(selectedHits());
+    check('save-to: the full-path check: a "This time" folder always; Save to only when a pick goes there (all by a rule: sent, no rememberAs)',
+      [badOnce, byRule, sentOf('enqueue').length, $('#banner').textContent],
+      [[0, '“Once” is not a full folder path. Use something like C:\\Users\\you\\Downloads, or pick one with Choose.', true],
+        [['not a path', false, undefined, ['downloads/tv/Lioness S03/ep08.mkv']]], 0,
+        '“not a path” is not a full folder path. Use something like C:\\Users\\you\\Downloads, or pick one with Choose.']);
+    quiet();
+    state.destinations.Main = 'C:\\Downloads';
+    // rememberAs when a pick goes to Save to; the busy and clash checks by each pick's own folder: two
+    // a.mkv going to two folders are fine, one going where a queued a.mkv goes is not.
+    open('Main', 'downloads', downloads);
+    pick(0, 1);
+    download(selectedHits());
+    const mixed = enqueued();
+    sent.length = 0;
+    state.queue = [{ id: 1, remote: 'Main', mode: 'file', path: 'downloads/film/a.mkv', name: 'a.mkv', dest: 'C:\\Downloads', status: 'queued' }];
+    download([{ remote: 'Main', path: 'downloads/tv/S1/a.mkv', name: 'a.mkv', size: 1 }, { remote: 'Main', path: 'downloads/old/a.mkv', name: 'a.mkv', size: 1 },
+      { remote: 'Main', path: 'downloads/tv/S2/b.mkv', name: 'b.mkv', size: 1 }, { remote: 'Main', path: 'downloads/b.mkv', name: 'b.mkv', size: 1 }]);
+    check('save-to: download(): rememberAs when a pick goes to Save to; busy and clash by each pick\'s folder',
+      [mixed, enqueued(), $('#banner').textContent],
+      [[['C:\\Downloads', false, 'Main', ['downloads/tv', 'downloads/film']]],
+        [['C:\\Downloads', false, 'Main', ['downloads/tv/S1/a.mkv', 'downloads/tv/S2/b.mkv', 'downloads/b.mkv']]],
+        'Not downloaded again into the same folder: a.mkv. A download to that name is already in the queue; pick another folder for the other copy.']);
+    state.queue = [];
+    quiet();
+
+    // Outside the rules: typing and Choose… change Save to as before, the typed text kept as typed
+    // while the field has the keys.
+    open('Main', 'downloads', downloads);
+    pick(1);
+    type('C:\\New ');
+    renderRows(); // a refresh while typing
+    const typedSave = [$('#dest').value, state.destinations.Main, field().once];
+    $('#dest').dispatchEvent(new Event('change', { bubbles: true }));
+    $('#results').focus();
+    sent.length = 0;
+    $('#choose-dest').click();
+    const saveAsk = lastOf('pickFolder');
+    const saveTitle = $('#choose-dest').title;
+    onFolderPicked({ type: 'folderPicked', path: 'C:\\Picked' });
+    check('save-to: outside the rules typing and Choose… change Save to as before (the typed text as typed while being typed)',
+      [typedSave, saveAsk, saveTitle, field().value, state.destinations.Main],
+      [['C:\\New ', 'C:\\New', false], { type: 'pickFolder', current: 'C:\\New' }, 'Choose the folder to save to', 'C:\\Picked', 'C:\\Picked']);
+    type('');
+    sent.length = 0;
+    download(selectedHits());
+    check('save-to: ... Save to emptied by typing stays empty: a Download asks for a folder, as before rules (not the Downloads folder behind it)',
+      [state.destinations.Main, sentOf('enqueue').length, $('#banner').textContent], ['', 0, 'Choose a folder to save to.']);
+    quiet();
+    $('#results').focus();
+    state.destinations.Main = 'C:\\Downloads';
+    // The keys in the field while Browse goes to another server choice (Alt+Left works in the
+    // field): the field shows that one's Save to, the one a Download sends.
+    state.destinations.Main2 = 'C:\\Main2';
+    open('Main', 'downloads', downloads);
+    $('#dest').focus();
+    pickRemote('Main2', false);
+    const otherServer = [$('#dest').value, saveToNow()];
+    pickRemote('Main', false);
+    const backAgain = $('#dest').value;
+    check('save-to: the keys in the field while another server is picked: its Save to shows, the one a Download takes',
+      [otherServer, backAgain], [['C:\\Main2', 'C:\\Main2'], 'C:\\Downloads']);
+    delete state.destinations.Main2;
+    $('#results').focus();
+    sent.length = 0;
+
+    // The rules as onSaveTo gives them, with nothing else drawn after: the field follows them.
+    takeSaveTo({ servers: {} });
+    open('Main', 'downloads/tv/Lioness S03', lioness);
+    const noRules = field();
+    onSaveTo({ type: 'saveTo', servers: { Main: { home: '/home/u', rules: [tv] } } });
+    const ruleMade = field();
+    onSaveTo({ type: 'saveTo', servers: {} });
+    const ruleGone = field();
+    check('save-to: a rule made or removed (saveTo) shows in the field at once',
+      [noRules.value, ruleMade, ruleGone.value, ruleGone.rule], ['C:\\Downloads', inLioness, 'C:\\Downloads', null]);
+    takeSaveTo({ servers: { Main: { home: '/home/u', rules: [tv] } } });
+
+    // A server's one search root opened as its top is a real folder: under a rule, the rule's; the
+    // made-up top of several roots shows Save to.
+    open('Main', 'downloads/tv', [{ name: 'S1', path: 'downloads/tv/S1', dir: true }], { top: true });
+    const oneRoot = field();
+    open('Main', '', [{ name: 'tv', path: 'downloads/tv', dir: true }], { top: true, severalRoots: true });
+    const roots = field();
+    check('save-to: a single root under a rule opened as the server\'s top shows the rule\'s folder and tag; several roots\' top Save to',
+      [oneRoot.value, oneRoot.rule, roots.value, roots.rule], ['E:\\Series', ruleTitle, 'C:\\Downloads', null]);
+
+    // One folder by two servers' rules (All servers, a pick from each): the folder with the tag for
+    // both; the tag opens the list.
+    takeSaveTo({ servers: { Main: { home: '/home/u', rules: [tv] }, Main2: { home: '/home/u', rules: [tv] } } });
+    state.remote = ALL;
+    open('Main', 'downloads', []);
+    b.under = { query: 'x', path: '', all: true, whole: true, name: 'All servers' };
+    state.hits = [{ name: 'x.mkv', path: 'downloads/tv/Show/x.mkv', remote: 'Main', size: 1 }, { name: 'y.mkv', path: 'downloads/tv/Show/y.mkv', remote: 'Main2', size: 1 }];
+    pick(0, 1);
+    const twoRules = field();
+    $('#dest-rule').click();
+    const listShown = [settings.open, settings.page];
+    closeSettings();
+    check('save-to: one folder by two servers\' rules: the folder and the tag naming both; the tag opens Settings → Transfers',
+      [twoRules.value, twoRules.rule, listShown],
+      ['E:\\Series\\Show', 'Save-to rules for downloads/tv on Main and downloads/tv on Main2. Click to see your rules.', [true, 'transfers']]);
+    state.remote = 'Main';
+    takeSaveTo({ servers: { Main: { home: '/home/u', rules: [tv] } } });
+    $('#results').focus();
+    sent.length = 0;
+
+    // The tag opens Settings → Transfers at the rule, outlined, the keys on its Change….
+    open('Main', 'downloads/tv/Lioness S03', lioness);
+    $('#dest-rule').click();
+    const ruleRow = [...document.querySelectorAll('#saveto-list .saveto-rule')].find((r) => saveToRowOf(r).folder === 'downloads/tv');
+    check('save-to: the Rule tag (a button) opens Settings → Transfers at its rule, outlined, the keys on its Change…',
+      [$('#dest-rule').tagName, settings.open, settings.page, !!ruleRow && ruleRow.classList.contains('found'),
+        !!ruleRow && document.activeElement === ruleRow.querySelector('[data-act="change"]')], ['BUTTON', true, 'transfers', true, true]);
+    closeSettings();
+
+    // The picker for a rule of a folder under another rule's folder starts where that folder's
+    // downloads go now: the outer rule's folder with the server's folders below it (2a's open item).
+    open('Main', 'downloads/tv', [{ name: 'anime', path: 'downloads/tv/anime', dir: true }, { name: 'b', path: 'downloads/tv/a/b', dir: true }]);
+    const starts = [0, 1].map((i) => {
+      pick(i);
+      sent.length = 0;
+      resultMenu().find((m) => m.label && m.label.startsWith('Always save')).act();
+      return lastOf('pickFolder').current;
+    });
+    saveTo.picking = null;
+    open('Main', 'downloads', downloads);
+    pick(1);
+    sent.length = 0;
+    resultMenu().find((m) => m.label === 'Always save film to…').act();
+    starts.push(lastOf('pickFolder').current);
+    saveTo.picking = null;
+    check('save-to: the picker for a folder under a rule starts at where its downloads go now; outside the rules at Save to',
+      starts, ['E:\\Series\\anime', 'E:\\Series\\a\\b', 'C:\\Downloads']);
+
+    // The space dialog for two drives: each drive's line; Download anyway sends the same again (with
+    // "This time" too). One drive as before rules.
+    open('Main', 'downloads/tv/Lioness S03', lioness);
+    pick(0, 1);
+    type('D:\\Once');
+    download(selectedHits());
+    sent.length = 0;
+    const GiB = 1073741824;
+    onSpaceShort({ type: 'spaceShort', drive: 'E:', need: 3 * GiB, queued: 0, free: GiB, drives: [{ drive: 'E:', need: 3 * GiB, queued: 0, free: GiB },
+      { drive: 'D:', need: 2 * GiB, queued: GiB, free: GiB / 2, partial: true }] });
+    const twoDrives = [$('#modal-title').textContent, $('#modal-body p').textContent,
+      [...document.querySelectorAll('#modal-body .space-drives li')].map((li) => li.textContent), $('#modal-body').textContent.includes('At least: the file list')];
+    $('#modal-ok').click();
+    check('save-to: the space dialog for two drives: a line each, in the drives\' order (not the picks\'); Download anyway sends the same Download again, "This time" (once) with it',
+      [twoDrives, enqueued(), sentOf('enqueue')[0].force],
+      [['Not enough space on D: and E:', 'These downloads need more space than D: and E: have free:',
+        [`D: has ${fmtSize(GiB / 2)} free; they need about ${fmtSize(2 * GiB)} (at least) there, and downloads already queued there still need ${fmtSize(GiB)}.`,
+          `E: has ${fmtSize(GiB)} free; they need about ${fmtSize(3 * GiB)} there.`], true],
+        [['D:\\Once', true, undefined, ['downloads/tv/Lioness S03/ep07.mkv', 'downloads/tv/Lioness S03/ep08.mkv']]], true]);
+    onSpaceShort({ type: 'spaceShort', drive: 'E:', need: 3, queued: 0, free: 1, drives: [{ drive: 'E:', need: 3, queued: 0, free: 1 }] });
+    const oneDrive = [$('#modal-title').textContent, document.querySelectorAll('#modal-body .space-drives').length];
+    closeModal(false);
+    check('save-to: ... one drive short: the dialog as before rules', oneDrive, ['Not enough space on E:', 0]);
+    // The existing-file dialog names each file's folder when the picks go to several.
+    const exRow = (name, folder) => ({ name, size: 1, modified: 0, mineSize: 2, mineModified: 0, ...(folder ? { folder } : {}) });
+    onExisting({ type: 'existing', ask: { count: 2, files: [exRow('a.mkv', 'E:\\Series\\S1'), exRow('a.mkv', 'C:\\Downloads')] } });
+    const exFolder = $('#modal-body .ex-folder');
+    const withFolders = [$('#modal-body p').textContent, [...document.querySelectorAll('#modal-body .ex-folder')].map((x) => x.textContent),
+      exFolder && getComputedStyle(exFolder).color];
+    closeModal(false);
+    onExisting({ type: 'existing', ask: { count: 1, files: [exRow('a.mkv')] } });
+    const noFolders = [$('#modal-body p').textContent, document.querySelectorAll('#modal-body .ex-folder').length];
+    closeModal(false);
+    const probe = document.createElement('span');
+    document.body.append(probe);
+    const token = (v, prop = 'color') => {
+      probe.style[prop] = `var(${v})`;
+      return getComputedStyle(probe)[prop];
+    };
+    check('save-to: the existing-file dialog: each file\'s folder dimmed under its name when the picks go to several; one folder as before',
+      [withFolders, noFolders], [['Different files of those names are already there:', ['in E:\\Series\\S1', 'in C:\\Downloads'], token('--muted')],
+        ['A different file of that name is already in the folder:', 0]]);
+
+    // The Downloads row's tooltip names the rule that placed it.
+    const rowTip = (over) => dlView({ id: 9, remote: 'Main', mode: 'file', path: 'downloads/tv/Lioness S03/ep08.mkv', name: 'ep08.mkv',
+      dest: 'E:\\Series\\Lioness S03', local: 'E:\\Series\\Lioness S03\\ep08.mkv', status: 'queued', bytes: 0, total: 0, speed: 0, eta: null,
+      connections: 0, note: '', error: '', priority: 'normal', position: 1, ...over }).nameTip;
+    check('save-to: the Downloads row\'s tooltip names the rule that placed it', [rowTip({ rule: 'downloads/tv' }), rowTip({})],
+      ['Main:downloads/tv/Lioness S03/ep08.mkv\n→ E:\\Series\\Lioness S03\\ep08.mkv, by the rule for downloads/tv',
+        'Main:downloads/tv/Lioness S03/ep08.mkv\n→ E:\\Series\\Lioness S03\\ep08.mkv']);
+
+    // The theme's colours: the tags in the accent (its darker shade for text), on a tint of it.
+    open('Main', 'downloads/tv/Lioness S03', lioness);
+    const tagColours = [getComputedStyle($('#dest-rule')).color];
+    type('D:\\Once');
+    tagColours.push(getComputedStyle($('#dest-once')).color, getComputedStyle($('#dest-once-clear')).color);
+    check('save-to: the tags take the theme\'s colours (the text --accent-hover)', tagColours, Array(3).fill(token('--accent-hover')));
+    probe.remove();
+    quiet();
+
+    // 10 000 picks under a rule (Ctrl+A over a search's results): the field follows at once.
+    b.under = { query: 'e', path: 'downloads/tv', all: false, whole: false, name: 'tv' };
+    state.hits = Array.from({ length: 10000 }, (_, i) => ({ name: `e${i}.mkv`, path: `downloads/tv/S${i % 100}/e${i}.mkv`, remote: 'Main', size: 1 }));
+    state.selected = new Set(state.hits.keys());
+    let t0 = performance.now();
+    renderSummary();
+    const cold = performance.now() - t0;
+    t0 = performance.now();
+    renderSummary();
+    const warm = performance.now() - t0;
+    out.push(`INFO save-to: the field for 10,000 picks under a rule: ${cold.toFixed(1)} ms, then ${warm.toFixed(1)} ms`);
+    check('save-to: the field for 10,000 picks under a rule <= 150 ms, again <= 50 ms; "100 folders (by rule)"',
+      [cold <= 150, warm <= 50, field().placeholder], [true, true, '100 folders (by rule)']);
+
+    quiet();
+    lastDownload = lastWas;
+    state.queue = queueWas;
+    state.destinations = destinationsWas;
+    state.saveTo = saveToWas;
+    renderSaveToList();
+    ops.accounts.clear();
+    Object.assign(b, browseWas);
+    state.hits = hitsWas;
+    state.remotes = remotesWas;
+    state.remote = remoteWas;
+    state.selected = new Set();
+    state.cursor = -1;
+    $('#results').focus();
     renderRows();
     renderBrowseBar();
     sent.length = 0;

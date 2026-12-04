@@ -130,6 +130,41 @@ select:focus, input[type=text]:focus, input[type=search]:focus, input[type=passw
   .action .act-bar { width: 80px; }
 }
 .dest .label { white-space: nowrap; }
+/* The field's tag (SAVETO.md 3.6): "Rule" while the selection goes by a save-to rule (a button that
+   shows the rule in Settings), "This time ×" while a folder chosen or typed there is for the next
+   Download only. A narrow window gives the field the tag's room. */
+.dest-tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent-hover);
+  font-size: 12px;
+  font-weight: 600;
+}
+button.dest-tag:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+.dest-tag:focus-visible, .dest-x:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.dest-tag.once { gap: 2px; padding-right: 2px; cursor: default; }
+.dest-x {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1;
+}
+.dest-x:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+@media (max-width: 900px) {
+  .dest.tagged input { width: 170px; }
+  .action.busy .dest.tagged input { width: 130px; }
+}
 /* the results' summary: cut short in a narrow window rather than wrapping the bar */
 #summary { flex: 0 1 auto; min-width: 70px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The rows' source gives way first in a narrow window, then the summary; the buttons never. */
@@ -1447,6 +1482,11 @@ html.dropping .viewer-pdf { pointer-events: none; } /* a drag over the PDF reach
 .existing td { padding: 5px 8px; border-top: 1px solid var(--line); vertical-align: top; }
 .existing td:first-child { word-break: break-all; }
 .existing td:not(:first-child) { white-space: nowrap; }
+/* A file's folder under its name when the picks go to several folders (SAVETO.md 3.7). */
+.existing .ex-folder { display: block; font-size: 12px; color: var(--muted); }
+/* Not enough space on several drives: a line each. */
+.space-drives { margin: 0 0 10px; padding-left: 18px; }
+.space-drives li { margin: 0 0 4px; }
 .fingerprints { width: 100%; border-collapse: collapse; margin: 4px 0 12px; }
 .fingerprints td { padding: 5px 8px; border-top: 1px solid var(--line); vertical-align: top; }
 .fingerprints td:first-child { width: 80px; color: var(--muted); white-space: nowrap; }

@@ -2556,8 +2556,9 @@ void App::pick_folder(std::wstring current, std::string purpose, std::string_vie
         start = start.parent_path();
     }
     // A save-to rule's folder on this PC (Browse's menus, Settings' Add and Change…): named by its
-    // server folder.
-    std::wstring title = purpose == "downloadTo" ? L"Download to" : L"Save downloads to";
+    // server folder. Choose… while Browse's field shows where the rules send the picks is for this
+    // download only ("thisTime", SAVETO.md 3.6), as Download to… is.
+    std::wstring title = purpose == "downloadTo" || purpose == "thisTime" ? L"Download to" : L"Save downloads to";
     if (purpose == "saveToRule" || purpose == "saveToTarget") title = util::to_wide(saveto::picker_title(folder));
     const auto picked = pick_paths(title, true, false, start);
     if (picked.empty()) return;
