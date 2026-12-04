@@ -330,6 +330,10 @@ button.primary.danger:hover:not(:disabled) { background: color-mix(in srgb, var(
 #rows .row.sel { background: var(--sel); }
 #rows .row.cursor { box-shadow: inset 2px 0 0 var(--accent); }
 .results:focus #rows .row.cursor { box-shadow: inset 2px 0 0 var(--accent), inset 0 0 0 1px var(--sel-line); }
+/* Nothing picked (a press on the list's blank part, as in Explorer): the keyboard's place keeps
+   only its frame, while the list has the focus. */
+#rows .row.cursor.unpicked { box-shadow: none; }
+.results:focus #rows .row.cursor.unpicked { box-shadow: inset 0 0 0 1px var(--sel-line); }
 .name, .dir, .modified { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* A right-to-left name keeps to its own box: it can't reorder what's around it (review G51). */
 .name, .dir, .dl-text, .dl-dest, .c-msg, #viewer-name { unicode-bidi: isolate; }

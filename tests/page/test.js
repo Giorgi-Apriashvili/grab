@@ -10,7 +10,8 @@
 // Settings → Logging, chunk 4; Settings → Language, Updates' last check and About, chunk 5; a removed
 // server's Save to and the save-to rules taken from the backend, SAVETO.md chunk 1a; making save-to
 // rules in Browse's menus and Settings → Transfers, chunk 2a; where downloads go by them, shown in the
-// Save to field and sent, chunk 2b), run in headless Edge by run_page_test.ps1.
+// Save to field and sent, chunk 2b; a click on Browse's blank part picking nothing, as in Explorer),
+// run in headless Edge by run_page_test.ps1.
 const out = [];
 window.pageTestOut = out; // read by run_page_test.ps1 when test.js never finishes, to name where it stopped
 let failed = 0;
@@ -8334,6 +8335,322 @@ try {
     state.selected = new Set();
     state.cursor = -1;
     $('#results').focus();
+    renderRows();
+    renderBrowseBar();
+    sent.length = 0;
+  }
+
+  // Browse's blank part, as in Explorer: a left click below the rows picks nothing (no selection,
+  // and the cursor row no longer the pick: the summary, Download, the Save to field, Enter, Shift+F10
+  // and the keys that change picks find none), the keyboard's place staying for ↓, Space, a click,
+  // Ctrl+A and type-ahead to pick again; with Ctrl or Shift nothing changes; a right-click picks
+  // nothing and opens the folder's menu; the scroll bar and the header keep the selection; search
+  // results, All servers' top and an empty folder the same; a row ticked off last and Select all
+  // unticked pick nothing; Ctrl+↑ moves the place only; Enter and Space go by the picks, not by a
+  // cursor row ticked off; a refresh, and Back to a folder left so, keep nothing picked, a new
+  // folder or search picks its first row.
+  {
+    const b = state.browse;
+    const browseWas = { ...b };
+    const hitsWas = state.hits;
+    const remotesWas = state.remotes;
+    const remoteWas = state.remote;
+    const saveToWas = state.saveTo;
+    const destinationsWas = { ...state.destinations };
+    const sortWas = state.sort;
+    const filtersWas = state.filters;
+    const queryWas = $('#query').value;
+    const list = $('#results');
+    const sentOf = (type) => sent.filter((m) => m.type === type);
+    const key = (k, mods = {}) => list.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...mods }));
+    // A press as the mouse makes it, on what is at that point (a row, the list's blank part, the
+    // header, the scroll bar): mousedown, mouseup, then click (contextmenu for the right button).
+    const pressAt = (x, y, mods = {}) => {
+      const target = document.elementFromPoint(x, y);
+      const at = { bubbles: true, cancelable: true, button: 0, detail: 1, clientX: x, clientY: y, ...mods };
+      target.dispatchEvent(new MouseEvent('mousedown', at));
+      target.dispatchEvent(new MouseEvent('mouseup', at));
+      target.dispatchEvent(new MouseEvent(at.button === 2 ? 'contextmenu' : 'click', at));
+      return target;
+    };
+    const box = () => list.getBoundingClientRect();
+    const rowY = (i) => box().top + list.clientTop + i * ROW - list.scrollTop + ROW / 2;
+    const row = (i, mods) => pressAt(box().left + 120, rowY(i), mods);
+    const blankY = () => box().top + list.clientTop + state.hits.length * ROW - list.scrollTop + 12;
+    const blank = (mods) => pressAt(box().left + 120, blankY(), mods);
+    const now = () => ({ sel: [...state.selected].sort((x, y) => x - y), cursor: state.cursor, picks: selectedHits().map((h) => h.name),
+      selected: $('#summary').textContent.includes('selected'), download: [$('#download').disabled, $('#download').textContent],
+      dest: $('#dest').value, rule: !$('#dest-rule').hidden });
+    const sel = () => [...state.selected].sort((x, y) => x - y);
+    const cursorRow = () => document.querySelector('#rows .row.cursor');
+    const unpicked = () => !!cursorRow() && cursorRow().classList.contains('unpicked');
+    const bar = (el) => !!el && getComputedStyle(el).boxShadow.includes('2px 0px 0px');
+    const framed = (el) => !!el && getComputedStyle(el).boxShadow.includes('1px inset');
+    const menuLabels = () => ($('#menu').hidden ? null : [...$('#menu').querySelectorAll('button .text')].map((t) => t.textContent));
+    const said = () => ($('#ops').hidden ? '' : $('#ops-text').textContent);
+    const quiet = () => {
+      sent.length = 0;
+      ops.result = null;
+      ops.running = null;
+      ops.over = null;
+      renderOps();
+      closeMenu();
+      if (modal) closeModal(false);
+    };
+    const items = [{ name: 'sub', path: '/tmp/grab-deselect-t/sub', dir: true }, { name: 'a.txt', path: '/tmp/grab-deselect-t/a.txt', size: 3 },
+      { name: 'b.mkv', path: '/tmp/grab-deselect-t/b.mkv', size: 5 }, { name: 'c.bin', path: '/tmp/grab-deselect-t/c.bin', size: 7 }];
+    // A folder opening, as onBrowseResult shows it: its first row the cursor, picked.
+    const open = (path, its) => {
+      Object.assign(b, { inited: true, server: 'Main', path, top: false, under: null, loading: false, error: '', uploadable: true,
+        severalRoots: false, typed: null, crumbs: path.split('/').filter(Boolean).map((n, i, a) => ({ name: n, path: `/${a.slice(0, i + 1).join('/')}` })),
+        items: its.map((it, i) => ({ ...it, remote: 'Main', ord: i })), pendingSelect: null });
+      list.scrollTop = 0;
+      showFolder();
+      renderBrowseBar();
+    };
+    state.remotes = [{ name: 'Main', host: 'h', user: 'u' }, { name: 'Main2', host: '127.0.0.1', user: 'u' }];
+    state.remote = 'Main';
+    state.destinations = { Main: 'C:\\Downloads' };
+    state.sort = { key: '', dir: 'asc', then: null };
+    state.filters = { kinds: new Set(), min: null, max: null, minText: '', maxText: '' };
+    $('#query').value = '';
+    takeSaveTo({ servers: { Main: { home: '/home/u', rules: [{ folder: '/tmp/grab-deselect-t/sub', to: 'E:\\Sub' }] } } });
+    quiet();
+    open('/tmp/grab-deselect-t', items);
+    const gutter = list.offsetWidth - list.clientWidth - list.clientLeft * 2;
+    out.push(`INFO blank: the list ${Math.round(box().width)}x${Math.round(box().height)}, ${list.clientHeight} px inside, scroll bar gutter ${gutter} px`);
+
+    // Two rows picked (the folder last: the cursor on it), then a left click below the rows.
+    const opened = now();
+    row(2);
+    row(0, { ctrlKey: true });
+    const two = now();
+    const landed = document.elementFromPoint(box().left + 120, blankY()) === list;
+    list.blur();
+    blank();
+    const after = now();
+    check('blank: a left click below the rows picks nothing: no selection, no "selected", Download greyed, the Save to field as with nothing picked (the open folder\'s, not the cursor folder\'s rule); the cursor stays',
+      [opened.picks, two.sel, two.cursor, two.selected, landed, after, document.activeElement === list],
+      [['sub'], [0, 2], 0, true, true,
+        { sel: [], cursor: 0, picks: [], selected: false, download: [true, 'Download'], dest: 'C:\\Downloads', rule: false }, true]);
+    check('blank: ... the cursor row framed only (no bar) while the list has the focus; the menus and keys find no row', [unpicked(),
+      bar(cursorRow()), framed(cursorRow()), menuRows().length], [true, false, true, 0]);
+
+    // Enter, Download, Shift+F10 and the keys that act on picks: nothing on the cursor row.
+    quiet();
+    key('Enter');
+    $('#download').click();
+    const enterSent = sent.map((m) => m.type);
+    key('F10', { shiftKey: true });
+    const menu = menuLabels();
+    quiet();
+    const keysSaid = [];
+    for (const [k, mods] of [['Delete', {}], ['F2', {}], ['c', { ctrlKey: true }], ['x', { ctrlKey: true }]]) {
+      quiet();
+      key(k, mods);
+      keysSaid.push(`${k}:${said()}:${!!modal}`);
+    }
+    quiet();
+    key('Enter', { altKey: true });
+    const props = [$('#modal-title').textContent, sentOf('filesProps').map((m) => m.path)];
+    quiet();
+    check('blank: nothing picked: Enter and Download do nothing (the cursor folder isn\'t opened), Shift+F10 opens the folder\'s menu, Del/F2/Ctrl+C/Ctrl+X say pick first, Alt+Enter is the folder\'s Properties',
+      [enterSent, b.path, menu && menu.includes('Paste'), menu && menu.includes('Open'), keysSaid, props],
+      [[], '/tmp/grab-deselect-t', true, false, ['Delete:Pick a file or folder first.:false', 'F2:Pick a file or folder first.:false',
+        'c:Pick a file or folder first.:false', 'x:Pick a file or folder first.:false'], ['Properties of grab-deselect-t', ['/tmp/grab-deselect-t']]]);
+
+    // Space picks the cursor row (a video) without playing it; the next Space plays it.
+    row(1);
+    row(2, { ctrlKey: true });
+    blank();
+    quiet();
+    key(' ');
+    const spaced = [sel(), sentOf('play').length];
+    key(' ');
+    check('blank: then Space picks the cursor row (not played); the next Space plays it', [spaced, sentOf('play').map((m) => m.path)],
+      [[[2], 0], ['/tmp/grab-deselect-t/b.mkv']]);
+    // ↓ picks the row after the old cursor, the bar back on it.
+    blank();
+    key('ArrowDown');
+    check('blank: then ↓ picks the row after the old cursor, with the bar', [sel(), state.cursor, selectedHits().map((h) => h.name),
+      unpicked(), bar(cursorRow())], [[3], 3, ['c.bin'], false, true]);
+    // Ctrl+↑ moves the keyboard's place only; a click, Ctrl+A and type-ahead pick.
+    blank();
+    key('ArrowUp', { ctrlKey: true });
+    const ctrlUp = [state.cursor, selectedHits().length, $('#download').disabled];
+    blank();
+    row(1);
+    const clicked = sel();
+    blank();
+    key('a', { ctrlKey: true });
+    const all = [sel(), bar(cursorRow())];
+    blank();
+    key('c');
+    endTypeAhead();
+    check('blank: then Ctrl+↑ moves the place only (nothing picked); a click, Ctrl+A (the cursor row\'s bar back) and type-ahead pick',
+      [ctrlUp, clicked, all, sel()], [[2, 0, true], [1], [[0, 1, 2, 3], true], [3]]);
+
+    // With Ctrl or Shift nothing changes; nor on the scroll bar or the header.
+    row(1);
+    row(3, { shiftKey: true });
+    blank({ ctrlKey: true });
+    const ctrlKept = sel();
+    blank({ shiftKey: true });
+    const shiftKept = sel();
+    // The middle button and the Back and Forward side buttons pressed there (only the press: the
+    // side buttons' release is Back and Forward): no click of Explorer's.
+    const otherKept = [1, 3, 4].map((button) => {
+      const x = box().left + 120;
+      const y = blankY();
+      document.elementFromPoint(x, y).dispatchEvent(new MouseEvent('mousedown',
+        { bubbles: true, cancelable: true, button, detail: 1, clientX: x, clientY: y }));
+      return sel();
+    });
+    const onBar = pressAt(box().left + list.clientLeft + list.clientWidth + Math.floor(gutter / 2), blankY());
+    const barKept = sel();
+    const headRect = $('#dir-head').getBoundingClientRect();
+    pressAt(headRect.left + 4, headRect.top + headRect.height / 2);
+    check('blank: Ctrl+ or Shift+click there, the middle or a side button, a press on the scroll bar (the list\'s gutter) or on the header keep the selection',
+      [ctrlKept, shiftKept, otherKept, gutter > 0 && onBar === list, barKept, sel(), selectedHits().length],
+      [[1, 2, 3], [1, 2, 3], [[1, 2, 3], [1, 2, 3], [1, 2, 3]], true, [1, 2, 3], [1, 2, 3], 3]);
+
+    // A right-click there picks nothing too, and opens the open folder's menu.
+    quiet();
+    blank({ button: 2 });
+    const rightMenu = menuLabels();
+    quiet();
+    check('blank: a right-click there picks nothing and opens the open folder\'s menu', [sel(), selectedHits().length, state.cursor,
+      rightMenu && rightMenu.includes('Paste'), rightMenu && rightMenu.some((l) => l.startsWith('Download'))], [[], 0, 3, true, false]);
+
+    // A row ticked off last, and Select all unticked: nothing picked either.
+    row(1);
+    row(1, { ctrlKey: true });
+    const tickedOff = [sel(), selectedHits().length, $('#download').disabled, unpicked()];
+    row(2);
+    const selectAll = $('#select-all');
+    selectAll.checked = true;
+    selectAll.dispatchEvent(new Event('change', { bubbles: true }));
+    const allTicked = sel();
+    selectAll.checked = false;
+    selectAll.dispatchEvent(new Event('change', { bubbles: true }));
+    check('blank: a row ticked off last (Ctrl+click), and Select all unticked, pick nothing', [tickedOff, allTicked, sel(), selectedHits().length],
+      [[[], 0, true, true], [0, 1, 2, 3], [], 0]);
+
+    // Enter and Space act on the picks, not on a cursor row ticked off while another stays: the
+    // folder clicked, a file Ctrl+clicked, the folder Ctrl+clicked off; Enter downloads the file.
+    row(0);
+    row(1, { ctrlKey: true });
+    row(0, { ctrlKey: true });
+    const leftOut = [sel(), state.cursor];
+    quiet();
+    key('Enter');
+    const entered = [sentOf('browse').length, b.path, sentOf('enqueue').map((m) => m.groups.map((g) => [g.mode, g.items.map((it) => it.name)]))];
+    // The video ticked off with a file still ticked: plain Space picks it (not played), the next plays it.
+    row(2);
+    row(1, { ctrlKey: true });
+    row(2, { ctrlKey: true });
+    quiet();
+    key(' ');
+    const spacedOff = [sel(), sentOf('play').length];
+    key(' ');
+    check('blank: Enter and Space act on the picks: a folder ticked off with a file picked, Enter downloads the file and opens no folder; plain Space on a ticked-off video picks it alone, the next plays it',
+      [leftOut, entered, spacedOff, sentOf('play').map((m) => m.path)],
+      [[[1], 0], [0, '/tmp/grab-deselect-t', [[['file', ['a.txt']]]]], [[2], 0], ['/tmp/grab-deselect-t/b.mkv']]);
+    quiet();
+
+    // Back to a place left with nothing picked brings it back so (the old cursor row framed only);
+    // one left with a row picked, with it picked.
+    {
+      const navWas = state.nav;
+      const pathsWas = { ...state.browsePaths };
+      const its = items.map((it, i) => ({ ...it, remote: 'Main', ord: i }));
+      const answer = (path, rows) => onBrowseResult({ type: 'browseResult', id: b.id, remote: 'Main', path, top: false,
+        crumbs: [], items: rows.map((it) => ({ ...it })) });
+      state.nav = { back: [], fwd: [], cur: null };
+      browseTo('Main', '/tmp/grab-deselect-t', false);
+      answer('/tmp/grab-deselect-t', its);
+      row(2);
+      blank();
+      browseTo('Main', '/tmp/grab-deselect-t/sub', false);
+      answer('/tmp/grab-deselect-t/sub', []);
+      navGo(-1);
+      answer('/tmp/grab-deselect-t', its);
+      const backBlank = [b.path, sel(), selectedHits().length, state.cursor, unpicked(), $('#download').disabled];
+      row(3);
+      browseTo('Main', '/tmp/grab-deselect-t/sub', false);
+      answer('/tmp/grab-deselect-t/sub', []);
+      navGo(-1);
+      answer('/tmp/grab-deselect-t', its);
+      const backPicked = [sel(), selectedHits().map((h) => h.name), unpicked()];
+      check('blank: Back to a folder left with nothing picked: still nothing picked, the cursor on the old row; left with a row picked: it picked',
+        [backBlank, backPicked], [['/tmp/grab-deselect-t', [], 0, 2, true, true], [[3], ['c.bin'], false]]);
+      state.nav = navWas;
+      state.browsePaths = pathsWas;
+      quiet();
+    }
+
+    // The same folder listed again keeps nothing picked; another folder picks its first row.
+    blank();
+    showFolder({ keep: true });
+    const refreshed = selectedHits().length;
+    open('/tmp/grab-deselect-t', items);
+    check('blank: a refresh keeps nothing picked; a folder opening picks its first row again', [refreshed, selectedHits().map((h) => h.name)], [0, ['sub']]);
+
+    // Search results: the same; an update of them keeps nothing picked, a new search picks.
+    b.under = { query: 'b', path: '/tmp/grab-deselect-t', all: false, whole: false, name: 'grab-deselect-t' };
+    const found = [{ name: 'b.mkv', path: '/tmp/grab-deselect-t/b.mkv', size: 5, remote: 'Main' },
+      { name: 'b.txt', path: '/tmp/grab-deselect-t/sub/b.txt', size: 2, remote: 'Main' }];
+    state.searchId += 1;
+    onSearchResult({ type: 'searchResult', id: state.searchId, hits: found.map((h) => ({ ...h })), lists: [], elapsedMs: 5 });
+    row(1);
+    row(0, { ctrlKey: true });
+    blank();
+    const inResults = now();
+    quiet();
+    key('Enter');
+    const resultsEnter = sent.length;
+    onSearchResult({ type: 'searchResult', id: state.searchId, update: true, hits: found.map((h) => ({ ...h })), lists: [], elapsedMs: 5 });
+    const updated = selectedHits().length;
+    onSearchResult({ type: 'searchResult', id: state.searchId, hits: found.map((h) => ({ ...h })), lists: [], elapsedMs: 5 });
+    check('blank: in search results the same (Save to in the field); an update keeps nothing picked; a new search picks its first row',
+      [inResults, resultsEnter, updated, selectedHits().map((h) => h.name)],
+      [{ sel: [], cursor: 0, picks: [], selected: false, download: [true, 'Download'], dest: 'C:\\Downloads', rule: false }, 0, 0, ['b.mkv']]);
+    b.under = null;
+
+    // All servers' top: Enter opens no server after the click.
+    Object.assign(b, { server: '', path: '', top: true, crumbs: [], error: '', loading: false, uploadable: false,
+      items: state.remotes.map((r, i) => ({ name: r.name, path: '', dir: true, server: r.name, remote: r.name, info: `${r.user}@${r.host}`, ord: i })) });
+    showFolder();
+    row(1);
+    blank();
+    quiet();
+    key('Enter');
+    check('blank: at All servers\' top the same: Enter opens no server', [menuRows().length, sent.map((m) => m.type), b.server], [0, [], '']);
+
+    // An empty folder: a press there takes the focus; Shift+F10 opens the folder's menu as before.
+    open('/tmp/grab-deselect-t/sub', []);
+    list.blur();
+    const emptyTarget = pressAt(box().left + 120, box().top + 20);
+    const emptyFocus = document.activeElement === list;
+    key('F10', { shiftKey: true });
+    const emptyMenu = menuLabels();
+    quiet();
+    check('blank: an empty folder: a press there takes the focus, Shift+F10 opens its menu', [emptyTarget === list || emptyTarget === $('#empty'),
+      emptyFocus, emptyMenu && emptyMenu.includes('Paste')], [true, true, true]);
+
+    quiet();
+    Object.assign(b, browseWas);
+    state.hits = hitsWas;
+    state.remotes = remotesWas;
+    state.remote = remoteWas;
+    state.destinations = destinationsWas;
+    state.sort = sortWas;
+    state.filters = filtersWas;
+    $('#query').value = queryWas;
+    takeSaveTo({ servers: saveToWas });
+    state.selected = new Set();
+    state.cursor = -1;
+    state.cursorPicks = true;
     renderRows();
     renderBrowseBar();
     sent.length = 0;

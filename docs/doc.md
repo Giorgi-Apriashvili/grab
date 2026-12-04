@@ -269,9 +269,18 @@ them.
     it ("mob" finds `MobLand…`); the same letter again steps through the names starting with
     it, and a pause of a second starts over. What you typed shows at the bottom of the list,
     red when no name starts with it.
+  - **A click on the list's blank part** (below the rows) picks nothing, as in Explorer: no row
+    is selected, Download is greyed and Enter does nothing, while the keyboard keeps its place (a
+    thin frame on its row), so ↓ picks the row after it and Space picks that row. Ctrl+click or
+    Shift+click there changes nothing; a right-click there picks nothing too and opens the open
+    folder's menu. Ticking off the last ticked row, or unticking Select all, also picks nothing.
+    Enter and Space go by what is picked, not by a row you ticked off: with a folder ticked off
+    and a file still ticked, Enter downloads the file, and Space on the ticked-off row picks it
+    first (the next Space plays or previews it).
   - **Back and Forward**, as in Explorer: the mouse's side buttons, Alt+← and Alt+→, or the ←
     and → buttons (hovering names where they go). Back returns to the folder before, with the
-    same row picked and the same scroll; with search results showing, it closes them first.
+    same row picked (or nothing picked, if you left it so) and the same scroll; with search
+    results showing, it closes them first.
     One history covers every server while the window is open: going back to another server's
     folder switches the server picker too. It keeps up to 50 folders.
   - **The address bar takes a typed path.** Click its empty part or the current folder, or
@@ -498,7 +507,8 @@ them.
     done, and a double-click), Show in Explorer (the file or folder it sends), Copy server path
     and Copy error. Nothing opens or deletes a local file. A file of a folder upload has the same,
     for that file.
-  - Shift+F10 or the menu key opens the menu for the row under the cursor, or in Downloads for
+  - Shift+F10 or the menu key opens the menu for the row under the cursor (the open folder's
+    when nothing is picked), or in Downloads for
     the selected rows (the cursor's row when none is selected); on a crumb that has the focus,
     its menu, and in Quick access the highlighted pin's.
 - **The Downloads table** has a row per download, and one per upload: "↑ holiday → Main:/srv/tv",

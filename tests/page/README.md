@@ -33,8 +33,11 @@ field's list, a pin that didn't open with Unpin, the Delete and Remove dialogs' 
 the address field's error shown while it is open, the save-to rules (made in Browse's menus and
 Settings → Transfers; the page's matching by the case table the backend's tests read too; the Save
 to field's Rule tag, "This time" and several folders; Download by them, the space dialog for
-several drives and the existing-file dialog's folders), and timing budgets for 10,000 and 177,191
-files. It stubs what the host would send and records what the page sends back.
+several drives and the existing-file dialog's folders), a click on Browse's blank part picking
+nothing as in Explorer (the keyboard's place kept; the keys, menus, Download and the Save to field
+with nothing picked; Enter and Space by the picks; Back bringing nothing picked back; Ctrl, Shift,
+the other buttons, the scroll bar and the header leaving the selection alone), and
+timing budgets for 10,000 and 177,191 files. It stubs what the host would send and records what the page sends back.
 
 `run_page_test.ps1` copies the page into a scratch folder with `test.js` loaded after `app.js`
 (and the Content-Security-Policy meta removed: its `script-src 'self'` does not cover a `file://`

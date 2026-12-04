@@ -38,6 +38,9 @@ const state = {
   selected: new Set(),
   cursor: -1,
   anchor: -1,
+  // Whether the cursor row is the pick while nothing is selected: false after a press on the list's
+  // blank part, as in Explorer (nothing picked; the cursor stays the keyboard's place).
+  cursorPicks: true,
   // The rows' order: key '' (the default), name, size or modified. A Size sort's `then` is the
   // sort before it, which orders the folders (they have no size); null for their default order.
   sort: { key: '', dir: 'asc', then: null },
@@ -75,7 +78,7 @@ const state = {
   browse: {
     id: 0, server: '', path: '', top: true, crumbs: [], items: [], severalRoots: false,
     source: '', age: 0, unreached: false, refreshing: false, listError: '', error: '', loading: false,
-    under: null, pendingSelect: null, keepSelection: false, typed: null,
+    under: null, pendingSelect: null, pendingUnpicked: false, keepSelection: false, typed: null,
     uploadable: false, // the backend's word: the folder shown takes uploads (not the made-up top of several roots)
   },
   // The path bar as a field (the address bar): `typed` the text typed (the suggestions follow
@@ -396,6 +399,7 @@ function onSearchResult(msg) {
     state.cursor = c >= 0 ? c : (state.hits.length ? 0 : -1);
   } else {
     state.cursor = state.hits.length ? 0 : -1;
+    state.cursorPicks = true;
   }
   state.anchor = state.cursor;
   // The hits' servers' accounts, for the menus' greying (each asked once a session): an All
@@ -465,6 +469,8 @@ function renderRows() {
   const under = state.browse.under;
   $('#dir-head').textContent = under ? (under.all ? 'Server · Folder' : 'Folder') : state.browse.server ? 'Contents' : 'Login';
   const now = Date.now() / 1000;
+  // The cursor row while nothing is picked: the keyboard's place only, framed without the bar.
+  const unpicked = !state.cursorPicks && !state.selected.size ? ' unpicked' : '';
   for (let i = first; i < last; ++i) {
     const h = state.hits[i];
     const sel = state.selected.has(i);
@@ -487,7 +493,7 @@ function renderRows() {
     const age = now - h.modified;
     const dateTitle = date ? ` title="${esc(fmtDate(h.modified, true))} · ${age >= 0 ? `${fmtAge(age)} ago` : `in ${fmtAge(-age)}`}"` : '';
     const cut = ops.clip && ops.clip.keys.has(rowKey(h)); // faded until pasted
-    html += `<div class="row${sel ? ' sel' : ''}${i === state.cursor ? ' cursor' : ''}${h.dir ? ' folder' : ''}${cut ? ' cut' : ''}" data-i="${i}">` +
+    html += `<div class="row${sel ? ' sel' : ''}${i === state.cursor ? ` cursor${unpicked}` : ''}${h.dir ? ' folder' : ''}${cut ? ' cut' : ''}" data-i="${i}">` +
       `<input type="checkbox" tabindex="-1"${sel ? ' checked' : ''}${h.server ? ' disabled' : ''}>` +
       `<span class="name" title="${esc(h.path || h.name)}">${itemIcon(h.name, h.dir)}${esc(h.name)}</span>` +
       `<span class="size">${fmtSize(h.size)}</span>` +
@@ -531,9 +537,15 @@ function renderEmpty() {
   }
 }
 
+// The picked rows' indexes in the list's order: the selection, else the cursor row while it is the
+// pick (none after a press on the list's blank part).
+function pickIndexes() {
+  if (state.selected.size) return [...state.selected].sort((a, b) => a - b);
+  return state.cursor >= 0 && state.cursorPicks ? [state.cursor] : [];
+}
+
 function selectedHits() {
-  const idx = state.selected.size ? [...state.selected].sort((a, b) => a - b) : (state.cursor >= 0 ? [state.cursor] : []);
-  return idx.map((i) => state.hits[i]).filter((h) => h && !h.server); // a server row is not downloadable
+  return pickIndexes().map((i) => state.hits[i]).filter((h) => h && !h.server); // a server row is not downloadable
 }
 
 function renderSummary() {
@@ -571,9 +583,27 @@ function setCursor(i, { extend = false, toggle = false, keep = false } = {}) {
     state.selected.add(i);
     state.anchor = i;
   }
+  // As in Explorer: a row ticked off leaving nothing selected picks nothing; Ctrl with an arrow
+  // moves the keyboard's place only; anything else picks.
+  if (toggle) state.cursorPicks = state.selected.size > 0;
+  else if (!keep) state.cursorPicks = true;
   state.cursor = i;
   keepInView(i);
   renderRows();
+}
+
+// Nothing picked, as after a click on Explorer's blank part: no row selected, and the cursor row
+// no longer the pick while it stays the keyboard's place (the arrows go on from it).
+function pickNothing() {
+  state.selected.clear();
+  state.cursorPicks = false;
+  renderRows();
+}
+
+// Whether a press on the list was on its scroll bar (the gutter beside the rows).
+function onScrollBar(ev) {
+  const list = $('#results');
+  return ev.clientX >= list.getBoundingClientRect().left + list.clientLeft + list.clientWidth;
 }
 
 // Scrolls the list just enough to show row `i`.
@@ -1441,8 +1471,9 @@ function filteredItems() {
 
 // Shows the folder in the results table. `keep`: the selection and cursor stay on the same
 // items (a filter change, a refreshed list); `select`: the item with that path (or server)
-// gets the cursor.
-function showFolder({ keep = false, select = null } = {}) {
+// gets the cursor, picked unless `unpicked` (a place left with nothing picked, come back to by
+// Back or Forward).
+function showFolder({ keep = false, select = null, unpicked = false } = {}) {
   const picked = keep ? new Set([...state.selected].map((i) => state.hits[i] && rowKey(state.hits[i]))) : new Set();
   const cursorKey = keep && state.hits[state.cursor] ? rowKey(state.hits[state.cursor]) : null;
   const shown = keep && select === null && cursorShown();
@@ -1450,11 +1481,13 @@ function showFolder({ keep = false, select = null } = {}) {
   state.selected = new Set();
   state.hits.forEach((h, i) => { if (picked.has(rowKey(h))) state.selected.add(i); });
   let cursor = cursorKey ? state.hits.findIndex((h) => rowKey(h) === cursorKey) : -1;
+  if (!keep) state.cursorPicks = true; // nothing picked stays so only in the same list
   if (select !== null) {
     const i = state.hits.findIndex((h) => (h.server ? h.server === select : h.path === select));
     if (i >= 0) {
       cursor = i;
-      state.selected = new Set([i]);
+      state.selected = new Set(unpicked ? [] : [i]);
+      if (unpicked) state.cursorPicks = false;
     }
   }
   state.cursor = cursor >= 0 ? cursor : (state.hits.length ? 0 : -1);
@@ -1484,8 +1517,9 @@ function freshly(live = false) {
 
 // Opens a folder: `server` '' is All servers' own top; `top` a server's top. The answer comes
 // as "browseResult"; the old rows stay until then.
-// `history`: a move Back or Forward (not a new place), with the `scroll` the place had.
-function browseTo(server, path, top, { select = null, live = false, keep = false, history = false, scroll = null } = {}) {
+// `history`: a move Back or Forward (not a new place), with the `scroll` the place had, and
+// `unpicked` when it was left with nothing picked.
+function browseTo(server, path, top, { select = null, unpicked = false, live = false, keep = false, history = false, scroll = null } = {}) {
   const b = state.browse;
   // Another place: the words in the search box were for the last one, as in Explorer.
   const elsewhere = server !== b.server || (top || !server ? !b.top : b.top || path !== b.path);
@@ -1508,7 +1542,7 @@ function browseTo(server, path, top, { select = null, live = false, keep = false
     b.items = state.remotes.map((r, i) => ({ name: r.name, path: '', dir: true, server: r.name, remote: r.name,
       info: r.error ? 'misconfigured' : `${r.user}@${r.host}`, ord: i }));
     remember();
-    showFolder({ select });
+    showFolder({ select, unpicked });
     navShown();
     renderBrowseBar();
     return;
@@ -1516,7 +1550,7 @@ function browseTo(server, path, top, { select = null, live = false, keep = false
   b.id += 1;
   const sameFolder = b.server === server && b.path === path && b.top === top;
   if (b.server !== server || top) b.crumbs = []; // the bar shows the new place's path when it opens
-  Object.assign(b, { server, path, top, loading: true, error: '', pendingSelect: select, keepSelection: keep || (live && sameFolder) });
+  Object.assign(b, { server, path, top, loading: true, error: '', pendingSelect: select, pendingUnpicked: unpicked, keepSelection: keep || (live && sameFolder) });
   renderBrowseBar();
   renderEmpty();
   send({ type: 'browse', id: b.id, remote: server, path, top, live, ...freshly(live) });
@@ -1573,6 +1607,7 @@ function onBrowseResult(msg) {
     navTo({ remote: state.remote, server: msg.remote, path: msg.top ? '' : msg.path, top: msg.top });
     b.server = msg.remote;
     b.pendingSelect = msg.select || null;
+    b.pendingUnpicked = false;
     b.pendingScroll = null;
     b.keepSelection = false;
     if (state.addr.editing) endEdit(document.activeElement === $('#address'));
@@ -1589,12 +1624,13 @@ function onBrowseResult(msg) {
   // Read-only or not, once a session per server: the menus grey what it refuses.
   if (!msg.error) askAccount(msg.remote);
   if (!b.under) {
-    showFolder({ keep: msg.update || b.keepSelection, select: b.pendingSelect });
+    showFolder({ keep: msg.update || b.keepSelection, select: b.pendingSelect, unpicked: b.pendingUnpicked });
     if (!msg.error && wasLoading) remember();
     navShown();
     if (state.pendingSearch && wasLoading) runPendingSearch(!msg.error);
   }
   b.pendingSelect = null;
+  b.pendingUnpicked = false;
   b.keepSelection = false;
   renderBrowseBar();
 }
@@ -1607,13 +1643,15 @@ function samePlace(a, b) {
   return !!a && !!b && a.remote === b.remote && a.server === b.server && a.top === b.top && (a.top || a.path === b.path);
 }
 
-// Notes the row picked and the scroll of the place on screen, to come back to them. Not while a
-// search's results below it show, nor when its rows were just cleared (a server switch).
+// Notes the cursor row, whether it was picked (nothing picked after a press on the blank part),
+// and the scroll of the place on screen, to come back to them. Not while a search's results below
+// it show, nor when its rows were just cleared (a server switch).
 function navNote() {
   const c = state.nav.cur;
   if (!c || !c.shown || state.browse.under || !state.hits.length) return;
   const h = state.hits[state.cursor];
   c.cursorKey = h ? (h.server || h.path) : null;
+  c.unpicked = !pickIndexes().length;
   c.scroll = $('#results').scrollTop;
 }
 
@@ -1674,7 +1712,7 @@ function navGo(dir) {
   if (n.cur) to.push(n.cur);
   n.cur = { ...place, shown: false };
   if (place.remote !== state.remote) pickRemote(place.remote, false);
-  browseTo(place.server, place.path, place.top, { select: place.cursorKey, history: true, scroll: place.scroll });
+  browseTo(place.server, place.path, place.top, { select: place.cursorKey, unpicked: !!place.unpicked, history: true, scroll: place.scroll });
 }
 
 // A place's name for the buttons' hints: the folder, the server at its top, "All servers"; with
@@ -3710,10 +3748,9 @@ function copyText(lines) {
   send({ type: 'copyText', text: lines.join('\n') });
 }
 
-// The rows a menu acts on: the selection, or the row under the cursor.
+// The rows a menu acts on: the selection, or the row under the cursor while it is the pick.
 function menuRows() {
-  const idx = state.selected.size ? [...state.selected].sort((a, b) => a - b) : (state.cursor >= 0 ? [state.cursor] : []);
-  return idx.map((i) => state.hits[i]).filter(Boolean);
+  return pickIndexes().map((i) => state.hits[i]).filter(Boolean);
 }
 
 // A search result or Browse row: open, download, show it in Browse, copy its path or name.
@@ -3763,7 +3800,8 @@ $('#rows').addEventListener('contextmenu', (ev) => {
   const items = resultMenu();
   if (items.length) showMenu(ev.clientX, ev.clientY, items);
 });
-// The list's empty part: the open folder's own menu (UPLOADS.md 5.10).
+// The list's empty part: the open folder's own menu (UPLOADS.md 5.10), its press having picked
+// nothing.
 $('#results').addEventListener('contextmenu', (ev) => {
   if (ev.target.closest('.row') || ev.target.closest('button')) return;
   ev.preventDefault();
@@ -10804,10 +10842,21 @@ $('#rows').addEventListener('mousedown', (ev) => {
   }
   setCursor(i, { extend: ev.shiftKey, toggle: onBox || ev.ctrlKey });
 });
+// A press on the list's blank part (below the rows, an empty folder's), as in Explorer: a left or
+// right click picks nothing (the right one's menu is the open folder's), the keyboard's place
+// staying; with Ctrl or Shift nothing changes. Not on the scroll bar, nor on a button there.
+$('#results').addEventListener('mousedown', (ev) => {
+  if ((ev.button !== 0 && ev.button !== 2) || ev.target.closest('.row, button') || onScrollBar(ev)) return;
+  ev.preventDefault();
+  $('#results').focus();
+  if (!ev.ctrlKey && !ev.shiftKey) pickNothing();
+});
 
+// Unticked: nothing picked, as a click on the list's blank part.
 $('#select-all').addEventListener('change', (ev) => {
   state.selected.clear();
   if (ev.target.checked) state.hits.forEach((h, i) => { if (!h.server) state.selected.add(i); });
+  state.cursorPicks = ev.target.checked;
   renderRows();
 });
 
@@ -10893,8 +10942,14 @@ $('#results').addEventListener('keydown', (ev) => {
     setCursor(ev.key === 'Home' ? 0 : state.hits.length - 1, { extend: ev.shiftKey });
   } else if (ev.key === ' ') {
     // Space plays or previews the file under the cursor; Ctrl+Space, or Space on anything
-    // without a preview, ticks its checkbox.
+    // without a preview, ticks its checkbox. On a cursor row that isn't picked (nothing picked, or
+    // the row ticked off while others stay), plain Space picks it first, as in Explorer: the next
+    // Space plays or previews it.
     ev.preventDefault();
+    if (!ev.ctrlKey && state.cursor >= 0 && !pickIndexes().includes(state.cursor)) {
+      setCursor(state.cursor);
+      return;
+    }
     if (!ev.ctrlKey && openFile(state.hits[state.cursor])) return;
     if (state.cursor >= 0) setCursor(state.cursor, { toggle: true });
   } else if (ev.key === 'a' && ev.ctrlKey) {
@@ -10903,8 +10958,9 @@ $('#results').addEventListener('keydown', (ev) => {
     renderRows();
   } else if ((ev.key === 'F10' && ev.shiftKey) || ev.key === 'ContextMenu') {
     ev.preventDefault();
-    // No row under the cursor (an empty folder): the open folder's own menu, as on the list's empty part.
-    if (state.cursor < 0 || !state.hits[state.cursor]) {
+    // Nothing picked (an empty folder, or after a press on the list's blank part): the open
+    // folder's own menu, as on the list's empty part.
+    if (!pickIndexes().length || !state.hits[state.cursor]) {
       const r = $('#results').getBoundingClientRect();
       showMenu(r.left + 40, r.top + 8, folderMenu(), true);
       return;
@@ -10915,9 +10971,11 @@ $('#results').addEventListener('keydown', (ev) => {
     showMenu(r.left + 40, r.bottom, resultMenu(), true);
   } else if (ev.key === 'Enter') {
     ev.preventDefault();
-    // Enter opens the folder under the cursor, unless several rows are picked.
-    const h = state.hits[state.cursor];
-    if (h && (h.dir || h.server) && state.selected.size <= 1) openRow(h);
+    // Enter acts on the picks, as in Explorer, not on a cursor row left out of them: one folder
+    // picked opens; otherwise the files and folders picked download; nothing picked, nothing happens.
+    const picks = pickIndexes();
+    const h = picks.length === 1 ? state.hits[picks[0]] : undefined;
+    if (h && (h.dir || h.server)) openRow(h);
     else download(selectedHits());
   }
 });
