@@ -1163,6 +1163,35 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
 .rule .next-day { font-size: 12px; min-width: 50px; }
 .rule .next-day.off { visibility: hidden; } /* keeps its place, so the rows line up */
 .rule .icon-btn { width: 26px; height: 26px; }
+/* Settings → Transfers' save-to rules (SAVETO.md 3.5): each server's under its name, sorted by
+   folder; a rule's two folders cut short (whole on hover), Change… and ✕ beside them; what a change
+   did, with Undo, in the line under the list. */
+.saveto-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.saveto-none { font-size: 12px; }
+.saveto-group { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.saveto-server { font-size: 12px; font-weight: 600; color: var(--muted); }
+.saveto-rule { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 30px; padding: 0 2px 0 8px; border-radius: 6px; }
+.saveto-rule:hover { background: var(--hover); } /* the pointer's row only: a focused button rings itself */
+.saveto-folder, .saveto-to { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; unicode-bidi: isolate; user-select: text; }
+.saveto-folder { flex: 0 1 auto; max-width: 45%; }
+.saveto-to { flex: 1 1 0; }
+.saveto-arrow { flex: none; color: var(--muted); }
+.saveto-rule button { flex: none; height: 26px; padding: 0 10px; font-size: 12px; }
+.saveto-rule .icon-btn { width: 26px; padding: 0; }
+.saveto-said { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 12px; }
+.saveto-said:empty { display: none; }
+.saveto-said-text { min-width: 0; overflow-wrap: anywhere; } /* a refusal in red: .bad */
+.saveto-said .link { flex: none; height: auto; padding: 0 2px; border: 0; background: none; color: var(--accent); font-size: inherit; cursor: pointer; }
+.saveto-said .link:hover:not(:disabled) { background: none; text-decoration: underline; }
+/* Its Add dialog: the server, the folder on it, the folder on this PC with Choose…; a refusal under
+   the box it is about. */
+.sr-form label { display: block; margin-bottom: 4px; color: var(--muted); }
+.sr-form select, .sr-form input { width: 100%; }
+.sr-to { display: flex; gap: 8px; }
+.sr-to input { flex: 1; min-width: 0; }
+.sr-to button { flex: none; }
+.sr-form .sr-why:empty { min-height: 0; }
+.sr-form .hint { margin: 4px 0 0; }
 .setting .hint { margin-top: 8px; max-width: 720px; }
 /* Settings → Connection (SETTINGS.md 3.4): a number saved on Enter or when its box is left, as the
    speed limits' boxes: typed and not saved yet, a dashed amber box; a value it can't take, why

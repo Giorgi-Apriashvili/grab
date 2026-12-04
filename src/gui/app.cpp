@@ -1077,7 +1077,10 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
         // Not from inside WebView2's event handler: the dialog runs its own message loop.
         std::wstring current = util::to_wide(msg->string_of("current").value_or(""));
         std::string purpose = msg->string_of("purpose").value_or("dest");
-        host_.defer([this, current = std::move(current), purpose = std::move(purpose)] { pick_folder(current, purpose); });
+        std::string folder = msg->string_of("folder").value_or(""); // a save-to rule's server folder, for the title
+        host_.defer([this, current = std::move(current), purpose = std::move(purpose), folder = std::move(folder)] {
+            pick_folder(current, purpose, folder);
+        });
     } else if (type == "enqueue") {
         enqueue(*msg);
     } else if (type == "uploadPick") {
@@ -1485,15 +1488,16 @@ void App::saveto_message(const std::string& type, const Value& msg) {
         if (const auto it = accounts_.find(server); it != accounts_.end()) home = it->second.home;
     }
     // Only a server the window lists (the UI thread's read of grab.conf, without the import): not
-    // one used only as a jump host, from which nothing downloads.
-    const auto refuse = [&](const std::string& why) {
+    // one used only as a jump host, from which nothing downloads. A refusal names the value it is
+    // about (`field`: "server", "folder" or "to"), which Settings' Add says beside its box.
+    const auto refuse = [&](const std::string& why, const std::string& field) {
         std::scoped_lock lock(saveto_mutex_);
-        post_saveto(why);
+        post_saveto(why, field);
     };
     const auto cfg = load_grab_config(config_path_);
     const auto listed = cfg ? cfg->listed() : std::vector<const RemoteSettings*>{};
     if (!std::ranges::any_of(listed, [&](const RemoteSettings* r) { return r->name == server; })) {
-        return refuse(std::format("{} isn't one of your servers any more.", server));
+        return refuse(std::format("{} isn't one of your servers any more.", server), "server");
     }
     std::string target;
     if (type != "saveToRemove") {
@@ -1503,31 +1507,59 @@ void App::saveto_message(const std::string& type, const Value& msg) {
             std::string kept;
             {
                 std::scoped_lock lock(saveto_mutex_);
-                kept = saveto::home_of(saveto_, server, home);
+                const auto left = saveto_left_.find(server);
+                kept = saveto::home_to_add(saveto_, server, home, left == saveto_left_.end() ? nullptr : &left->second);
             }
-            if (auto why = saveto::bad_folder(folder, kept)) return refuse(*why);
+            if (auto why = saveto::bad_folder(folder, kept)) return refuse(*why, "folder");
         }
         auto checked = saveto::check_target(to);
-        if (!checked) return refuse(checked.error());
+        if (!checked) return refuse(checked.error(), "to");
         target = std::move(*checked);
     }
-    // Each change runs within change_saveto below, so it takes these by reference.
+    // Each change runs within change_saveto below, so it takes these by reference; an edit refused
+    // names its value in `field`, which change_saveto reads once it ran.
     std::function<std::expected<bool, std::string>(saveto::Rules&)> edit;
+    std::string field;
     if (adding) {
-        edit = [&](saveto::Rules& r) { return saveto::add(r, server, folder, target, home).transform([] { return true; }); };
+        edit = [&](saveto::Rules& r) -> std::expected<bool, std::string> {
+            // The login folder Browse knows, else the file's, else the one the server's last rule
+            // removed here had (an Undo makes it again as it was).
+            const auto left = saveto_left_.find(server);
+            const std::string h = saveto::home_to_add(r, server, home, left == saveto_left_.end() ? nullptr : &left->second);
+            auto added = saveto::add(r, server, folder, target, h);
+            if (added) return true;
+            // The folder's (it has a rule, or turned out to be the whole server), else the server's
+            // list is full.
+            const auto it = r.find(server);
+            const bool full = it != r.end() && it->second.rules.size() >= saveto::max_per_server &&
+                              !saveto::find(r, server, folder, h);
+            field = full ? "server" : "folder";
+            return util::fail(std::move(added.error()));
+        };
     } else if (type == "saveToChange") {
-        edit = [&](saveto::Rules& r) { return saveto::change(r, server, folder, target, home); };
+        edit = [&](saveto::Rules& r) {
+            auto changed = saveto::change(r, server, folder, target, home);
+            if (!changed) field = "to";
+            return changed;
+        };
     } else {
-        edit = [&](saveto::Rules& r) -> std::expected<bool, std::string> { return saveto::remove(r, server, folder, home); };
+        edit = [&](saveto::Rules& r) -> std::expected<bool, std::string> {
+            const saveto::Rules before = r;
+            if (!saveto::remove(r, server, folder, home)) return false;
+            // The server's last: its login folder kept here for an Undo (saveto_mutex_ is held).
+            if (auto left = saveto::home_left(before, r, server); !left.empty()) saveto_left_.insert_or_assign(server, std::move(left));
+            return true;
+        };
     }
-    change_saveto(edit);
+    change_saveto(edit, field);
 }
 
-void App::change_saveto(const std::function<std::expected<bool, std::string>(saveto::Rules&)>& edit) {
+void App::change_saveto(const std::function<std::expected<bool, std::string>(saveto::Rules&)>& edit,
+                        const std::string& field) {
     std::scoped_lock lock(saveto_mutex_);
     auto done = saveto::update(saveto_path_, edit);
     took_saveto(done);
-    post_saveto(done.error);
+    post_saveto(done.error, field);
 }
 
 void App::carry_saveto(const std::function<bool(saveto::Rules&)>& edit) {
@@ -1585,10 +1617,11 @@ Value App::saveto_json() const {
     return out;
 }
 
-void App::post_saveto(const std::string& error) const {
+void App::post_saveto(const std::string& error, const std::string& field) const {
     Value v = saveto_json();
     v.set("type", str("saveTo"));
     if (!error.empty()) v.set("error", str(error));
+    if (!error.empty() && !field.empty()) v.set("field", str(field));
     post(v);
 }
 
@@ -2514,7 +2547,7 @@ std::vector<std::filesystem::path> App::pick_paths(const std::wstring& title, bo
     return picked;
 }
 
-void App::pick_folder(std::wstring current, std::string purpose) {
+void App::pick_folder(std::wstring current, std::string purpose, std::string_view folder) {
     // Start in the current folder, or its nearest existing parent.
     std::filesystem::path start(current);
     std::error_code ec;
@@ -2522,7 +2555,11 @@ void App::pick_folder(std::wstring current, std::string purpose) {
         if (start == start.parent_path()) break;
         start = start.parent_path();
     }
-    const auto picked = pick_paths(purpose == "downloadTo" ? L"Download to" : L"Save downloads to", true, false, start);
+    // A save-to rule's folder on this PC (Browse's menus, Settings' Add and Change…): named by its
+    // server folder.
+    std::wstring title = purpose == "downloadTo" ? L"Download to" : L"Save downloads to";
+    if (purpose == "saveToRule" || purpose == "saveToTarget") title = util::to_wide(saveto::picker_title(folder));
+    const auto picked = pick_paths(title, true, false, start);
     if (picked.empty()) return;
     Value v = Value::make_object();
     v.set("type", str("folderPicked"));
@@ -2864,6 +2901,7 @@ void App::servers_changed() {
     {
         // The same for the save-to rules, and an Edit to another login dropped their login folder.
         std::scoped_lock lock(saveto_mutex_);
+        saveto_left_.clear(); // a login folder kept for an Undo may be another account's now
         if (auto said = reload_saveto(); !said.empty()) tell(std::move(said));
         post_saveto({});
     }

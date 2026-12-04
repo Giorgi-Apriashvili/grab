@@ -277,4 +277,21 @@ enum class Words { window, command };
 // downloads/tv -> E:\Series; downloads/film -> E:\Movies"; "" when it has none.
 [[nodiscard]] std::string list_text(const Rules& rules, std::string_view server);
 
+// ---- the window (SAVETO.md 3.5) -----------------------------------------------------------------
+
+// The folder picker's title for a rule of `folder` (Browse's menus, Settings' Add and Change…):
+// "Always save downloads from tv to", the folder's last name whole; "Always save downloads to" for
+// none typed yet.
+[[nodiscard]] std::string picker_title(std::string_view folder);
+
+// A server's last rule removed takes its entry and kept login folder with it (3.4), and an Undo's
+// add made before Browse opens the server again would know none, so a rule spelled relative would
+// stop covering paths spelled from '/'. The window keeps that folder for the session instead:
+// `home_left` is the one `before` kept for `server` when `after` has no entry for it ("" else), and
+// `home_to_add` the login folder an add goes by: `known` (Browse's now), else the one `rules` keep,
+// else `*left` (nullptr: none kept).
+[[nodiscard]] std::string home_left(const Rules& before, const Rules& after, std::string_view server);
+[[nodiscard]] std::string home_to_add(const Rules& rules, std::string_view server, std::string_view known,
+                                      const std::string* left);
+
 } // namespace grab::saveto

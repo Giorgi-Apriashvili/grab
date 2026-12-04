@@ -553,6 +553,23 @@
             arrives, so nothing waits for Windows to write zeros and there's nothing to preallocate.</div>
         </section>
 
+        <!-- SAVETO.md 3.5: the backend's list (saveTo) by server in grab.conf's order; one change at a
+             time, said in the line under it with Undo. Made in Browse's menus too. -->
+        <section id="saveto-panel" class="setting" tabindex="-1">
+          <div class="setting-row">
+            <span class="section-title">Save-to rules</span>
+            <span class="spacer"></span>
+            <button id="saveto-add" type="button">Add a rule</button>
+          </div>
+          <div id="saveto-list" class="saveto-list"></div>
+          <div id="saveto-said" class="saveto-said" role="status" aria-live="polite"></div>
+          <div class="hint">A rule sends every download from a folder on a server, and from the folders in it, to
+            one folder on this PC instead of Save to, keeping the server's folders below it: with downloads/tv →
+            E:\Series, downloads/tv/Show/ep1.mkv lands in E:\Series\Show. The deepest rule wins, and Download to…
+            still sends one download elsewhere. Rules are per server, in this window and the grab command, and kept
+            encrypted for your Windows account in %APPDATA%\grab\saveto.</div>
+        </section>
+
         <section id="schedule-panel" class="setting schedule-panel">
           <div class="setting-row">
             <span class="section-title">Speed schedule</span>

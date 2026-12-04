@@ -895,3 +895,45 @@ TEST_CASE("save-to rules: the grab command's refusal of a drive that isn't there
               std::format("{0} is a file, not a folder, so nothing was downloaded: the rule for downloads/tv saves to {0}.", shown)));
     CHECK_FALSE(saveto::unusable(std::vector{Going{.folder = d.dir / "new", .rule = "tv", .rule_to = "x", .once = false}}, saveto::Words::command));
 }
+
+TEST_CASE("save-to rules: the folder picker is titled by the rule's server folder, its last name whole (chunk 2a)") {
+    CHECK(saveto::picker_title("downloads/tv") == "Always save downloads from tv to");
+    CHECK(saveto::picker_title("downloads/tv/") == "Always save downloads from tv to");
+    CHECK(saveto::picker_title("/srv/media/Lioness.S03.1080p.WEB.h264-WEB-GRP") ==
+          "Always save downloads from Lioness.S03.1080p.WEB.h264-WEB-GRP to");
+    CHECK(saveto::picker_title("  tv ") == "Always save downloads from tv to"); // typed in Settings' Add
+    CHECK(saveto::picker_title("") == "Always save downloads to");               // none typed yet
+    CHECK(saveto::picker_title("   ") == "Always save downloads to");
+}
+
+TEST_CASE("save-to rules: a server's last rule removed and made again (Undo) keeps the login folder it had (chunk 2a)") {
+    Rules rules{{"Main", Server{.home = "/home/u", .rules = {rule("downloads/tv", "E:\\Series")}}},
+                {"Box", Server{.home = "/home/b", .rules = {rule("a", "E:\\A"), rule("b", "E:\\B")}}}};
+    // Main's only rule: its entry goes with its login folder, which the window keeps.
+    const Rules before = rules;
+    REQUIRE(saveto::remove(rules, "Main", "downloads/tv"));
+    REQUIRE_FALSE(rules.contains("Main"));
+    const std::string left = saveto::home_left(before, rules, "Main");
+    CHECK(left == "/home/u");
+    // Undo with Browse knowing none: the rule and its login folder as they were, so a path spelled
+    // from '/' is covered again.
+    const std::string home = saveto::home_to_add(rules, "Main", "", &left);
+    CHECK(home == "/home/u");
+    REQUIRE(saveto::add(rules, "Main", "downloads/tv", "E:\\Series", home));
+    CHECK(rules == before);
+    CHECK(saveto::covering(rules, "Main", "/home/u/downloads/tv/x.mkv") == std::optional(saveto::Covering{.index = 0, .below = "x.mkv"}));
+    // Box keeps a rule: nothing left; what Browse knows now, else what the file keeps, beats what was left.
+    const Rules boxed = rules;
+    REQUIRE(saveto::remove(rules, "Box", "a"));
+    CHECK(saveto::home_left(boxed, rules, "Box").empty());
+    const std::string old = "/home/old";
+    const std::string guest = "/home/g";
+    CHECK(saveto::home_to_add(rules, "Box", "", &old) == "/home/b");
+    CHECK(saveto::home_to_add(rules, "Box", "/home/new", &old) == "/home/new");
+    CHECK(saveto::home_to_add(rules, "Box.Guest", "", &guest) == "/home/g");
+    // A server with none kept, and a left one that can't be a login folder: none.
+    CHECK(saveto::home_left(Rules{{"X", Server{.home = {}, .rules = {rule("a", "E:\\A")}}}}, Rules{}, "X").empty());
+    const std::string relative = "relative";
+    CHECK(saveto::home_to_add(Rules{}, "X", "", nullptr).empty());
+    CHECK(saveto::home_to_add(Rules{}, "X", "", &relative).empty());
+}

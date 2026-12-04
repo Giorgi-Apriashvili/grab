@@ -2128,15 +2128,16 @@ $('#crumbs').addEventListener('keydown', (ev) => {
   showMenu(r.left, r.bottom, crumbMenu(state.browse.steps[Number(btn.dataset.menu)]), true);
 });
 
-// A crumb's menu: Quick access for a folder's (not the server's top, All servers or search
-// results), its path, and the address bar to type in.
+// A crumb's menu: Quick access and its save-to rule for a folder's (not the server's top, All
+// servers or search results), its path, and the address bar to type in.
 function crumbMenu(s) {
   const items = [];
   const folder = !!s && !!s.server && !s.top && !s.results && !!s.path;
   if (folder) {
     const b = state.browse;
     const here = !b.under && b.server === s.server && !b.top && b.path === s.path;
-    items.push(pinEntry(s.server, s.path, here), '-', { label: 'Copy path', act: () => copyText([s.path]) });
+    items.push(pinEntry(s.server, s.path, here), ...saveToEntries(s.server, s.path), '-',
+      { label: 'Copy path', act: () => copyText([s.path]) });
   }
   items.push({ label: 'Edit address', key: 'Ctrl+L', act: () => startEdit() });
   return items;
@@ -2450,16 +2451,399 @@ $('#modal-body').addEventListener('keydown', (ev) => {
   if (!$('#modal-ok').disabled) $('#modal-ok').click();
 });
 
+// ---- save-to rules: making them (SAVETO.md 3.5, chunk 2a) -----------------------------------------
+// "Always save tv to…" in a folder's menus (a folder row or folder hit, on its own server; the list's
+// empty part for the open folder; a crumb), beside Pin to Quick access, opens the folder picker and
+// makes the rule; a folder with a rule of its own offers "Change where tv saves…" and "Stop saving tv
+// to E:\Series" instead. Never on files, server rows, a server's top or the login folder: the whole
+// server is Save to's. Shown on read-only servers (a rule is local). Settings → Transfers lists
+// every rule by server with Change… and ✕, and Add a rule types one. The backend owns the list: the
+// page asks one change at a time and says it once the answer ("saveTo") shows it done, with Undo,
+// in Browse's footer or under Settings' list; a refusal there too, or in the Add dialog beside the
+// box it is about. Where downloads go by the rules shows in chunk 2b.
+
+const SAVETO_NAME_MAX = 20;   // a folder's name in a menu entry, at most: cut in the middle beyond
+const SAVETO_TARGET_MAX = 24; // a rule's folder on this PC in "Stop saving tv to …"
+
+// `picking`: the folder picker asked for a rule ({ server, folder, to: the rule's now ('' none),
+// where }); `want`: the change asked for ({ where: 'ops' Browse's footer, 'settings' the line under
+// Settings' list, 'dialog' the Add dialog; outcome(): what to say once the answer shows it, { text,
+// act }, else null }); `said`: Settings' line ({ text, bad, act }) and its timer; `adding`: the Add
+// dialog open ({ modal, busy: its change sent and not answered yet }); `rows`: the rules Settings'
+// list shows, by row ({ server, folder }).
+const saveTo = { picking: null, want: null, said: null, saidTimer: 0, adding: null, rows: [] };
+
 // The save-to rules as the backend has them now: in every init ({ servers }), and after every
-// change, follow or Remove ("saveTo"), which says why when it was refused or couldn't be saved.
-function takeSaveTo(saveTo) {
-  const servers = saveTo && saveTo.servers;
-  state.saveTo = servers && typeof servers === 'object' && !Array.isArray(servers) ? servers : {};
+// change, follow or Remove ("saveTo").
+function takeSaveTo(from) {
+  const s = from && from.servers;
+  state.saveTo = s && typeof s === 'object' && !Array.isArray(s) ? s : {};
+  renderSaveToList();
 }
 
+const saveToRules = (server) => {
+  const s = server && Object.hasOwn(state.saveTo, server) ? state.saveTo[server] : null;
+  return s && Array.isArray(s.rules) ? s.rules : [];
+};
+
+// The login folder `server`'s rules match by: the backend's (saveTo's `home`), else the account's.
+function saveToHome(server) {
+  const s = Object.hasOwn(state.saveTo, server) ? state.saveTo[server] : null;
+  if (s && s.home) return s.home;
+  const a = ops.accounts.get(server);
+  return (a && a.home) || '';
+}
+
+// `server`'s rule for `folder`, or null: the same spelling first, else the same folder as
+// server_files::canonical makes it (saveto::find).
+function saveToRuleOf(server, folder) {
+  const list = saveToRules(server);
+  const same = list.find((r) => r.folder === folder);
+  if (same || !list.length) return same || null;
+  const home = saveToHome(server);
+  const at = serverCanonical(folder, home);
+  return list.find((r) => serverCanonical(r.folder, home) === at) || null;
+}
+
+// Whether `path` of `server` is the whole server, which no rule can be (saveto::bad_folder): its top
+// ('' or '~'), '/' or the login folder however spelled.
+function saveToWhole(server, path) {
+  if (!path || path === '~') return true;
+  const home = saveToHome(server);
+  const at = serverCanonical(path, home);
+  return !at || at === '/' || at === serverCanonical('', home);
+}
+
+// A folder's last name, as the words name it ("tv" of "downloads/tv/").
+const saveToName = (folder) => pinName({ path: folder });
+
+// `text` cut in the middle to `max` characters ("Lioness.S0…H-WEB-GRP"), whole when it fits.
+function cutMiddle(text, max) {
+  const chars = [...text];
+  if (chars.length <= max) return text;
+  const head = Math.ceil((max - 1) / 2);
+  return `${chars.slice(0, head).join('')}…${chars.slice(chars.length - (max - 1 - head)).join('')}`;
+}
+
+// A folder's menu entries for its rule (`folder` of `server`): "Always save tv to…", or "Change where
+// tv saves…" and "Stop saving tv to E:\Series" when it has one; none for the whole server.
+function saveToEntries(server, folder) {
+  if (!server || saveToWhole(server, folder)) return [];
+  const name = cutMiddle(saveToName(folder), SAVETO_NAME_MAX); // shown as esc() writes it: bidi controls as marks
+  const rule = saveToRuleOf(server, folder);
+  if (!rule) return [{ label: `Always save ${name} to…`, act: () => pickSaveTo(server, folder) }];
+  return [
+    { label: `Change where ${name} saves…`, act: () => pickSaveTo(server, rule.folder, rule.to) },
+    { label: `Stop saving ${name} to ${cutMiddle(rule.to, SAVETO_TARGET_MAX)}`, act: () => stopSaveTo(server, rule.folder) },
+  ];
+}
+
+// The folder picker for the rule of `folder` on `server`, titled by it, starting at the rule's folder
+// (`to`, a change) or else at where its downloads go now, Save to. OK makes or changes the rule
+// ("folderPicked"); Cancel does nothing. `where`: whose line says the outcome.
+function pickSaveTo(server, folder, to = '', where = 'ops') {
+  saveTo.picking = { server, folder, to, where };
+  send({ type: 'pickFolder', current: to || $('#dest').value.trim() || state.defaultDest, purpose: 'saveToRule', folder });
+}
+
+// The picker's folder: the rule made, or (it had one) its folder changed; the same one changes nothing.
+function pickedSaveTo(path) {
+  const p = saveTo.picking;
+  saveTo.picking = null;
+  if (!p || !path || path === p.to) return;
+  const { server, folder, to, where } = p;
+  const name = saveToName(folder);
+  if (!to) {
+    askSaveTo({ type: 'saveToAdd', server, folder, to: path }, where, () => {
+      const r = saveToRuleOf(server, folder);
+      return r && { text: `Downloads from ${name} now go to ${r.to}`, act: { label: 'Undo', run: () => unmakeSaveTo(server, r.folder, where) } };
+    });
+    return;
+  }
+  askSaveTo({ type: 'saveToChange', server, folder, to: path }, where, () => {
+    const r = saveToRuleOf(server, folder);
+    return r && r.to !== to && { text: `Downloads from ${name} now go to ${r.to}`, act: { label: 'Undo', run: () => {
+      askSaveTo({ type: 'saveToChange', server, folder: r.folder, to }, where, () => {
+        const back = saveToRuleOf(server, r.folder);
+        return back && back.to === to && { text: `Downloads from ${name} now go to ${to}`, act: null };
+      });
+    } } };
+  });
+}
+
+// One change sent; said once the backend's answer shows it (`outcome`, onSaveTo).
+function askSaveTo(msg, where, outcome) {
+  saveTo.want = { where, outcome };
+  send(msg);
+}
+
+// Stop saving…: the rule goes without a question, "Downloads from tv go to Save to again · Undo";
+// Undo makes it again as it was.
+function stopSaveTo(server, folder, where = 'ops') {
+  const r = saveToRuleOf(server, folder);
+  if (!r) return;
+  const name = saveToName(r.folder);
+  askSaveTo({ type: 'saveToRemove', server, folder: r.folder }, where, () => !saveToRuleOf(server, r.folder) && {
+    text: `Downloads from ${name} go to Save to again`,
+    act: { label: 'Undo', run: () => askSaveTo({ type: 'saveToAdd', server, folder: r.folder, to: r.to }, where, () =>
+      !!saveToRuleOf(server, r.folder) && { text: `Downloads from ${name} now go to ${r.to}`, act: null }) },
+  });
+}
+
+// A rule just made, taken back (its Undo).
+function unmakeSaveTo(server, folder, where) {
+  const name = saveToName(folder);
+  askSaveTo({ type: 'saveToRemove', server, folder }, where, () => !saveToRuleOf(server, folder) &&
+    { text: `Downloads from ${name} go to Save to again`, act: null });
+}
+
+// The backend's answer to a change (or its own word after a follow, a Remove, a login folder
+// learned): the list, and the change asked for said once it shows it, a refusal said where it was
+// asked (the Add dialog's beside its box; else Browse's footer, or Settings' line while it is open).
 function onSaveTo(msg) {
+  // Settings' list is drawn again: the keys go on from the same row's button, else the Undo.
+  const panel = $('#saveto-panel');
+  const had = panel.contains(document.activeElement) ? document.activeElement : null;
+  const was = saveToRowOf(had);
+  const act = had && had.dataset.act;
   takeSaveTo(msg);
-  if (msg.error) showBanner(msg.error);
+  const w = saveTo.want;
+  const a = saveTo.adding;
+  const inDialog = !!w && w.where === 'dialog' && !!a && a.busy && modal === a.modal;
+  // The Add dialog closed meanwhile: its outcome under Settings' list.
+  const where = !w ? (settings.open ? 'settings' : 'ops') : w.where === 'dialog' ? 'settings' : w.where;
+  if (msg.error) {
+    saveTo.want = null;
+    if (a) a.busy = false;
+    if (inDialog) {
+      $('#modal-ok').disabled = false;
+      showSaveToWhy(['server', 'folder', 'to'].includes(msg.field) ? msg.field : '', msg.error, true);
+    } else {
+      saveToSay(where, msg.error, true);
+    }
+  } else if (w) {
+    // Not shown yet (a follow's list came first): it waits for the next.
+    const said = w.outcome();
+    if (said) {
+      saveTo.want = null;
+      if (a) a.busy = false;
+      if (inDialog) {
+        saveTo.adding = null;
+        dropModal();
+      }
+      saveToSay(where, said.text, false, said.act);
+    }
+  }
+  if (had && !had.isConnected) {
+    const k = was ? saveTo.rows.findIndex((r) => r.server === was.server && r.folder === was.folder) : -1;
+    const again = k >= 0 ? $(`#saveto-list .saveto-rule[data-k="${k}"] [data-act="${act}"]`) : null;
+    (again || $('#saveto-said [data-act="undo"]') || $('#saveto-add')).focus({ preventScroll: true });
+  }
+}
+
+// A change's outcome or a refusal: in Browse's footer (`where` 'ops', as Quick access's), else in
+// the line under Settings' list for as long, its Undo once.
+function saveToSay(where, text, bad = false, act = null) {
+  if (where === 'ops') {
+    opsSay(text, bad, '', act);
+    return;
+  }
+  clearTimeout(saveTo.saidTimer);
+  saveTo.said = { text, bad, act };
+  renderSaveToSaid();
+  saveTo.saidTimer = setTimeout(() => {
+    saveTo.said = null;
+    renderSaveToSaid();
+  }, bad ? OPS_ERROR_MS : OPS_RESULT_MS);
+}
+
+// The line drawn again (its Undo gone once used or with the line): the keys that were on its Undo
+// go on from Add a rule, else the list's first button, else the panel (focusable, not in the Tab
+// order), never the page's body.
+function renderSaveToSaid() {
+  const el = $('#saveto-said');
+  const s = saveTo.said;
+  const held = el.contains(document.activeElement);
+  el.classList.toggle('bad', !!s && s.bad);
+  el.innerHTML = !s ? '' : `<span class="saveto-said-text">${esc(s.text)}</span>` +
+    (s.act ? `<span class="ops-sep" aria-hidden="true">·</span><button type="button" class="link" data-act="undo">${esc(s.act.label)}</button>` : '');
+  if (!held || el.contains(document.activeElement)) return;
+  const add = $('#saveto-add');
+  (!add.disabled ? add : $('#saveto-list button') || $('#saveto-panel')).focus({ preventScroll: true }); // the panel: tabindex -1
+}
+
+$('#saveto-said').addEventListener('click', (ev) => {
+  const s = saveTo.said;
+  if (!ev.target.closest('[data-act="undo"]') || !s || !s.act) return;
+  const run = s.act.run;
+  saveTo.said = { ...s, act: null };
+  renderSaveToSaid();
+  $('#saveto-add').focus({ preventScroll: true });
+  run();
+});
+
+// Settings → Transfers' list: the servers with rules in grab.conf's order (the window's list of
+// servers), each one's rules by folder, "downloads/tv → E:\Series" with Change… and ✕; the paths
+// whole on hover. `saveTo.rows`: each row's { server, folder } by its data-k (names and paths go
+// into the page as esc() shows them, never read back from it).
+function renderSaveToList() {
+  const list = $('#saveto-list');
+  $('#saveto-add').disabled = !state.remotes.length;
+  const groups = state.remotes.map((r) => r.name).filter((n) => saveToRules(n).length);
+  saveTo.rows = [];
+  if (!groups.length) {
+    list.innerHTML = '<div class="saveto-none muted">No rules yet. Right-click a folder in Browse and choose Always save … to…, ' +
+      'or add one here.</div>';
+    return;
+  }
+  list.innerHTML = groups.map((server, g) => {
+    const rules = saveToRules(server).slice().sort((x, y) => naturalCompare(x.folder, y.folder));
+    return `<div class="saveto-group" role="group" aria-labelledby="saveto-g${g}">` +
+      `<div class="saveto-server" id="saveto-g${g}">${esc(server)}</div>` +
+      rules.map((r) => saveToRow(server, r, saveTo.rows.push({ server, folder: r.folder }) - 1)).join('') + '</div>';
+  }).join('');
+}
+
+function saveToRow(server, r, k) {
+  const name = saveToName(r.folder);
+  return `<div class="saveto-rule" data-k="${k}">` +
+    `<span class="saveto-folder" id="saveto-r${k}" title="${esc(r.folder)}">${esc(r.folder)}</span>` +
+    '<span class="saveto-arrow" aria-hidden="true">→</span>' +
+    `<span class="saveto-to" title="${esc(r.to)}">${esc(r.to)}</span>` +
+    `<button type="button" data-act="change" aria-describedby="saveto-r${k}" title="Choose another folder for ${esc(name)}">Change…</button>` +
+    `<button type="button" class="subtle icon-btn" data-act="remove" title="Stop saving ${esc(name)} to ${esc(r.to)}" ` +
+    `aria-label="Stop saving ${esc(name)} on ${esc(server)} to ${esc(r.to)}">✕</button></div>`;
+}
+
+// The rule a row of the list shows ({ server, folder }), or null.
+const saveToRowOf = (el) => {
+  const row = el && el.closest('.saveto-rule');
+  return (row && saveTo.rows[Number(row.dataset.k)]) || null;
+};
+
+$('#saveto-list').addEventListener('click', (ev) => {
+  const btn = ev.target.closest('button[data-act]');
+  const at = saveToRowOf(btn);
+  const r = at && saveToRuleOf(at.server, at.folder);
+  if (!r) return;
+  if (btn.dataset.act === 'change') pickSaveTo(at.server, r.folder, r.to, 'settings');
+  else stopSaveTo(at.server, r.folder, 'settings');
+});
+$('#saveto-add').addEventListener('click', () => addSaveTo());
+
+// Add a rule: the server (those Browse shows: read-only ones too, none used only as a jump host),
+// the folder on it as Browse's address bar takes it, and the folder on this PC typed or chosen. The
+// backend checks it and answers with the list, or a refusal said beside the box it is about.
+function addSaveTo() {
+  const names = state.remotes.map((r) => r.name);
+  if (!names.length) return;
+  const b = state.browse;
+  const first = names.includes(b.server) ? b.server : names.includes(state.remote) ? state.remote : names[0];
+  // Each server by its place in `names` (a name goes into the page as esc() shows it).
+  showModal({
+    title: 'Add a save-to rule',
+    ok: 'Add',
+    stay: true,
+    html: '<div class="sr-form">' +
+      `<label for="sr-server">Server</label><select id="sr-server" aria-describedby="sr-server-why">${
+        names.map((n, i) => `<option value="${i}">${esc(n)}</option>`).join('')}</select>` +
+      '<div id="sr-server-why" class="fo-why" role="alert"></div>' +
+      '<label for="sr-folder">Folder on the server</label>' +
+      '<input id="sr-folder" type="text" spellcheck="false" autocomplete="off" placeholder="downloads/tv" aria-describedby="sr-folder-why">' +
+      '<div id="sr-folder-why" class="fo-why" role="alert"></div>' +
+      '<label for="sr-to">Save to on this PC</label>' +
+      '<div class="sr-to"><input id="sr-to" type="text" spellcheck="false" autocomplete="off" placeholder="E:\\Series" ' +
+      'aria-describedby="sr-to-why"><button id="sr-choose" type="button">Choose…</button></div>' +
+      '<div id="sr-to-why" class="fo-why" role="alert"></div>' +
+      '<div id="sr-why" class="fo-why sr-why" role="alert"></div>' +
+      '<p class="hint">The folder as Browse’s address bar shows it, without the server’s name: downloads/tv below the ' +
+      'login folder, or /srv/media/tv from the server’s top.</p></div>',
+    onOk: () => submitSaveTo(),
+    onCancel: () => { saveTo.adding = null; },
+  });
+  saveTo.adding = { modal, busy: false, names };
+  $('#sr-server').value = String(names.indexOf(first));
+  $('#sr-folder').focus();
+}
+
+// The server the Add dialog's list has picked.
+const addingServer = () => saveTo.adding.names[Number($('#sr-server').value)];
+
+// A refusal beside the box it is about (`field` 'server', 'folder' or 'to'; '' under them all), or
+// none ('' why); `focus`: that box takes the keys.
+function showSaveToWhy(field, why, focus = false) {
+  const el = $(field ? `#sr-${field}-why` : '#sr-why');
+  if (!el) return;
+  el.textContent = bidiVisible(why);
+  const box = field ? $(`#sr-${field}`) : null;
+  if (box && why) box.setAttribute('aria-invalid', 'true');
+  else if (box) box.removeAttribute('aria-invalid');
+  if (box && why && focus) box.focus();
+}
+
+function submitSaveTo() {
+  const a = saveTo.adding;
+  if (!a || a.busy) return; // its answer is on its way
+  for (const f of ['server', 'folder', 'to', '']) showSaveToWhy(f, '');
+  const server = addingServer();
+  let folder = $('#sr-folder').value;
+  const to = $('#sr-to').value;
+  // Copied from the address bar under All servers ("Main:downloads/tv"): read as parseAddress does,
+  // the server's name taken off when it is the one chosen, else said ("Star Wars: x" stays a folder).
+  const t = folder.trim();
+  const colon = t.indexOf(':');
+  const named = colon > 0 ? findRemote(t.slice(0, colon)) : '';
+  if (named && named !== server) {
+    showSaveToWhy('folder', `The folder starts with ${named}:, another of your servers: choose ${named} above, or type the folder without it.`, true);
+    return;
+  }
+  if (named) folder = t.slice(colon + 1);
+  if (!folder.trim()) {
+    showSaveToWhy('folder', 'Type a folder on the server, such as downloads/tv.', true);
+    return;
+  }
+  if (!to.trim()) {
+    showSaveToWhy('to', 'Type or choose a folder on this PC, such as E:\\Series.', true);
+    return;
+  }
+  a.busy = true;
+  $('#modal-ok').disabled = true;
+  // The rule made is the one whose folder the server didn't have (the backend reads the folder as
+  // the address bar does, so not by its text; and the same write may drop another rule, one that
+  // turned out to be the login folder or one `grab server` changed meanwhile).
+  const had = new Set(saveToRules(server).map((r) => r.folder));
+  askSaveTo({ type: 'saveToAdd', server, folder, to, typed: true }, 'dialog', () => {
+    const r = saveToRules(server).find((x) => !had.has(x.folder));
+    return r && { text: `Downloads from ${saveToName(r.folder)} now go to ${r.to}`,
+      act: { label: 'Undo', run: () => unmakeSaveTo(server, r.folder, 'settings') } };
+  });
+}
+
+$('#modal-body').addEventListener('click', (ev) => {
+  if (!ev.target.closest('#sr-choose') || !saveTo.adding) return;
+  const server = addingServer();
+  send({ type: 'pickFolder', current: $('#sr-to').value.trim() || state.destinations[server] || state.defaultDest,
+    purpose: 'saveToTarget', folder: $('#sr-folder').value });
+});
+$('#modal-body').addEventListener('input', (ev) => {
+  const m = /^sr-(folder|to)$/.exec(ev.target.id);
+  if (m) showSaveToWhy(m[1], '');
+});
+$('#modal-body').addEventListener('change', (ev) => {
+  if (ev.target.id === 'sr-server') showSaveToWhy('server', '');
+});
+$('#modal-body').addEventListener('keydown', (ev) => {
+  if ((ev.target.id !== 'sr-folder' && ev.target.id !== 'sr-to') || ev.key !== 'Enter') return;
+  ev.preventDefault();
+  if (!$('#modal-ok').disabled) $('#modal-ok').click();
+});
+
+// Add's Choose…: the folder picked into its box.
+function pickedSaveToTarget(path) {
+  if (!saveTo.adding || !path || !$('#sr-to')) return;
+  $('#sr-to').value = path;
+  showSaveToWhy('to', '');
+  $('#sr-to').focus();
 }
 
 // The pins as the backend has them now: in every init, and after every change ("pins"); its
@@ -3059,6 +3443,16 @@ function onFolderPicked(msg) {
     downloadToPicks = null;
     return;
   }
+  // A save-to rule's folder (SAVETO.md 3.5): from a folder's menu or Settings' list, or into the Add
+  // dialog's box.
+  if (msg.purpose === 'saveToRule') {
+    pickedSaveTo(msg.path);
+    return;
+  }
+  if (msg.purpose === 'saveToTarget') {
+    pickedSaveToTarget(msg.path);
+    return;
+  }
   $('#dest').value = msg.path;
   state.destinations[state.remote] = msg.path;
 }
@@ -3091,6 +3485,8 @@ function resultMenu() {
   items.push({ label: picks.length > 1 ? `Download ${picks.length}` : 'Download', key: opens ? '' : 'Enter',
     act: () => download(picks) });
   items.push({ label: 'Download to…', act: () => downloadTo(picks) });
+  // Its save-to rule (SAVETO.md 3.5): one folder row (a hit on its own server), not the whole server.
+  if (opens) items.push(...saveToEntries(serverOf(one), one.path));
   // In a folder the row is already where it lives.
   if (one && state.browse.under) items.push({ label: 'Open folder location', act: () => openHitFolder(one) });
   // Changes on the server (SERVER-OPS.md): Cut, Copy, Paste, Rename, Delete.
@@ -3150,13 +3546,13 @@ function uploadEntries(server, dir, why, name = '') {
   return [{ label: `Upload files ${where}…`, act: go(false) }, { label: `Upload folder ${where}…`, act: go(true) }];
 }
 
-// The open folder's menu, on the list's empty part: Quick access, Paste and New folder into it,
-// its uploads, its Properties.
+// The open folder's menu, on the list's empty part: Quick access and its save-to rule, Paste and
+// New folder into it, its uploads, its Properties.
 function folderMenu() {
   const b = state.browse;
   const items = [];
-  // Pinned or not; never at a top or in search results, which aren't a folder to pin.
-  if (b.server && !b.under && !b.top) items.push(pinEntry(b.server, b.path, true), '-');
+  // Pinned or not; never at a top or in search results, which aren't a folder to pin or to save by.
+  if (b.server && !b.under && !b.top) items.push(pinEntry(b.server, b.path, true), ...saveToEntries(b.server, b.path), '-');
   const readOnly = b.server && !b.under ? readOnlyWhy(b.server) : '';
   if (readOnly) items.push({ heading: readOnly });
   const here = hereWhy();
@@ -8106,6 +8502,9 @@ const SETTINGS_FIND = [
       'asterisk quotes slash backslash pipe file names filenames sanitize look-alike fullwidth name_replace' },
   { page: 'transfers', id: 'space-panel', label: 'Disk space',
     words: 'preallocate preallocation allocate reserve sparse free space room full disk drive zeros' },
+  { page: 'transfers', id: 'saveto-panel', label: 'Save-to rules',
+    words: 'save folder folders destination destinations rule rules download downloads always where target directory ' +
+      'per folder series movies sort route' },
   { page: 'transfers', id: 'schedule-panel', label: 'Speed schedule',
     words: 'speed limit bandwidth throttle rate schedule times night day MiB/s slow' },
   { page: 'interface', id: 'appearance-panel', label: 'Appearance',
@@ -9606,14 +10005,17 @@ function onSettingsAction(act, name) {
   // What grab learned of its connections (LIMITS.md 3.2): answered "limitForgotten", then the list.
   if (act === 'forget-limit') return send({ type: 'serverForgetLimit', name });
   if (act === 'remove') {
-    // Its pins in Quick access go too (PINS.md 3.4). Servers that go through it are said first
-    // (JUMPHOSTS.md 3.11): they won't connect until another way is chosen for them.
+    // Its pins in Quick access and its save-to rules go too (PINS.md 3.4, SAVETO.md 3.4). Servers
+    // that go through it are said first (JUMPHOSTS.md 3.11): they won't connect until another way is
+    // chosen for them.
     const pinned = pinsOf(name).length > 0;
+    const ruled = saveToRules(name).length > 0;
     const s = settings.servers.find((x) => x.name === name);
     const warning = s && s.removeWarning ? `<p class="remove-warning">${esc(s.removeWarning)}</p>` : '';
     showModal({
       title: `Remove ${name}?`,
-      html: `${warning}<p>grab forgets this server: its section in grab.conf, its saved password, its file list${pinned ? ', its pinned folders' : ''} and ` +
+      html: `${warning}<p>grab forgets this server: its section in grab.conf, its saved password, its file list` +
+        `${pinned ? ', its pinned folders' : ''}${ruled ? ', its save-to rules' : ''} and ` +
         'what grab learned about it are deleted, and its host keys too unless another server uses that address. ' +
         'Files you already downloaded stay where they are, and rclone.conf isn\'t changed.</p>',
       ok: 'Remove',
@@ -10437,3 +10839,4 @@ renderSearchBox();
 renderSortHead();
 renderFilters();
 renderRows();
+renderSaveToList(); // "No rules yet" until the first init

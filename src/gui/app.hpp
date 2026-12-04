@@ -591,8 +591,10 @@ private:
     void set_rate(schedule::Dir dir, std::uint64_t bytes_per_s);
     [[nodiscard]] json::Value limit_message(const schedule::Now& now) const;
     // The folder picker. Its answer ("folderPicked") carries `purpose` back: "dest" for Save to,
-    // "downloadTo" for the menu's Download to....
-    void pick_folder(std::wstring current, std::string purpose);
+    // "downloadTo" for the menu's Download to..., "saveToRule" for a save-to rule made or changed
+    // in Browse's menus or Settings' list, "saveToTarget" for Settings' Add (titled by the rule's
+    // server `folder`, saveto::picker_title).
+    void pick_folder(std::wstring current, std::string purpose, std::string_view folder = {});
     void pick_file(std::wstring current);
     // Windows' file dialog (UI thread): files, or folders, one or several (`multi`), starting in
     // `start` when it is a folder; empty when cancelled.
@@ -952,11 +954,16 @@ private:
     // saveToRemove {server, folder}: one change, checked (a server of grab.conf's the window lists;
     // the folder and the target in their limits, the target not a file on this PC), made to the
     // file as it is then (saveto::update), and answered with the whole list ("saveTo"), with
-    // `error` when it was refused or couldn't be saved. The page never sends its list. UI thread
-    // (a typed target on a share that doesn't answer waits there as long as Windows does).
+    // `error` when it was refused or couldn't be saved, and `field` when a refusal is about one of
+    // the message's values ("server", "folder", "to": Settings' Add says it beside that box). The
+    // page never sends its list. UI thread (a typed target on a share that doesn't answer waits
+    // there as long as Windows does).
     void saveto_message(const std::string& type, const json::Value& msg);
-    // `edit` made to the rules file, saveto_ replaced and posted. Any thread.
-    void change_saveto(const std::function<std::expected<bool, std::string>(saveto::Rules&)>& edit);
+    // `edit` made to the rules file, saveto_ replaced and posted, with `field` beside an error: the
+    // value an edit refused is about, which the edit sets before it returns its refusal (read once
+    // it ran). Any thread.
+    void change_saveto(const std::function<std::expected<bool, std::string>(saveto::Rules&)>& edit,
+                       const std::string& field = {});
     // grab's own rename or move carried into the rules (saveto::follow), or the login folder Browse
     // learned kept for a server with rules (saveto::set_home), when it changes saveto_ (no read or
     // write otherwise): written, and posted when the list or the file changed or it failed. Any
@@ -972,9 +979,9 @@ private:
     // the login folder the backend matches them by (the one Browse knows now, else the kept one;
     // "" none). Caller holds saveto_mutex_.
     [[nodiscard]] json::Value saveto_json() const;
-    // {type: saveTo, servers, error?}. Caller holds saveto_mutex_, so the lists go out in the
-    // order they were written.
-    void post_saveto(const std::string& error) const;
+    // {type: saveTo, servers, error?, field?} (`field` only beside an error). Caller holds
+    // saveto_mutex_, so the lists go out in the order they were written.
+    void post_saveto(const std::string& error, const std::string& field = {}) const;
     // A removed or added server's Save to out of state_ (saved when it had one), and named in the
     // next init's destinationsGone so the page drops its own copy (SAVETO.md 3.10). UI thread.
     void drop_destination(const std::string& name);
@@ -1020,6 +1027,10 @@ private:
     // it: servers_changed, carry_saveto). Taken before files_mutex_, never while it is held.
     mutable std::mutex saveto_mutex_; // guards saveto_; held through a change's write and its post
     saveto::Rules saveto_;
+    // The login folder a server's rules had when its last rule was removed in this window
+    // (saveto::home_left), so an Undo's add makes it again as it was; dropped at every server
+    // change, as accounts_. Guarded by saveto_mutex_.
+    std::map<std::string, std::string, std::less<>> saveto_left_;
     std::filesystem::path limits_path_; // learned connection limits, shared with the command
     // The two programs' marks beside it (LIMITS.md decision 5), held by pools_ while connected; and
     // the window's learned limits, its own kept beside limits.json's (learned::Window; thread-safe,

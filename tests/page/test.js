@@ -8,8 +8,9 @@
 // address field's error, PINS.md chunk 2; Settings' categories and Find a setting, SETTINGS.md chunk
 // 1; Settings → Connection, the server form's Connection group and auto-retry's rows, chunk 2a;
 // Settings → Logging, chunk 4; Settings → Language, Updates' last check and About, chunk 5; a removed
-// server's Save to and the save-to rules taken from the backend, SAVETO.md chunk 1a), run in
-// headless Edge by run_page_test.ps1.
+// server's Save to and the save-to rules taken from the backend, SAVETO.md chunk 1a; making save-to
+// rules in Browse's menus and Settings → Transfers, chunk 2a), run in headless Edge by
+// run_page_test.ps1.
 const out = [];
 window.pageTestOut = out; // read by run_page_test.ps1 when test.js never finishes, to name where it stopped
 let failed = 0;
@@ -4069,9 +4070,9 @@ try {
         builtin: { connectTimeout: 30, ioTimeout: 30, retries: 6, maxRetries: 30, proxyConnect: 120 },
         autoRetry: { on: false, times: 3, minutes: 5 } } });
     openSettings(false, 'transfers');
-    check('transfers: Names and Disk space on the Transfers page, after Uploads and before the schedule',
+    check('transfers: Names and Disk space on the Transfers page, after Uploads; Save-to rules after them, before the schedule',
       [[...$('#page-transfers').querySelectorAll(':scope > section.setting')].map((s) => s.id), $('#page-transfers').hidden],
-      [['parallel-panel', 'downloads-panel', 'uploads-panel', 'names-panel', 'space-panel', 'schedule-panel'], false]);
+      [['parallel-panel', 'downloads-panel', 'uploads-panel', 'names-panel', 'space-panel', 'saveto-panel', 'schedule-panel'], false]);
     check('transfers: grab\'s look-alikes by default: the box blank, no Default, a:b as a：b; the mapping explained with examples',
       [$('#name-replace').value, $('#name-replace-default').hidden, $('#name-replace-example').textContent,
         ['a:b is saved as a：b', 'what? as what？', 'a symbol such as ␉', 'ends in ． or ␠', 'CON becomes CON_'].map((w) => flat('#names-mapping').includes(w))],
@@ -5714,8 +5715,9 @@ try {
     check('ops: several rows: Rename and Properties greyed, saying why; Delete names how many',
       [entry(several, 'Rename…').disabled, entry(several, 'Rename…').why, entry(several, 'Properties').why, !!entry(several, 'Delete 2…')],
       [true, 'Rename one item at a time.', 'Properties shows one item at a time: pick one.', true]);
-    check('ops: the empty part: Quick access, Paste, New folder, uploads, Properties of the open folder', labels(folderMenu()),
-      ['Pin to Quick access', '-', 'Paste (off)', 'New folder…', '-', 'Upload files here…', 'Upload folder here…', '-', 'Properties']);
+    check('ops: the empty part: Quick access, its save-to rule, Paste, New folder, uploads, Properties of the open folder', labels(folderMenu()),
+      ['Pin to Quick access', 'Always save srv to…', '-', 'Paste (off)', 'New folder…', '-', 'Upload files here…', 'Upload folder here…', '-',
+        'Properties']);
     // Shown: a greyed entry's reason on hover, its few words beside it.
     closeMenu();
     showMenu(10, 10, folderMenu());
@@ -5733,9 +5735,9 @@ try {
     [['Preview', 'Download', 'Download to…', '-', '# Box.Guest is read-only for this account', 'Cut (off)', 'Copy', 'Paste into srv (off)', '-',
       'Rename… (off)', 'Delete… (off)', '-', '-', 'Copy path', 'Copy name', '-', 'Properties'],
     'Box.Guest is read-only for this account', 'Box.Guest is read-only for this account', 'Box.Guest is read-only for this account']);
-    check('ops: read-only: the empty part too, Quick access and Properties left', labels(folderMenu()),
-      ['Pin to Quick access', '-', '# Box.Guest is read-only for this account', 'Paste (off)', 'New folder… (off)', '-', 'Upload files here…',
-        'Upload folder here…', '-', 'Properties']);
+    check('ops: read-only: the empty part too, Quick access, the save-to rule and Properties left', labels(folderMenu()),
+      ['Pin to Quick access', 'Always save srv to…', '-', '# Box.Guest is read-only for this account', 'Paste (off)', 'New folder… (off)', '-',
+        'Upload files here…', 'Upload folder here…', '-', 'Properties']);
     check('ops: read-only: New folder says why', entry(folderMenu(), 'New folder…').why, 'Box.Guest is read-only for this account');
     showMenu(10, 10, ro);
     const cutBtn = [...$('#menu').querySelectorAll('button')].find((x) => x.querySelector('.text').textContent === 'Cut');
@@ -6515,7 +6517,8 @@ try {
     quiet();
     // The empty part: the open folder (Ctrl+D beside Pin), never at a top or in search results.
     reset();
-    check('pins: the empty part: Pin with Ctrl+D, first', [labels(folderMenu()).slice(0, 2), folderMenu()[0].key], [['Pin to Quick access', '-'], 'Ctrl+D']);
+    check('pins: the empty part: Pin with Ctrl+D, first', [labels(folderMenu()).slice(0, 3), folderMenu()[0].key],
+      [['Pin to Quick access', 'Always save srv to…', '-'], 'Ctrl+D']);
     sent.length = 0;
     folderMenu()[0].act();
     check('pins: ... it pins the open folder', lastOf('pinsAdd'), { type: 'pinsAdd', server: 'Main', path: '/srv' });
@@ -6550,8 +6553,8 @@ try {
     };
     check('pins: a crumb\'s menu: the open folder\'s Unpin, Copy path, Edit address; a folder above: Pin; the server: Edit address',
       [crumb(2), crumb(1), crumb(0)],
-      [['Unpin from Quick access', '-', 'Copy path', 'Edit address [Ctrl+L]'], ['Pin to Quick access', '-', 'Copy path', 'Edit address [Ctrl+L]'],
-        ['Edit address [Ctrl+L]']]);
+      [['Unpin from Quick access', 'Always save tv to…', '-', 'Copy path', 'Edit address [Ctrl+L]'],
+        ['Pin to Quick access', 'Always save srv to…', '-', 'Copy path', 'Edit address [Ctrl+L]'], ['Edit address [Ctrl+L]']]);
     reset('Main', '/srv/movies');
     check('pins: ... the open folder unpinned: Pin with Ctrl+D', crumb(2)[0], 'Pin to Quick access [Ctrl+D]');
     sent.length = 0;
@@ -7273,8 +7276,12 @@ try {
     onSaveTo({ type: 'saveTo', servers: rules() });
     const answered = [state.saveTo, $('#banner').hidden];
     onSaveTo({ type: 'saveTo', servers: {}, error: 'tv already saves to E:\\Series.' });
-    check('save-to: an answer replaces the rules; one with a refusal says it in the banner', [answered, state.saveTo, $('#banner').hidden,
-      $('#banner').textContent], [[rules(), true], {}, false, 'tv already saves to E:\\Series.']);
+    // Chunk 2a: a refusal is said in Browse's footer (or under Settings' list), never the banner.
+    check('save-to: an answer replaces the rules; one with a refusal says it in the footer, in red, not in the banner',
+      [answered, state.saveTo, $('#banner').hidden, $('#ops-text').textContent, $('#ops').classList.contains('bad')],
+      [[rules(), true], {}, true, 'tv already saves to E:\\Series.', true]);
+    ops.result = null;
+    renderOps();
     onSaveTo({ type: 'saveTo', servers: [] });
     check('save-to: rules that aren\'t an object are none', state.saveTo, {});
     showBanner('');
@@ -7320,6 +7327,570 @@ try {
     state.remote = remoteWas;
     ops.accounts.clear();
     renderRemotes();
+    renderRows();
+    renderBrowseBar();
+    sent.length = 0;
+  }
+
+  // ---- save-to rules (SAVETO.md, chunk 2a): making them in Browse's menus and Settings → Transfers ----
+  // "Always save … to…" on a folder row, a root row and a folder hit (on the hit's server), the list's
+  // empty part and the crumbs, after Download to… or beside Pin; none on files, several rows, server
+  // rows, a top, '/', the login folder or search results; shown on a read-only server; a long name cut
+  // in the middle; Change where… and Stop saving… on a folder with its own rule (however spelled).
+  // The picker's message (its title's folder whole), the change sent, the footer's line with Undo, a
+  // refusal there and never in the banner. Settings' list grouped by server in the servers' order,
+  // each sorted by folder, its Change…, ✕ and Undo under it, the keys kept; Add a rule: the servers
+  // Browse shows (no jump-only one), the folder typed, Choose…, refusals beside their box, Enter and
+  // Esc; Find a setting; the Remove dialog's words; the menu by the keys; the theme's colours.
+  {
+    const b = state.browse;
+    const browseWas = { ...b };
+    const hitsWas = state.hits;
+    const remotesWas = state.remotes;
+    const remoteWas = state.remote;
+    const saveToWas = state.saveTo;
+    const pinsWas = quick.pins;
+    const serversWas = settings.servers;
+    const destWas = $('#dest').value;
+    const sentOf = (type) => sent.filter((m) => m.type === type);
+    const lastOf = (type) => sentOf(type).pop();
+    const labels = (items) => items.map((m) => (m === '-' ? '-' : m.heading ? `# ${m.heading}` : `${m.label}${m.disabled ? ' (off)' : ''}`));
+    const entry = (items, label) => items.find((m) => m.label === label);
+    const ruled = (items) => labels(items).filter((l) => /^(Always save |Change where |Stop saving )/.test(l));
+    const line = () => ({ text: $('#ops').hidden ? '' : $('#ops-text').textContent, act: $('#ops-act').hidden ? null : $('#ops-act').textContent,
+      bad: $('#ops').classList.contains('bad') });
+    const under = () => ({ text: ($('#saveto-said .saveto-said-text') || { textContent: '' }).textContent,
+      act: ($('#saveto-said [data-act="undo"]') || { textContent: null }).textContent, bad: $('#saveto-said').classList.contains('bad') });
+    const answer = (servers, extra = {}) => onSaveTo({ type: 'saveTo', servers, ...extra });
+    const picked = (path, purpose = 'saveToRule') => onFolderPicked({ type: 'folderPicked', path, purpose });
+    const items = [{ name: 'tv', path: 'downloads/tv', dir: true, remote: 'Main' }, { name: 'film', path: 'downloads/film', dir: true, remote: 'Main' },
+      { name: 'a.mkv', path: 'downloads/a.mkv', remote: 'Main', size: 3 }];
+    const reset = (server = 'Main', path = 'downloads', more = {}) => {
+      Object.assign(b, { inited: true, server, path, top: false, under: null, loading: false, error: '', uploadable: true, severalRoots: false,
+        typed: null, crumbs: path.split('/').filter(Boolean).map((n, i, a) => ({ name: n, path: a.slice(0, i + 1).join('/') })),
+        items: items.map((it) => ({ ...it, remote: server })), pendingSelect: null, ...more });
+      state.hits = b.items.slice();
+      state.selected = new Set();
+      state.cursor = 0;
+      renderRows();
+      renderBrowseBar();
+    };
+    const pick = (i) => {
+      state.selected = new Set([i]);
+      state.cursor = i;
+      renderRows();
+    };
+    const quiet = () => {
+      sent.length = 0;
+      ops.result = null;
+      ops.over = null;
+      saveTo.want = null;
+      saveTo.picking = null;
+      clearTimeout(saveTo.saidTimer);
+      saveTo.said = null;
+      renderSaveToSaid();
+      closeMenu();
+      if (modal) closeModal(false);
+      renderOps();
+    };
+    const tvRule = () => ({ Main: { home: '/home/u', rules: [{ folder: 'downloads/tv', to: 'E:\\Series' }] } });
+    state.remotes = [{ name: 'Main', host: 'h', user: 'u' }, { name: 'Main2', host: 'h', user: 'u' }, { name: 'Box.Guest', host: 'b', user: 'g' }];
+    state.remote = 'Main';
+    ops.accounts.clear();
+    ops.asking.clear();
+    ops.accounts.set('Main', { readOnly: false, free: null, home: '/home/u', copyData: true });
+    ops.accounts.set('Main2', { readOnly: false, free: null, home: '/home/u', copyData: true });
+    ops.accounts.set('Box.Guest', { readOnly: true, free: null, home: '/home/g', copyData: true });
+    quick.pins = {};
+    takeSaveTo({ servers: tvRule() });
+    $('#dest').value = 'C:\\Downloads';
+    quiet();
+    reset();
+
+    // The menus: a folder row after Download to…; its own rule's Change and Stop; none on a file or several rows.
+    pick(1); // film: no rule
+    check('save-to: a folder row: Always save film to… after Download to…', labels(resultMenu()).slice(0, 5),
+      ['Open', 'Pin to Quick access', 'Download', 'Download to…', 'Always save film to…']);
+    pick(0); // tv: its own rule
+    check('save-to: a folder with its own rule: Change where tv saves… and Stop saving tv to E:\\Series instead', labels(resultMenu()).slice(3, 6),
+      ['Download to…', 'Change where tv saves…', 'Stop saving tv to E:\\Series']);
+    takeSaveTo({ servers: { Main: { home: '/home/u', rules: [{ folder: '/home/u/downloads/tv', to: 'E:\\Series' }] } } });
+    check('save-to: ... a rule spelled from "/" is the same folder, by the login folder', ruled(resultMenu()),
+      ['Change where tv saves…', 'Stop saving tv to E:\\Series']);
+    takeSaveTo({ servers: tvRule() });
+    pick(2);
+    const fileRow = ruled(resultMenu());
+    state.selected = new Set([0, 1]);
+    check('save-to: none on a file row or on several rows', [fileRow, ruled(resultMenu())], [[], []]);
+    // Server rows, root rows of several, the login folder '~', '/', and the login folder spelled from '/'.
+    reset('', '', { top: true });
+    state.hits = [{ name: 'Main', path: '', dir: true, server: 'Main', remote: 'Main' }];
+    pick(0);
+    const serverRow = labels(resultMenu());
+    reset('Main', '', { top: true, severalRoots: true, uploadable: false });
+    state.hits = [{ name: '~', path: '', dir: true, remote: 'Main' }, { name: '/', path: '/', dir: true, remote: 'Main' },
+      { name: '/home/u', path: '/home/u', dir: true, remote: 'Main' }, { name: '/srv/tv', path: '/srv/tv', dir: true, remote: 'Main' }];
+    const roots = [0, 1, 2, 3].map((i) => {
+      pick(i);
+      return ruled(resultMenu());
+    });
+    check('save-to: a server row: Open only; of several roots only a folder (not ~, / or the login folder spelled from /)', [serverRow, roots],
+      [['Open'], [[], [], [], ['Always save tv to…']]]);
+    // A read-only server: a rule is local, never greyed.
+    reset('Box.Guest');
+    pick(1);
+    check('save-to: read-only: offered, not greyed, on a folder row and the empty part', [ruled(resultMenu()), ruled(folderMenu())],
+      [['Always save film to…'], ['Always save downloads to…']]);
+    // A long name cut in the middle in the entries; the picker gets the whole folder.
+    reset();
+    state.hits = [{ name: 'Lioness.S03.1080p.WEB.h264-WEB-GRP', path: 'downloads/Lioness.S03.1080p.WEB.h264-WEB-GRP', dir: true, remote: 'Main' }];
+    pick(0);
+    const longAlways = ruled(resultMenu());
+    sent.length = 0;
+    entry(resultMenu(), 'Always save Lioness.S0…4-WEB-GRP to…').act();
+    const longPick = lastOf('pickFolder');
+    takeSaveTo({ servers: { Main: { home: '/home/u', rules: [{ folder: 'downloads/Lioness.S03.1080p.WEB.h264-WEB-GRP',
+      to: 'E:\\Media\\Television Series\\Currently Watching' }] } } });
+    check('save-to: a long name and folder cut in the middle in the menu; the picker gets the folder whole',
+      [longAlways, ruled(resultMenu()), longPick],
+      [['Always save Lioness.S0…4-WEB-GRP to…'], ['Change where Lioness.S0…4-WEB-GRP saves…', 'Stop saving Lioness.S0…4-WEB-GRP to E:\\Media\\Tel…ly Watching'],
+        { type: 'pickFolder', current: 'C:\\Downloads', purpose: 'saveToRule', folder: 'downloads/Lioness.S03.1080p.WEB.h264-WEB-GRP' }]);
+    check('save-to: cutMiddle keeps what fits whole', [cutMiddle('a'.repeat(20), 20), cutMiddle('b'.repeat(21), 20)],
+      ['a'.repeat(20), `${'b'.repeat(10)}…${'b'.repeat(9)}`]);
+    takeSaveTo({ servers: tvRule() });
+    quiet();
+    // A folder hit: on the hit's own server, under All servers.
+    reset();
+    b.under = { query: 'x', path: 'downloads', all: true, whole: true, name: 'All servers' };
+    state.hits = [{ name: 'x', path: '/m2/x', dir: true, remote: 'Main2' }, { name: 'tv', path: 'downloads/tv', dir: true, remote: 'Main' }];
+    pick(0);
+    entry(resultMenu(), 'Always save x to…').act();
+    pick(1);
+    check('save-to: folder hits: on the hit\'s own server (Main2\'s x has none; Main\'s tv its rule)', [lastOf('pickFolder').folder, ruled(resultMenu())],
+      ['/m2/x', ['Change where tv saves…', 'Stop saving tv to E:\\Series']]);
+    sent.length = 0;
+    picked('E:\\X');
+    check('save-to: ... the rule is made on that server', sent, [{ type: 'saveToAdd', server: 'Main2', folder: '/m2/x', to: 'E:\\X' }]);
+    check('save-to: ... and none for the empty part of search results', ruled(folderMenu()), []);
+    quiet();
+    // The empty part: the open folder, beside Pin; none at a top, All servers' top or the login folder of several roots.
+    reset('Main', 'downloads/tv');
+    const emptyTv = labels(folderMenu()).slice(0, 4);
+    reset();
+    const emptyDl = labels(folderMenu()).slice(0, 3);
+    const noRule = [];
+    reset('Main', '', { top: true });
+    noRule.push(ruled(folderMenu()).length);
+    reset('', '', { top: true });
+    noRule.push(ruled(folderMenu()).length);
+    reset('Main', '', { top: false, severalRoots: true });
+    noRule.push(ruled(folderMenu()).length);
+    check('save-to: the empty part: the open folder\'s rule beside Pin; none at a top, All servers\' top or the login folder of several roots',
+      [emptyTv, emptyDl, noRule], [['Pin to Quick access', 'Change where tv saves…', 'Stop saving tv to E:\\Series', '-'],
+        ['Pin to Quick access', 'Always save downloads to…', '-'], [0, 0, 0]]);
+    // The crumbs: a folder's, beside Pin; the server's none.
+    reset('Main', 'downloads/tv');
+    const crumb = (i) => {
+      closeMenu();
+      $(`#crumbs [data-menu="${i}"]`).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 50 }));
+      return [...$('#menu').querySelectorAll('button')].map((x) => x.querySelector('.text').textContent);
+    };
+    check('save-to: a crumb\'s menu: its folder\'s rule beside Pin; the server\'s crumb none', [crumb(2), crumb(1), crumb(0)],
+      [['Pin to Quick access', 'Change where tv saves…', 'Stop saving tv to E:\\Series', 'Copy path', 'Edit address'],
+        ['Pin to Quick access', 'Always save downloads to…', 'Copy path', 'Edit address'], ['Edit address']]);
+    sent.length = 0;
+    closeMenu();
+    crumb(1);
+    [...$('#menu').querySelectorAll('button')].find((x) => x.textContent.startsWith('Always save')).click();
+    check('save-to: ... a crumb\'s entry asks the picker for that crumb\'s folder, from Save to', lastOf('pickFolder'),
+      { type: 'pickFolder', current: 'C:\\Downloads', purpose: 'saveToRule', folder: 'downloads' });
+    quiet();
+
+    // Made: the picker's folder sent, said once the answer shows it, "Downloads from film now go to E:\Films · Undo".
+    reset();
+    pick(1);
+    entry(resultMenu(), 'Always save film to…').act();
+    const asked = lastOf('pickFolder');
+    picked('E:\\Films');
+    check('save-to: Always save film to…: the picker from Save to, then saveToAdd with the folder exactly as the row has it; nothing said yet',
+      [asked, sentOf('saveToAdd'), line().text], [{ type: 'pickFolder', current: 'C:\\Downloads', purpose: 'saveToRule', folder: 'downloads/film' },
+        [{ type: 'saveToAdd', server: 'Main', folder: 'downloads/film', to: 'E:\\Films' }], '']);
+    const withFilm = () => ({ Main: { home: '/home/u', rules: [...tvRule().Main.rules, { folder: 'downloads/film', to: 'E:\\Films' }] } });
+    answer(withFilm());
+    check('save-to: ... then "Downloads from film now go to E:\\Films · Undo" in the footer for 8 s', [line(), ops.result.until - ops.result.from],
+      [{ text: 'Downloads from film now go to E:\\Films', act: 'Undo', bad: false }, 8000]);
+    sent.length = 0;
+    $('#ops-act').click();
+    check('save-to: Undo takes the rule back', sent, [{ type: 'saveToRemove', server: 'Main', folder: 'downloads/film' }]);
+    answer(tvRule());
+    check('save-to: ... said once gone, no Undo of the Undo', line(), { text: 'Downloads from film go to Save to again', act: null, bad: false });
+    quiet();
+    // Cancelled: nothing sent; the same folder picked again for a change: nothing sent.
+    entry(resultMenu(), 'Always save film to…').act();
+    const cancelled = sent.filter((m) => m.type !== 'pickFolder');
+    pick(0);
+    entry(resultMenu(), 'Change where tv saves…').act();
+    const changeAsk = lastOf('pickFolder');
+    picked('E:\\Series');
+    check('save-to: Change where tv saves…: the picker from the rule\'s folder; the same folder picked sends nothing; a cancelled one nothing',
+      [changeAsk, sent.filter((m) => m.type !== 'pickFolder'), cancelled],
+      [{ type: 'pickFolder', current: 'E:\\Series', purpose: 'saveToRule', folder: 'downloads/tv' }, [], []]);
+    entry(resultMenu(), 'Change where tv saves…').act();
+    picked('E:\\TV');
+    check('save-to: ... another folder: saveToChange', lastOf('saveToChange'), { type: 'saveToChange', server: 'Main', folder: 'downloads/tv', to: 'E:\\TV' });
+    answer({ Main: { home: '/home/u', rules: [{ folder: 'downloads/tv', to: 'E:\\TV' }] } });
+    const changedLine = line();
+    sent.length = 0;
+    $('#ops-act').click();
+    check('save-to: ... "Downloads from tv now go to E:\\TV · Undo"; Undo sends the old folder back', [changedLine, sent],
+      [{ text: 'Downloads from tv now go to E:\\TV', act: 'Undo', bad: false }, [{ type: 'saveToChange', server: 'Main', folder: 'downloads/tv', to: 'E:\\Series' }]]);
+    answer(tvRule());
+    check('save-to: ... said once back', line(), { text: 'Downloads from tv now go to E:\\Series', act: null, bad: false });
+    quiet();
+    // Stop saving: no question; Undo makes it again as it was.
+    pick(0);
+    entry(resultMenu(), 'Stop saving tv to E:\\Series').act();
+    check('save-to: Stop saving tv to E:\\Series sends saveToRemove at once, no question', [sent, !!modal],
+      [[{ type: 'saveToRemove', server: 'Main', folder: 'downloads/tv' }], false]);
+    answer({});
+    const stoppedLine = line();
+    sent.length = 0;
+    $('#ops-act').click();
+    check('save-to: ... "Downloads from tv go to Save to again · Undo"; Undo makes it again (the folder as it was, not typed)', [stoppedLine, sent],
+      [{ text: 'Downloads from tv go to Save to again', act: 'Undo', bad: false }, [{ type: 'saveToAdd', server: 'Main', folder: 'downloads/tv', to: 'E:\\Series' }]]);
+    answer(tvRule());
+    quiet();
+    // A refusal: in red in the footer, never the banner; the rules as they are.
+    pick(1);
+    entry(resultMenu(), 'Always save film to…').act();
+    picked('E:\\Films');
+    answer(tvRule(), { error: 'grab couldn\'t save the save-to rules: disk full', field: '' });
+    check('save-to: a refusal in red in the footer, not in the banner', [line(), $('#banner').hidden, saveTo.want],
+      [{ text: 'grab couldn\'t save the save-to rules: disk full', act: null, bad: true }, true, null]);
+    quiet();
+
+    // The menu by the keys: Shift+F10 on the list opens the row's menu, its first entry shaded; the arrows reach the rule's entry.
+    pick(1);
+    $('#results').focus();
+    $('#results').dispatchEvent(new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true }));
+    const firstShaded = document.activeElement.textContent;
+    const down = () => $('#menu').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+    for (let i = 0; i < 4; i++) down();
+    const shaded = document.activeElement.querySelector('.text').textContent;
+    sent.length = 0;
+    document.activeElement.click(); // Enter presses the shaded entry (a button)
+    const byKeys = lastOf('pickFolder');
+    $('#results').dispatchEvent(new KeyboardEvent('keydown', { key: 'ContextMenu', bubbles: true, cancelable: true }));
+    $('#menu').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    check('save-to: by the keys: Shift+F10, ↓ to Always save film to…, Enter asks the picker; the menu key opens it, Esc closes it',
+      [firstShaded.startsWith('Open'), shaded, byKeys && byKeys.folder, $('#menu').hidden, document.activeElement === $('#results')],
+      [true, 'Always save film to…', 'downloads/film', true, true]);
+    quiet();
+
+    // Settings → Transfers: the list, by server in the servers' order (not A to Z), each by folder.
+    openSettings(false, 'transfers');
+    takeSaveTo({ servers: {} });
+    const noneText = $('#saveto-list').textContent;
+    const groups = () => [...$('#saveto-list').querySelectorAll('.saveto-group')].map((g) => [g.querySelector('.saveto-server').textContent,
+      ...[...g.querySelectorAll('.saveto-rule')].map((r) => `${r.querySelector('.saveto-folder').textContent} → ${r.querySelector('.saveto-to').textContent}`)]);
+    takeSaveTo({ servers: {
+      'Box.Guest': { home: '', rules: [{ folder: 'movies/new', to: '\\\\nas\\media\\New' }] },
+      Gone: { home: '', rules: [{ folder: 'x', to: 'E:\\X' }] },
+      Main: { home: '/home/u', rules: [{ folder: 'downloads/tv', to: 'E:\\Series' }, { folder: 'downloads/film 10', to: 'E:\\Films' },
+        { folder: 'downloads/film 9', to: 'E:\\Films9' }] },
+    } });
+    check('save-to: Settings: none yet says how to make one', noneText,
+      'No rules yet. Right-click a folder in Browse and choose Always save … to…, or add one here.');
+    check('save-to: Settings: grouped by server in the servers\' order, each by folder (9 before 10); a server not listed hidden', groups(),
+      [['Main', 'downloads/film 9 → E:\\Films9', 'downloads/film 10 → E:\\Films', 'downloads/tv → E:\\Series'],
+        ['Box.Guest', 'movies/new → \\\\nas\\media\\New']]);
+    const tvRow = () => [...document.querySelectorAll('#saveto-list .saveto-rule')].find((r) => saveToRowOf(r).folder === 'downloads/tv');
+    check('save-to: Settings: the paths whole on hover; Change… and ✕ named for a screen reader; the group named by its server',
+      [tvRow().querySelector('.saveto-folder').title, tvRow().querySelector('.saveto-to').title,
+        $(`#${tvRow().querySelector('[data-act="change"]').getAttribute('aria-describedby')}`).textContent,
+        tvRow().querySelector('[data-act="remove"]').getAttribute('aria-label'),
+        $(`#${$('#saveto-list .saveto-group').getAttribute('aria-labelledby')}`).textContent],
+      ['downloads/tv', 'E:\\Series', 'downloads/tv', 'Stop saving tv on Main to E:\\Series', 'Main']);
+    // Change… in the list: the picker from the rule's folder; said under the list.
+    sent.length = 0;
+    tvRow().querySelector('[data-act="change"]').focus();
+    tvRow().querySelector('[data-act="change"]').click();
+    const listAsk = lastOf('pickFolder');
+    picked('E:\\TV');
+    const listChange = lastOf('saveToChange');
+    const after = (to) => ({ Main: { home: '/home/u', rules: [{ folder: 'downloads/tv', to }] } });
+    answer(after('E:\\TV'));
+    check('save-to: Settings: Change… asks the picker from the rule\'s folder, sends saveToChange, says it under the list; the keys stay on Change…',
+      [listAsk, listChange, under(), line().text, document.activeElement === tvRow().querySelector('[data-act="change"]')],
+      [{ type: 'pickFolder', current: 'E:\\Series', purpose: 'saveToRule', folder: 'downloads/tv' },
+        { type: 'saveToChange', server: 'Main', folder: 'downloads/tv', to: 'E:\\TV' },
+        { text: 'Downloads from tv now go to E:\\TV', act: 'Undo', bad: false }, '', true]);
+    // ✕: no question; the row goes, the keys go to Undo, which makes it again.
+    sent.length = 0;
+    tvRow().querySelector('[data-act="remove"]').focus();
+    tvRow().querySelector('[data-act="remove"]').click();
+    const removed = sent.slice();
+    answer({});
+    const removedSaid = [under(), document.activeElement === $('#saveto-said [data-act="undo"]'), $('#saveto-list').textContent.startsWith('No rules yet')];
+    sent.length = 0;
+    $('#saveto-said [data-act="undo"]').click();
+    check('save-to: Settings: ✕ sends saveToRemove, no question; "· Undo" under the list takes the keys; Undo makes it again',
+      [removed, !!modal, removedSaid, sent, under().act],
+      [[{ type: 'saveToRemove', server: 'Main', folder: 'downloads/tv' }], false,
+        [{ text: 'Downloads from tv go to Save to again', act: 'Undo', bad: false }, true, true],
+        [{ type: 'saveToAdd', server: 'Main', folder: 'downloads/tv', to: 'E:\\TV' }], null]);
+    answer(after('E:\\TV'));
+    check('save-to: ... said once back', under(), { text: 'Downloads from tv now go to E:\\TV', act: null, bad: false });
+    // A folder whose name holds a bidi control: shown as a mark, sent exactly as the backend has it.
+    takeSaveTo({ servers: { Main: { home: '/home/u', rules: [{ folder: 'downloads/odd\u202Etxt.exe', to: 'E:\\Odd' }] } } });
+    sent.length = 0;
+    $('#saveto-list [data-act="change"]').click();
+    $('#saveto-list [data-act="remove"]').click();
+    check('save-to: Settings: a bidi control in a folder shown as a mark, the folder sent exactly',
+      [$('#saveto-list .saveto-folder').textContent, sent.map((m) => [m.type, m.folder])],
+      ['downloads/odd⟨U+202E⟩txt.exe', [['pickFolder', 'downloads/odd\u202Etxt.exe'], ['saveToRemove', 'downloads/odd\u202Etxt.exe']]]);
+    saveTo.picking = null;
+    saveTo.want = null;
+    takeSaveTo({ servers: after('E:\\TV') });
+    // A refusal while Settings is open: under the list, in red.
+    answer(after('E:\\TV'), { error: 'These rules were saved by a newer grab: update grab to change them.' });
+    check('save-to: Settings: a refusal under the list in red, not the banner', [under(), $('#settings-banner').hidden, $('#banner').hidden],
+      [{ text: 'These rules were saved by a newer grab: update grab to change them.', act: null, bad: true }, true, true]);
+    quiet();
+
+    // Add a rule: the servers Browse shows (none used only as a jump host), the one on screen picked; the keys in the folder box.
+    settings.servers = [{ name: 'Main' }, { name: 'Bastion', jumpOnly: true }, { name: 'Main2' }, { name: 'Box.Guest' }];
+    reset('Main2');
+    sent.length = 0;
+    $('#saveto-add').focus();
+    $('#saveto-add').click();
+    const opts = [...$('#sr-server').options].map((o) => o.textContent);
+    check('save-to: Add a rule: a dialog with the servers Browse shows (no jump-only one), the one on screen picked, the keys in the folder box',
+      [$('#modal-title').textContent, opts, $('#sr-server').selectedOptions[0].textContent, document.activeElement.id, $('#modal-ok').textContent,
+        sent],
+      ['Add a save-to rule', ['Main', 'Main2', 'Box.Guest'], 'Main2', 'sr-folder', 'Add', []]);
+    // Empty boxes: said beside them, nothing sent.
+    $('#modal-ok').click();
+    const noFolder = [$('#sr-folder-why').textContent, $('#sr-folder').getAttribute('aria-invalid'), document.activeElement.id];
+    $('#sr-folder').value = '~/downloads/tv';
+    $('#sr-folder').dispatchEvent(new Event('input', { bubbles: true }));
+    const cleared = $('#sr-folder-why').textContent;
+    $('#modal-ok').click();
+    check('save-to: Add: an empty folder or target is said beside its box, nothing sent; typing clears it',
+      [noFolder, cleared, $('#sr-to-why').textContent, document.activeElement.id, sent],
+      [['Type a folder on the server, such as downloads/tv.', 'true', 'sr-folder'], '', 'Type or choose a folder on this PC, such as E:\\Series.',
+        'sr-to', []]);
+    // Choose…: the picker from Save to of the server chosen (titled by the folder typed); the folder picked into the box.
+    state.destinations.Main2 = 'D:\\M2';
+    $('#sr-choose').click();
+    const choose = lastOf('pickFolder');
+    picked('E:\\Series', 'saveToTarget');
+    delete state.destinations.Main2;
+    check('save-to: Add: Choose… asks the picker from the server\'s Save to, titled by the folder typed; the folder picked goes in the box',
+      [choose, $('#sr-to').value, $('#sr-to-why').textContent, document.activeElement.id, !!modal],
+      [{ type: 'pickFolder', current: 'D:\\M2', purpose: 'saveToTarget', folder: '~/downloads/tv' }, 'E:\\Series', '', 'sr-to', true]);
+    // Enter in a box: sent typed (the backend reads the folder as the address bar does); OK waits for the answer.
+    sent.length = 0;
+    $('#sr-to').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    const byEnter = sent.slice();
+    $('#modal-ok').click();
+    check('save-to: Add: Enter sends saveToAdd, typed; OK waits for the answer (a second press sends nothing)',
+      [byEnter, sent.length, $('#modal-ok').disabled],
+      [[{ type: 'saveToAdd', server: 'Main2', folder: '~/downloads/tv', to: 'E:\\Series', typed: true }], 1, true]);
+    // Refusals beside the box they are about; the dialog stays.
+    const refused = (field, error) => {
+      answer({}, { error, field });
+      const at = ['server', 'folder', 'to'].includes(field) ? field : '';
+      const r = [$(at ? `#sr-${at}-why` : '#sr-why').textContent, at ? $(`#sr-${at}`).getAttribute('aria-invalid') : null,
+        document.activeElement.id, !!modal, $('#modal-ok').disabled];
+      $('#modal-ok').click(); // again, for the next answer
+      return r;
+    };
+    check('save-to: Add: a refusal beside the box it is about (the PC folder, the server folder, the server), or under them all; the dialog stays',
+      [refused('to', '"E:\\CON" can\'t be a folder on this PC: CON is a name Windows keeps for a device'),
+        refused('folder', 'tv already saves to E:\\Series.'), refused('server', 'A server holds 100 save-to rules: remove one first.'),
+        refused('', 'grab couldn\'t save the save-to rules: disk full')],
+      [['"E:\\CON" can\'t be a folder on this PC: CON is a name Windows keeps for a device', 'true', 'sr-to', true, false],
+        ['tv already saves to E:\\Series.', 'true', 'sr-folder', true, false],
+        ['A server holds 100 save-to rules: remove one first.', 'true', 'sr-server', true, false],
+        ['grab couldn\'t save the save-to rules: disk full', null, 'sr-server', true, false]]);
+    check('save-to: ... nothing of it in the banners', [$('#banner').hidden, $('#settings-banner').hidden], [true, true]);
+    // Made: the dialog goes, the line under the list says it with Undo, which removes the folder as the backend spelled it.
+    answer({ Main2: { home: '/home/u', rules: [{ folder: 'downloads/tv', to: 'E:\\Series' }] } });
+    const madeSaid = [!!modal, under(), document.activeElement === $('#saveto-add')];
+    sent.length = 0;
+    $('#saveto-said [data-act="undo"]').click();
+    check('save-to: Add: made: the dialog closes, "Downloads from tv now go to E:\\Series · Undo" under the list; Undo takes it back',
+      [madeSaid, sent], [[false, { text: 'Downloads from tv now go to E:\\Series', act: 'Undo', bad: false }, true],
+        [{ type: 'saveToRemove', server: 'Main2', folder: 'downloads/tv' }]]);
+    answer({});
+    quiet();
+    // Made while the same write drops another of the server's rules (one that turned out to be the
+    // login folder, or one `grab server` changed meanwhile): the list is no longer, yet the new rule
+    // is taken as made.
+    takeSaveTo({ servers: { Main2: { home: '/home/u', rules: [{ folder: 'old', to: 'E:\\Old' }, { folder: 'keep', to: 'E:\\Keep' }] } } });
+    $('#saveto-add').click();
+    $('#sr-server').value = '1';
+    $('#sr-folder').value = '~/downloads/new';
+    $('#sr-to').value = 'E:\\New';
+    $('#modal-ok').click();
+    answer({ Main2: { home: '/home/u', rules: [{ folder: 'keep', to: 'E:\\Keep' }, { folder: 'downloads/new', to: 'E:\\New' }] } });
+    const swapSaid = [!!modal, saveTo.adding, under()];
+    sent.length = 0;
+    $('#saveto-said [data-act="undo"]').click();
+    check('save-to: Add: made while the same answer drops another of the server\'s rules: the dialog closes with its line; Undo removes the new one',
+      [swapSaid, sent], [[false, null, { text: 'Downloads from new now go to E:\\New', act: 'Undo', bad: false }],
+        [{ type: 'saveToRemove', server: 'Main2', folder: 'downloads/new' }]]);
+    answer({});
+    quiet();
+    // A folder copied from the address bar under All servers ("Main:downloads/tv"): the server's
+    // name taken off when it is the one chosen, said beside the box when it is another; a colon that
+    // names no server stays in the folder.
+    $('#saveto-add').click();
+    $('#sr-server').value = '0';
+    $('#sr-folder').value = 'Main2:downloads/tv';
+    $('#sr-to').value = 'E:\\Series';
+    $('#modal-ok').click();
+    const otherServer = [$('#sr-folder-why').textContent, $('#sr-folder').getAttribute('aria-invalid'), document.activeElement.id, sent.length, !!modal];
+    $('#sr-folder').value = ' main:downloads/tv';
+    $('#modal-ok').click();
+    const ownServer = sent.slice();
+    quiet();
+    $('#saveto-add').click();
+    $('#sr-server').value = '0';
+    $('#sr-folder').value = 'Star Wars: x';
+    $('#sr-to').value = 'E:\\SW';
+    $('#modal-ok').click();
+    check('save-to: Add: a folder with a server\'s name in front: taken off for the server chosen, said for another; "Star Wars: x" stays',
+      [otherServer, ownServer, sent],
+      [['The folder starts with Main2:, another of your servers: choose Main2 above, or type the folder without it.', 'true', 'sr-folder', 0, true],
+        [{ type: 'saveToAdd', server: 'Main', folder: 'downloads/tv', to: 'E:\\Series', typed: true }],
+        [{ type: 'saveToAdd', server: 'Main', folder: 'Star Wars: x', to: 'E:\\SW', typed: true }]]);
+    quiet();
+    // A server whose name holds a bidi control: shown as a mark in the list, sent exactly.
+    const remotesNow = state.remotes;
+    state.remotes = [...remotesNow, { name: 'Odd\u202Eserver', host: 'o', user: 'u' }];
+    $('#saveto-add').click();
+    $('#sr-server').value = '3';
+    $('#sr-folder').value = 'tv';
+    $('#sr-to').value = 'E:\\Odd';
+    $('#modal-ok').click();
+    check('save-to: Add: a bidi control in a server\'s name shown as a mark, the server sent exactly',
+      [$('#sr-server').selectedOptions[0].textContent, lastOf('saveToAdd').server], ['Odd⟨U+202E⟩server', 'Odd\u202Eserver']);
+    state.remotes = remotesNow;
+    quiet();
+    // Esc cancels: nothing sent; with no servers, Add a rule is greyed.
+    $('#saveto-add').click();
+    $('#sr-folder').value = 'x';
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    const escaped = [!!modal, saveTo.adding, sent.length];
+    state.remotes = [];
+    renderSaveToList();
+    const noServers = $('#saveto-add').disabled;
+    state.remotes = [{ name: 'Main', host: 'h', user: 'u' }, { name: 'Main2', host: 'h', user: 'u' }, { name: 'Box.Guest', host: 'b', user: 'g' }];
+    renderSaveToList();
+    check('save-to: Add: Esc cancels, nothing sent; with no servers Add a rule is greyed', [escaped, noServers, $('#saveto-add').disabled],
+      [[false, null, 0], true, false]);
+    quiet();
+
+    // Narrow: a long rule keeps its buttons inside the setting, its folders cut short.
+    takeSaveTo({ servers: { Main: { home: '/home/u', rules: [{ folder: `downloads/${'very long folder name '.repeat(6)}`,
+      to: `E:\\${'A long folder on this PC '.repeat(6)}` }] } } });
+    const row = $('#saveto-list .saveto-rule');
+    const panelBox = $('#saveto-panel').getBoundingClientRect();
+    const xBox = row.querySelector('[data-act="remove"]').getBoundingClientRect();
+    check('save-to: Settings: a long rule stays inside the setting, its folders cut short with an ellipsis',
+      [xBox.right <= panelBox.right, row.scrollWidth <= row.clientWidth + 1, getComputedStyle(row.querySelector('.saveto-folder')).textOverflow],
+      [true, true, 'ellipsis']);
+    // The theme's colours: the line's refusal in --danger, Undo in --accent; the focused rule not
+    // shaded (its button rings itself), so only the one under the pointer is (--hover; the live run's).
+    saveToSay('settings', 'x', true, { label: 'Undo', run: () => {} });
+    const probe = document.createElement('span');
+    $('#saveto-panel').append(probe);
+    const token = (v, prop = 'color') => {
+      probe.style[prop] = `var(${v})`;
+      return getComputedStyle(probe)[prop];
+    };
+    row.querySelector('[data-act="change"]').focus();
+    check('save-to: Settings: the theme\'s colours (a refusal --danger, Undo --accent, the focused rule plain, its server --muted)',
+      [getComputedStyle($('#saveto-said .saveto-said-text')).color, getComputedStyle($('#saveto-said .link')).color,
+        getComputedStyle(row).backgroundColor, getComputedStyle($('#saveto-list .saveto-server')).color],
+      [token('--danger'), token('--accent'), 'rgba(0, 0, 0, 0)', token('--muted')]);
+    probe.remove();
+    quiet();
+    // The line's time up while its Undo has the keys: they go on from Add a rule, else (no servers,
+    // so no rules either) from the panel, never the page's body.
+    const expireWith = (focusUndo) => {
+      let expire = () => {};
+      const realTimeout = window.setTimeout;
+      window.setTimeout = (fn) => {
+        expire = fn;
+        return 0;
+      };
+      saveToSay('settings', 'Downloads from tv go to Save to again', false, { label: 'Undo', run: () => {} });
+      window.setTimeout = realTimeout;
+      if (focusUndo) $('#saveto-said [data-act="undo"]').focus();
+      const had = document.activeElement === $('#saveto-said [data-act="undo"]');
+      expire();
+      return [had, under().text, document.activeElement.id];
+    };
+    const expiredAdd = expireWith(true);
+    const remotesThen = state.remotes;
+    state.remotes = [];
+    renderSaveToList();
+    const expiredPanel = expireWith(true);
+    state.remotes = remotesThen;
+    renderSaveToList();
+    $('#find-setting').focus();
+    const expiredElsewhere = expireWith(false);
+    check('save-to: Settings: the line\'s time up with Undo focused: the keys on Add a rule, or the panel when Add is greyed; elsewhere left as they are',
+      [expiredAdd, expiredPanel, expiredElsewhere],
+      [[true, '', 'saveto-add'], [true, '', 'saveto-panel'], [false, '', 'find-setting']]);
+    quiet();
+
+    // Find a setting reaches it by its words.
+    check('save-to: Find a setting: Save-to rules by its name and by the words people may use',
+      ['save-to', 'destination folder', 'always', 'rules'].map((w) => findSettings(w).some((s) => s.id === 'saveto-panel')),
+      [true, true, true, true]);
+    $('#find-setting').focus();
+    $('#find-setting').value = 'save-to';
+    $('#find-setting').dispatchEvent(new Event('input', { bubbles: true }));
+    const foundAt = settings.found.findIndex((s) => s.id === 'saveto-panel');
+    chooseFound(foundAt);
+    check('save-to: ... choosing it opens Transfers at the list, outlined, the keys on Add a rule',
+      [settings.page, $('#saveto-panel').classList.contains('found'), document.activeElement.id], ['transfers', true, 'saveto-add']);
+
+    // The Remove dialog names a server's rules.
+    takeSaveTo({ servers: tvRule() });
+    quick.pins = { Main2: [{ path: '/m2/x' }] };
+    const removeText = (name) => {
+      onSettingsAction('remove', name);
+      const t = $('#modal-body').textContent;
+      closeModal(false);
+      return t;
+    };
+    takeSaveTo({ servers: { ...tvRule(), Main2: { home: '', rules: [{ folder: 'x', to: 'E:\\X' }] } } });
+    const both = removeText('Main2');
+    takeSaveTo({ servers: tvRule() });
+    check('save-to: the Remove dialog: its save-to rules go too, said when it has some',
+      [removeText('Main').includes('its file list, its save-to rules and what grab learned'), both.includes('its pinned folders, its save-to rules and'),
+        removeText('Box.Guest').includes('its file list and what grab learned')], [true, true, true]);
+    check('save-to: nothing of the Remove dialog sent while it was only cancelled', sentOf('serverRemove'), []);
+
+    closeSettings();
+    quiet();
+    $('#dest').value = destWas;
+    settings.servers = serversWas;
+    quick.pins = pinsWas;
+    state.saveTo = saveToWas;
+    renderSaveToList();
+    ops.accounts.clear();
+    Object.assign(b, browseWas);
+    state.hits = hitsWas;
+    state.remotes = remotesWas;
+    state.remote = remoteWas;
+    state.selected = new Set();
+    state.cursor = -1;
     renderRows();
     renderBrowseBar();
     sent.length = 0;

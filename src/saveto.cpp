@@ -631,4 +631,18 @@ std::string list_text(const Rules& rules, std::string_view server) {
     return out;
 }
 
+std::string picker_title(std::string_view folder) {
+    const std::string name = last_name(util::trim(folder));
+    return name.empty() ? "Always save downloads to" : std::format("Always save downloads from {} to", name);
+}
+
+std::string home_left(const Rules& before, const Rules& after, std::string_view server) {
+    return after.contains(server) ? std::string() : home_of(before, server);
+}
+
+std::string home_to_add(const Rules& rules, std::string_view server, std::string_view known, const std::string* left) {
+    std::string home = home_of(rules, server, known);
+    return home.empty() && left != nullptr && good_home(*left) ? *left : home;
+}
+
 } // namespace grab::saveto
