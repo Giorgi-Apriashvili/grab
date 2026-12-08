@@ -17,6 +17,7 @@
 #include <format>
 #include <fstream>
 #include <ios>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -47,6 +48,7 @@ constexpr std::size_t part_block = std::size_t{1} << 20U;
 constexpr std::size_t data_block = std::size_t{1} << 16U;
 
 constexpr std::string_view password_message = "it's protected by a password";
+constexpr std::string_view memory_message = "it needs more memory than grab could get";
 constexpr std::string_view cancelled_message = "the read was cancelled";
 
 // A RAR4 archive's first bytes, and a RAR5 one's.
@@ -54,7 +56,12 @@ constexpr std::string_view rar4_marker{"Rar!\x1a\x07\x00", 7};
 constexpr std::string_view rar5_marker{"Rar!\x1a\x07\x01\x00", 8};
 
 Result failure(Outcome outcome, std::string message, std::string entry, std::size_t entries) {
-    return Result{.outcome = outcome, .message = std::move(message), .entry = std::move(entry), .entries = entries, .opened = {}};
+    return Result{.outcome = outcome,
+                  .message = std::move(message),
+                  .entry = std::move(entry),
+                  .entries = entries,
+                  .opened = {},
+                  .no_end = {}};
 }
 
 std::string leaf(const fs::path& path) {
@@ -139,8 +146,11 @@ bool name_warning(std::string_view text) {
 Result& fail(Result& result, archive* a, std::string entry) {
     std::string text = error_text(a);
     const bool encrypted = archive_read_has_encrypted_entries(a) > 0;
-    result.outcome = encrypted || unknown_method(text) ? Outcome::unsupported : Outcome::damaged;
-    result.message = encrypted ? std::string(password_message) : std::move(text);
+    // Memory a decompressor couldn't get (liblzma's dictionary past the child's job limit) isn't
+    // damage: libarchive says so with ENOMEM.
+    const bool memory = archive_errno(a) == ENOMEM;
+    result.outcome = encrypted || memory || unknown_method(text) ? Outcome::unsupported : Outcome::damaged;
+    result.message = encrypted ? std::string(password_message) : memory ? std::string(memory_message) : std::move(text);
     result.entry = std::move(entry);
     return result;
 }
@@ -149,6 +159,16 @@ std::optional<std::string> name_of(archive_entry* e) {
     if (const wchar_t* wide = archive_entry_pathname_w(e)) return util::to_utf8(wide);
     if (const char* utf8 = archive_entry_pathname_utf8(e)) return std::string(utf8);
     return std::nullopt;
+}
+
+// The entry's modified time in nanoseconds since 1970, when its header gives one that 64 bits of
+// nanoseconds hold (the years 1678 to 2261).
+std::optional<std::int64_t> la_modified(archive_entry* e) {
+    if (archive_entry_mtime_is_set(e) == 0) return std::nullopt;
+    constexpr std::int64_t most = std::numeric_limits<std::int64_t>::max() / 1'000'000'000 - 1;
+    const auto seconds = static_cast<std::int64_t>(archive_entry_mtime(e));
+    if (seconds > most || seconds < -most) return std::nullopt;
+    return seconds * 1'000'000'000 + archive_entry_mtime_nsec(e) % 1'000'000'000;
 }
 
 Kind kind_of(archive_entry* e) {
@@ -301,7 +321,7 @@ int la_close(archive* /*a*/, void* data) {
 }
 
 Result la_entries(LaRead& read, const Sink& sink, const Options& options, Format format, Progress& progress) {
-    Result result{.outcome = Outcome::clean, .message = {}, .entry = {}, .entries = 0, .opened = {}};
+    Result result{.outcome = Outcome::clean, .message = {}, .entry = {}, .entries = 0, .opened = {}, .no_end = {}};
     const std::unique_ptr<archive, decltype(&archive_read_free)> owner(archive_read_new(), &archive_read_free);
     archive* a = owner.get();
     if (a == nullptr) return failure(Outcome::damaged, "out of memory", {}, 0);
@@ -354,7 +374,8 @@ Result la_entries(LaRead& read, const Sink& sink, const Options& options, Format
                           .kind = kind_of(e),
                           .size = archive_entry_size_is_set(e) != 0 && archive_entry_size(e) >= 0
                                       ? std::optional<std::uint64_t>(static_cast<std::uint64_t>(archive_entry_size(e)))
-                                      : std::nullopt};
+                                      : std::nullopt,
+                          .modified = la_modified(e)};
         if (sink.entry) sink.entry(entry);
         // The headers pass leaves the data to archive_read_next_header, which passes over it: 7z's
         // without unpacking it, the seekable zip reader by its directory's offsets.
@@ -587,9 +608,10 @@ Result rar_failed(const RarRead& read, int code, std::string entry, std::size_t 
 }
 
 Kind rar_kind(const RARHeaderDataEx& header) {
-    if ((header.Flags & RHDF_DIRECTORY) != 0U) return Kind::folder;
-    // RedirType: a symbolic or hard link, a junction, or a copy of another entry.
+    // RedirType first: a symbolic or hard link, a junction, or a copy of another entry. A link to a
+    // folder, and a junction, carry the folder flag too.
     if (header.RedirType != 0) return Kind::link;
+    if ((header.Flags & RHDF_DIRECTORY) != 0U) return Kind::folder;
     // A Unix file mode's type (UnRAR gives HostOS 3, its HOST_UNIX, for every host but Windows): a
     // pipe, a character or block device, a socket.
     constexpr unsigned host_unix = 3;
@@ -604,6 +626,18 @@ std::optional<std::uint64_t> rar_size(const RARHeaderDataEx& header) {
     const std::uint64_t size = (std::uint64_t{header.UnpSizeHigh} << 32U) | header.UnpSize;
     constexpr std::uint64_t not_given = 0x7fffffff7fffffffULL; // UnRAR's INT64NDF (rartypes.hpp)
     return size == not_given ? std::nullopt : std::optional<std::uint64_t>(size);
+}
+
+// The header's modified time (a FILETIME: 100 ns steps since 1601, UTC) in nanoseconds since 1970;
+// nullopt when it gives none (0).
+std::optional<std::int64_t> rar_modified(const RARHeaderDataEx& header) {
+    const std::uint64_t filetime = (std::uint64_t{header.MtimeHigh} << 32U) | header.MtimeLow;
+    if (filetime == 0) return std::nullopt;
+    constexpr std::int64_t from_1601 = 116'444'736'000'000'000; // 1601 to 1970, in 100 ns steps
+    constexpr std::int64_t most = std::numeric_limits<std::int64_t>::max() / 100;
+    const auto steps = static_cast<std::int64_t>(std::min<std::uint64_t>(filetime, std::numeric_limits<std::int64_t>::max())) - from_1601;
+    if (steps > most || steps < -most) return std::nullopt;
+    return steps * 100;
 }
 
 // Before a header's file (or the piece of one in this part) is read: where it starts, and how its
@@ -635,7 +669,7 @@ struct RarClose {
 constexpr std::size_t rar_name_room = 0x10000;
 
 Result read_rar_entries(RarRead& read) {
-    Result result{.outcome = Outcome::clean, .message = {}, .entry = {}, .entries = 0, .opened = {}};
+    Result result{.outcome = Outcome::clean, .message = {}, .entry = {}, .entries = 0, .opened = {}, .no_end = {}};
     const bool headers = read.options->pass == Pass::headers;
     // The data pass, RAR_OM_EXTRACT and RAR_TEST: UnRAR unpacks every file to memory, hands it to
     // the callback and checks its checksum, and writes nothing (RAR_EXTRACT and a destination are
@@ -691,7 +725,7 @@ Result read_rar_entries(RarRead& read) {
         ++result.entries;
         std::string utf8 = util::to_utf8(std::wstring_view(name.data()));
         std::ranges::replace(utf8, '\\', '/');
-        const Entry entry{.name = std::move(utf8), .kind = rar_kind(*header), .size = rar_size(*header)};
+        const Entry entry{.name = std::move(utf8), .kind = rar_kind(*header), .size = rar_size(*header), .modified = rar_modified(*header)};
         if ((header->Flags & RHDF_ENCRYPTED) != 0U) {
             return failure(Outcome::unsupported, std::string(password_message), entry.name, result.entries);
         }
@@ -892,31 +926,44 @@ PartEnd rar5_end(PartFile& file) {
     }
 }
 
-// The rule for a RAR set read clean: nullopt when it holds (or can't tell), else why not. `walk`
-// is rar4_end or rar5_end, by the first part's signature.
-std::optional<Stop> end_rule(std::span<const fs::path> parts, const std::atomic<bool>* cancel, PartEnd (*walk)(PartFile&)) {
+// What the rule found in a RAR set read clean: why it fails, or the first part with no end marker.
+struct EndRule {
+    std::optional<Stop> stop;
+    std::string no_end;
+};
+
+// The rule for a RAR set read clean (unpack.hpp). `walk` is rar4_end or rar5_end, by the first
+// part's signature. Every part is walked, so a part further on that fails the rule fails the set
+// even after one with no end marker.
+EndRule end_rule(std::span<const fs::path> parts, const std::atomic<bool>* cancel, PartEnd (*walk)(PartFile&)) {
+    EndRule rule{.stop = std::nullopt, .no_end = {}};
+    const auto fails = [](std::string message) {
+        return EndRule{.stop = Stop{.outcome = Outcome::damaged, .message = std::move(message)}, .no_end = {}};
+    };
     for (std::size_t i = 0; i < parts.size(); ++i) {
-        if (stop_asked(cancel)) return Stop{.outcome = Outcome::cancelled, .message = std::string(cancelled_message)};
+        if (stop_asked(cancel)) {
+            return EndRule{.stop = Stop{.outcome = Outcome::cancelled, .message = std::string(cancelled_message)}, .no_end = {}};
+        }
         const std::string name = leaf(parts[i]);
         const bool last = i + 1 == parts.size();
         auto file = PartFile::open(parts[i]);
-        if (!file) {
-            return Stop{.outcome = Outcome::damaged, .message = std::format("a part couldn't be opened: {}: {}", name, file.error().message)};
-        }
+        if (!file) return fails(std::format("a part couldn't be opened: {}: {}", name, file.error().message));
         switch (walk(*file)) {
         case PartEnd::more:
-            if (last) return Stop{.outcome = Outcome::damaged, .message = std::format("a part is missing after {}: it says another part follows", name)};
+            if (last) return fails(std::format("a part is missing after {}: it says another part follows", name));
             break;
         case PartEnd::last:
-            if (!last) return Stop{.outcome = Outcome::damaged, .message = std::format("{} is its archive's last part, yet more parts follow it", name)};
+            if (!last) return fails(std::format("{} is its archive's last part, yet more parts follow it", name));
             break;
-        case PartEnd::cut: return Stop{.outcome = Outcome::damaged, .message = std::format("{} ends early: it's cut short", name)};
-        case PartEnd::broken: return Stop{.outcome = Outcome::damaged, .message = std::format("{} has a damaged header", name)};
-        case PartEnd::unreadable: return Stop{.outcome = Outcome::damaged, .message = "a part couldn't be read: " + name};
-        case PartEnd::unknown: return std::nullopt;
+        case PartEnd::cut:
+            if (rule.no_end.empty()) rule.no_end = name;
+            break;
+        case PartEnd::broken: return fails(std::format("{} has a damaged header", name));
+        case PartEnd::unreadable: return fails("a part couldn't be read: " + name);
+        case PartEnd::unknown: return rule;
         }
     }
-    return std::nullopt;
+    return rule;
 }
 
 } // namespace
@@ -967,9 +1014,9 @@ Result read_set(std::span<const std::filesystem::path> parts, const Sink& sink, 
     case Format::unknown: result = failure(Outcome::unsupported, "it isn't a rar, zip or 7z archive", {}, 0); break;
     }
     if (result.outcome == Outcome::clean && format == Format::rar && !options.sfv_passed) {
-        if (auto stop = end_rule(parts, options.cancel, head->starts_with(rar4_marker) ? &rar4_end : &rar5_end)) {
-            result = failure(stop->outcome, std::move(stop->message), {}, result.entries);
-        }
+        auto rule = end_rule(parts, options.cancel, head->starts_with(rar4_marker) ? &rar4_end : &rar5_end);
+        if (rule.stop) result = failure(rule.stop->outcome, std::move(rule.stop->message), {}, result.entries);
+        else result.no_end = std::move(rule.no_end);
     }
     // A read that stopped once a cancel was asked is cancelled, whatever the reader said of it.
     if (result.outcome != Outcome::clean && stop_asked(options.cancel)) {

@@ -48,6 +48,8 @@ struct Entry {
     std::string name;                  // UTF-8, with '/' between folders
     Kind kind = Kind::file;
     std::optional<std::uint64_t> size; // nullopt when the header doesn't say
+    // When it was last changed, in nanoseconds since 1970 (UTC); nullopt when the header doesn't say.
+    std::optional<std::int64_t> modified;
 };
 
 // What a read hands on as it goes: each entry when its header was read, then (in the data pass) a
@@ -83,6 +85,9 @@ struct Result {
     std::string entry;        // the entry whose data failed; empty when a header or the opening did
     std::size_t entries = 0;  // headers read
     std::vector<bool> opened; // per part, in the order given: whether the reader went to it
+    // A clean RAR read whose part has no end marker (the end-block rule below): that part's name,
+    // "show.r02". The files read are right, but whether the set is whole can't be told.
+    std::string no_end;
 };
 
 // Reads the set whose parts are `parts`, in this order (the first part first), to its end or to its
@@ -101,10 +106,13 @@ struct Result {
 // whole one (archives without an end of archive block: RAR 1.5's, by UnRAR's own comments RAR 2.x's
 // at times, and `rar -en`'s until WinRAR 6.10 dropped the switch). RAR4 always, and RAR5 without a
 // quick open record, so a last part cut there loses its later files without a word. Unless the
-// set's .sfv proved every part (Options::sfv_passed), each part of a RAR set must end in an end of
-// archive block that says another part follows, and the last part in one that says none does:
-// "show.r03 ends early: it's cut short". Encrypted headers (-hp) can't be walked: the rule leaves
-// such a set to UnRAR, which asks for the password anyway.
+// set's .sfv proved every part (Options::sfv_passed), each part of a RAR set is walked to its end
+// of archive block. A part without one (no end marker) leaves the read clean but names the part
+// in Result::no_end (the user's decision of 2026-12-08: such a set unpacks, and its archives are
+// kept). A last part whose end block says another part follows fails ("a part is missing after
+// show.r03: it says another part follows"), and so does a part before the last whose end block
+// says none does, or a block header too short for its fields. Encrypted headers (-hp) can't be
+// walked: the rule leaves such a set to UnRAR, which asks for the password anyway.
 //
 // RAR reads take turns within a process (UnRAR keeps its error state in one global).
 [[nodiscard]] Result read_set(std::span<const std::filesystem::path> parts, const Sink& sink, const Options& options);

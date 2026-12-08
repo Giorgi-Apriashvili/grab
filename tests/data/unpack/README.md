@@ -1,4 +1,4 @@
-# Archives for tests/test_unpack.cpp
+# Archives for tests/test_unpack.cpp, test_unpack_write.cpp and test_unpack_child.cpp
 
 The unpack tests read these with grab's own read (src/unpack.cpp: UnRAR for rar, libarchive for
 zip and 7z). Every other archive they need they write themselves: stored RAR4 with
@@ -22,6 +22,8 @@ as `state * 1664525 + 1013904223` (mod 2^32) before each byte. Both files had th
 | `rar5-password-set.part1.rar`, `.part2.rar` | `Rar.exe a -cfg- -m0 -ma5 -pgrab -v5000b -ep1 rar5-password-set.rar sample.bin notes.txt` | stored RAR5 in 2 parts, the files' data encrypted with the password `grab` |
 | `rar5-headers-set.part1.rar`, `.part2.rar` | `Rar.exe a -cfg- -m0 -ma5 -hpgrab -v5000b -ep1 rar5-headers-set.rar sample.bin notes.txt` | the same with the headers encrypted too (names and all) |
 | `rar5-stream.rar` | `Rar.exe a -os -ma5 -ep1 rar5-stream.rar host.txt` | RAR5 of one file that has an NTFS stream: `host.txt`, 32 bytes (`hello stream host, twenty-eight` and a line feed), and its 16-byte stream `:Zone.Identifier`, which `-os` (WinRAR's "Save file streams") keeps in a service record after the file |
+| `rar5-junction.rar` | `Rar.exe a -ol -ma5 -m0 -tsm- -tsc- -tsa- rar5-junction.rar a.txt j` | stored RAR5 of `a.txt` (24 bytes, `a file beside a junction`) and `j`, an NTFS junction to `C:\Windows` made by `mklink /J`, stored as a link (`-ol`): a folder link the unpack must skip and count |
+| `7z-big-dictionary.7z` | `7z.exe a -t7z -m0=lzma2 -mx1 -mhc=off -mtm=off -mtc=off -mta=off big.7z a.txt`, then its LZMA2 property byte set from 0 to 36 (a 1 GiB dictionary) and both header CRCs written again | 7z of `a.txt` (460 bytes: `needs a big dictionary ` 20 times) whose decoder asks for 1 GiB: the memory-limit case runs the child in a job of 64 MiB; `7z t` says Everything is Ok |
 | `rar4-compressed.rar` | libarchive 3.8.11's `libarchive/test/test_read_format_rar_compress_normal.rar.uu`, decoded | compressed RAR4 (WinRAR 7 can't make RAR4) |
 
 `UnRAR t` (7.20) says "OK" for every file of each RAR5 one, the password ones with `-pgrab`.

@@ -255,6 +255,15 @@ void check_part_failure(const Read& read, std::string_view message) {
     CHECK(read.result.message == message);
 }
 
+// A RAR read whose part `part` has no end marker (the end-block rule; the user's decision of
+// 2026-12-08): clean, with the part named in Result::no_end, so its set unpacks but keeps its
+// archives (unpack_write.cpp).
+void check_no_end(const Read& read, std::string_view part) {
+    CHECK(read.result.outcome == unpack::Outcome::clean);
+    CHECK(read.result.message.empty());
+    CHECK(read.result.no_end == part);
+}
+
 std::vector<rar4::File> sample_files() {
     return {rar4::File{.name = "sample.bin", .data = sample_bin()}, rar4::File{.name = "notes.txt", .data = notes_txt()}};
 }
@@ -676,13 +685,14 @@ TEST_CASE("unpack: a RAR set given without its first part fails, saying so, in R
     check_part_failure(read_parts(copies), first_missing);
 }
 
-TEST_CASE("unpack: a RAR cut short fails, in a block's header, or exactly between two blocks; a RAR4 cut between two blocks reads clean only when its .sfv passed") {
+TEST_CASE("unpack: a RAR cut short fails in a block's header; a RAR4 cut exactly between two blocks reads clean, naming the part with no end marker unless its .sfv passed") {
     // RAR5: UnRAR's library opens neither cut; the look-ahead past the first file meets the cut and
     // leaves UnRAR's warning state, ERAR_UNKNOWN. RAR4 cut in a header: the first file's checksum
     // check fails. RAR4 cut exactly where a block starts: UnRAR's library sees an archive that ends
-    // there, as an archive without its end block does, so grab's own end-block rule fails it
-    // (AFTER-DOWNLOAD.md 3.24), and leaves it to the .sfv when one proved the bytes. UnRAR.exe 7.20
-    // says "Unexpected end of archive" for every one.
+    // there, as an archive without its end block does, so grab's own end-block rule names the part
+    // with no end marker (AFTER-DOWNLOAD.md 3.24 and section 7's decision: it unpacks, its archives
+    // stay), and says nothing when the .sfv proved the bytes. UnRAR.exe 7.20 says "Unexpected end of
+    // archive" for every one.
     constexpr std::string_view cut_short = "UnRAR warned about it: it ends early or a header is damaged";
     const std::string rar5 = read_bytes(fixture("rar5-stored.rar"));
     const std::string rar4 = rar4::write(sample_files(), 0).front();
@@ -711,11 +721,12 @@ TEST_CASE("unpack: a RAR cut short fails, in a block's header, or exactly betwee
     const auto cut = put_parts(dir, {"show.rar"}, {rar4.substr(0, rar4_block)});
     for (const auto pass : {unpack::Pass::data, unpack::Pass::headers}) {
         const Read read = read_parts(cut, options_of(pass));
-        check_part_failure(read, "show.rar ends early: it's cut short");
+        check_no_end(read, "show.rar");
         CHECK(read.entries.size() == 1);
     }
     const Read read = read_parts(cut, options_of(unpack::Pass::data, true));
     CHECK(read.result.outcome == unpack::Outcome::clean);
+    CHECK(read.result.no_end.empty());
     REQUIRE(read.entries.size() == 1);
     CHECK(read.data[0] == sample_bin());
 }
@@ -1220,7 +1231,7 @@ TEST_CASE("unpack: what the sink's progress throws comes out of read_set, for ra
     }
 }
 
-TEST_CASE("unpack: the RAR4 end-block rule: a part that doesn't end as its end block must fails, unless the .sfv passed") {
+TEST_CASE("unpack: the RAR4 end-block rule: a part with no end marker is named, one whose end block says the wrong thing fails, unless the .sfv passed") {
     namespace d = rar4::detail;
     const auto names = rar4::part_names("show", 4, rar4::Naming::old);
     const auto bytes = rar4::write(sample_files(), 2000, rar4::Naming::old);
@@ -1230,31 +1241,42 @@ TEST_CASE("unpack: the RAR4 end-block rule: a part that doesn't end as its end b
     REQUIRE(bytes[1].ends_with(end_more));
     REQUIRE(bytes[3].ends_with(end_last));
     const auto without_end = [](const std::string& part) { return part.substr(0, part.size() - 7); };
-    // Reads `parts` (names[i] for each) in both passes, without and with a passing .sfv.
+    // Reads `parts` (names[i] for each) in both passes, without and with a passing .sfv: a failure
+    // with `message`, or (a message starting with "no end marker: ") a clean read naming that part.
     const auto check_rule = [&](std::string_view what, const std::vector<std::string>& parts, std::string_view message) {
         CAPTURE(what);
         const Dir dir("end-block");
         const std::vector<std::string> given(names.begin(), names.begin() + static_cast<std::ptrdiff_t>(parts.size()));
         const auto paths = put_parts(dir, given, parts);
+        constexpr std::string_view no_end = "no end marker: ";
         for (const auto pass : {unpack::Pass::data, unpack::Pass::headers}) {
             CAPTURE(pass == unpack::Pass::data);
-            check_part_failure(read_parts(paths, options_of(pass)), message);
+            const Read read = read_parts(paths, options_of(pass));
+            if (message.starts_with(no_end)) check_no_end(read, message.substr(no_end.size()));
+            else check_part_failure(read, message);
             const Read proven = read_parts(paths, options_of(pass, true));
             CHECK(proven.result.outcome == unpack::Outcome::clean);
+            CHECK(proven.result.no_end.empty());
             if (pass == unpack::Pass::data) CHECK(proven.data.front() == sample_bin());
         }
     };
     check_rule("a single archive cut where its end block starts", {without_end(rar4::write(sample_files(), 0).front())},
-               "show.rar ends early: it's cut short");
+               "no end marker: show.rar");
     check_rule("the last part cut where its end block starts", {bytes[0], bytes[1], bytes[2], without_end(bytes[3])},
-               "show.r02 ends early: it's cut short");
+               "no end marker: show.r02");
     // notes.txt's block starts 32 bytes before its name: the last part without notes.txt at all.
     const auto notes_at = bytes[3].find("notes.txt") - 32;
     REQUIRE(bytes[3][notes_at + 2] == '\x74');
     check_rule("the last part cut where a file's block starts", {bytes[0], bytes[1], bytes[2], bytes[3].substr(0, notes_at)},
-               "show.r02 ends early: it's cut short");
+               "no end marker: show.r02");
     check_rule("a middle part without its end block", {bytes[0], without_end(bytes[1]), bytes[2], bytes[3]},
-               "show.r00 ends early: it's cut short");
+               "no end marker: show.r00");
+    // Two parts without one: the first is named, and a part further on that fails the rule still fails it.
+    check_rule("two parts without their end blocks", {bytes[0], without_end(bytes[1]), without_end(bytes[2]), bytes[3]},
+               "no end marker: show.r00");
+    check_rule("a part without its end block before one whose end block says no part follows",
+               {bytes[0], without_end(bytes[1]), without_end(bytes[2]) + end_last, bytes[3]},
+               "show.r01 is its archive's last part, yet more parts follow it");
     check_rule("a middle part whose end block says no part follows", {bytes[0], without_end(bytes[1]) + end_last, bytes[2], bytes[3]},
                "show.r00 is its archive's last part, yet more parts follow it");
     {
@@ -1307,6 +1329,9 @@ TEST_CASE("unpack: the end-block rule with RAR 3.x's 20-byte end blocks (flags 0
             if (message.empty()) {
                 CHECK(read.result.outcome == unpack::Outcome::clean);
                 CHECK(read.result.message.empty());
+                CHECK(read.result.no_end.empty());
+            } else if (message.starts_with("no end marker: ")) {
+                check_no_end(read, message.substr(std::string_view("no end marker: ").size()));
             } else {
                 check_part_failure(read, message);
             }
@@ -1314,7 +1339,7 @@ TEST_CASE("unpack: the end-block rule with RAR 3.x's 20-byte end blocks (flags 0
     };
     read_both("whole", bytes, {});
     read_both("the last part cut where its end block starts", {bytes[0], bytes[1], bytes[2], without_end(bytes[3])},
-              "show.r02 ends early: it's cut short");
+              "no end marker: show.r02");
     read_both("a middle part whose end block says no part follows",
               {bytes[0], without_end(bytes[1]) + d::end_header_rar3(false, without_end(bytes[1]), 1), bytes[2], bytes[3]},
               "show.r00 is its archive's last part, yet more parts follow it");
@@ -1370,7 +1395,7 @@ TEST_CASE("unpack: the end-block rule walks past a file whose packed size needs 
     CHECK(read.entries[0].size == data_size);
 }
 
-TEST_CASE("unpack: the end-block rule for RAR5: a part cut where a block starts reads clean in UnRAR when there is no quick open record") {
+TEST_CASE("unpack: the end-block rule for RAR5: a part cut where a block starts reads clean in UnRAR when there is no quick open record, and is named") {
     // rar5-stored.rar's main header has a locator whose quick open offset UnRAR follows and finds
     // cut; with that offset 0 (as WinRAR writes volumes, and as `-qo-` and other packers write),
     // UnRAR takes the cut archive as whole: bytes 0x14 to 0x17 are the offset's vint, and the main
@@ -1389,7 +1414,7 @@ TEST_CASE("unpack: the end-block rule for RAR5: a part cut where a block starts 
     for (const auto pass : {unpack::Pass::data, unpack::Pass::headers}) {
         CAPTURE(pass == unpack::Pass::data);
         const Read read = read_parts(cut, options_of(pass));
-        check_part_failure(read, "show.rar ends early: it's cut short");
+        check_no_end(read, "show.rar");
         CHECK(read.entries.size() == 1);
         const Read proven = read_parts(cut, options_of(pass, true));
         CHECK(proven.result.outcome == unpack::Outcome::clean);
@@ -1414,14 +1439,17 @@ TEST_CASE("unpack: the end-block rule for RAR5: a part cut where a block starts 
     const auto check_set = [&](std::string_view what, std::size_t part, const std::string& changed, std::string_view message) {
         CAPTURE(what);
         write_file(parts[part], changed);
+        constexpr std::string_view no_end = "no end marker: ";
         for (const auto pass : {unpack::Pass::data, unpack::Pass::headers}) {
             CAPTURE(pass == unpack::Pass::data);
-            check_part_failure(read_parts(parts, options_of(pass)), message);
+            const Read read = read_parts(parts, options_of(pass));
+            if (message.starts_with(no_end)) check_no_end(read, message.substr(no_end.size()));
+            else check_part_failure(read, message);
         }
         write_file(parts[part], bytes[part]);
     };
     check_set("the last part cut where its end block starts", 3, bytes[3].substr(0, bytes[3].size() - 8),
-              "rar5-stored-set.part4.rar ends early: it's cut short");
+              "no end marker: rar5-stored-set.part4.rar");
     check_set("a middle part whose end block says no part follows", 1,
               bytes[1].substr(0, middle_end) + end_block(false) + bytes[1].substr(middle_end + 8),
               "rar5-stored-set.part2.rar is its archive's last part, yet more parts follow it");
@@ -1612,8 +1640,11 @@ TEST_CASE("unpack: the oracle: every set in GRAB_TEST_UNPACK_DIR, each entry's n
                                      s.entry.kind == unpack::Kind::file ? s.sha : "-",
                                      failed_here ? std::format("{}: {}", unpack::outcome_name(result.outcome), result.message) : "ok");
         }
-        std::cout << std::format("unpack-set\t{}\t{}\t{}\t{}\n", set_name, unpack::outcome_name(result.outcome),
-                                 result.message.empty() ? "-" : result.message, result.entries);
+        const std::string message = !result.message.empty() ? result.message
+                                    : result.no_end.empty() ? std::string("-")
+                                                            : "no end marker: " + result.no_end;
+        std::cout << std::format("unpack-set\t{}\t{}\t{}\t{}\n", set_name, unpack::outcome_name(result.outcome), message,
+                                 result.entries);
     }
     std::cout.flush();
 }
@@ -1631,6 +1662,13 @@ std::string per_second(std::uint64_t bytes, double seconds) {
 
 double seconds_since(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+// A result's message for the oracles' lines: its reason, "no end marker: <part>" for a clean RAR read
+// whose part has none, or "-".
+std::string said(const unpack::Result& result) {
+    if (!result.message.empty()) return result.message;
+    return result.no_end.empty() ? std::string("-") : "no end marker: " + result.no_end;
 }
 
 std::string opened_parts(const unpack::Result& result, const std::vector<fs::path>& parts) {
@@ -1733,7 +1771,7 @@ TEST_CASE("unpack: the set oracle: the sets in GRAB_TEST_UNPACK_TREE, found, che
             const auto result = unpack::read_set(parts, sink, options_of(unpack::Pass::headers, sfv_passed));
             const double took = seconds_since(start);
             std::cout << std::format("unpack-headers-result\t{}\t{}\t{}\t{}\t{}\t{:.3f}\t{}\n", id, unpack::outcome_name(result.outcome),
-                                     or_dash(result.message), result.entries, opened_parts(result, parts), took, per_second(total, took));
+                                     said(result), result.entries, opened_parts(result, parts), took, per_second(total, took));
         }
 
         if (runs("read")) {
@@ -1767,7 +1805,7 @@ TEST_CASE("unpack: the set oracle: the sets in GRAB_TEST_UNPACK_TREE, found, che
                                          s.entry.kind == unpack::Kind::file ? s.sha : "-");
             }
             std::cout << std::format("unpack-read-result\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3f}\t{}\n", id, unpack::outcome_name(result.outcome),
-                                     or_dash(result.message), result.entries, or_dash(result.entry), opened_parts(result, parts), took,
+                                     said(result), result.entries, or_dash(result.entry), opened_parts(result, parts), took,
                                      per_second(total, took));
         }
     }

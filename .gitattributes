@@ -3,5 +3,6 @@
 cmake/vcpkg-ports/** -text -whitespace
 # The archives the unpack tests read (tests/data/unpack/README.md): bytes as they are.
 tests/data/unpack/*.rar binary
+tests/data/unpack/*.7z binary
 # RARLAB's licence text as RARLAB ships it, trailing spaces and all.
 licenses/unrar.txt -whitespace

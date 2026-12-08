@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -43,6 +44,11 @@ struct RunOptions {
     std::function<void(std::string_view)> on_output;
     // Added to the child's environment (this process's).
     Environment environment;
+    // Windows: the most memory the child may commit, in bytes (its Job object's
+    // JOB_OBJECT_LIMIT_PROCESS_MEMORY); an allocation past it fails in the child, which
+    // CaptureResult::memory_limit_hit then says. The unpacking child gets 2 GiB (AFTER-DOWNLOAD.md
+    // 3.4). Unset: no limit. Elsewhere not applied.
+    std::optional<std::uint64_t> memory_limit;
 };
 
 // The program argv[0] names, as every run_* and start_independent start it (review G3). A name
@@ -72,6 +78,9 @@ struct CaptureResult {
     int exit_code = 0;
     std::string out; // child's stdout, raw bytes
     std::string err; // child's stderr; only captured when RunOptions::detached
+    // The child (or a process it started) asked for more memory than RunOptions::memory_limit
+    // allows: Windows refused it (the job's JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT).
+    bool memory_limit_hit = false;
 };
 
 // Run argv[0] with stdout captured. Unless detached, stdin and stderr stay attached to the

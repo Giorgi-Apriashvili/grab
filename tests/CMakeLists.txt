@@ -106,7 +106,10 @@ target_link_libraries(grab_tests PRIVATE grab_core doctest::doctest OpenSSL::Cry
 target_compile_definitions(grab_tests PRIVATE GRAB_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 if(WIN32)
     # The unpack tests read rar through UnRAR, which only Windows builds have, and \\?\ paths.
-    target_sources(grab_tests PRIVATE test_unpack.cpp)
+    target_sources(grab_tests PRIVATE test_unpack.cpp test_unpack_write.cpp test_unpack_child.cpp)
+    # The unpacking child's tests run this build's grab.exe, so it is built first.
+    target_compile_definitions(grab_tests PRIVATE GRAB_EXE_PATH="$<TARGET_FILE:grab>")
+    add_dependencies(grab_tests grab)
     # The programs' manifest (long paths), so the tests see paths as grab does.
     target_sources(grab_tests PRIVATE grab_tests.rc)
     set_source_files_properties(grab_tests.rc PROPERTIES OBJECT_DEPENDS "${PROJECT_SOURCE_DIR}/src/grab.manifest")

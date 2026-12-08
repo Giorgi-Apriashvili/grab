@@ -112,6 +112,9 @@ add_library(grab_core STATIC
     src/speed.cpp
     src/unpack.cpp
     src/unpack_set.cpp
+    src/unpack_write.cpp
+    src/unpack_child.cpp
+    src/trash.cpp
     src/part_file.cpp
     src/sfv.cpp)
 
@@ -120,8 +123,12 @@ target_include_directories(grab_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # crypt32: DPAPI, which encrypts the saved file lists for the current user.
 # ws2_32: Play's local HTTP server (play_stream.cpp).
 # shlwapi: a file type's "open" command and Windows' list of unsafe types (open_file.cpp).
+# ole32, shell32, advapi32: the Recycle Bin for an unpacked set's archives (IFileOperation, and the
+# bin's size from Explorer's settings; trash.cpp).
 target_link_libraries(grab_core PUBLIC $<$<PLATFORM_ID:Windows>:bcrypt> $<$<PLATFORM_ID:Windows>:crypt32>
-                                       $<$<PLATFORM_ID:Windows>:ws2_32> $<$<PLATFORM_ID:Windows>:shlwapi>)
+                                       $<$<PLATFORM_ID:Windows>:ws2_32> $<$<PLATFORM_ID:Windows>:shlwapi>
+                                       $<$<PLATFORM_ID:Windows>:ole32> $<$<PLATFORM_ID:Windows>:shell32>
+                                       $<$<PLATFORM_ID:Windows>:advapi32>)
 target_compile_features(grab_core PUBLIC cxx_std_23)
 target_compile_definitions(grab_core PUBLIC
     GRAB_VERSION="${PROJECT_VERSION}"

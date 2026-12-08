@@ -26,6 +26,7 @@
 #include "server_cli.hpp"
 #include "server_ops.hpp"
 #include "ssh_pool.hpp"
+#include "unpack_child.hpp"
 #include "update.hpp"
 #include "util.hpp"
 
@@ -488,12 +489,16 @@ int run(const Options& opts) {
 } // namespace
 
 int main(int argc, char** argv) {
+    const auto args = collect_args(argc, argv);
+    // grab's own unpacking child (unpack_child.hpp): exactly `grab unpack --for-window`, run by the
+    // window and the command with the request on its standard input. It reads no settings and
+    // writes no log: its parent does both.
+    if (unpack::is_child_command(args)) return unpack::child_main();
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
     update::clean_up_at_start();
 #endif
-    const auto args = collect_args(argc, argv);
     auto parsed = parse_args(args);
     if (!parsed) {
         error(parsed.error());
