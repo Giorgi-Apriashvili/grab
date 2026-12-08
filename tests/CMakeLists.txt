@@ -94,7 +94,9 @@ add_executable(grab_tests
     test_live_jump.cpp
     test_guard.cpp
     test_notices.cpp
-    test_ssh_keys.cpp)
+    test_ssh_keys.cpp
+    test_unpack_set.cpp
+    test_sfv.cpp)
 
 # OpenSSL's MD5 for the checks' own sums (test_ssh_hash.cpp, test_live_server.cpp,
 # test_live_upload.cpp, test_live_ops.cpp) and the local hash timing. libarchive's writer for the

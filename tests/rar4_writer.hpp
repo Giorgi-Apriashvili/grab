@@ -31,6 +31,14 @@ enum class Naming {
     part, // name.part01.rar, name.part02.rar, ...
 };
 
+// Which end of archive block the writer ends each part with.
+enum class End {
+    plain, // 7 bytes: EARC_NEXT_VOLUME alone, on every part but the last
+    rar3,  // RAR 3.x and 4.x's 20 bytes: EARC_DATACRC, EARC_VOLNUMBER and EARC_REVSPACE too, so the
+           // flags are 0x400F, or 0x400E on the last part (libarchive's test_read_format_rar_multivolume
+           // parts, made by WinRAR, end so)
+};
+
 // CRC32 (zlib's), bit by bit.
 inline std::uint32_t crc32(std::string_view data) {
     std::uint32_t crc = 0xFFFFFFFFU;
@@ -96,17 +104,32 @@ inline std::string end_header(bool more) {
     return block(Block::end, 0x4000U | (more ? 0x0001U : 0U), {});
 }
 
+// End::rar3's block for a part whose bytes before it are `part`: the CRC32 of those bytes, the
+// part's number (0 for the first) and 7 reserved bytes.
+inline std::string end_header_rar3(bool more, std::string_view part, std::uint32_t volume) {
+    std::string body;
+    put32(body, crc32(part));
+    put16(body, volume);
+    body += std::string(7, '\0');
+    return block(Block::end, 0x400EU | (more ? 0x0001U : 0U), body);
+}
+
 } // namespace detail
 
 // The parts' bytes, in order: every volume holds at most `volume_data` bytes of file data; one
-// archive, not a volume, when `volume_data` is 0.
-inline std::vector<std::string> write(std::span<const File> files, std::size_t volume_data, Naming naming = Naming::old) {
+// archive, not a volume, when `volume_data` is 0. Each part ends with an end block of kind `end`.
+inline std::vector<std::string> write(std::span<const File> files, std::size_t volume_data, Naming naming = Naming::old,
+                                      End end = End::plain) {
     const bool volumes = volume_data != 0;
     std::vector<std::string> parts;
     std::string current = std::string(detail::marker) + detail::main_header(volumes, true, naming);
     std::size_t room = volumes ? volume_data : SIZE_MAX;
+    const auto end_block = [&](bool more) {
+        return end == End::rar3 ? detail::end_header_rar3(more, current, static_cast<std::uint32_t>(parts.size()))
+                                : detail::end_header(more);
+    };
     const auto next_volume = [&] {
-        current += detail::end_header(true);
+        current += end_block(true);
         parts.push_back(std::move(current));
         current = std::string(detail::marker) + detail::main_header(volumes, false, naming);
         room = volume_data;
@@ -129,7 +152,7 @@ inline std::vector<std::string> write(std::span<const File> files, std::size_t v
         }
         if (room == 0 && i + 1 < files.size()) next_volume();
     }
-    current += detail::end_header(false);
+    current += end_block(false);
     parts.push_back(std::move(current));
     return parts;
 }

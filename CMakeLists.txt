@@ -110,7 +110,10 @@ add_library(grab_core STATIC
     src/queue_row.cpp
     src/open_file.cpp
     src/speed.cpp
-    src/unpack.cpp)
+    src/unpack.cpp
+    src/unpack_set.cpp
+    src/part_file.cpp
+    src/sfv.cpp)
 
 target_include_directories(grab_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # bcrypt: SHA-256 for verifying `grab update` downloads (Windows CNG, part of the OS).
@@ -178,6 +181,9 @@ else()
     find_package(LibArchive REQUIRED)
 endif()
 target_link_libraries(grab_core PRIVATE LibArchive::LibArchive)
+# zlib's CRC32 for the .sfv check (src/sfv.cpp): the zlib libarchive reads zip with.
+find_package(ZLIB REQUIRED)
+target_link_libraries(grab_core PRIVATE ZLIB::ZLIB)
 if(WIN32)
     find_package(unofficial-unrar CONFIG REQUIRED)
     target_link_libraries(grab_core PRIVATE unofficial::unrar::unrar)
