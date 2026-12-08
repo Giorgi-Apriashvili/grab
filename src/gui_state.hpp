@@ -145,6 +145,9 @@ struct GuiState {
     // theme: an older grab ignores them, and saving its settings drops them.
     bool unpack = false;
     std::string after_unpack = "keep";
+    // Keep the PC awake while grab downloads, uploads or unpacks (AFTER-DOWNLOAD.md 3.16, decision 8:
+    // on by default). gui.json's "keepAwake", written only when off.
+    bool keep_awake = true;
     bool operator==(const GuiState&) const = default;
 };
 
@@ -164,8 +167,9 @@ struct GuiState {
 
 // What the tray icon follows: the downloads and uploads running, queued and paused, the bytes done
 // of the known sizes of those running and queued, the archive sets waiting for their turn to unpack
-// or unpacking (AFTER-DOWNLOAD.md 3.12), and a change to a server's files from Browse still going,
-// by its words ("Copying holiday"; empty: none).
+// or unpacking (AFTER-DOWNLOAD.md 3.12), the failed transfers waiting to be tried again by themselves
+// (Auto retry), and a change to a server's files from Browse still going, by its words ("Copying
+// holiday"; empty: none).
 struct TrayStatus {
     int running = 0;
     int queued = 0;
@@ -173,15 +177,17 @@ struct TrayStatus {
     std::uint64_t bytes = 0;
     std::uint64_t total = 0;
     int unpacking = 0;
+    int retrying = 0;
     std::string change;
 };
 // The tray icon's tooltip: "grab", "grab: 2 downloading, 1 paused, 43%", "grab: copying holiday",
 // "grab: 2 downloading, 43%; copying holiday", "grab: 1 unpacking", "grab: 2 downloading, 43%, 1
-// unpacking".
+// unpacking", "grab: 1 waiting to try again".
 [[nodiscard]] std::string tray_tip(const TrayStatus& s);
 // Whether grab-gui keeps working with its window closed (hidden in the tray, leaving by itself once
 // this turns false): downloads or uploads running or queued, an archive set waiting for its turn to
-// unpack or unpacking, or a change still going.
+// unpack or unpacking, a failed transfer waiting to be tried again by itself (3.20: leaving would lose
+// its try), or a change still going. The window's queue end goes by the same (App::busy, 3.12).
 [[nodiscard]] bool keeps_running(const TrayStatus& s);
 // The tray's Quit asks this first while something keeps grab-gui running (empty: nothing does).
 [[nodiscard]] std::string quit_question(const TrayStatus& s);

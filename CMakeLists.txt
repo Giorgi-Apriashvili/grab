@@ -117,7 +117,9 @@ add_library(grab_core STATIC
     src/unpack_rows.cpp
     src/trash.cpp
     src/part_file.cpp
-    src/sfv.cpp)
+    src/sfv.cpp
+    src/queue_end.cpp
+    src/power.cpp)
 
 target_include_directories(grab_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # bcrypt: SHA-256 for verifying `grab update` downloads (Windows CNG, part of the OS).
@@ -200,8 +202,13 @@ endif()
 # ---------------------------------------------------------------------------
 # Executable
 # ---------------------------------------------------------------------------
-add_executable(grab src/main.cpp src/server_cli.cpp src/cli_download.cpp)
-target_link_libraries(grab PRIVATE grab_core $<$<PLATFORM_ID:Windows>:shell32>)
+# src/power_act.cpp, the calls that can put the PC to sleep or shut it down when the queue ends
+# (AFTER-DOWNLOAD.md 3.18), is compiled into the two programs only: never into grab_core, so never into
+# grab_tests. powrprof (the PC's power states, sleep and hibernate) and wtsapi32 (who else is signed in)
+# go with it. The power-guard test (tests/CMakeLists.txt) keeps every other source from naming them.
+add_executable(grab src/main.cpp src/server_cli.cpp src/cli_download.cpp src/power_act.cpp)
+target_link_libraries(grab PRIVATE grab_core $<$<PLATFORM_ID:Windows>:shell32> $<$<PLATFORM_ID:Windows>:powrprof>
+                                   $<$<PLATFORM_ID:Windows>:wtsapi32>)
 
 if(WIN32)
     # Version info (Properties, Task Manager, notifications) for both programs; each .rc
@@ -268,6 +275,7 @@ if(WIN32 AND GRAB_BUILD_GUI)
         src/gui/webview.cpp
         src/gui/play_server.cpp
         src/gui/resources.cpp
+        src/power_act.cpp
         src/gui/grab-gui.rc)
     # The licences Settings → About shows: grab's own and the notices that ship beside the programs.
     set(GRAB_GUI_LICENCE_FILES
@@ -288,7 +296,7 @@ if(WIN32 AND GRAB_BUILD_GUI)
     target_link_libraries(grab-gui PRIVATE
         grab_core
         ${webview2_SOURCE_DIR}/build/native/${GRAB_WEBVIEW2_ARCH}/WebView2LoaderStatic.lib
-        shlwapi ole32 oleaut32 shell32 dwmapi version advapi32 user32 shcore)
+        shlwapi ole32 oleaut32 shell32 dwmapi version advapi32 user32 shcore powrprof wtsapi32)
     install(TARGETS grab-gui RUNTIME DESTINATION bin)
 endif()
 install(FILES grab.conf.example DESTINATION .)

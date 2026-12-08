@@ -22,9 +22,12 @@
 #include "open_file.hpp"
 #include "pins.hpp"
 #include "play_server.hpp"
+#include "power.hpp"
+#include "power_act.hpp"
 #include "preview.hpp"
 #include "process.hpp"
 #include "proxy.hpp"
+#include "queue_end.hpp"
 #include "queue_row.hpp"
 #include "queue_view.hpp"
 #include "quote.hpp"
@@ -64,6 +67,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <ctime>
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -319,7 +323,16 @@ App::App(Host host, std::filesystem::path config_path, std::filesystem::path sta
         std::size_t n = 0;
         if (std::from_chars(fake->data(), fake->data() + fake->size(), n).ec == std::errc{} && n > 0) add_fake_folder(n);
     }
+    // Live checks of the queue's end: a shorter countdown (AFTER-DOWNLOAD.md 3.18), 1 to 3600 s.
+    if (const auto s = util::getenv_utf8("GRAB_TEST_COUNTDOWN")) {
+        int n = 0;
+        if (std::from_chars(s->data(), s->data() + s->size(), n).ec == std::errc{} && n > 0) {
+            queue_end_.length = std::chrono::seconds(std::min(n, 3600));
+        }
+    }
 #endif
+    // What this PC can do when the queue ends (3.13): asked now, and again at each choice.
+    caps_ = power::ask();
     lists_dir_ = file_list::dir_for(config_path_);
     prune_lists();
     // grab 0.19's servers move from rclone.conf into grab.conf once (rclone_import.hpp), here on
@@ -418,6 +431,7 @@ void App::close() {
     closed_ = true;
     log::write("stop", {"grab-gui"});
     log::on_failure({}); // nothing deferred onto a window that is going
+    busy_mark_.hold(false); // another grab's queue end no longer waits for this one
     // The unpacker first: no set starts from here on. One unpacking stops (its child's job ends, its
     // work folder goes) and waits for its turn again: it comes back paused, or goes on after an
     // update's restart; the saver's last save has what it came to (unpacker_ ends before saver_).
@@ -995,6 +1009,8 @@ TrayStatus App::tray_status() const {
     for (const auto& i : items_) {
         // A download whose sets are still being found after its end counts as running: no idle queue
         // shows between a download's end and its unpack.
+        // A failure to be tried again by itself (3.20): grab doesn't leave the tray meanwhile.
+        if (i->status == Status::failed && auto_retry_.waiting(i->id)) ++s.retrying;
         if (i->status == Status::running || i->ending) ++s.running;
         else if (i->status == Status::queued) ++s.queued;
         else if (i->status == Status::paused) ++s.paused;
@@ -1151,8 +1167,18 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
     } else if (type == "resolveExisting") {
         resolve_existing(int_of(*msg, "id", -1), *msg);
     } else if (type == "unpack" || type == "noUnpack") {
-        // The row menu's Unpack (Unpack again, Retry unpack) and Don't unpack: {ids} (3.21).
+        // The row menu's Unpack (Unpack again, Retry unpack) and Don't unpack: {ids} (3.21). Don't
+        // unpack is the user's stop: the queue's end it leads to doesn't count down (3.12).
+        if (type == "noUnpack") stopped_by_user_ = true;
         unpack_items(*msg, type == "unpack");
+    } else if (type == "whenDone") {
+        // The queue's end (AFTER-DOWNLOAD.md 3.14): {action}, answered with "whenDone".
+        if (const auto a = queue_end::parse(msg->string_of("action").value_or(""))) choose_when_done(*a);
+        else post_when_done("not a choice grab knows", false);
+    } else if (type == "whenDoneNow") {
+        when_done_now();
+    } else if (type == "whenDoneCancel") {
+        cancel_when_done();
     } else if (type == "cancelAll") {
         cancel_items(0);
     } else if (type == "pauseAll") {
@@ -1673,6 +1699,12 @@ void App::send_init() {
     // Settings → Transfers → After download (AFTER-DOWNLOAD.md 3.10).
     init.set("unpack", Value::make_bool(state_.unpack));
     init.set("afterUnpack", str(state_.after_unpack));
+    // The queue's end (AFTER-DOWNLOAD.md 3.14, 3.16): keep-awake, the choices this PC offers, and the
+    // choice now as the whenDone message has it (Do nothing at every start; a page reloaded during a
+    // countdown gets the countdown here too).
+    init.set("keepAwake", Value::make_bool(state_.keep_awake));
+    init.set("power", power_json());
+    init.set("whenDone", when_done_json({}));
     init.set("uploadExisting", str(std::string(upload::name(upload_existing_.load()))));
     init.set("theme", str(state_.theme));
     // Settings → Interface (SETTINGS.md 3.6): the folders' setting, the formats, and Windows' date
@@ -3534,6 +3566,7 @@ std::vector<space::Need> App::needed_for(const Value& groups, const Placements& 
 }
 
 void App::pause_items(int id) {
+    stopped_by_user_ = true; // the queue's end this leads to is the user's, not one by itself (3.12)
     std::vector<NoticeDue> due;
     {
         std::lock_guard lock(mutex_);
@@ -3828,6 +3861,7 @@ void App::cancel_items(int id) {
     std::vector<Discard> discard; // partial downloads not running now
     std::vector<std::shared_ptr<Item>> uploads; // and uploads: what they left on the server
     std::vector<NoticeDue> due;
+    stopped_by_user_ = true; // as pause_items
     {
         std::lock_guard lock(mutex_);
         for (auto& item : items_) {
@@ -3958,6 +3992,7 @@ void App::auto_retry_tick() {
 }
 
 void App::stop_auto_retry(int id) {
+    stopped_by_user_ = true; // as pause_items: a wait the user ended
     {
         std::lock_guard lock(mutex_);
         if (!auto_retry_.waiting(id)) return;
@@ -3965,6 +4000,219 @@ void App::stop_auto_retry(int id) {
     }
     dirty_ = true;
     flush();
+}
+
+// ---- the queue's end (AFTER-DOWNLOAD.md part B) -------------------------------------------------
+
+bool App::busy() const { return keeps_running(tray_status()) || update_.state == "running"; }
+
+App::WhenDone App::when_done() const {
+    return WhenDone{.action = queue_end_.action,
+                    .counting = queue_end_.countdown ? std::optional(queue_end_.countdown->action) : std::nullopt,
+                    .seconds = queue_end::seconds_left(queue_end_, queue_end::Clock::now()).value_or(0),
+                    .started = false,
+                    .summary = summary_,
+                    .error = {}};
+}
+
+power::Offers App::power_offers(bool look_again) {
+    if (look_again) caps_.others = power::others_signed_in();
+    return power::offers(caps_);
+}
+
+Value App::power_json() const {
+    const auto offers = power::offers(caps_);
+    Value v = Value::make_object();
+    for (const auto a : {queue_end::Action::sleep, queue_end::Action::hibernate, queue_end::Action::shutdown}) {
+        const auto o = power::offer(offers, a);
+        Value e = Value::make_object();
+        e.set("offered", Value::make_bool(o.offered));
+        e.set("ready", Value::make_bool(o.ready));
+        if (!o.why.empty()) e.set("why", str(o.why));
+        v.set(std::string(queue_end::name(a)), std::move(e));
+    }
+    return v;
+}
+
+queue_end::Summary App::summary_now() {
+    queue_end::Summary s{.downloaded = 0, .uploaded = 0, .unpacked = 0, .failed = 0, .streaming = false, .waiting_answer = 0};
+    {
+        std::scoped_lock lock(mutex_);
+        for (const auto& i : items_) {
+            if (i->status == Status::done && is_up(*i)) ++s.uploaded;
+            else if (i->status == Status::done) ++s.downloaded;
+            else if (i->status == Status::failed) ++s.failed;
+            else if (i->status == Status::paused && !i->asked.empty()) ++s.waiting_answer;
+        }
+        for (const auto& set : unpack_sets_) {
+            if (set->view.state == unpack_rows::State::done) ++s.unpacked;
+            else if (set->view.state == unpack_rows::State::paused && !set->ask.empty()) ++s.waiting_answer;
+        }
+    }
+    // Play doesn't hold the end (a stream can sit paused for hours): the countdown says it streams.
+    s.streaming = !play_server_.playing().empty();
+    return s;
+}
+
+json::Value App::when_done_json(const std::string& error) const {
+    const auto w = when_done();
+    Value v = Value::make_object();
+    v.set("action", str(std::string(queue_end::name(w.action))));
+    v.set("power", power_json());
+    if (w.counting && queue_end_.countdown) {
+        Value c = Value::make_object();
+        c.set("action", str(std::string(queue_end::name(*w.counting))));
+        c.set("left", num(w.seconds));
+        c.set("of", num(static_cast<double>(queue_end_.length.count())));
+        const auto ends = std::chrono::duration_cast<std::chrono::milliseconds>(queue_end_.countdown->ends.time_since_epoch());
+        c.set("endsAt", num(static_cast<double>(ends.count())));
+        c.set("downloaded", num(summary_.downloaded));
+        c.set("uploaded", num(summary_.uploaded));
+        c.set("unpacked", num(summary_.unpacked));
+        c.set("failed", num(summary_.failed));
+        Value notes = Value::make_array();
+        for (const auto& n : queue_end::notes(summary_)) notes.push(str(n));
+        c.set("notes", std::move(notes));
+        v.set("countdown", std::move(c));
+    }
+    if (!error.empty()) v.set("error", str(error));
+    return v;
+}
+
+void App::post_when_done(const std::string& error, bool tell) {
+    Value v = when_done_json(error);
+    v.set("type", str("whenDone"));
+    post(v);
+    if (tell && host_.when_done) {
+        auto w = when_done();
+        w.error = error;
+        host_.when_done(w);
+    }
+}
+
+void App::queue_end_tick() {
+    // busy() followed: the host's keep-awake (3.16) and Local\grab-busy (3.12).
+    if (const bool now = busy(); now != busy_) {
+        busy_ = now;
+        busy_mark_.hold(busy_);
+        if (host_.busy_changed) host_.busy_changed(busy_);
+    }
+    // Another grab is asked only while one is armed and this one isn't busy (it holds no handle then).
+    const bool armed = queue_end_.action != queue_end::Action::none;
+    const queue_end::Inputs in{.busy = busy_,
+                               .other_busy = armed && !busy_ && busy_mark_.other(),
+                               .ended_by_itself = ended_by_itself_.exchange(false),
+                               .by_user = stopped_by_user_.exchange(false)};
+    const auto step = queue_end::step(queue_end_, in, queue_end::Clock::now());
+    const std::string what(queue_end::name(step.action));
+    switch (step.did) {
+    case queue_end::Did::nothing:
+        if (queue_end_.countdown) post_when_done({}, false); // each second of it, for the page
+        return;
+    case queue_end::Did::started: {
+        // Shut down is looked at again as it would start (3.13): it would end someone else's session.
+        if (step.action == queue_end::Action::shutdown && power::others_signed_in()) {
+            queue_end::cancel(queue_end_);
+            caps_.others = true;
+            log::write("queue", {"ended", what, "not done: someone else is signed in"});
+            post_when_done(std::string(power::someone_else_words));
+            return;
+        }
+        summary_ = summary_now();
+        log::write("queue", {"ended", what, std::format("counting down {} s", queue_end_.length.count())});
+        post_when_done({}, false);
+        if (host_.when_done) {
+            auto w = when_done();
+            w.started = true;
+            host_.when_done(w);
+        }
+        return;
+    }
+    case queue_end::Did::stopped:
+        log::write("queue", {"countdown stopped", what, "the queue is busy again"});
+        post_when_done();
+        return;
+    case queue_end::Did::dropped:
+        log::write("queue", {"dropped", what, "the steps were more than 10 s apart (the PC slept, or the clock moved): the choice is off"});
+        post_when_done();
+        return;
+    case queue_end::Did::act: act_now(step.action); return;
+    }
+}
+
+void App::act_now(queue_end::Action a) {
+    // "queue ended; sleeping (chosen at 23:10)" (3.15).
+    std::string chosen;
+    const std::time_t t = queue_end::Clock::to_time_t(queue_end_.armed_at);
+    if (std::tm tm{}; localtime_s(&tm, &t) == 0) chosen = std::format("chosen at {:02}:{:02}", tm.tm_hour, tm.tm_min);
+    log::write("queue", {"ended", std::string(queue_end::name(a)), chosen});
+    // What outlives the program first (3.13); the choice is back to Do nothing already, so nothing is
+    // armed when the PC wakes. The host acts before it hears the choice changed: whether the countdown
+    // brought the window out of the tray (grab then leaves after the act) is its to read first.
+    save_state();
+    save_queue();
+    if (host_.power) host_.power(a);
+    post_when_done();
+}
+
+void App::choose_when_done(queue_end::Action a) {
+    const std::string what(queue_end::name(a));
+    if (a != queue_end::Action::none && a != queue_end::Action::close) {
+        caps_ = power::ask(); // asked again as it is chosen (3.13)
+        if (const auto o = power::offer(power::offers(caps_), a); !o.offered || !o.ready) {
+            log::write("queue", {"when it ends", what, "refused", o.why});
+            post_when_done(o.why);
+            return;
+        }
+    }
+    // Armed from Do nothing: only ends after this count, not one the tick hasn't read yet (3.12).
+    if (queue_end_.action == queue_end::Action::none && a != queue_end::Action::none) {
+        ended_by_itself_ = false;
+        stopped_by_user_ = false;
+    }
+    queue_end::choose(queue_end_, a, queue_end::Clock::now());
+    log::write("queue", {"when it ends", what});
+    post_when_done();
+}
+
+void App::cancel_when_done() {
+    const auto was = queue_end_.countdown ? queue_end_.countdown->action : queue_end_.action;
+    if (queue_end::cancel(queue_end_)) log::write("queue", {"countdown cancelled", std::string(queue_end::name(was))});
+    post_when_done();
+}
+
+void App::when_done_now() {
+    const auto a = queue_end::now(queue_end_);
+    if (a == queue_end::Action::none) {
+        post_when_done(); // no countdown runs (any more): the page is told how things stand
+        return;
+    }
+    act_now(a);
+}
+
+void App::suspending() {
+    const auto was = queue_end_.countdown ? queue_end_.countdown->action : queue_end_.action;
+    if (!queue_end::suspended(queue_end_)) return;
+    log::write("queue", {"dropped", std::string(queue_end::name(was)), "the PC slept: the choice is off"});
+    post_when_done();
+}
+
+void App::session_ending() {
+    const auto was = queue_end_.countdown ? queue_end_.countdown->action : queue_end_.action;
+    if (was == queue_end::Action::none) return;
+    queue_end::cancel(queue_end_);
+    log::write("queue", {"dropped", std::string(queue_end::name(was)), "Windows is ending the session: the choice is off"});
+    post_when_done();
+}
+
+void App::power_refused(queue_end::Action a, const std::string& why) {
+    const std::string text = queue_end::refused_words(a, why);
+    log::write("queue", {"refused", std::string(queue_end::name(a)), why});
+    Value v = Value::make_object();
+    v.set("type", str("error"));
+    v.set("message", str(text));
+    post(v);
+    post_when_done(text);
 }
 
 json::Value App::connection_json(const GrabDefaults& defaults) const {
@@ -4045,6 +4293,15 @@ void App::set_setting(const Value& msg) {
         after_unpack_ = *fate;
         const auto saved = save_state_said();
         return answer(str(state_.after_unpack), saved ? std::string() : saved.error());
+    }
+    if (key == "keepAwake") {
+        // Keep the PC awake while grab is busy (AFTER-DOWNLOAD.md 3.16, decision 8; null: on, the
+        // default): the host follows at once.
+        if (!blank && value->kind != Value::Kind::boolean) return answer(Value::make_bool(state_.keep_awake), "on or off");
+        state_.keep_awake = blank || value->boolean;
+        const auto saved = save_state_said();
+        if (host_.busy_changed) host_.busy_changed(busy_);
+        return answer(Value::make_bool(state_.keep_awake), saved ? std::string() : saved.error());
     }
     if (key == "browseLive") {
         // Settings → Interface's folders (gui.json, the window's only): the page sends `fresh` with
@@ -4210,6 +4467,12 @@ void App::file_action(const Value& msg) {
         if (!up) std::erase_if(discard, [&](const folder::Discard& d) { return written_by_another(item, d.target); });
         if (!changed) return;
         item.touched = true;
+        // A folder's files paused or skipped by hand: the user's stop (3.12), tied to the row so its
+        // end a moment later (the worker's, maybe in a later tick) is the user's too.
+        if (act == "pause" || act == "skip") {
+            item.stopped_files_at = std::chrono::steady_clock::now();
+            stopped_by_user_ = true;
+        }
         // A folder that stopped (paused, failed) runs again for the files resumed or retried.
         if ((act == "resume" || act == "retry") && item.status != Status::running && item.status != Status::queued) {
             item.status = Status::queued;
@@ -4420,6 +4683,7 @@ void App::tick() {
     auto_retry_tick();
     update_tick();
     limits_tick();
+    queue_end_tick();
 }
 
 schedule::Applied App::current_limit(schedule::Dir dir, const schedule::Now& now) const {
@@ -4558,6 +4822,7 @@ void App::set_parallel(int n) {
 }
 
 void App::clear_finished() {
+    stopped_by_user_ = true; // failed rows waiting for a retry go with it (3.12)
     {
         std::lock_guard lock(mutex_);
         std::erase_if(items_, [](const auto& i) {
@@ -4702,9 +4967,13 @@ void App::worker_loop(std::stop_token stop) {
         std::string checked; // what verifying found, when it ran
         bool again = false; // waits to be tried again by itself
         bool waits = false; // its notification waits for its unpack (AFTER-DOWNLOAD.md 3.8)
+        bool question = false; // paused by itself with a question for the user
+        bool user_files = false; // some of its files paused or skipped by hand just before
         {
             std::lock_guard lock(mutex_);
             status = item->status;
+            question = status == Status::paused && !item->asked.empty();
+            user_files = item->stopped_files_at && std::chrono::steady_clock::now() - *item->stopped_files_at < std::chrono::seconds(5);
             name = item->name;
             error = item->error;
             if (item->check != verify::Mark::none) checked = item->note;
@@ -4719,6 +4988,14 @@ void App::worker_loop(std::stop_token stop) {
                                                                                   : End::other)
                                                        : End::stopped;
             again = auto_retry_.ended(item->id, item->remote, end, auto_retry::Clock::now());
+        }
+        // Ended by itself (done or failed, or paused with a question, not paused or cancelled by the
+        // user): what counts for the queue's end (3.12; decision 5: a question at 3 am doesn't keep
+        // the PC on). A failure to be tried again keeps the queue busy meanwhile anyway. An end just
+        // after the user paused or skipped some of its files is the user's.
+        if (status == Status::done || status == Status::failed || question) {
+            if (user_files) stopped_by_user_ = true;
+            else ended_by_itself_ = true;
         }
         // Its end: how, then only what there is to say (the error, Verify's result, another try).
         std::vector<std::string> ended{status_name(static_cast<int>(status)), server, what};

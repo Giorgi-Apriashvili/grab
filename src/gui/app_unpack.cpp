@@ -524,6 +524,12 @@ void App::run_unpacks(const std::stop_token& stop) {
         {
             std::lock_guard lock(mutex_);
             idle = std::ranges::none_of(unpack_sets_, [](const auto& s) { return unpack_rows::busy(s->view.state); });
+            // Ended by itself (unpacked, failed, can't, or paused with its clash question): it counts
+            // for the queue's end (3.12, 3.19; decision 5: a question doesn't keep the PC on); a
+            // pause, a cancel or grab closing doesn't.
+            const auto state = set->view.state;
+            const bool question = state == State::paused && !set->ask.empty();
+            if (state == State::done || state == State::failed || state == State::cannot || question) ended_by_itself_ = true;
         }
         if (idle && !stop.stop_requested() && host_.on_unpacked) host_.on_unpacked({}, {}, true);
     }

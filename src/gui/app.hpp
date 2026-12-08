@@ -14,7 +14,9 @@
 #include "open_file.hpp"
 #include "pins.hpp"
 #include "play_stream.hpp"
+#include "power.hpp"
 #include "preview_jobs.hpp"
+#include "queue_end.hpp"
 #include "queue_row.hpp"
 #include "queue_view.hpp"
 #include "rate.hpp"
@@ -65,6 +67,18 @@ namespace grab::gui {
 // searches and the download queue on worker threads, and remembers GuiState.
 class App {
 public:
+    // The queue-end choice as it stands (AFTER-DOWNLOAD.md 3.14, 3.15), for the tray: what is armed,
+    // the countdown's action and seconds left while one runs, what the queue came to at its start,
+    // and the words of a choice refused or of Windows refusing.
+    struct WhenDone {
+        queue_end::Action action = queue_end::Action::none;
+        std::optional<queue_end::Action> counting;
+        int seconds = 0;
+        bool started = false; // the countdown started just now: the window comes out, a notification
+        queue_end::Summary summary;
+        std::string error;
+    };
+
     struct Host {
         HWND hwnd = nullptr;
         std::function<void(std::string)> post;             // any thread: JSON to the page
@@ -87,6 +101,18 @@ public:
         // not unpacked" and why). An empty title: the last unpack waiting or running ended, with
         // nothing to tell (the tray's leaving goes by it, as by a download's end).
         std::function<void(const std::string& title, const std::string& text, bool ok)> on_unpacked;
+        // UI thread: the queue ended by itself and its countdown reached 0, or its Now was chosen
+        // (AFTER-DOWNLOAD.md 3.13): Close grab, Sleep, Hibernate or Shut down. The queue and gui.json
+        // are saved and the choice is back to Do nothing before it is called; the host releases its
+        // keep-awake request and acts (src/power_act.cpp), off the UI thread for a sleep.
+        std::function<void(queue_end::Action)> power;
+        // UI thread: busy() turned true or false (3.12, without another grab), or Keep awake was
+        // switched: the host keeps the PC awake while busy and state().keep_awake (3.16).
+        std::function<void(bool busy)> busy_changed;
+        // UI thread: the queue-end choice or its countdown changed (chosen, started, stopped, dropped,
+        // cancelled, acted, refused): the tray follows, and a countdown's start brings the window out
+        // with a notification. Not called for each second of a countdown (when_done() has them).
+        std::function<void(const WhenDone&)> when_done;
     };
 
     App(Host host, std::filesystem::path config_path, std::filesystem::path state_path);
@@ -107,6 +133,10 @@ public:
     // Manager): closing gives a stopped copy only its cleanup's time, as for a restart. Whatever
     // it can't remove then is saved with the leftovers for the next start.
     void will_end_session() { ending_session_ = true; }
+    // UI thread: Windows asks whether the session may end (WM_QUERYENDSESSION): a queue-end choice
+    // and its countdown are dropped, so nothing sleeps or hibernates the PC in the middle of someone's
+    // restart or sign-out (3.15). If the end is cancelled, it stays Do nothing: someone was at the PC.
+    void session_ending();
 
     // UI thread: one message from the page, and the paths of the files WebView2 handed over beside
     // it (a drop's, "uploadDrop"; never taken from the message's text).
@@ -119,6 +149,29 @@ public:
     // The change running from Browse ("Copying holiday"), empty when none: a change counts until
     // its thread ends.
     [[nodiscard]] std::string running_change() const;
+    // Whether grab has something left to do by itself (AFTER-DOWNLOAD.md 3.12): what keeps it working
+    // in the tray (keeps_running: transfers queued or running, unpacks waiting or running, a failed
+    // transfer waiting to be tried again, a Browse change), or an update running. The queue ends when
+    // it turns false; keep-awake and Local\grab-busy follow it.
+    [[nodiscard]] bool busy() const;
+
+    // The queue's end (AFTER-DOWNLOAD.md part B), UI thread. The choice and its countdown now.
+    [[nodiscard]] WhenDone when_done() const;
+    // The choices this PC offers, as asked last (at the start and at each choice); `look_again`: who
+    // else is signed in is looked at again first (the tray menu, as it opens).
+    [[nodiscard]] power::Offers power_offers(bool look_again = false);
+    // The page's whenDone {action} and the tray menu's choice: armed from now, or refused (with why,
+    // to the page and the tray) when this PC can't do it now. Do nothing disarms.
+    void choose_when_done(queue_end::Action a);
+    // The countdown's Cancel (whenDoneCancel, the tray's "Cancel sleep"): the choice back to Do nothing.
+    void cancel_when_done();
+    // Its Now (whenDoneNow, the tray's "Sleep now"): acts at once.
+    void when_done_now();
+    // Windows says the PC is going to sleep (WM_POWERBROADCAST PBT_APMSUSPEND): the choice and any
+    // countdown are dropped, back to Do nothing (3.15).
+    void suspending();
+    // The host's act came back refused by Windows (why): the page's banner and grab.log say so.
+    void power_refused(queue_end::Action a, const std::string& why);
     [[nodiscard]] GuiState& state() { return state_; }
     void save_state() const;
     // gui.json saved as save_state does it, and how that went: for Settings' answer (post_setting).
@@ -429,6 +482,9 @@ private:
         // Its last run failed, but not by its connection, and moved some files: the server
         // answered (auto_retry::End::reached). Set by a folder's run, read when it ends.
         bool reached = false;
+        // When the user last paused or skipped some of a folder's files (fileAction), under mutex_:
+        // the row's end soon after is the user's, not one by itself (AFTER-DOWNLOAD.md 3.12).
+        std::optional<std::chrono::steady_clock::time_point> stopped_files_at;
         bool fake = false; // debug builds: GRAB_TEST_FAKE_FOLDER's folder, whose files advance by themselves
         // Unpacking (AFTER-DOWNLOAD.md, chunk 2; downloads only). Whether its sets unpack: the switch
         // when it was added, or the row menu's Unpack and Don't unpack (queue.json "unpack").
@@ -781,6 +837,21 @@ private:
     void auto_retry_tick();
     // "stopRetry" {id}: the row stays Failed and isn't tried again by itself. Takes mutex_.
     void stop_auto_retry(int id);
+    // The queue's end, every second from tick (AFTER-DOWNLOAD.md 3.12, 3.15): busy() followed (the
+    // host's busy_changed, Local\grab-busy), then queue_end::step with what ended by itself and what
+    // the user stopped since, and what it did carried out.
+    void queue_end_tick();
+    // At 0, or Now: saved first, the log's line, then the host acts (Host::power).
+    void act_now(queue_end::Action a);
+    // "whenDone" {action, power, countdown?: {action, left, of, endsAt, downloaded, uploaded,
+    // unpacked, failed, notes}, error?} to the page; with `tell`, the host's when_done too.
+    void post_when_done(const std::string& error = {}, bool tell = true);
+    // That message's {action, power, countdown?, error?} without its type: init's "whenDone" too, so
+    // a page reloaded during a countdown sees it at once.
+    [[nodiscard]] json::Value when_done_json(const std::string& error) const;
+    [[nodiscard]] json::Value power_json() const;
+    // What the queue came to, from the rows in the list now (a countdown's start). Takes mutex_.
+    [[nodiscard]] queue_end::Summary summary_now();
     // Settings → Connection's values: [grab]'s connect_timeout, io_timeout and retries (in seconds
     // and tries; null: not set) and their built-in values, and the auto-retry settings; and
     // Transfers' [grab] name_replace (nameReplace, null: the look-alikes). Takes mutex_
@@ -1238,6 +1309,20 @@ private:
     // downloads (Item::resume_mark) to continue by themselves after the restart.
     std::atomic<bool> resume_after_restart_{false};
     bool ending_session_ = false; // UI thread (will_end_session)
+
+    // The queue's end (AFTER-DOWNLOAD.md part B), UI thread but the two flags: the choice and its
+    // countdown (Do nothing at every start, decision 6); what this PC can do, asked at the start and
+    // at each choice; busy() as last followed, and Local\grab-busy held while it is; a row or an unpack
+    // that ended by itself (done, failed: worker and unpacker threads), and a stop by the user (Pause,
+    // Cancel, Clear finished, Don't unpack, Stop trying), since the last tick; what the queue came to
+    // at the countdown's start.
+    queue_end::State queue_end_;
+    power::Caps caps_;
+    bool busy_ = false;
+    power::BusyMark busy_mark_;
+    std::atomic<bool> ended_by_itself_{false};
+    std::atomic<bool> stopped_by_user_{false};
+    queue_end::Summary summary_;
 
     std::mutex settings_mutex_; // guards pending_
     std::optional<Pending> pending_;

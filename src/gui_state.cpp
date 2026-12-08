@@ -274,6 +274,8 @@ GuiState gui_state_from(const json::Value* doc) {
     // doesn't know, the default (off; keep the archives).
     if (const auto* on = doc->find("unpack"); on != nullptr && on->kind == json::Value::Kind::boolean) s.unpack = on->boolean;
     if (const auto f = unpack::parse_fate(doc->string_of("afterUnpack").value_or(""))) s.after_unpack = std::string(unpack::fate_name(*f));
+    // Keep-awake: on unless gui.json says off (decision 8).
+    if (const auto* on = doc->find("keepAwake"); on != nullptr && on->kind == json::Value::Kind::boolean) s.keep_awake = on->boolean;
     return s;
 }
 
@@ -308,7 +310,17 @@ std::string mid_sentence(std::string_view words) {
     return out;
 }
 
-bool transfers_active(const TrayStatus& s) { return s.running + s.queued > 0; }
+// Transfers running, queued, or failed and waiting to be tried again by themselves (Quit and closing
+// to the tray speak of them together).
+bool transfers_active(const TrayStatus& s) { return s.running + s.queued + s.retrying > 0; }
+
+// "Downloads are still running or queued"; with none running or queued but failed ones waiting for
+// their next try, "A failed download waits to be tried again" ("2 failed downloads wait ...").
+std::string transfers_words(const TrayStatus& s) {
+    if (s.running + s.queued > 0) return "Downloads are still running or queued";
+    return s.retrying == 1 ? std::string("A failed download waits to be tried again")
+                           : std::format("{} failed downloads wait to be tried again", s.retrying);
+}
 
 // "an archive is unpacking", "3 archives are unpacking" (waiting for their turn among them).
 std::string unpacking_words(int n) { return n == 1 ? "an archive is unpacking" : std::format("{} archives are unpacking", n); }
@@ -322,6 +334,7 @@ std::string tray_tip(const TrayStatus& s) {
     if (s.paused > 0) transfers += std::format("{} {} paused", active > 0 ? "," : "", s.paused);
     if (!transfers.empty() && s.total > 0) transfers += std::format(", {}%", s.bytes * 100 / s.total);
     if (s.unpacking > 0) transfers += std::format("{} {} unpacking", transfers.empty() ? "" : ",", s.unpacking);
+    if (s.retrying > 0) transfers += std::format("{} {} waiting to try again", transfers.empty() ? "" : ",", s.retrying);
     if (transfers.empty() && s.change.empty()) return "grab";
     if (s.change.empty()) return "grab:" + transfers;
     if (transfers.empty()) return std::format("grab: {}", mid_sentence(s.change));
@@ -331,6 +344,12 @@ std::string tray_tip(const TrayStatus& s) {
 bool keeps_running(const TrayStatus& s) { return transfers_active(s) || s.unpacking > 0 || !s.change.empty(); }
 
 std::string quit_question(const TrayStatus& s) {
+    // Only failed transfers waiting for their next try (3.20): quitting drops the try (they come back
+    // paused at the next start).
+    if (s.retrying > 0 && s.running + s.queued == 0 && s.unpacking == 0 && s.change.empty()) {
+        return s.retrying == 1 ? "A failed download waits to be tried again by itself.\n\nQuit anyway?"
+                               : std::format("{} failed downloads wait to be tried again by themselves.\n\nQuit anyway?", s.retrying);
+    }
     // An archive unpacking (AFTER-DOWNLOAD.md 3.8): stopped, its work folder removed, it comes back
     // paused at the next start.
     if (s.unpacking > 0 && !transfers_active(s) && s.change.empty()) {
@@ -339,14 +358,13 @@ std::string quit_question(const TrayStatus& s) {
     }
     if (s.unpacking > 0) {
         const std::string others = transfers_active(s) && !s.change.empty()
-                                       ? std::format("Downloads are still running or queued, {} is still going, and", mid_sentence(s.change))
-                                   : transfers_active(s) ? std::string("Downloads are still running or queued, and")
+                                       ? std::format("{}, {} is still going, and", transfers_words(s), mid_sentence(s.change))
+                                   : transfers_active(s) ? std::format("{}, and", transfers_words(s))
                                                          : std::format("{} is still going, and", s.change);
         return std::format("{} {}.\n\nStop them and quit?", others, unpacking_words(s.unpacking));
     }
     if (transfers_active(s) && !s.change.empty()) {
-        return std::format("Downloads are still running or queued, and {} is still going.\n\nStop them and quit?",
-                           mid_sentence(s.change));
+        return std::format("{}, and {} is still going.\n\nStop them and quit?", transfers_words(s), mid_sentence(s.change));
     }
     if (transfers_active(s)) return "Downloads are still running or queued.\n\nCancel them and quit?";
     if (!s.change.empty()) return std::format("{} is still going.\n\nStop it and quit?", s.change);
@@ -355,11 +373,22 @@ std::string quit_question(const TrayStatus& s) {
 
 TrayNotice tray_notice(const TrayStatus& s) {
     constexpr std::string_view again = "Click the grab icon to open it again.";
-    if (transfers_active(s) && !s.change.empty()) {
+    if (s.running + s.queued > 0 && !s.change.empty()) {
         return TrayNotice{.title = "grab is still downloading",
                           .text = std::format("The downloads and {} continue in the background, and grab closes when they "
                                               "finish. {}",
                                               mid_sentence(s.change), again)};
+    }
+    // Failed transfers waiting for their next try, none running or queued: said with what else goes on.
+    if (s.retrying > 0 && s.running + s.queued == 0) {
+        std::string also;
+        if (s.unpacking > 0) also += ", " + unpacking_words(s.unpacking);
+        if (!s.change.empty()) also += std::format(", {} is still going", mid_sentence(s.change));
+        return TrayNotice{.title = "grab waits to try again",
+                          .text = std::format("{} tried again in the background{}, and grab closes when it is done. {}",
+                                              s.retrying == 1 ? std::string("A failed download is")
+                                                              : std::format("{} failed downloads are", s.retrying),
+                                              also, again)};
     }
     if (s.unpacking > 0 && !transfers_active(s)) {
         return TrayNotice{.title = "grab is still unpacking",
@@ -458,6 +487,7 @@ std::string gui_state_to_json(const GuiState& state) {
     if (const auto f = unpack::parse_fate(state.after_unpack); f && *f != unpack::Fate::keep) {
         root.set("afterUnpack", Value::make_string(state.after_unpack));
     }
+    if (!state.keep_awake) root.set("keepAwake", Value::make_bool(false));
     return json::stringify(root);
 }
 

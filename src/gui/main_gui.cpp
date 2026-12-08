@@ -3,8 +3,12 @@
 #include "app.hpp"
 #include "config.hpp"
 #include "gui_state.hpp"
+#include "log.hpp"
+#include "power.hpp"
+#include "power_act.hpp"
 #include "preview_jobs.hpp"
 #include "process.hpp"
+#include "queue_end.hpp"
 #include "schedule.hpp"
 #include "server_files.hpp"
 #include "tray.hpp"
@@ -22,17 +26,23 @@
 #include <WebView2.h>
 #include <windowsx.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cwchar>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
+#include <initializer_list>
+#include <ios>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 using namespace grab;
 
@@ -45,11 +55,19 @@ constexpr UINT wm_post_json = WM_APP + 1; // lParam: std::string*
 constexpr UINT wm_run = WM_APP + 2;       // lParam: std::function<void()>*
 constexpr UINT wm_show = WM_APP + 3;      // from a second launch: bring the window back
 constexpr UINT wm_quit = WM_APP + 4;      // App::Host::quit, once the call that asked has returned (G138)
+constexpr UINT wm_power_done = WM_APP + 5; // a queue-end act came back (Globals::power_done)
 constexpr UINT_PTR timer_tray = 1;        // every second: the tray tooltip and the speed schedule
 constexpr UINT_PTR timer_exit = 2;        // fallback exit when a notification never reports back
 constexpr UINT_PTR timer_flush = 3;       // every 250 ms: the queue's changes to the page (App::flush)
 constexpr UINT id_show = 1;               // tray menu
 constexpr UINT id_quit = 2;
+// The tray menu's queue-end entries (AFTER-DOWNLOAD.md 3.14): "When the queue ends" choices, 10 plus
+// the action (queue_end::Action: 10 Do nothing, 11 Close grab, 12 Sleep, 13 Hibernate, 14 Shut down),
+// and during a countdown its Cancel and Now.
+constexpr UINT id_when_first = 10;
+constexpr UINT id_when_last = id_when_first + static_cast<UINT>(queue_end::Action::shutdown);
+constexpr UINT id_when_cancel = 20;
+constexpr UINT id_when_now = 21;
 // The slot's value while its window is closing: this bit and the closing process's id, so a second
 // launch meanwhile waits for it to end and then starts, instead of showing a window about to go.
 // A window handle never has it (handles fit in 32 bits).
@@ -58,6 +76,13 @@ constexpr std::uint64_t slot_closing = std::uint64_t{1} << 63;
 // close_piece_most and 5 s), then update::gui_exit_deadline, and a margin.
 constexpr auto closing_most = server_files::close_piece_most + std::chrono::seconds(5) + update::gui_exit_deadline +
                               std::chrono::seconds(10);
+
+// A queue-end act's outcome, from its thread to the UI thread (on_power, wm_power_done).
+struct PowerDone {
+    queue_end::Action action = queue_end::Action::none;
+    power::Acted acted;
+    bool leave_after = false; // closed to the tray before the countdown: grab leaves after it
+};
 
 struct Globals {
     HWND hwnd = nullptr;
@@ -69,6 +94,12 @@ struct Globals {
     std::wstring tip;
     bool in_tray = false;         // closed while downloads ran: hidden, not quit
     bool exit_after_notice = false; // the queue drained in the tray: quit once the toast is gone
+    // A queue-end countdown brought the window out of the tray: after the act grab leaves, as it would
+    // have (AFTER-DOWNLOAD.md 3.13); Cancel keeps it.
+    bool shown_for_countdown = false;
+    power::KeepAwake keep_awake; // while grab is busy and Keep awake is on (3.16)
+    std::mutex power_mutex;                // guards power_done
+    std::optional<PowerDone> power_done;   // set by the act's thread, taken by wm_power_done
     std::uint64_t last_notice = 0;  // GetTickCount64() of the last notification
     std::uint64_t* published = nullptr; // the instance slot (wWinMain): this window, or slot_closing
 } g;
@@ -77,17 +108,45 @@ struct Globals {
 // notification it replaced, and the new one has not been seen yet.
 constexpr std::uint64_t notice_min_ms = 2000;
 
-// Downloads or uploads running or queued, or a change to a server's files still going: closing
-// the window leaves grab-gui working in the tray, and it leaves by itself once none is left.
+// Downloads or uploads running or queued, an unpack, a failure waiting to be tried again, or a change
+// to a server's files still going: closing the window leaves grab-gui working in the tray, and it
+// leaves by itself once none is left.
 bool keeps_running() { return g.app && grab::keeps_running(g.app->tray_status()); }
 
+// A queue-end choice is armed (AFTER-DOWNLOAD.md 3.14): its countdown, not the last download's end,
+// decides when grab leaves the tray.
+bool armed() { return g.app && g.app->when_done().action != queue_end::Action::none; }
+
 bool may_exit_now() {
-    return g.exit_after_notice && g.in_tray && g.app && !keeps_running() && GetTickCount64() - g.last_notice >= notice_min_ms;
+    return g.exit_after_notice && g.in_tray && g.app && !keeps_running() && !armed() &&
+           GetTickCount64() - g.last_notice >= notice_min_ms;
 }
+
+#ifndef NDEBUG
+// Debug builds, GRAB_TEST_TRAY=<file> (AFTER-DOWNLOAD.md chunk 4a's live checks): the tray tip's
+// changes and the notifications as lines in that file ("tip<tab>…", "notify<tab>title<tab>text"), and
+// wm_test_tray, posted to the test window: wparam 0 adds the tray menu as it would open ("menu<tab>…",
+// each entry with its id, * checked, ~ greyed), another wparam runs that menu entry as if chosen (not
+// Quit). The real menu would take the foreground from whoever is at the PC.
+constexpr UINT wm_test_tray = WM_APP + 30;
+const std::optional<std::string>& tray_test_file() {
+    static const auto file = util::getenv_utf8("GRAB_TEST_TRAY");
+    return file;
+}
+void tray_test_line(const std::string& line) {
+    const auto& file = tray_test_file();
+    if (!file || file->empty()) return;
+    std::ofstream out(util::path_from_utf8(*file), std::ios::app | std::ios::binary);
+    out << line << '\n';
+}
+#endif
 
 void notify(std::wstring_view title, std::wstring_view text, bool error) {
     g.last_notice = GetTickCount64();
     g.tray.notify(title, text, error);
+#ifndef NDEBUG
+    tray_test_line(std::format("notify\t{}\t{}", log::escape(util::to_utf8(title)), log::escape(util::to_utf8(text))));
+#endif
 }
 
 
@@ -200,10 +259,12 @@ void quit(HWND hwnd) {
     DestroyWindow(hwnd);
 }
 
-// "grab", "grab: 2 downloading, 43%", "grab: copying holiday" (gui_state's tray_tip).
+// "grab", "grab: 2 downloading, 43%", "grab: copying holiday" (gui_state's tray_tip), with the
+// queue-end choice: "grab: 2 downloading, 43%; then sleep", "grab: going to sleep in 45 s".
 std::wstring tray_tip() {
     if (!g.app) return L"grab";
-    return util::to_wide(grab::tray_tip(g.app->tray_status()));
+    const auto w = g.app->when_done();
+    return util::to_wide(queue_end::tip(grab::tray_tip(g.app->tray_status()), w.action, w.counting, w.seconds));
 }
 
 void refresh_tray_tip() {
@@ -211,13 +272,17 @@ void refresh_tray_tip() {
     if (tip != g.tip) {
         g.tip = tip;
         g.tray.set_tip(g.tip);
+#ifndef NDEBUG
+        tray_test_line("tip\t" + log::escape(util::to_utf8(g.tip)));
+#endif
     }
 }
 
 // Everything is done while the window is closed: leave once the notification has been seen, or
-// after a minute if Windows never reports back (e.g. do not disturb).
+// after a minute if Windows never reports back (e.g. do not disturb). Not while a queue-end choice is
+// armed: its countdown brings the window back, then acts.
 void leave_when_done(HWND hwnd) {
-    if (!g.in_tray || !g.app || keeps_running()) return;
+    if (!g.in_tray || !g.app || keeps_running() || armed()) return;
     g.exit_after_notice = true;
     SetTimer(hwnd, timer_exit, 60'000, nullptr);
 }
@@ -253,16 +318,147 @@ void on_change_finished(HWND hwnd, const std::string& what, bool ok, const std::
     leave_when_done(hwnd);
 }
 
-void show_tray_menu(HWND hwnd, POINT at) {
+// The PC kept awake while grab is busy and Keep awake is on (AFTER-DOWNLOAD.md 3.16), and released
+// otherwise; grab.log says each time it turns on or off. (A RAR unpack keeps the PC awake while it
+// reads whatever this says: UnRAR's own reading asks Windows for it in the unpacking child.)
+void follow_busy(bool busy) {
+    const bool want = busy && g.app && g.app->state().keep_awake;
+    std::string failed;
+    if (g.keep_awake.set(want, &failed)) log::write("power", {"keep awake", want ? "on" : "off"});
+    else if (!failed.empty()) log::write("power", {"keep awake", "failed", failed});
+}
+
+// A queue-end countdown started (3.15): the window comes out of the tray, or up from the taskbar,
+// without taking the focus (Windows doesn't let a program in the background take it); its taskbar
+// button flashes instead.
+void show_for_countdown(HWND hwnd) {
+    if (g.in_tray) {
+        g.in_tray = false;
+        g.shown_for_countdown = true;
+    }
+    g.exit_after_notice = false;
+    KillTimer(hwnd, timer_exit);
+    if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) return;
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    FLASHWINFO flash{.cbSize = sizeof(FLASHWINFO), .hwnd = hwnd, .dwFlags = FLASHW_TRAY | FLASHW_TIMERNOFG, .uCount = 0, .dwTimeout = 0};
+    FlashWindowEx(&flash);
+}
+
+// UI thread: the queue-end choice or its countdown changed (App::Host::when_done): the tip follows;
+// a countdown's start brings the window out and says so in a notification; a refusal is said when
+// the window isn't in front.
+void on_when_done(HWND hwnd, const gui::App::WhenDone& w) {
+    refresh_tray_tip();
+    if (!w.error.empty()) {
+        const bool in_front = IsWindowVisible(hwnd) && !IsIconic(hwnd) && GetForegroundWindow() == hwnd;
+        if (!in_front) notify(L"grab", util::to_wide(w.error), true);
+    }
+    if (w.started && w.counting) {
+        show_for_countdown(hwnd);
+        std::string text = queue_end::summary_words(w.summary);
+        for (const auto& note : queue_end::notes(w.summary)) text += "\n" + note;
+        notify(util::to_wide("grab: " + queue_end::going(*w.counting, w.seconds)), util::to_wide(text), false);
+    }
+    if (w.action != queue_end::Action::none) {
+        // Armed: the countdown decides when grab leaves the tray, not the last download's end.
+        g.exit_after_notice = false;
+        KillTimer(hwnd, timer_exit);
+        return;
+    }
+    if (!w.counting) {
+        // Cancelled or dropped: whoever is at the PC keeps the window; closed to the tray, grab leaves
+        // once nothing runs, as before.
+        g.shown_for_countdown = false;
+        leave_when_done(hwnd);
+    }
+}
+
+// UI thread: the act came back (on_power's thread): refused by Windows, said on the page, in the log and
+// a notification; else, after a sleep (the PC woke up) or the debug and GRAB_NO_POWER line, grab closed
+// to the tray before the countdown leaves as it would have. After Shut down Windows ends the session,
+// and grab quits through WM_ENDSESSION.
+void on_power_done(HWND hwnd, queue_end::Action a, const power::Acted& acted, bool leave_after) {
+    if (!acted.refused.empty()) {
+        if (g.app) g.app->power_refused(a, acted.refused);
+        return;
+    }
+    if (a == queue_end::Action::shutdown) return;
+    if (leave_after && g.app && !keeps_running()) quit(hwnd);
+}
+
+// UI thread: the queue ended and its countdown reached 0, or its Now (App::Host::power; 3.13), with
+// the queue and gui.json saved. The keep-awake request goes first. Close grab is a real quit; Sleep,
+// Hibernate and Shut down run on a short thread of their own (Windows tells every window the PC is
+// going to sleep, and this one must be free to answer; a sleep returns once the PC wakes).
+void on_power(HWND hwnd, queue_end::Action a) {
+    const bool leave_after = std::exchange(g.shown_for_countdown, false);
+    follow_busy(false);
+    if (a == queue_end::Action::close) {
+        PostMessageW(hwnd, wm_quit, 0, 0);
+        return;
+    }
+    // The window by value: g.hwnd is the UI thread's (cleared in WM_DESTROY), and posting to a window
+    // gone by the time a sleep returns just fails.
+    std::thread([a, leave_after, hwnd] {
+        try {
+            PowerDone done{.action = a, .acted = power::act(a), .leave_after = leave_after};
+            {
+                std::scoped_lock lock(g.power_mutex);
+                g.power_done = std::move(done);
+            }
+            PostMessageW(hwnd, wm_power_done, 0, 0);
+        } catch (...) {
+            // No memory left to say how it went: the act itself was made or refused by then.
+            log::write("power", {queue_end::name(a), "grab couldn't tell how it went"});
+        }
+    }).detach();
+}
+
+// The tray menu (3.14): during a countdown its Cancel and Now first; Show grab; "When the queue ends"
+// with the choices this PC offers (Shut down greyed while someone else is signed in, looked at as the
+// menu opens), the one set checked; Quit.
+HMENU tray_menu() {
     HMENU menu = CreatePopupMenu();
+    const auto w = g.app ? g.app->when_done() : gui::App::WhenDone{};
+    if (w.counting) {
+        AppendMenuW(menu, MF_STRING, id_when_cancel, util::to_wide(queue_end::cancel_words(*w.counting)).c_str());
+        AppendMenuW(menu, MF_STRING, id_when_now, util::to_wide(queue_end::now_words(*w.counting)).c_str());
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    }
     AppendMenuW(menu, MF_STRING, id_show, L"Show grab");
+    HMENU when = CreatePopupMenu();
+    const auto offers = g.app ? g.app->power_offers(true) : power::offers(power::Caps{});
+    for (const auto a : {queue_end::Action::none, queue_end::Action::close, queue_end::Action::sleep, queue_end::Action::hibernate,
+                         queue_end::Action::shutdown}) {
+        const auto o = power::offer(offers, a);
+        if (!o.offered) continue;
+        std::wstring text = util::to_wide(std::string(queue_end::label(a)));
+        if (!o.ready) text += L" (someone else is signed in)";
+        MENUITEMINFOW item{.cbSize = sizeof(MENUITEMINFOW),
+                           .fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_STRING,
+                           .fType = MFT_STRING | MFT_RADIOCHECK,
+                           .fState = static_cast<UINT>((a == w.action ? MFS_CHECKED : MFS_UNCHECKED) |
+                                                       (o.ready ? MFS_ENABLED : MFS_DISABLED)),
+                           .wID = id_when_first + static_cast<UINT>(a),
+                           .hSubMenu = nullptr,
+                           .hbmpChecked = nullptr,
+                           .hbmpUnchecked = nullptr,
+                           .dwItemData = 0,
+                           .dwTypeData = text.data(),
+                           .cch = static_cast<UINT>(text.size()),
+                           .hbmpItem = nullptr};
+        InsertMenuItemW(when, static_cast<UINT>(GetMenuItemCount(when)), TRUE, &item);
+    }
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(when), L"When the queue ends");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, id_quit, L"Quit");
     SetMenuDefaultItem(menu, id_show, FALSE);
-    SetForegroundWindow(hwnd); // so the menu closes when clicking elsewhere
-    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, hwnd, nullptr);
-    DestroyMenu(menu);
-    PostMessageW(hwnd, WM_NULL, 0, 0);
+    return menu;
+}
+
+// What the tray menu's entry `cmd` does: the window, Quit (asking first while something runs), or the
+// queue's end, which works without the page (its Cancel, too, if WebView2 is gone: 3.15).
+void run_tray_command(HWND hwnd, UINT cmd) {
     if (cmd == id_show) {
         show_window(hwnd);
     } else if (cmd == id_quit) {
@@ -272,8 +468,61 @@ void show_tray_menu(HWND hwnd, POINT at) {
             return;
         }
         quit(hwnd);
+    } else if (!g.app) {
+        return;
+    } else if (cmd == id_when_cancel) {
+        g.app->cancel_when_done();
+    } else if (cmd == id_when_now) {
+        g.app->when_done_now();
+    } else if (cmd >= id_when_first && cmd <= id_when_last) {
+        g.app->choose_when_done(static_cast<queue_end::Action>(cmd - id_when_first));
     }
 }
+
+void show_tray_menu(HWND hwnd, POINT at) {
+    HMENU menu = tray_menu();
+    SetForegroundWindow(hwnd); // so the menu closes when clicking elsewhere
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, hwnd, nullptr);
+    DestroyMenu(menu); // its submenu with it
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    run_tray_command(hwnd, cmd);
+}
+
+#ifndef NDEBUG
+// The menu as wm_test_tray writes it: "Show grab#1 | When the queue ends [*Do nothing#10 | Sleep#12] |
+// - | Quit#2" (* checked, ~ greyed, - a separator).
+std::string describe_menu(HMENU menu) {
+    std::string out;
+    const int n = GetMenuItemCount(menu);
+    for (int k = 0; k < n; ++k) {
+        std::array<wchar_t, 256> text{};
+        MENUITEMINFOW item{.cbSize = sizeof(MENUITEMINFOW),
+                           .fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_STRING | MIIM_SUBMENU,
+                           .fType = 0,
+                           .fState = 0,
+                           .wID = 0,
+                           .hSubMenu = nullptr,
+                           .hbmpChecked = nullptr,
+                           .hbmpUnchecked = nullptr,
+                           .dwItemData = 0,
+                           .dwTypeData = text.data(),
+                           .cch = static_cast<UINT>(text.size() - 1),
+                           .hbmpItem = nullptr};
+        if (!GetMenuItemInfoW(menu, static_cast<UINT>(k), TRUE, &item)) continue;
+        if (!out.empty()) out += " | ";
+        if ((item.fType & MFT_SEPARATOR) != 0) {
+            out += "-";
+            continue;
+        }
+        if ((item.fState & MFS_CHECKED) != 0) out += "*";
+        if ((item.fState & MFS_DISABLED) != 0) out += "~";
+        out += util::to_utf8(text.data());
+        if (item.hSubMenu != nullptr) out += " [" + describe_menu(item.hSubMenu) + "]";
+        else out += std::format("#{}", item.wID);
+    }
+    return out;
+}
+#endif
 
 LRESULT on_tray_event(HWND hwnd, WPARAM wparam, LPARAM lparam) {
     switch (LOWORD(lparam)) {
@@ -316,10 +565,35 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
     case wm_quit:
         quit(hwnd);
         return 0;
+    case wm_power_done: {
+        std::optional<PowerDone> done;
+        {
+            std::scoped_lock lock(g.power_mutex);
+            done = std::exchange(g.power_done, std::nullopt);
+        }
+        if (done) on_power_done(hwnd, done->action, done->acted, done->leave_after);
+        return 0;
+    }
+#ifndef NDEBUG
+    case wm_test_tray:
+        if (const auto& file = tray_test_file(); !file || file->empty()) return 0;
+        if (wparam == 0) {
+            HMENU menu = tray_menu();
+            tray_test_line("menu\t" + describe_menu(menu));
+            DestroyMenu(menu);
+        } else if (wparam != id_quit) {
+            run_tray_command(hwnd, static_cast<UINT>(wparam));
+        }
+        return 0;
+#endif
+    case WM_POWERBROADCAST:
+        // The PC is going to sleep, by anyone's hand: a queue-end countdown never acts late (3.15).
+        if (wparam == PBT_APMSUSPEND && g.app) g.app->suspending();
+        return TRUE;
     case WM_TIMER:
         if (wparam == timer_tray) {
-            refresh_tray_tip();
             if (g.app) g.app->tick();
+            refresh_tray_tip(); // after the tick: a countdown's seconds as they stand now
             // Again just past the next whole second, so a speed schedule's minute applies at once.
             SetTimer(hwnd, timer_tray, static_cast<UINT>(schedule::to_next_second().count()), nullptr);
         } else if (wparam == timer_flush) {
@@ -391,8 +665,11 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         return 0;
     // Logoff, shutdown, or an installer closing grab-gui through the Restart Manager
     // (ENDSESSION_CLOSEAPP): agree, then exit at once (quit). Running downloads stop where they
-    // are and keep their partial files; an installer update starts grab-gui again afterwards.
+    // are and keep their partial files; an installer update starts grab-gui again afterwards. Asked
+    // already, a queue-end choice and its countdown are dropped (3.15): nothing sleeps or hibernates the
+    // PC while another program holds up someone's restart or sign-out.
     case WM_QUERYENDSESSION:
+        if (g.app) g.app->session_ending();
         return TRUE;
     case WM_ENDSESSION:
         if (wparam) {
@@ -404,6 +681,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         KillTimer(hwnd, timer_tray);
         KillTimer(hwnd, timer_flush);
         KillTimer(hwnd, timer_exit);
+        follow_busy(false); // the keep-awake request released
         g.app.reset(); // joins the worker threads (told to stop by App::close) while the window still exists
         g.tray.remove();
         g.webview.close();
@@ -630,6 +908,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int show)
         if (g.hwnd != nullptr) apply_theme(g.hwnd);
     };
     host.webview_version = [] { return g.webview.browser_version(); };
+    // The queue's end (AFTER-DOWNLOAD.md part B), all on the UI thread: the act, keep-awake, the tray.
+    host.power = [](queue_end::Action a) {
+        if (g.hwnd != nullptr) on_power(g.hwnd, a);
+    };
+    host.busy_changed = [](bool busy) { follow_busy(busy); };
+    host.when_done = [](const gui::App::WhenDone& w) {
+        if (g.hwnd != nullptr) on_when_done(g.hwnd, w);
+    };
     g.app = std::make_unique<gui::App>(std::move(host), default_grab_config_path(),
                                        state_dir(default_grab_config_path()) / "gui.json");
 

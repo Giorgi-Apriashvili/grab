@@ -293,7 +293,7 @@ TEST_CASE("the tray: a change to a server's files keeps grab-gui working with it
     CHECK_FALSE(keeps_running(none));
     CHECK(quit_question(none).empty());
     // Downloads, as before.
-    const TrayStatus downloads{.running = 2, .queued = 0, .paused = 1, .bytes = 43, .total = 100, .unpacking = 0, .change = {}};
+    const TrayStatus downloads{.running = 2, .queued = 0, .paused = 1, .bytes = 43, .total = 100, .unpacking = 0, .retrying = 0, .change = {}};
     CHECK(tray_tip(downloads) == "grab: 2 downloading, 1 paused, 43%");
     CHECK(keeps_running(downloads));
     CHECK(quit_question(downloads) == "Downloads are still running or queued.\n\nCancel them and quit?");
@@ -301,11 +301,11 @@ TEST_CASE("the tray: a change to a server's files keeps grab-gui working with it
     CHECK(tray_notice(downloads).text ==
           "The downloads continue in the background, and grab closes when they finish. Click the grab icon to open it again.");
     // Paused ones alone keep nothing going.
-    const TrayStatus paused{.running = 0, .queued = 0, .paused = 3, .bytes = 0, .total = 0, .unpacking = 0, .change = {}};
+    const TrayStatus paused{.running = 0, .queued = 0, .paused = 3, .bytes = 0, .total = 0, .unpacking = 0, .retrying = 0, .change = {}};
     CHECK(tray_tip(paused) == "grab: 3 paused");
     CHECK_FALSE(keeps_running(paused));
     // A copy running after the downloads ended: grab stays until it ends, and says so.
-    const TrayStatus copying{.running = 0, .queued = 0, .paused = 0, .bytes = 0, .total = 0, .unpacking = 0, .change = "Copying holiday"};
+    const TrayStatus copying{.running = 0, .queued = 0, .paused = 0, .bytes = 0, .total = 0, .unpacking = 0, .retrying = 0, .change = "Copying holiday"};
     CHECK(keeps_running(copying));
     CHECK(tray_tip(copying) == "grab: copying holiday");
     CHECK(quit_question(copying) == "Copying holiday is still going.\n\nStop it and quit?");
@@ -313,7 +313,7 @@ TEST_CASE("the tray: a change to a server's files keeps grab-gui working with it
     CHECK(tray_notice(copying).text ==
           "Copying holiday continues in the background, and grab closes when it ends. Click the grab icon to open it again.");
     // Both.
-    const TrayStatus both{.running = 1, .queued = 2, .paused = 0, .bytes = 1, .total = 4, .unpacking = 0, .change = "Deleting tv"};
+    const TrayStatus both{.running = 1, .queued = 2, .paused = 0, .bytes = 1, .total = 4, .unpacking = 0, .retrying = 0, .change = "Deleting tv"};
     CHECK(keeps_running(both));
     CHECK(tray_tip(both) == "grab: 3 downloading, 25%; deleting tv");
     CHECK(quit_question(both) == "Downloads are still running or queued, and deleting tv is still going.\n\nStop them and quit?");
@@ -910,26 +910,84 @@ TEST_CASE("gui.json: Unpack archives and After unpacking are kept when not the d
 }
 
 TEST_CASE("the tray: an archive unpacking keeps grab-gui working with its window closed, and Quit asks first (AFTER-DOWNLOAD.md 3.8)") {
-    const TrayStatus one{.running = 0, .queued = 0, .paused = 0, .bytes = 0, .total = 0, .unpacking = 1, .change = {}};
+    const TrayStatus one{.running = 0, .queued = 0, .paused = 0, .bytes = 0, .total = 0, .unpacking = 1, .retrying = 0, .change = {}};
     CHECK(keeps_running(one));
     CHECK(tray_tip(one) == "grab: 1 unpacking");
     CHECK(quit_question(one) == "An archive is still unpacking.\n\nStop it and quit?");
     CHECK(tray_notice(one).title == "grab is still unpacking");
     CHECK(tray_notice(one).text ==
           "An archive is unpacking in the background, and grab closes when it is done. Click the grab icon to open it again.");
-    const TrayStatus two{.running = 0, .queued = 0, .paused = 2, .bytes = 0, .total = 0, .unpacking = 2, .change = {}};
+    const TrayStatus two{.running = 0, .queued = 0, .paused = 2, .bytes = 0, .total = 0, .unpacking = 2, .retrying = 0, .change = {}};
     CHECK(tray_tip(two) == "grab: 2 paused, 2 unpacking");
     CHECK(quit_question(two) == "2 archives are still unpacking.\n\nStop them and quit?");
-    const TrayStatus with{.running = 1, .queued = 0, .paused = 0, .bytes = 1, .total = 4, .unpacking = 1, .change = {}};
+    const TrayStatus with{.running = 1, .queued = 0, .paused = 0, .bytes = 1, .total = 4, .unpacking = 1, .retrying = 0, .change = {}};
     CHECK(tray_tip(with) == "grab: 1 downloading, 25%, 1 unpacking");
     CHECK(quit_question(with) == "Downloads are still running or queued, and an archive is unpacking.\n\nStop them and quit?");
     CHECK(tray_notice(with).title == "grab is still downloading");
-    const TrayStatus all{.running = 1, .queued = 0, .paused = 0, .bytes = 1, .total = 4, .unpacking = 3, .change = "Copying holiday"};
+    const TrayStatus all{.running = 1, .queued = 0, .paused = 0, .bytes = 1, .total = 4, .unpacking = 3, .retrying = 0, .change = "Copying holiday"};
     CHECK(quit_question(all) ==
           "Downloads are still running or queued, copying holiday is still going, and 3 archives are unpacking.\n\nStop them and quit?");
-    const TrayStatus change{.running = 0, .queued = 0, .paused = 0, .bytes = 0, .total = 0, .unpacking = 1, .change = "Copying holiday"};
+    const TrayStatus change{.running = 0, .queued = 0, .paused = 0, .bytes = 0, .total = 0, .unpacking = 1, .retrying = 0, .change = "Copying holiday"};
     CHECK(quit_question(change) == "Copying holiday is still going, and an archive is unpacking.\n\nStop them and quit?");
     CHECK(tray_tip(change) == "grab: 1 unpacking; copying holiday");
+}
+
+TEST_CASE("the tray: a failed transfer waiting to be tried again keeps grab-gui working with its window closed (AFTER-DOWNLOAD.md 3.20)") {
+    // The tray's leaving went by the transfers and unpacks alone, so a retry waiting was dropped when
+    // another row ended in the tray.
+    const TrayStatus one{.running = 0, .queued = 0, .paused = 0, .bytes = 0, .total = 0, .unpacking = 0, .retrying = 1, .change = {}};
+    CHECK(keeps_running(one));
+    CHECK(tray_tip(one) == "grab: 1 waiting to try again");
+    CHECK(quit_question(one) == "A failed download waits to be tried again by itself.\n\nQuit anyway?");
+    CHECK(tray_notice(one).title == "grab waits to try again");
+    CHECK(tray_notice(one).text ==
+          "A failed download is tried again in the background, and grab closes when it is done. Click the grab icon to open it again.");
+    const TrayStatus two{.running = 0, .queued = 0, .paused = 1, .bytes = 0, .total = 0, .unpacking = 0, .retrying = 2, .change = {}};
+    CHECK(tray_tip(two) == "grab: 1 paused, 2 waiting to try again");
+    CHECK(quit_question(two) == "2 failed downloads wait to be tried again by themselves.\n\nQuit anyway?");
+    CHECK(tray_notice(two).text.starts_with("2 failed downloads are tried again in the background"));
+    // With others running: the downloads' words, which count it among them.
+    const TrayStatus with{.running = 1, .queued = 0, .paused = 0, .bytes = 1, .total = 4, .unpacking = 0, .retrying = 1, .change = {}};
+    CHECK(keeps_running(with));
+    CHECK(tray_tip(with) == "grab: 1 downloading, 25%, 1 waiting to try again");
+    CHECK(quit_question(with) == "Downloads are still running or queued.\n\nCancel them and quit?");
+    CHECK(tray_notice(with).title == "grab is still downloading");
+    // Beside an unpack or a change, with none running or queued: the retry's own words.
+    const TrayStatus unpacking{.running = 0, .queued = 0, .paused = 0, .bytes = 0, .total = 0, .unpacking = 1, .retrying = 1, .change = {}};
+    CHECK(quit_question(unpacking) == "A failed download waits to be tried again, and an archive is unpacking.\n\nStop them and quit?");
+    CHECK(tray_notice(unpacking).text ==
+          "A failed download is tried again in the background, an archive is unpacking, and grab closes when it is done. Click "
+          "the grab icon to open it again.");
+    const TrayStatus changing{.running = 0, .queued = 0, .paused = 0, .bytes = 0, .total = 0, .unpacking = 0, .retrying = 2,
+                              .change = "Copying holiday"};
+    CHECK(quit_question(changing) == "2 failed downloads wait to be tried again, and copying holiday is still going.\n\nStop them and quit?");
+    CHECK(tray_notice(changing).title == "grab waits to try again");
+    CHECK(tray_notice(changing).text.starts_with("2 failed downloads are tried again in the background, copying holiday is still going, "));
+    // Running beside the retry and a change: the downloads' words.
+    const TrayStatus busy{.running = 1, .queued = 0, .paused = 0, .bytes = 1, .total = 4, .unpacking = 1, .retrying = 1,
+                          .change = "Copying holiday"};
+    CHECK(quit_question(busy) ==
+          "Downloads are still running or queued, copying holiday is still going, and an archive is unpacking.\n\nStop them and quit?");
+    CHECK(tray_notice(busy).title == "grab is still downloading");
+    // Paused rows still keep nothing going.
+    CHECK_FALSE(keeps_running(TrayStatus{.running = 0, .queued = 0, .paused = 4, .bytes = 0, .total = 0, .unpacking = 0, .retrying = 0,
+                                         .change = {}}));
+}
+
+TEST_CASE("gui.json: Keep the PC awake is on unless saved off (AFTER-DOWNLOAD.md decision 8)") {
+    CHECK(parse_gui_state("{}").keep_awake);
+    CHECK(GuiState{}.keep_awake);
+    CHECK(gui_state_to_json(GuiState{}).find("keepAwake") == std::string::npos);
+    GuiState s;
+    s.keep_awake = false;
+    const auto text = gui_state_to_json(s);
+    CHECK(text.find(R"("keepAwake":false)") != std::string::npos);
+    CHECK(parse_gui_state(text) == s);
+    CHECK(parse_gui_state(R"({"keepAwake":true})").keep_awake);
+    for (const char* odd : {R"({"keepAwake":"no"})", R"({"keepAwake":0})", R"({"keepAwake":null})"}) {
+        CAPTURE(odd);
+        CHECK(parse_gui_state(odd).keep_awake);
+    }
 }
 
 TEST_CASE("gui.json keeps All servers' Save to under '*' beside each server's (SAVETO.md 3.10)") {

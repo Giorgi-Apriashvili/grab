@@ -97,7 +97,9 @@ add_executable(grab_tests
     test_ssh_keys.cpp
     test_unpack_set.cpp
     test_unpack_rows.cpp
-    test_sfv.cpp)
+    test_sfv.cpp
+    test_queue_end.cpp
+    test_power.cpp)
 
 # OpenSSL's MD5 for the checks' own sums (test_ssh_hash.cpp, test_live_server.cpp,
 # test_live_upload.cpp, test_live_ops.cpp) and the local hash timing. libarchive's writer for the
@@ -118,6 +120,14 @@ if(WIN32)
 endif()
 
 add_test(NAME grab_tests COMMAND grab_tests)
+
+# No file under src/, tests/ or tools/ but the act's own file names a call that could put the PC to
+# sleep or shut it down, and nothing here names that file (AFTER-DOWNLOAD.md 3.18): a CMake script that
+# builds nothing (cmake/power_guard.cmake, outside these folders since it names them), run in CI with
+# the other tests. power-guard-catches is its own test: every name planted in a scratch tree is caught.
+add_test(NAME power-guard COMMAND "${CMAKE_COMMAND}" "-DROOT=${PROJECT_SOURCE_DIR}" -P "${PROJECT_SOURCE_DIR}/cmake/power_guard.cmake")
+add_test(NAME power-guard-catches COMMAND "${CMAKE_COMMAND}" -DSELF_TEST=ON "-DWORK=${CMAKE_CURRENT_BINARY_DIR}" -P
+                                          "${PROJECT_SOURCE_DIR}/cmake/power_guard.cmake")
 
 # The window's page logic (src/gui/ui) in a headless Microsoft Edge: tests/page/run_page_test.ps1
 # with PowerShell 7 (see tests/page/README.md). It builds nothing. Label "page": `ctest -L page`

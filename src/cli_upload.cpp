@@ -12,6 +12,7 @@
 #include "local_name.hpp"
 #include "local_walk.hpp"
 #include "log.hpp"
+#include "power.hpp"
 #include "process.hpp"
 #include "progress_line.hpp"
 #include "quote.hpp"
@@ -1027,6 +1028,9 @@ int run_upload(const Options& opts, const std::vector<fs::path>& locals, UploadS
     bool stopped = false;
     bool quit = false;
     std::size_t not_started = 0;
+    // Local\grab-busy while the picks upload (AFTER-DOWNLOAD.md 3.12): the window's queue end waits.
+    power::BusyMark busy;
+    busy.hold(true);
     for (std::size_t k = 0; k < total;) {
         const auto& p = check.items[k];
         const std::string local = util::path_to_utf8(p.source);

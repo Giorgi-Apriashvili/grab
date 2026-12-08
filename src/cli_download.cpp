@@ -13,6 +13,7 @@
 #include "limit_mark.hpp"
 #include "local_name.hpp"
 #include "log.hpp"
+#include "power.hpp"
 #include "process.hpp"
 #include "progress_line.hpp"
 #include "quote.hpp"
@@ -29,6 +30,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <expected>
 #include <format>
 #include <iostream>
 #include <map>
@@ -75,11 +77,23 @@ struct Session {
     // What the pick's end line in grab's log says beside how it ended (log.hpp): the failure's
     // words as stderr had them, or what verifying found.
     std::string* said = nullptr;
+    // Local\grab-busy while the picks transfer (AFTER-DOWNLOAD.md 3.12), let go while a question waits.
+    power::BusyMark* busy = nullptr;
 };
 
 // Keeps `text` for the log's end line of the pick being fetched.
 void say(const Session& s, std::string text) {
     if (s.said != nullptr) *s.said = std::move(text);
+}
+
+// The existing-file question during the transfers: Local\grab-busy let go while it waits for an answer
+// (decision 5: a row waiting for an answer doesn't hold the window's queue end), held again after.
+std::expected<Answer, int> ask_existing(const Session& s, const std::vector<ExistingFile>& files, std::size_t count) {
+    const bool held = s.busy != nullptr && s.busy->held();
+    if (held) s.busy->hold(false);
+    auto answer = choose_existing(s.opts, files, count, s.several);
+    if (held) s.busy->hold(true);
+    return answer;
 }
 
 // What a verification of download `id` needs from the session.
@@ -144,7 +158,7 @@ int fetch_file(const Session& s, const std::string& path, int id, std::filesyste
             s.line.clear();
             const ExistingFile f{util::path_to_utf8(target.filename()), target, result.size,
                                  util::parse_rfc3339_seconds(result.modtime)};
-            const auto answer = choose_existing(s.opts, {f}, 1, s.several);
+            const auto answer = ask_existing(s, {f}, 1);
             if (!answer) return answer.error();
             choice = answer->choice;
             if (answer->for_all) *s.for_rest = choice;
@@ -332,7 +346,7 @@ int fetch_folder(const Session& s, const std::string& path, int id, const PickDe
                 if (files.size() == 10) break;
                 files.push_back({folder_name + "/" + c.path, c.local, c.size, util::parse_rfc3339_seconds(c.modtime)});
             }
-            const auto answer = choose_existing(s.opts, files, found.size(), s.several);
+            const auto answer = ask_existing(s, files, found.size());
             if (!answer) return answer.error();
             job.existing = answer->choice;
             if (answer->for_all) *s.for_rest = answer->choice;
@@ -586,6 +600,9 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
     std::map<std::string, existing::Choice> answered;
     std::optional<existing::Choice> for_rest = opts.existing;
     std::string logged; // of the pick being fetched, for the log's end line
+    // Local\grab-busy while the picks download (AFTER-DOWNLOAD.md 3.12), held from the loop below: the
+    // window's queue end waits for this run, as this run's own end will wait for the window's (chunk 5).
+    power::BusyMark busy;
     Session s{.ctx = ctx,
               .opts = opts,
               .line = line,
@@ -600,7 +617,8 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
               .several = paths.size() > 1,
               .pool = nullptr,
               .mapping = engine::mapping(ctx),
-              .said = &logged};
+              .said = &logged,
+              .busy = &busy};
     if (opts.verbose) {
         s.trace = [&line](const std::vector<std::string>& argv) { line.message("+ " + quote::display_cmdline(argv)); };
         std::println(stderr, "grab: {}", run.start_text());
@@ -696,6 +714,7 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
             return tally;
         }
     }
+    if (!opts.dry_run) busy.hold(true);
     for (std::size_t i = 0; i < total; ++i) {
         const std::string& path = paths[i];
         const int id = static_cast<int>(i) + 1;
