@@ -2,6 +2,8 @@
 #include <doctest/doctest.h>
 
 #include <filesystem>
+#include <ios>
+#include <iostream>
 #include <string>
 
 #ifdef _WIN32
@@ -64,6 +66,9 @@ int main(int argc, char** argv) {
     unsetenv("GRAB_CONFIG");
     unsetenv("GRAB_ENGINE");
 #endif
+    // doctest's lines go out as they are written: a run whose output goes to a file and is killed
+    // for hanging (tests/run_shards.ps1) still shows every case that ended, so the next one hung.
+    std::cout << std::unitbuf;
     doctest::Context context(argc, argv);
     const int result = context.run();
     std::filesystem::remove_all(home, ec);

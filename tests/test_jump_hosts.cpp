@@ -51,7 +51,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -690,17 +689,15 @@ TEST_CASE("jump hosts: a jump-only server's Test logs in and stops there (decisi
     test::make_key(*keygen, s.dir / "host", {"-t", "ed25519"}, "");
     test::make_key(*keygen, s.dir / "user", {"-t", "ed25519"}, "");
     REQUIRE(util::write_file_atomic(s.dir / "authorized_keys", util::read_file(s.dir / "user.pub").value_or("")));
-    const int port = test::free_port();
-    REQUIRE(port > 0);
     std::optional<test::RcloneServe> served;
     served.emplace(*rclone,
-                   std::vector<std::string>{"serve", "sftp", util::path_to_utf8(s.dir / "served"), "--addr",
-                                            std::format("127.0.0.1:{}", port), "--key", util::path_to_utf8(s.dir / "host"),
-                                            "--authorized-keys", util::path_to_utf8(s.dir / "authorized_keys"), "--config",
-                                            "NUL"},
+                   std::vector<std::string>{"serve", "sftp", util::path_to_utf8(s.dir / "served"), "--addr", "127.0.0.1:0",
+                                            "--key", util::path_to_utf8(s.dir / "host"), "--authorized-keys",
+                                            util::path_to_utf8(s.dir / "authorized_keys"), "--config", "NUL"},
                    s.dir);
     REQUIRE(served->started());
-    for (int i = 0; i < 150 && !test::answers(port); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const int port = test::listening_port(s.dir / "serve.log");
+    REQUIRE_MESSAGE(port > 0, util::read_file(s.dir / "serve.log").value_or(""));
     REQUIRE(test::answers(port));
     const auto pub = util::split(util::trim(util::read_file(s.dir / "host.pub").value_or("")), ' ');
     REQUIRE(pub.size() >= 2);

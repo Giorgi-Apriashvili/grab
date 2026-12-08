@@ -51,7 +51,11 @@ TEST_CASE("the drive of a folder that may not exist yet") {
     const auto missing = base / "not" / "made" / "yet";
     CHECK(space::drive_of(missing) == space::drive_of(base)); // from the nearest folder there is
     CHECK(space::free_bytes(missing).has_value());
-    CHECK(space::free_bytes(missing) == space::free_bytes(base));
+    // Anything else writing to the drive (other test processes, a build) changes its free space
+    // between two reads: the same drive's numbers agree on some pair of reads close together.
+    bool same = false;
+    for (int i = 0; i < 1000 && !same; ++i) same = space::free_bytes(missing) == space::free_bytes(base);
+    CHECK(same);
 #ifdef _WIN32
     CHECK(space::drive_of(std::filesystem::path(L"C:\\Windows\\no\\such\\folder")) == "C:");
 #endif

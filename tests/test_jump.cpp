@@ -1165,16 +1165,14 @@ struct ServeSftp {
         test::make_key(*keygen, dir / "host", {"-t", "ed25519"}, "");
         test::make_key(*keygen, dir / "user", {"-t", "ed25519"}, "");
         REQUIRE(util::write_file_atomic(dir / "authorized_keys", util::read_file(dir / "user.pub").value_or("")));
-        port = test::free_port();
-        REQUIRE(port > 0);
         server.emplace(*rclone,
-                       std::vector<std::string>{"serve", "sftp", util::path_to_utf8(dir / "served"), "--addr",
-                                                std::format("127.0.0.1:{}", port), "--key", util::path_to_utf8(dir / "host"),
-                                                "--authorized-keys", util::path_to_utf8(dir / "authorized_keys"),
-                                                "--config", "NUL"},
+                       std::vector<std::string>{"serve", "sftp", util::path_to_utf8(dir / "served"), "--addr", "127.0.0.1:0",
+                                                "--key", util::path_to_utf8(dir / "host"), "--authorized-keys",
+                                                util::path_to_utf8(dir / "authorized_keys"), "--config", "NUL"},
                        dir);
         REQUIRE(server->started());
-        for (int i = 0; i < 150 && !test::answers(port); ++i) std::this_thread::sleep_for(100ms);
+        port = test::listening_port(dir / "serve.log");
+        REQUIRE_MESSAGE(port > 0, util::read_file(dir / "serve.log").value_or(""));
         REQUIRE_MESSAGE(test::answers(port), util::read_file(dir / "serve.log").value_or(""));
         const auto pub = util::split(util::trim(util::read_file(dir / "host.pub").value_or("")), ' ');
         REQUIRE(pub.size() >= 2);

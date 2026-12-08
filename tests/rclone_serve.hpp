@@ -14,9 +14,14 @@
 
 #include <windows.h> // IWYU pragma: keep (umbrella header for the Win32 API)
 
+#include <charconv>
+#include <chrono>
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 namespace grab::test {
@@ -28,25 +33,32 @@ inline std::optional<std::filesystem::path> ssh_keygen() {
     return keygen;
 }
 
-// A port on 127.0.0.1 nothing listens on now.
-inline int free_port() {
-    WSADATA wsa{};
-    WSAStartup(MAKEWORD(2, 2), &wsa);
-    SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    sockaddr_in at{};
-    at.sin_family = AF_INET;
-    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    int length = sizeof(at);
-    int port = 0;
-    if (::bind(s, reinterpret_cast<const sockaddr*>(&at), sizeof(at)) == 0 &&
-        ::getsockname(s, reinterpret_cast<sockaddr*>(&at), &length) == 0) {
-        port = ntohs(at.sin_port);
+// The port `rclone serve sftp --addr 127.0.0.1:0` listens on, from its log's line once it does
+// ("SFTP server listening on 127.0.0.1:PORT"); 0 when 15 s go by without it. The listener's own
+// bind picks the port, so no other process (another grab_tests beside this one, as
+// tests/run_shards.ps1 runs them) can take it between a pick and the bind.
+inline int listening_port(const std::filesystem::path& log) {
+    constexpr std::string_view said = "SFTP server listening on 127.0.0.1:";
+    for (int i = 0; i < 150; ++i) {
+        const std::string text = util::read_file(log).value_or("");
+        if (const auto at = text.find(said); at != std::string::npos) {
+            const char* begin = text.data() + at + said.size();
+            const char* end = text.data() + text.size();
+            int port = 0;
+            const auto [stop, ec] = std::from_chars(begin, end, port);
+            // The whole line: a read while rclone writes it may end inside the number.
+            if (ec == std::errc{} && stop != begin && stop != end && (*stop == '\r' || *stop == '\n') && port > 0) {
+                return port;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    closesocket(s);
-    return port;
+    return 0;
 }
 
 inline bool answers(int port) {
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa); // counted: this case may be the process's first to use sockets
     SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     sockaddr_in at{};
     at.sin_family = AF_INET;

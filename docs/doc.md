@@ -110,6 +110,16 @@ page in a headless Microsoft Edge with PowerShell 7 and build nothing
 leaves them out). CTest skips them when Edge or pwsh is missing; see
 [tests/page/README.md](../tests/page/README.md).
 
+For a quicker local run, `pwsh -File tests/run_shards.ps1` runs `build\clang-cl-debug`'s
+`grab_tests.exe` as 16 processes at once (about 35 s instead of 8 minutes; `-Exe` names another
+build's, `-Shards` another count, and doctest filters such as `'-tc=*proxy*'` are passed on), each
+with an APPDATA, LOCALAPPDATA and TEMP of its own, and the cases in the same order as a serial run.
+It fails when a case fails, a process crashes or hangs (`-Timeout`, in minutes: 5 with 4 processes
+or more, else 15), or the cases run don't add up to the suite, and it keeps each case's time next
+to the exe to balance the next run. A case that can't share the machine goes in the doctest
+suite `serial` (`* doctest::test_suite("serial")`, saying why), which runs alone afterwards. It won't
+run with `GRAB_TEST_*` set: the live cases log in to real servers. CI still runs the suite whole.
+
 In VS Code the CMake Tools extension picks up `CMakePresets.json`; clangd reads
 `build/clang-cl-debug/compile_commands.json`; `launch.json` has a CodeLLDB dry-run config.
 

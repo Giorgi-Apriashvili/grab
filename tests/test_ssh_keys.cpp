@@ -21,7 +21,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -30,7 +29,7 @@
 
 using namespace grab;
 using test::answers;
-using test::free_port;
+using test::listening_port;
 using test::make_key;
 using test::ssh_keygen;
 using Server = test::RcloneServe;
@@ -80,18 +79,16 @@ TEST_CASE("ssh: a key kept in grab's store logs in from memory, with and without
     }
     REQUIRE(util::write_file_atomic(dir / "authorized_keys", authorized));
 
-    const int port = free_port();
-    REQUIRE(port > 0);
     // Stopped before the folder goes (it holds its log open).
     std::optional<Server> server;
     server.emplace(*rclone,
-                   std::vector<std::string>{"serve", "sftp", util::path_to_utf8(dir / "served"), "--addr",
-                                            std::format("127.0.0.1:{}", port), "--key", util::path_to_utf8(dir / "host"),
-                                            "--authorized-keys", util::path_to_utf8(dir / "authorized_keys"), "--config",
-                                            "NUL"},
+                   std::vector<std::string>{"serve", "sftp", util::path_to_utf8(dir / "served"), "--addr", "127.0.0.1:0",
+                                            "--key", util::path_to_utf8(dir / "host"), "--authorized-keys",
+                                            util::path_to_utf8(dir / "authorized_keys"), "--config", "NUL"},
                    dir);
     REQUIRE(server->started());
-    for (int i = 0; i < 150 && !answers(port); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const int port = listening_port(dir / "serve.log");
+    REQUIRE_MESSAGE(port > 0, util::read_file(dir / "serve.log").value_or(""));
     REQUIRE_MESSAGE(answers(port), util::read_file(dir / "serve.log").value_or(""));
     // Its host key pinned, as Trust would.
     const auto host_pub = util::split(util::trim(util::read_file(dir / "host.pub").value_or("")), ' ');
@@ -155,17 +152,15 @@ TEST_CASE("ssh: Trust's scan, a key login and SFTP through SOCKS5 and HTTP proxi
     make_key(*keygen, dir / "host", {"-t", "ed25519"}, "");
     make_key(*keygen, dir / "user", {"-t", "ed25519"}, "");
     REQUIRE(util::write_file_atomic(dir / "authorized_keys", util::read_file(dir / "user.pub").value_or("")));
-    const int port = free_port();
-    REQUIRE(port > 0);
     std::optional<Server> server;
     server.emplace(*rclone,
-                   std::vector<std::string>{"serve", "sftp", util::path_to_utf8(dir / "served"), "--addr",
-                                            std::format("127.0.0.1:{}", port), "--key", util::path_to_utf8(dir / "host"),
-                                            "--authorized-keys", util::path_to_utf8(dir / "authorized_keys"), "--config",
-                                            "NUL"},
+                   std::vector<std::string>{"serve", "sftp", util::path_to_utf8(dir / "served"), "--addr", "127.0.0.1:0",
+                                            "--key", util::path_to_utf8(dir / "host"), "--authorized-keys",
+                                            util::path_to_utf8(dir / "authorized_keys"), "--config", "NUL"},
                    dir);
     REQUIRE(server->started());
-    for (int i = 0; i < 150 && !answers(port); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const int port = listening_port(dir / "serve.log");
+    REQUIRE_MESSAGE(port > 0, util::read_file(dir / "serve.log").value_or(""));
     REQUIRE_MESSAGE(answers(port), util::read_file(dir / "serve.log").value_or(""));
     const auto host_pub = util::split(util::trim(util::read_file(dir / "host.pub").value_or("")), ' ');
     REQUIRE(host_pub.size() >= 2);
