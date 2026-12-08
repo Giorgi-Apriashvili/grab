@@ -27,6 +27,8 @@
 #include "speed.hpp"
 #include "ssh_pool.hpp"
 #include "ssh_read.hpp"
+#include "unpack_rows.hpp"
+#include "unpack_write.hpp"
 #include "update.hpp"
 #include "upload_check.hpp"
 #include "upload_existing.hpp"
@@ -80,6 +82,11 @@ public:
         // UI thread: the WebView2 Runtime the page runs on ("131.0.2903.86"), for Settings → About;
         // empty when it isn't known.
         std::function<std::string()> webview_version;
+        // Any thread: the unpack a download's "Downloaded" waited for ended (AFTER-DOWNLOAD.md 3.8):
+        // the notification instead (unpack_rows::notice: "Downloaded and unpacked", or "Downloaded;
+        // not unpacked" and why). An empty title: the last unpack waiting or running ended, with
+        // nothing to tell (the tray's leaving goes by it, as by a download's end).
+        std::function<void(const std::string& title, const std::string& text, bool ok)> on_unpacked;
     };
 
     App(Host host, std::filesystem::path config_path, std::filesystem::path state_path);
@@ -277,6 +284,39 @@ private:
         std::string folder = {};
     };
 
+    // An archive set downloads bring (AFTER-DOWNLOAD.md 3.3, 3.8; app_unpack.cpp): where it is, the
+    // rows that bring it, its state as they show it. Shared by those rows (Item::sets) and the
+    // window's list of sets (unpack_sets_), all under mutex_.
+    struct UnpackSet {
+        std::filesystem::path root; // the folder `first` is below: a folder row's own folder, a file row's dest
+        std::string first;          // its first part's path below `root`, '/' between folders
+        bool folder_row = false;    // a folder download's (its parts are the folder's files), else file rows'
+        std::vector<int> rows;      // the rows that bring it: its folder row, or the file rows of its parts
+        // The set as last found, and each part's file there: a file row's id, or a folder's file
+        // index (-1: none), and whether it was on disk; so a change to a row decides it again
+        // without the disk (review_sets). Empty until found (a set restored from queue.json).
+        unpack_set::Set set;
+        std::vector<int> refs;
+        std::vector<bool> on_disk;
+        // File rows still bringing an .sfv to its folder when it was found: it waits for them (their
+        // names may tell of more parts), and review_sets lets it go when they end otherwise.
+        std::vector<int> sfv_rows;
+        unpack_rows::SetView view; // its state and what its rows show
+        std::uint64_t turn = 0;    // when it became ready: the unpack queue's order (FIFO)
+        bool asked = false;        // the row menu's Unpack: unpacked whatever grab's own rules say (queue.json "asked")
+        // Waiting for its turn or unpacking when an update's restart was marked: it goes on by itself
+        // after the restart (queue.json "resume"), as the downloads marked so do.
+        bool resume = false;
+        bool dropped = false;      // cancelled because a part's download was: waits again after its Retry
+        // The answer to its question about files already there, and the question's files.
+        existing::Choice existing = existing::Choice::ask;
+        std::vector<Asked> ask;
+        std::size_t ask_count = 0;
+        // While its child runs: why it is being stopped, and the stop.
+        StopReason stop_reason = StopReason::none;
+        std::stop_source stop;
+    };
+
     // A download, or an upload (UPLOADS.md 5.10): both share the queue, its ids, its order and the
     // server's connection budget. An upload's `remote` is its server, `path` where it goes there
     // (grab's form), `source` the local file or folder it sends, `into` the server folder it goes
@@ -390,6 +430,25 @@ private:
         // answered (auto_retry::End::reached). Set by a folder's run, read when it ends.
         bool reached = false;
         bool fake = false; // debug builds: GRAB_TEST_FAKE_FOLDER's folder, whose files advance by themselves
+        // Unpacking (AFTER-DOWNLOAD.md, chunk 2; downloads only). Whether its sets unpack: the switch
+        // when it was added, or the row menu's Unpack and Don't unpack (queue.json "unpack").
+        bool unpack_wanted = false;
+        // A file download whose last run fetched its file, not "already there" (queue.json "fetched"),
+        // and whether it ended with the server's file at its name (queue.json "servers"): not a Skip
+        // that kept the user's own file, nor a Keep-both copy under another name. Only such a file
+        // counts as grab's own (3.3), and only it is ever removed or deleted.
+        bool fetched = false;
+        bool servers = false;
+        // Its download ended, and its sets are still being found (unpack_after): the tray counts it as
+        // running meanwhile, so nothing sees an idle queue between a download's end and its unpack.
+        bool ending = false;
+        // The archive sets it brings, and whether its "Downloaded" notification waits for them (3.8).
+        std::vector<std::shared_ptr<UnpackSet>> sets;
+        bool notice_waits = false;
+        // A file download whose set unpacked: what Show selects (the one file, or the folder or file
+        // the archive's files went into), and what Open opens when it isn't a file (Item::finished is
+        // the one file then).
+        std::filesystem::path unpacked;
     };
 
     void post(const json::Value& message) const;
@@ -570,6 +629,8 @@ private:
     // A finished folder download's own folder in Explorer, "openDir" {id} ("openFolder" shows a
     // download selected in the folder it went to).
     void open_dir(int id);
+    // Explorer on `dir` itself, or why not in the Downloads head (open_dir, and an unpacked set's folder).
+    void open_folder(const std::filesystem::path& dir);
     // A short note in the Downloads head (the page's dlNote): why a file didn't open.
     void post_downloads_note(const std::string& text) const;
     void clear_finished();
@@ -795,6 +856,64 @@ private:
     // and what uploads left on servers. Under mutex_ it copies only compact data (each file's
     // state in a few bytes, the names from Item::names); the text is made after.
     void save_queue() const;
+
+    // ---- unpacking after download (app_unpack.cpp; AFTER-DOWNLOAD.md, chunk 2) ----
+    // The files a row's sets are looked for among: a folder row's tree (its local names), a file
+    // row's folder on disk with the files the list's file rows bring there; each with how its
+    // download stands, the .sfv files' names read. Takes mutex_ for the rows only; nullopt: no
+    // such download row.
+    struct Gathered {
+        std::filesystem::path root;
+        std::vector<unpack_rows::Entry> entries;
+        bool folder_row = false;
+        local::Mapping mapping;   // the row's (3.3: the download that completed the set decides)
+        bool dir_is_dest = false; // a save-to rule's own folder: a set at its top unpacks as a lone one
+        std::string target_name;  // a file row's file, as Entry::path names it
+    };
+    [[nodiscard]] std::optional<Gathered> gather(int id);
+    // A download ended (worker thread, after Verify): its sets found and decided (a done row, or a
+    // folder that failed with some sets whole) when it unpacks, else the sets it is part of decided
+    // again. Whether its "Downloaded" notification waits for an unpack now queued.
+    bool unpack_after(const std::shared_ptr<Item>& item);
+    // Row `id`'s sets from its files and the disk (gather), each decided (unpack_rows::decide) and
+    // queued when ready; `asked`: the row menu's Unpack (a set ended or left alone is decided again,
+    // whatever grab's own rules say); `restoring`: grab starting again, when a set found ready only
+    // waits (unpack_rows::back_after_restart). Not under mutex_.
+    void find_sets(int id, bool asked, bool restoring);
+    // Caller holds mutex_: how download `i` stands for the sets it brings parts of (3.3's table).
+    [[nodiscard]] unpack_rows::Row download_row(const Item& i) const;
+    // Caller holds mutex_: the sets waiting for parts (or dropped by a part's cancel) decided again by
+    // their rows as they are now (3.3's table), without the disk. A file rows' set whose rows all
+    // ended done goes to its turn; a folder's only from the folder's end (find_sets).
+    void review_sets();
+    // Caller holds mutex_: `set` in its new state, as `d` says.
+    void apply_decision(UnpackSet& set, const unpack_rows::Decision& d);
+    // Caller holds mutex_: a row's sets paused (Pause) or cancelled (Cancel) as 3.8 says: waiting for
+    // their turn, or unpacking (the child is stopped, its work folder removed), and on Cancel also
+    // waiting for parts or paused.
+    void stop_sets(Item& item, StopReason reason);
+    // The unpacker thread: one set at a time, the oldest ready first (3.4).
+    void run_unpacks(const std::stop_token& stop);
+    void run_unpack(const std::shared_ptr<UnpackSet>& set, const std::stop_token& stop);
+    // Caller holds mutex_: `set`'s rows whose notification waited and whose sets are all over now.
+    struct NoticeDue {
+        std::string name;
+        std::vector<unpack_rows::SetView> sets;
+    };
+    std::vector<NoticeDue> notices_due();
+    void send_notices(const std::vector<NoticeDue>& due) const;
+    // "unpack" {ids} (Unpack, Unpack again, Retry unpack) and "noUnpack" {ids} (Don't unpack).
+    void unpack_items(const json::Value& msg, bool on);
+    // The row's sets as it shows them, by Item::sets' order: whether each asks the clash question,
+    // and the set ahead of one waiting for its turn. Caller holds mutex_.
+    [[nodiscard]] std::vector<unpack_rows::SetView> unpack_views(const Item& item) const;
+    // The row's "unpack" for the page (unpack_rows::row_json, with a clash question's `ask`); caller
+    // holds mutex_.
+    [[nodiscard]] json::Value unpack_json(const Item& item) const;
+    // The set of `root`/`first`, made (and listed in unpack_sets_) when there is none. Caller holds mutex_.
+    std::shared_ptr<UnpackSet> set_at(const std::filesystem::path& root, const std::string& first, bool folder_row);
+    // Caller holds mutex_: `set` is one of row `item`'s.
+    static void attach(Item& item, const std::shared_ptr<UnpackSet>& set);
 
     // ---- uploads (app_upload.cpp; UPLOADS.md 5.10) ----
     // "Upload files here…" / "Upload folder here…" in Browse: the file dialog (UI thread), then the
@@ -1241,7 +1360,15 @@ private:
     std::vector<std::shared_ptr<FilesTask>> files_tasks_;
     std::filesystem::path last_upload_dir_; // UI thread: where the upload dialog last picked from
 
-    std::jthread saver_; // ends after workers_: the saves they asked for are made, the last at its stop
+    // Unpacking (app_unpack.cpp): every set a row brings, the next turn's number (all under mutex_);
+    // the unpacker, which runs one child at a time, is below with the other threads.
+    std::vector<std::shared_ptr<UnpackSet>> unpack_sets_;
+    std::uint64_t next_turn_ = 1;
+    std::condition_variable_any unpack_wake_;
+    std::atomic<unpack::Fate> after_unpack_{unpack::Fate::keep}; // GuiState::after_unpack, for the unpacker
+
+    std::jthread saver_; // ends after workers_ and unpacker_: the saves they asked for are made, the last at its stop
+    std::jthread unpacker_; // ends before saver_: what its last set came to is in the saver's last save
     std::vector<std::jthread> workers_; // last member: stopped and joined first
 };
 

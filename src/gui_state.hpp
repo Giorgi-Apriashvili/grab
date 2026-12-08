@@ -138,6 +138,13 @@ struct GuiState {
     bool browse_live = false;
     std::string date_format = "iso";
     std::string size_format = "iec";
+    // Settings → Transfers → After download (AFTER-DOWNLOAD.md 3.10): unpack the archive sets a
+    // download brings (gui.json's "unpack", off after the update: decision 4), and what happens to
+    // their archives after a good unpack ("afterUnpack": "keep", "recycle" or "delete", unpack::
+    // parse_fate's words; decision 3 keeps them). Each written only when not the default, as the
+    // theme: an older grab ignores them, and saving its settings drops them.
+    bool unpack = false;
+    std::string after_unpack = "keep";
     bool operator==(const GuiState&) const = default;
 };
 
@@ -156,21 +163,25 @@ struct GuiState {
 [[nodiscard]] bool theme_is_dark(std::string_view theme, bool windows_dark);
 
 // What the tray icon follows: the downloads and uploads running, queued and paused, the bytes done
-// of the known sizes of those running and queued, and a change to a server's files from Browse still
-// going, by its words ("Copying holiday"; empty: none).
+// of the known sizes of those running and queued, the archive sets waiting for their turn to unpack
+// or unpacking (AFTER-DOWNLOAD.md 3.12), and a change to a server's files from Browse still going,
+// by its words ("Copying holiday"; empty: none).
 struct TrayStatus {
     int running = 0;
     int queued = 0;
     int paused = 0;
     std::uint64_t bytes = 0;
     std::uint64_t total = 0;
+    int unpacking = 0;
     std::string change;
 };
 // The tray icon's tooltip: "grab", "grab: 2 downloading, 1 paused, 43%", "grab: copying holiday",
-// "grab: 2 downloading, 43%; copying holiday".
+// "grab: 2 downloading, 43%; copying holiday", "grab: 1 unpacking", "grab: 2 downloading, 43%, 1
+// unpacking".
 [[nodiscard]] std::string tray_tip(const TrayStatus& s);
 // Whether grab-gui keeps working with its window closed (hidden in the tray, leaving by itself once
-// this turns false): downloads or uploads running or queued, or a change still going.
+// this turns false): downloads or uploads running or queued, an archive set waiting for its turn to
+// unpack or unpacking, or a change still going.
 [[nodiscard]] bool keeps_running(const TrayStatus& s);
 // The tray's Quit asks this first while something keeps grab-gui running (empty: nothing does).
 [[nodiscard]] std::string quit_question(const TrayStatus& s);
@@ -259,6 +270,38 @@ struct SavedDownload {
     // The folder of the save-to rule that chose `dest`, for showing ("rule", since 0.30, written
     // only when set); "" Save to or Download to….
     std::string rule = {};
+    // Unpacking (AFTER-DOWNLOAD.md 3.9), each written only when set, since 0.31. An older grab reads
+    // such a row as an unfinished download that comes back paused: its Resume finds the files there
+    // ("already there, nothing fetched") and ends done, without unpacking.
+    //   unpack       the row unpacks its sets (Item::unpack_wanted: the switch at enqueue, or Unpack;
+    //                "Don't unpack" clears it)
+    //   fetched      a file row's download fetched its file (a folder's files have their own mark)
+    //   servers      a file row's download ended with the server's file at its name (not a Skip
+    //                that kept the user's own, nor a Keep-both copy): only such a part is grab's own
+    //   verified     a file row's Verify proved its file the server's (a damaged part stays, 3.7)
+    //   done         its download ended done: it is saved for its sets, and comes back done
+    //   unpackSets   [{first, state, error?, existing?, archives?, asked?, resume?}]: each set of the
+    //                row with a state, `first` its first part's path below the row's folder ('/'),
+    //                `state` unpack_rows::saved_name's word, `error` its message, `existing` the answer
+    //                to its clash question when one was given, `archives` "kept" or "gone" after a
+    //                good unpack, `asked` the menu's Unpack asked for it, `resume` it goes on by
+    //                itself after an update's restart
+    bool unpack = false;
+    bool fetched = false;
+    bool servers = false;
+    bool verified = false;
+    bool done = false;
+    struct UnpackSet {
+        std::string first;
+        std::string state;
+        std::string error = {};
+        std::string existing = {};
+        std::string archives = {};
+        bool asked = false;
+        bool resume = false;
+        bool operator==(const UnpackSet&) const = default;
+    };
+    std::vector<UnpackSet> unpack_sets = {};
     bool operator==(const SavedDownload&) const = default;
 };
 

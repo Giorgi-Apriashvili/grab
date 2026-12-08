@@ -293,7 +293,7 @@ TEST_CASE("the tray: a change to a server's files keeps grab-gui working with it
     CHECK_FALSE(keeps_running(none));
     CHECK(quit_question(none).empty());
     // Downloads, as before.
-    const TrayStatus downloads{.running = 2, .queued = 0, .paused = 1, .bytes = 43, .total = 100, .change = {}};
+    const TrayStatus downloads{.running = 2, .queued = 0, .paused = 1, .bytes = 43, .total = 100, .unpacking = 0, .change = {}};
     CHECK(tray_tip(downloads) == "grab: 2 downloading, 1 paused, 43%");
     CHECK(keeps_running(downloads));
     CHECK(quit_question(downloads) == "Downloads are still running or queued.\n\nCancel them and quit?");
@@ -301,11 +301,11 @@ TEST_CASE("the tray: a change to a server's files keeps grab-gui working with it
     CHECK(tray_notice(downloads).text ==
           "The downloads continue in the background, and grab closes when they finish. Click the grab icon to open it again.");
     // Paused ones alone keep nothing going.
-    const TrayStatus paused{.running = 0, .queued = 0, .paused = 3, .bytes = 0, .total = 0, .change = {}};
+    const TrayStatus paused{.running = 0, .queued = 0, .paused = 3, .bytes = 0, .total = 0, .unpacking = 0, .change = {}};
     CHECK(tray_tip(paused) == "grab: 3 paused");
     CHECK_FALSE(keeps_running(paused));
     // A copy running after the downloads ended: grab stays until it ends, and says so.
-    const TrayStatus copying{.running = 0, .queued = 0, .paused = 0, .bytes = 0, .total = 0, .change = "Copying holiday"};
+    const TrayStatus copying{.running = 0, .queued = 0, .paused = 0, .bytes = 0, .total = 0, .unpacking = 0, .change = "Copying holiday"};
     CHECK(keeps_running(copying));
     CHECK(tray_tip(copying) == "grab: copying holiday");
     CHECK(quit_question(copying) == "Copying holiday is still going.\n\nStop it and quit?");
@@ -313,7 +313,7 @@ TEST_CASE("the tray: a change to a server's files keeps grab-gui working with it
     CHECK(tray_notice(copying).text ==
           "Copying holiday continues in the background, and grab closes when it ends. Click the grab icon to open it again.");
     // Both.
-    const TrayStatus both{.running = 1, .queued = 2, .paused = 0, .bytes = 1, .total = 4, .change = "Deleting tv"};
+    const TrayStatus both{.running = 1, .queued = 2, .paused = 0, .bytes = 1, .total = 4, .unpacking = 0, .change = "Deleting tv"};
     CHECK(keeps_running(both));
     CHECK(tray_tip(both) == "grab: 3 downloading, 25%; deleting tv");
     CHECK(quit_question(both) == "Downloads are still running or queued, and deleting tv is still going.\n\nStop them and quit?");
@@ -715,7 +715,13 @@ TEST_CASE("unfinished uploads and what they left on servers round-trip through u
                                                              .expanded = {},
                                                              .name_replace = {},
                                                              .dir_is_dest = false,
-                                                             .rule = {}}};
+                                                             .rule = {},
+                                                             .unpack = false,
+                                                             .fetched = false,
+                                                             .servers = false,
+                                                             .verified = false,
+                                                             .done = false,
+                                                             .unpack_sets = {}}};
     CHECK(queue_to_json(downloads) ==
           R"([{"remote":"Main","mode":"file","path":"/a.mkv","name":"a.mkv","dest":"E:\\TV","total":5,"priority":"normal"}])");
 }
@@ -738,7 +744,13 @@ TEST_CASE("queue.json keeps a save-to rule's own folder (dirIsDest) and its rule
                             .expanded = {},
                             .name_replace = {},
                             .dir_is_dest = true,
-                            .rule = "downloads/tv"};
+                            .rule = "downloads/tv",
+                            .unpack = false,
+                            .fetched = false,
+                            .servers = false,
+                            .verified = false,
+                            .done = false,
+                            .unpack_sets = {}};
     auto ep = own;
     ep.mode = "file";
     ep.path = "downloads/tv/S03/ep08.mkv";
@@ -773,6 +785,151 @@ TEST_CASE("queue.json keeps a save-to rule's own folder (dirIsDest) and its rule
     CHECK_FALSE(parse_queue(R"([{"remote":"a","path":"/x","dest":"C:\\d","dirIsDest":true}])")[0].dir_is_dest);
     CHECK_FALSE(parse_queue(R"([{"remote":"a","mode":"folder","path":"/x","dest":"C:\\d","dirIsDest":"yes","rule":7}])")[0].dir_is_dest);
     CHECK(parse_queue(R"([{"remote":"a","mode":"folder","path":"/x","dest":"C:\\d","dirIsDest":"yes","rule":7}])")[0].rule.empty());
+}
+
+TEST_CASE("queue.json keeps a row's unpacking (AFTER-DOWNLOAD.md 3.9), each key only when set; an older entry reads as before") {
+    SavedDownload file{.remote = "Main",
+                       .mode = "file",
+                       .path = "/tv/show.r00",
+                       .name = "show.r00",
+                       .dest = "E:\\TV",
+                       .total = 5,
+                       .files = {},
+                       .priority = "normal",
+                       .resume = false,
+                       .space_ok = false,
+                       .existing = {},
+                       .local_name = {},
+                       .expanded = {},
+                       .name_replace = {},
+                       .dir_is_dest = false,
+                       .rule = {},
+                       .unpack = true,
+                       .fetched = true,
+                       .servers = true,
+                       .verified = false,
+                       .done = true,
+                       .unpack_sets = {SavedDownload::UnpackSet{.first = "show.rar", .state = "waiting", .error = {}, .existing = {}, .archives = {}, .asked = false, .resume = false}}};
+    auto folder = file;
+    folder.mode = "folder";
+    folder.path = "/tv/Show.S01";
+    folder.name = "Show.S01";
+    folder.fetched = false;
+    folder.files = {SavedFile{.path = "e01/e01.rar",
+                              .size = 5,
+                              .modtime = "",
+                              .state = "done",
+                              .fetched = true,
+                              .verified = false,
+                              .local = {},
+                              .error = {},
+                              .priority = "normal",
+                              .resend = false,
+                              .choice = {}}};
+    folder.servers = false;
+    folder.unpack_sets = {SavedDownload::UnpackSet{.first = "e01/e01.rar", .state = "done", .error = "Unpacked e01.", .existing = {}, .archives = "gone", .asked = false, .resume = false},
+                          SavedDownload::UnpackSet{.first = "e02/e02.rar", .state = "paused", .error = "2 files are already there.", .existing = "both", .archives = {}, .asked = true, .resume = false},
+                          SavedDownload::UnpackSet{.first = "e06/e06.rar", .state = "waiting", .error = {}, .existing = {}, .archives = {}, .asked = false, .resume = true},
+                          SavedDownload::UnpackSet{.first = "e03/e03.rar", .state = "failed", .error = "Unpack failed: e03.r01 is missing.", .existing = {}, .archives = {}, .asked = false, .resume = false},
+                          SavedDownload::UnpackSet{.first = "e04/e04.rar", .state = "cannot", .error = {}, .existing = {}, .archives = {}, .asked = false, .resume = false},
+                          SavedDownload::UnpackSet{.first = "e05/e05.rar", .state = "cancelled", .error = {}, .existing = {}, .archives = {}, .asked = false, .resume = false}};
+    const std::vector<SavedDownload> q{file, folder};
+    const auto text = queue_to_json(q);
+    CHECK(parse_queue(text) == q);
+    CHECK(text.find(R"("unpack":true,"fetched":true,"servers":true,"done":true,"unpackSets":[{"first":"show.rar","state":"waiting"}])") !=
+          std::string::npos);
+    CHECK(text.find(R"({"first":"e02/e02.rar","state":"paused","error":"2 files are already there.","existing":"both","asked":true})") !=
+          std::string::npos);
+    CHECK(text.find(R"({"first":"e01/e01.rar","state":"done","error":"Unpacked e01.","archives":"gone"})") != std::string::npos);
+    CHECK(text.find(R"({"first":"e06/e06.rar","state":"waiting","resume":true})") != std::string::npos);
+    // A file row's Verify mark.
+    auto checked = file;
+    checked.verified = true;
+    CHECK(parse_queue(queue_to_json({checked})) == std::vector{checked});
+    CHECK(queue_to_json({checked}).find(R"("servers":true,"verified":true,"done":true)") != std::string::npos);
+    // Only when set: a row that doesn't unpack has none of them, as an older grab wrote it.
+    auto plain = file;
+    plain.unpack = false;
+    plain.fetched = false;
+    plain.servers = false;
+    plain.done = false;
+    plain.unpack_sets.clear();
+    CHECK(queue_to_json({plain}) ==
+          R"([{"remote":"Main","mode":"file","path":"/tv/show.r00","name":"show.r00","dest":"E:\\TV","total":5,"priority":"normal"}])");
+    // A folder's own `fetched` means nothing (its files have theirs); wrong kinds, an unknown state, a
+    // set without its first part and an unknown answer are left out.
+    const auto odd = parse_queue(
+        R"([{"remote":"a","mode":"folder","path":"/x","dest":"C:\\d","unpack":"yes","fetched":true,"servers":true,"verified":true,"done":1,)"
+        R"("unpackSets":[{"first":"a.rar","state":"unpacking"},{"state":"done"},{"first":"","state":"done"},)"
+        R"({"first":"b.rar","state":"paused","existing":"ask","archives":"some","asked":"yes","resume":1},7]}])");
+    REQUIRE(odd.size() == 1);
+    CHECK_FALSE(odd[0].unpack);
+    CHECK_FALSE(odd[0].fetched);
+    CHECK_FALSE(odd[0].servers);
+    CHECK_FALSE(odd[0].verified);
+    CHECK_FALSE(odd[0].done);
+    REQUIRE(odd[0].unpack_sets.size() == 1);
+    CHECK(odd[0].unpack_sets[0] == SavedDownload::UnpackSet{.first = "b.rar", .state = "paused", .error = {}, .existing = {}, .archives = {}, .asked = false, .resume = false});
+    // An entry from before 0.31 reads as it did: nothing unpacks by itself after the update.
+    const auto old = parse_queue(R"([{"remote":"a","mode":"file","path":"/x.rar","dest":"C:\\d"}])");
+    REQUIRE(old.size() == 1);
+    CHECK_FALSE(old[0].unpack);
+    CHECK_FALSE(old[0].fetched);
+    CHECK_FALSE(old[0].done);
+    CHECK(old[0].unpack_sets.empty());
+}
+
+TEST_CASE("gui.json: Unpack archives and After unpacking are kept when not the default, anything else the default") {
+    // Off and Keep (decisions 3 and 4) unless chosen; the defaults aren't written.
+    const GuiState none = parse_gui_state("{}");
+    CHECK_FALSE(none.unpack);
+    CHECK(none.after_unpack == "keep");
+    const auto plain = gui_state_to_json(GuiState{});
+    CHECK(plain.find("\"unpack\"") == std::string::npos);
+    CHECK(plain.find("\"afterUnpack\"") == std::string::npos);
+    GuiState s;
+    s.unpack = true;
+    s.after_unpack = "recycle";
+    const auto text = gui_state_to_json(s);
+    CHECK(text.find(R"("unpack":true)") != std::string::npos);
+    CHECK(text.find(R"("afterUnpack":"recycle")") != std::string::npos);
+    CHECK(parse_gui_state(text) == s);
+    s.after_unpack = "delete";
+    CHECK(parse_gui_state(gui_state_to_json(s)).after_unpack == "delete");
+    // Never set so, but never written either.
+    GuiState odd;
+    odd.after_unpack = "shred";
+    CHECK(gui_state_to_json(odd).find("afterUnpack") == std::string::npos);
+    for (const char* bad : {R"({"unpack":"yes"})", R"({"unpack":1})", R"({"afterUnpack":"Recycle"})", R"({"afterUnpack":"bin"})",
+                            R"({"afterUnpack":true})"}) {
+        CAPTURE(bad);
+        const auto g = parse_gui_state(bad);
+        CHECK_FALSE(g.unpack);
+        CHECK(g.after_unpack == "keep");
+    }
+}
+
+TEST_CASE("the tray: an archive unpacking keeps grab-gui working with its window closed, and Quit asks first (AFTER-DOWNLOAD.md 3.8)") {
+    const TrayStatus one{.running = 0, .queued = 0, .paused = 0, .bytes = 0, .total = 0, .unpacking = 1, .change = {}};
+    CHECK(keeps_running(one));
+    CHECK(tray_tip(one) == "grab: 1 unpacking");
+    CHECK(quit_question(one) == "An archive is still unpacking.\n\nStop it and quit?");
+    CHECK(tray_notice(one).title == "grab is still unpacking");
+    CHECK(tray_notice(one).text ==
+          "An archive is unpacking in the background, and grab closes when it is done. Click the grab icon to open it again.");
+    const TrayStatus two{.running = 0, .queued = 0, .paused = 2, .bytes = 0, .total = 0, .unpacking = 2, .change = {}};
+    CHECK(tray_tip(two) == "grab: 2 paused, 2 unpacking");
+    CHECK(quit_question(two) == "2 archives are still unpacking.\n\nStop them and quit?");
+    const TrayStatus with{.running = 1, .queued = 0, .paused = 0, .bytes = 1, .total = 4, .unpacking = 1, .change = {}};
+    CHECK(tray_tip(with) == "grab: 1 downloading, 25%, 1 unpacking");
+    CHECK(quit_question(with) == "Downloads are still running or queued, and an archive is unpacking.\n\nStop them and quit?");
+    CHECK(tray_notice(with).title == "grab is still downloading");
+    const TrayStatus all{.running = 1, .queued = 0, .paused = 0, .bytes = 1, .total = 4, .unpacking = 3, .change = "Copying holiday"};
+    CHECK(quit_question(all) ==
+          "Downloads are still running or queued, copying holiday is still going, and 3 archives are unpacking.\n\nStop them and quit?");
+    const TrayStatus change{.running = 0, .queued = 0, .paused = 0, .bytes = 0, .total = 0, .unpacking = 1, .change = "Copying holiday"};
+    CHECK(quit_question(change) == "Copying holiday is still going, and an archive is unpacking.\n\nStop them and quit?");
+    CHECK(tray_tip(change) == "grab: 1 unpacking; copying holiday");
 }
 
 TEST_CASE("gui.json keeps All servers' Save to under '*' beside each server's (SAVETO.md 3.10)") {

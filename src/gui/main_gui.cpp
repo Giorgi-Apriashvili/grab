@@ -234,6 +234,17 @@ void on_download_finished(HWND hwnd, const std::string& name, bool ok, const std
     leave_when_done(hwnd);
 }
 
+// UI thread: the unpack a download's notification waited for ended (AFTER-DOWNLOAD.md 3.8):
+// "Downloaded and unpacked", or "Downloaded; not unpacked" and why.
+// No title: the last unpack waiting or running ended with nothing to say (grab leaves the tray once
+// nothing else keeps it there).
+void on_unpack_finished(HWND hwnd, const std::string& title, const std::string& text, bool ok) {
+    const bool in_front = IsWindowVisible(hwnd) && !IsIconic(hwnd) && GetForegroundWindow() == hwnd;
+    if (!in_front && !title.empty()) notify(util::to_wide(title), util::to_wide(text), !ok);
+    refresh_tray_tip();
+    leave_when_done(hwnd);
+}
+
 // UI thread: a change to a server's files from Browse ended. In the tray it says so, and grab
 // leaves once nothing else keeps it there, as after the last download.
 void on_change_finished(HWND hwnd, const std::string& what, bool ok, const std::string& said) {
@@ -599,6 +610,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int show)
     host.on_finished = [defer = host.defer](const std::string& name, bool ok, const std::string& error, bool up) {
         defer([name, ok, error, up] {
             if (g.hwnd != nullptr) on_download_finished(g.hwnd, name, ok, error, up);
+        });
+    };
+    host.on_unpacked = [defer = host.defer](const std::string& title, const std::string& text, bool ok) {
+        defer([title, text, ok] {
+            if (g.hwnd != nullptr) on_unpack_finished(g.hwnd, title, text, ok);
         });
     };
     host.on_change_ended = [defer = host.defer](const std::string& what, bool ok, const std::string& said) {

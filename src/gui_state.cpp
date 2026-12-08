@@ -6,6 +6,8 @@
 #include "conn_budget.hpp"
 #include "json.hpp"
 #include "local_name.hpp"
+#include "unpack_rows.hpp"
+#include "unpack_write.hpp"
 #include "upload_existing.hpp"
 #include "util.hpp"
 
@@ -268,6 +270,10 @@ GuiState gui_state_from(const json::Value* doc) {
     }
     if (const auto f = doc->string_of("dateFormat"); f && is_date_format(*f)) s.date_format = *f;
     if (const auto f = doc->string_of("sizeFormat"); f && is_size_format(*f)) s.size_format = *f;
+    // Settings → Transfers → After download: missing, or of another kind or a word this grab
+    // doesn't know, the default (off; keep the archives).
+    if (const auto* on = doc->find("unpack"); on != nullptr && on->kind == json::Value::Kind::boolean) s.unpack = on->boolean;
+    if (const auto f = unpack::parse_fate(doc->string_of("afterUnpack").value_or(""))) s.after_unpack = std::string(unpack::fate_name(*f));
     return s;
 }
 
@@ -304,6 +310,9 @@ std::string mid_sentence(std::string_view words) {
 
 bool transfers_active(const TrayStatus& s) { return s.running + s.queued > 0; }
 
+// "an archive is unpacking", "3 archives are unpacking" (waiting for their turn among them).
+std::string unpacking_words(int n) { return n == 1 ? "an archive is unpacking" : std::format("{} archives are unpacking", n); }
+
 } // namespace
 
 std::string tray_tip(const TrayStatus& s) {
@@ -312,15 +321,29 @@ std::string tray_tip(const TrayStatus& s) {
     if (active > 0) transfers += std::format(" {} downloading", active);
     if (s.paused > 0) transfers += std::format("{} {} paused", active > 0 ? "," : "", s.paused);
     if (!transfers.empty() && s.total > 0) transfers += std::format(", {}%", s.bytes * 100 / s.total);
+    if (s.unpacking > 0) transfers += std::format("{} {} unpacking", transfers.empty() ? "" : ",", s.unpacking);
     if (transfers.empty() && s.change.empty()) return "grab";
     if (s.change.empty()) return "grab:" + transfers;
     if (transfers.empty()) return std::format("grab: {}", mid_sentence(s.change));
     return std::format("grab:{}; {}", transfers, mid_sentence(s.change));
 }
 
-bool keeps_running(const TrayStatus& s) { return transfers_active(s) || !s.change.empty(); }
+bool keeps_running(const TrayStatus& s) { return transfers_active(s) || s.unpacking > 0 || !s.change.empty(); }
 
 std::string quit_question(const TrayStatus& s) {
+    // An archive unpacking (AFTER-DOWNLOAD.md 3.8): stopped, its work folder removed, it comes back
+    // paused at the next start.
+    if (s.unpacking > 0 && !transfers_active(s) && s.change.empty()) {
+        return s.unpacking == 1 ? "An archive is still unpacking.\n\nStop it and quit?"
+                                : std::format("{} archives are still unpacking.\n\nStop them and quit?", s.unpacking);
+    }
+    if (s.unpacking > 0) {
+        const std::string others = transfers_active(s) && !s.change.empty()
+                                       ? std::format("Downloads are still running or queued, {} is still going, and", mid_sentence(s.change))
+                                   : transfers_active(s) ? std::string("Downloads are still running or queued, and")
+                                                         : std::format("{} is still going, and", s.change);
+        return std::format("{} {}.\n\nStop them and quit?", others, unpacking_words(s.unpacking));
+    }
     if (transfers_active(s) && !s.change.empty()) {
         return std::format("Downloads are still running or queued, and {} is still going.\n\nStop them and quit?",
                            mid_sentence(s.change));
@@ -337,6 +360,13 @@ TrayNotice tray_notice(const TrayStatus& s) {
                           .text = std::format("The downloads and {} continue in the background, and grab closes when they "
                                               "finish. {}",
                                               mid_sentence(s.change), again)};
+    }
+    if (s.unpacking > 0 && !transfers_active(s)) {
+        return TrayNotice{.title = "grab is still unpacking",
+                          .text = std::format("{} in the background, and grab closes when it is done. {}",
+                                              s.unpacking == 1 ? std::string("An archive is unpacking")
+                                                               : std::format("{} archives are unpacking", s.unpacking),
+                                              again)};
     }
     if (!s.change.empty()) {
         return TrayNotice{.title = "grab is still working",
@@ -422,6 +452,11 @@ std::string gui_state_to_json(const GuiState& state) {
     }
     if (state.size_format != "iec" && is_size_format(state.size_format)) {
         root.set("sizeFormat", Value::make_string(state.size_format));
+    }
+    // Settings → Transfers → After download: not the defaults only, as the theme.
+    if (state.unpack) root.set("unpack", Value::make_bool(true));
+    if (const auto f = unpack::parse_fate(state.after_unpack); f && *f != unpack::Fate::keep) {
+        root.set("afterUnpack", Value::make_string(state.after_unpack));
     }
     return json::stringify(root);
 }
@@ -515,6 +550,36 @@ std::vector<SavedDownload> queue_from(const json::Value* doc) {
             d.dir_is_dest = o->boolean && d.mode == "folder"; // a file lands in dest under its name anyway
         }
         d.rule = v.string_of("rule").value_or("");
+        // Unpacking (since 0.31): each true/false only when it is one; a set only with its first part
+        // and a state this grab knows.
+        const auto flag_of = [](const json::Value& o, const char* key) {
+            const auto* b = o.find(key);
+            return b != nullptr && b->kind == json::Value::Kind::boolean && b->boolean;
+        };
+        d.unpack = flag_of(v, "unpack");
+        d.done = flag_of(v, "done");
+        // A folder's files have their own.
+        d.fetched = flag_of(v, "fetched") && d.mode == "file";
+        d.servers = flag_of(v, "servers") && d.mode == "file";
+        d.verified = flag_of(v, "verified") && d.mode == "file";
+        if (const auto* sets = v.find("unpackSets"); sets != nullptr && sets->kind == json::Value::Kind::array) {
+            for (const auto& u : sets->items) {
+                auto first = u.string_of("first");
+                auto state = u.string_of("state");
+                if (!first || first->empty() || !state || !unpack_rows::parse_saved(*state)) continue;
+                auto answer = u.string_of("existing");
+                if (answer != "replace" && answer != "both" && answer != "skip") answer.reset();
+                auto archives = u.string_of("archives");
+                if (archives != "kept" && archives != "gone") archives.reset();
+                d.unpack_sets.push_back(SavedDownload::UnpackSet{.first = *first,
+                                                                 .state = *state,
+                                                                 .error = u.string_of("error").value_or(""),
+                                                                 .existing = answer.value_or(""),
+                                                                 .archives = archives.value_or(""),
+                                                                 .asked = flag_of(u, "asked"),
+                                                                 .resume = flag_of(u, "resume")});
+            }
+        }
         if (const auto* t = v.find("total"); t != nullptr && t->kind == json::Value::Kind::number && t->number > 0) {
             d.total = static_cast<std::uint64_t>(t->number);
         }
@@ -737,6 +802,26 @@ std::string queue_to_json(const std::vector<SavedDownload>& items) {
         if (!d.name_replace.empty()) v.set("nameReplace", Value::make_string(d.name_replace));
         if (d.dir_is_dest) v.set("dirIsDest", Value::make_bool(true));
         if (!d.rule.empty()) v.set("rule", Value::make_string(d.rule));
+        if (d.unpack) v.set("unpack", Value::make_bool(true));
+        if (d.fetched && d.mode == "file") v.set("fetched", Value::make_bool(true));
+        if (d.servers && d.mode == "file") v.set("servers", Value::make_bool(true));
+        if (d.verified && d.mode == "file") v.set("verified", Value::make_bool(true));
+        if (d.done) v.set("done", Value::make_bool(true));
+        if (!d.unpack_sets.empty()) {
+            Value sets = Value::make_array();
+            for (const auto& u : d.unpack_sets) {
+                Value e = Value::make_object();
+                e.set("first", Value::make_string(u.first));
+                e.set("state", Value::make_string(u.state));
+                if (!u.error.empty()) e.set("error", Value::make_string(u.error));
+                if (!u.existing.empty()) e.set("existing", Value::make_string(u.existing));
+                if (!u.archives.empty()) e.set("archives", Value::make_string(u.archives));
+                if (u.asked) e.set("asked", Value::make_bool(true));
+                if (u.resume) e.set("resume", Value::make_bool(true));
+                sets.push(std::move(e));
+            }
+            v.set("unpackSets", std::move(sets));
+        }
         list.push(std::move(v));
     }
     // A folder's files are written straight as text, after its other keys: a 177,000-file folder

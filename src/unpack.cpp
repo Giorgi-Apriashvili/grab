@@ -330,6 +330,17 @@ Result la_entries(LaRead& read, const Sink& sink, const Options& options, Format
     // is read.
     if (format == Format::zip) archive_read_support_format_zip_seekable(a);
     else archive_read_support_format_7zip(a);
+#ifdef _WIN32
+    // A zip entry without the UTF-8 flag (and without Info-ZIP's Unicode path field, which libarchive
+    // takes first) names itself in the OEM code page of the PC that packed it, as 7-Zip and Explorer
+    // read it: CP437's 0x81 is 'ü'. libarchive's own default does the same, except in the "C" locale
+    // grab runs in, where it would take each byte as one character (U+0081, which the name rules
+    // drop). 7z names are always UTF-16.
+    if (format == Format::zip) {
+        const std::string oem = std::format("CP{}", GetOEMCP());
+        archive_read_set_format_option(a, "zip", "hdrcharset", oem.c_str());
+    }
+#endif
 
     // A node per part, in order: libarchive reads on from one into the next, and its seeks find the
     // part an offset is in (7z's headers are at its end, the zip reader starts from its directory).

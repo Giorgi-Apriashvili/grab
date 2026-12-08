@@ -1291,8 +1291,10 @@ TEST_CASE("unpack write: the request: parts in one folder, a target that is ther
     CHECK(tree(target).empty());
 }
 
-TEST_CASE("unpack write: a zip whose names aren't UTF-8 (CP437, no UTF-8 flag) unpacks inside the target") {
-    // 3.24: what comes out is reported, not fixed in v1. 0x81 is "ü" in CP437.
+TEST_CASE("unpack write: a zip whose names aren't UTF-8 (no UTF-8 flag) reads them in the OEM code page, as 7-Zip does") {
+    // 0x81 is "ü" in CP437 (and CP850): an old zip's "München.txt" comes out so, never "Mnchen.txt"
+    // (the C1 control libarchive's "C" locale made of it). Another PC's OEM code page reads it as 7-Zip
+    // does there.
     const Dir dir("cp437");
     const fs::path target = dir.path / "t";
     const auto parts = put(target, {"old.zip"}, {raw_zip({Raw{.name = "M\x81nchen.txt", .data = "old", .size = std::nullopt}})});
@@ -1301,8 +1303,32 @@ TEST_CASE("unpack write: a zip whose names aren't UTF-8 (CP437, no UTF-8 flag) u
     const auto placed = ran.all<unpack::Placed>();
     REQUIRE(placed.size() == 1);
     CHECK(placed[0].path.parent_path() == target);
-    MESSAGE("a CP437 name M\\x81nchen.txt came out as ", util::path_to_utf8(placed[0].path.filename()));
+    const std::string raw = "M\x81nchen.txt";
+    std::wstring oem(raw.size() * 2, L'\0');
+    oem.resize(static_cast<std::size_t>(
+        MultiByteToWideChar(CP_OEMCP, 0, raw.data(), static_cast<int>(raw.size()), oem.data(), static_cast<int>(oem.size()))));
+    CHECK(placed[0].path.filename().wstring() == oem);
+    if (const UINT cp = GetOEMCP(); cp == 437 || cp == 850) CHECK(util::path_to_utf8(placed[0].path.filename()) == "München.txt");
     CHECK(read_bytes(placed[0].path) == "old");
+}
+
+TEST_CASE("unpack write: a zip name with the UTF-8 flag stays UTF-8 whatever the OEM code page") {
+    const Dir dir("utf8-flag");
+    const fs::path target = dir.path / "t";
+    std::string zip = raw_zip({Raw{.name = "Grüße.txt", .data = "new", .size = std::nullopt}});
+    // General purpose bit 11 (0x0800, little-endian) in the local header and in the directory's entry.
+    zip[6] = '\x00';
+    zip[7] = '\x08';
+    const auto central = zip.find("PK\x01\x02");
+    REQUIRE(central != std::string::npos);
+    zip[central + 8] = '\x00';
+    zip[central + 9] = '\x08';
+    const auto parts = put(target, {"new.zip"}, {zip});
+    const Ran ran = unpack_with(request_of(parts, target));
+    check_done(ran);
+    const auto placed = ran.all<unpack::Placed>();
+    REQUIRE(placed.size() == 1);
+    CHECK(util::path_to_utf8(placed[0].path.filename()) == "Grüße.txt");
 }
 
 TEST_CASE("unpack write: an entry landing on the set's own archive is never Replaced") {
