@@ -2526,6 +2526,10 @@ grab config [-c PATH]
       --verify         check each download (or upload) against the server's checksum (MD5)
       --no-verify      afterwards, or don't. Without either, the setting in grab's window
                        applies (off at first)
+      --unpack         unpack the archives a download brings (rar, zip, 7z) once all their
+      --no-unpack      parts are in, or don't. Without either, the setting in grab's window
+                       applies (off at first), and so does what happens to the archives
+                       afterwards (kept at first)
       --existing WHAT  a different file already where a download goes (another size, or
                        older than the server's): replace it, both (keep yours and save the
                        new one as "name (2).ext") or skip it. Without it grab asks first, or
@@ -2539,6 +2543,10 @@ grab config [-c PATH]
                        connect_timeout
       --timeout TIME   the longest wait for the server once connected (1s to 24h), over its
                        io_timeout
+      --then WHAT      sleep, hibernate or shutdown: what the PC does once the downloads (or
+                       uploads) and their unpacking are over, after a 60 s countdown that
+                       Ctrl+C cancels. It waits while grab's window is busy, and goes ahead
+                       after a failure too; never after -n, Ctrl+C or a quit at a question
   -n, --dry-run        resolve the target and show what would be fetched; transfers nothing
                        and creates no folders (grab upload: what would go where, and what is
                        there already; nothing is written on the server or here)

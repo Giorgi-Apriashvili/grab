@@ -53,10 +53,17 @@ struct Answer {
 struct DownloadTally {
     std::size_t done = 0;
     std::vector<std::string> failed; // remote paths
-    bool stopped = false;            // Ctrl+C
-    bool quit = false;               // [q]uit at a question
+    bool stopped = false;            // Ctrl+C (during a download or an unpack)
+    bool quit = false;               // [q]uit at a question (a download's or an unpack's)
     std::size_t not_started = 0;     // picks left when it stopped or quit
-    int code = 0;                    // the first failure's exit code, 0 if none
+    // The exit code: 0, else by precedence 130 (Ctrl+C), the first download failure's, 3 (quit at an
+    // unpack's question), 7 (an unpack failed; cli_unpack::exit_code).
+    int code = 0;
+    bool reached = false;            // it got to the picks' downloads (-n: it said what they would be)
+    std::size_t unpacks_failed = 0;  // archive sets whose unpack failed (--unpack)
+    // Ctrl+C was pressed, also as the run ended by itself (the last pick's last bytes, its unpack's
+    // end): not `stopped`, nor in the exit code, but --then doesn't go on (someone is at the PC).
+    bool pressed = false;
 };
 
 // Downloads `paths` (picked search hits, files or folders by opts.mode), each into its folder in

@@ -1,5 +1,6 @@
 #include "cli_upload.hpp"
 
+#include "cli_then.hpp"
 #include "config.hpp"
 #include "conn_budget.hpp"
 #include "engine.hpp"
@@ -12,7 +13,6 @@
 #include "local_name.hpp"
 #include "local_walk.hpp"
 #include "log.hpp"
-#include "power.hpp"
 #include "process.hpp"
 #include "progress_line.hpp"
 #include "quote.hpp"
@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <expected>
 #include <format>
 #include <iostream>
 #include <limits>
@@ -194,8 +195,10 @@ struct Given {
 // The question about files already on the server (`files`, in `where`): the first ten listed,
 // then one answer for all of them or, with several, one by one (a capital letter answers the rest
 // too). The exit code instead: 3 when the user quits (or the input ends), 6 when there is no
-// console to ask on, said with what to add.
-std::expected<Given, int> ask_about(UploadSetup& s, const std::vector<Asked>& files, std::string_view where) {
+// console to ask on, said with what to add. `busy`: the run's while it uploads, let go while the
+// question waits for an answer (AFTER-DOWNLOAD.md decision 5: it doesn't hold the window's queue end).
+std::expected<Given, int> ask_about(UploadSetup& s, const std::vector<Asked>& files, std::string_view where,
+                                    cli_then::Busy* busy = nullptr) {
     LiveLine& line = *s.line;
     upload::Taken taken;
     for (const auto& f : files) taken.add(f.clash);
@@ -206,6 +209,7 @@ std::expected<Given, int> ask_about(UploadSetup& s, const std::vector<Asked>& fi
         line.message(std::format("grab: error: nothing there was replaced; {}", existing_hint));
         return std::unexpected(exit_upload_failed);
     }
+    const cli_then::Asking asking(busy);
     const bool several = files.size() > 1;
     for (;;) {
         const auto typed = s.ask(several ? "[r]eplace, replace if [d]ifferent, replace if [n]ewer, [s]kip, [k]eep both, "
@@ -425,6 +429,8 @@ struct RunState {
     // same command again would send the files that got there again (they are the same now).
     bool replaces = false;
     std::size_t sent = 0; // files sent by the items before this one
+    // Local\grab-busy and keep-awake while the items upload, let go while a question waits.
+    cli_then::Busy* busy = nullptr;
 };
 
 // The places of the picks other than `own`.
@@ -515,7 +521,7 @@ int send_file(UploadSetup& s, const upload::Check& check, std::size_t k, upload:
             line.message(std::format("grab: error: a file of that name is already on {}; {}", s.server, existing_hint));
             return exit_upload_failed;
         }
-        const auto given = ask_about(s, {Asked{.name = p.name, .clash = *r.clash}}, shown(s.server, check.dir));
+        const auto given = ask_about(s, {Asked{.name = p.name, .clash = *r.clash}}, shown(s.server, check.dir), run.busy);
         if (!given) return given.error();
         u.existing = given->all;
     }
@@ -692,7 +698,7 @@ int send_tree(UploadSetup& s, upload::Tree& tree, const Bundle& b, upload::Exist
         }
         if (files.empty()) break;
         line.clear();
-        const auto given = ask_about(s, files, place);
+        const auto given = ask_about(s, files, place, run.busy);
         if (!given) {
             if (given.error() == exit_upload_not_found) return given.error();
             unanswered = true; // those files stay failed
@@ -935,6 +941,7 @@ std::optional<Typed> read_typed(std::string_view line, bool one_by_one) {
 
 int run_upload(const Options& opts, const std::vector<fs::path>& locals, UploadSetup& s) {
     LiveLine& line = *s.line;
+    s.ended = cli_then::RunEnd{.reached = false, .dry_run = opts.dry_run, .stopped = false, .quit = false, .slept = false};
     upload::Check check;
     check.server = s.server;
     check.dir = opts.remote_dir;
@@ -998,6 +1005,7 @@ int run_upload(const Options& opts, const std::vector<fs::path>& locals, UploadS
     }
     if (opts.dry_run) {
         describe(opts, s, check);
+        s.ended.reached = true;
         return refused > 0 ? exit_upload_failed : 0;
     }
     if (refused == check.items.size()) return exit_upload_failed;
@@ -1029,7 +1037,10 @@ int run_upload(const Options& opts, const std::vector<fs::path>& locals, UploadS
     bool quit = false;
     std::size_t not_started = 0;
     // Local\grab-busy while the picks upload (AFTER-DOWNLOAD.md 3.12): the window's queue end waits.
-    power::BusyMark busy;
+    // With the window's Keep awake, the PC doesn't sleep for being idle meanwhile (3.16).
+    cli_then::Busy busy(s.keep_awake, s.busy_name);
+    run.busy = &busy;
+    s.ended.reached = true;
     busy.hold(true);
     for (std::size_t k = 0; k < total;) {
         const auto& p = check.items[k];
@@ -1083,6 +1094,9 @@ int run_upload(const Options& opts, const std::vector<fs::path>& locals, UploadS
             break;
         }
     }
+    // Also a Ctrl+C the run didn't stop for (pressed as its last item ended): someone is at the PC.
+    s.ended.stopped = stopped || s.stop.stop_requested();
+    s.ended.quit = quit;
     if (total > 1) {
         std::string summary = std::format("grab: {} of {} done", done, total);
         if (!failed.empty()) summary += std::format("; failed: {}", util::join(failed, ", "));
@@ -1094,7 +1108,7 @@ int run_upload(const Options& opts, const std::vector<fs::path>& locals, UploadS
     return code;
 }
 
-int upload_with_grab(const engine::Context& ctx, const Options& opts) {
+int upload_with_grab(const engine::Context& ctx, const Options& opts, cli_then::RunEnd* ended) {
     std::vector<std::string> notes;
     auto locals = expand_locals(opts.locals, &notes);
     if (!locals) {
@@ -1168,6 +1182,7 @@ int upload_with_grab(const engine::Context& ctx, const Options& opts) {
     s.records_dir = state_dir(config) / "uploads";
     s.setting = upload::parse_existing(gui.upload_existing).value_or(upload::Existing::ask);
     s.verify = verify;
+    s.keep_awake = gui.keep_awake;
     s.files_at_once = std::clamp(gui.parallel, min_parallel, max_parallel);
     s.retries = engine::retries(ctx);
     s.limiter = &limiter;
@@ -1187,6 +1202,7 @@ int upload_with_grab(const engine::Context& ctx, const Options& opts) {
                      engine::times_text(*target, s.retries));
     }
     const int code = run_upload(opts, *locals, s);
+    if (ended != nullptr) *ended = s.ended;
     // The run's end, as a download's: a try's verdict or its claim given back, and full use (the
     // pool with its whole limit logged in too) with nothing turned away for the next run's try
     // (LIMITS.md 3.4).

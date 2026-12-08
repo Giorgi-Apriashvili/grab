@@ -3,6 +3,8 @@
 #include "cli.hpp"
 #include "cli_console.hpp"
 #include "cli_dest.hpp"
+#include "cli_then.hpp"
+#include "cli_unpack.hpp"
 #include "conn_budget.hpp"
 #include "engine.hpp"
 #include "existing.hpp"
@@ -13,7 +15,6 @@
 #include "limit_mark.hpp"
 #include "local_name.hpp"
 #include "log.hpp"
-#include "power.hpp"
 #include "process.hpp"
 #include "progress_line.hpp"
 #include "quote.hpp"
@@ -23,6 +24,8 @@
 #include "schedule.hpp"
 #include "space.hpp"
 #include "ssh_pool.hpp"
+#include "unpack_rows.hpp"
+#include "unpack_write.hpp"
 #include "util.hpp"
 #include "verify.hpp"
 
@@ -31,6 +34,7 @@
 #include <chrono>
 #include <cstdio>
 #include <expected>
+#include <filesystem>
 #include <format>
 #include <iostream>
 #include <map>
@@ -77,8 +81,18 @@ struct Session {
     // What the pick's end line in grab's log says beside how it ended (log.hpp): the failure's
     // words as stderr had them, or what verifying found.
     std::string* said = nullptr;
-    // Local\grab-busy while the picks transfer (AFTER-DOWNLOAD.md 3.12), let go while a question waits.
-    power::BusyMark* busy = nullptr;
+    // Local\grab-busy and keep-awake while the picks transfer and unpack (AFTER-DOWNLOAD.md 3.12, 3.16),
+    // let go while a question waits.
+    cli_then::Busy* busy = nullptr;
+    // --unpack (or the window's setting): a folder pick's end gives its files for the sets (3.11).
+    bool unpacking = false;
+};
+
+// A folder pick that ended done, for its archive sets: its files as the sets see them, and its folder.
+struct FolderDone {
+    std::vector<unpack_rows::Entry> entries;
+    std::filesystem::path root;
+    bool dir_is_dest = false;
 };
 
 // Keeps `text` for the log's end line of the pick being fetched.
@@ -124,8 +138,9 @@ std::string existing_line(const ExistingFile& f) {
                        util::format_size(f.size), when(f.modified));
 }
 
-// `target`: where it lands (DEST\<name>, or a numbered name when another pick has the same).
-int fetch_file(const Session& s, const std::string& path, int id, std::filesystem::path target) {
+// `target`: where it lands (DEST\<name>, or a numbered name when another pick has the same). `pick`
+// gets how it ended, for the archive sets of its folder (cli_unpack::FilePick).
+int fetch_file(const Session& s, const std::string& path, int id, std::filesystem::path target, cli_unpack::FilePick& pick) {
     const std::string& rclone_remote = s.ctx.settings.rclone_remote;
     std::uint64_t before = 0; // fetched by an earlier run
     if (auto p = fetch::saved_progress(target, path, {}, rclone_remote)) before = p->first;
@@ -172,6 +187,7 @@ int fetch_file(const Session& s, const std::string& path, int id, std::filesyste
         if (choice == existing::Choice::keep_both) {
             // A copy an earlier run kept that already is the server's file (review G112).
             if (const auto kept = existing::kept_copy(target, result.size, util::parse_rfc3339(result.modtime))) {
+                // The file at its name is yours: not one of the run's own for the sets (pick.servers).
                 s.line.finish(std::format("already there as {}, nothing fetched", util::path_to_utf8(kept->filename())));
                 say(s, "already there, nothing fetched");
                 return 0;
@@ -200,6 +216,8 @@ int fetch_file(const Session& s, const std::string& path, int id, std::filesyste
 
     switch (result.outcome) {
     case fetch::Outcome::done: {
+        // The server's file at its name unless Keep both put it under another (`target` moved).
+        cli_unpack::landed(pick, target, result.present);
         if (result.present) {
             s.line.finish("already there, nothing fetched");
             say(s, "already there, nothing fetched");
@@ -238,7 +256,7 @@ int fetch_file(const Session& s, const std::string& path, int id, std::filesyste
             std::println(stderr, "grab: run the same command again to download it again");
             return exit_download_failed;
         case verify::Verdict::unchecked: s.line.finish(verify::summary(checked)); return 0;
-        case verify::Verdict::same: break;
+        case verify::Verdict::same: pick.verified = true; break;
         }
         s.line.finish(std::format("{} in {}", verify::summary(checked), progress::duration(seconds_since(check_start))));
         return 0;
@@ -265,8 +283,9 @@ int fetch_file(const Session& s, const std::string& path, int id, std::filesyste
 
 // `into`: the folder it goes into, or with dir_is_dest its own directory (a save-to rule's own
 // folder); `local_name`: the folder's name there when another pick has the server's (else empty).
+// `done` gets its files for the archive sets when it ends done and the run unpacks.
 int fetch_folder(const Session& s, const std::string& path, int id, const PickDest& into,
-                 const std::filesystem::path& local_name) {
+                 const std::filesystem::path& local_name, FolderDone& done) {
     folder::Tree tree;
     std::mutex m;
     folder::Job job;
@@ -398,6 +417,12 @@ int fetch_folder(const Session& s, const std::string& path, int id, const PickDe
         std::lock_guard lock(m);
         t = folder::totals(tree);
         o = folder::outcome(tree);
+        // Also when other files of it failed: its whole sets unpack, one missing a file waits (section 2).
+        if (s.unpacking && !s.stop.stop_requested()) {
+            done = FolderDone{.entries = cli_unpack::tree_entries(tree, job.mapping),
+                              .root = folder::job_dir(job),
+                              .dir_is_dest = into.dir_is_dest};
+        }
     }
     if (s.stop.stop_requested()) {
         s.line.finish(std::format("stopped with {} of {} files done; run the same command again to continue",
@@ -595,14 +620,22 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
         std::println(stderr, "grab: downloads are checked against the server's checksum afterwards{}",
                      opts.verify ? "" : " (the window's setting; --no-verify skips it)");
     }
+    // The archive sets the picks bring, unpacked after the pick that completes each (AFTER-DOWNLOAD.md
+    // 3.11): --unpack, else the window's setting; their archives' fate is the window's.
+    const bool unpacking = opts.unpack.value_or(gui.unpack);
+    if (unpacking && !opts.dry_run) {
+        std::println(stderr, "grab: archives are unpacked once all their parts are in{}",
+                     opts.unpack ? "" : " (the window's setting; --no-unpack skips it)");
+    }
 
     StopOnCtrlC ctrl_c;
     std::map<std::string, existing::Choice> answered;
     std::optional<existing::Choice> for_rest = opts.existing;
     std::string logged; // of the pick being fetched, for the log's end line
-    // Local\grab-busy while the picks download (AFTER-DOWNLOAD.md 3.12), held from the loop below: the
-    // window's queue end waits for this run, as this run's own end will wait for the window's (chunk 5).
-    power::BusyMark busy;
+    // Local\grab-busy while the picks download and unpack (AFTER-DOWNLOAD.md 3.12), held from the loop
+    // below: the window's queue end waits for this run, as this run's --then waits for the window's.
+    // With the window's Keep awake, the PC doesn't sleep for being idle meanwhile (3.16).
+    cli_then::Busy busy(gui.keep_awake);
     Session s{.ctx = ctx,
               .opts = opts,
               .line = line,
@@ -618,7 +651,26 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
               .pool = nullptr,
               .mapping = engine::mapping(ctx),
               .said = &logged,
-              .busy = &busy};
+              .busy = &busy,
+              .unpacking = unpacking && !opts.dry_run};
+    // The unpacking (cli_unpack.hpp), through grab.exe's own child; Ctrl+C ends it as it ends a download.
+    std::optional<cli_unpack::Unpacker> unpacker;
+    if (s.unpacking) {
+        unpacker.emplace(cli_unpack::Setup{
+            .child = cli_unpack::real_child(util::self_exe_path(), ctrl_c.token()),
+            .existing = opts.existing,
+            .console = util::stdin_is_tty(),
+            .ask = [&line](const std::string& prompt) -> std::optional<std::string> {
+                line.prompt(prompt);
+                std::string typed;
+                if (!std::getline(std::cin, typed)) return std::nullopt;
+                return typed;
+            },
+            .line = &line,
+            .busy = &busy,
+            .stop = ctrl_c.token(),
+            .fate = unpack::parse_fate(gui.after_unpack).value_or(unpack::Fate::keep)});
+    }
     if (opts.verbose) {
         s.trace = [&line](const std::vector<std::string>& argv) { line.message("+ " + quote::display_cmdline(argv)); };
         std::println(stderr, "grab: {}", run.start_text());
@@ -714,6 +766,13 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
             return tally;
         }
     }
+    // Each file pick as its folder's archive sets see it, as it ends.
+    std::vector<cli_unpack::FilePick> picks;
+    for (std::size_t i = 0; i < total; ++i) {
+        picks.push_back(cli_unpack::FilePick{
+            .target = targets[i], .row = unpack_rows::Row::queued, .fetched = false, .servers = false, .verified = false});
+    }
+    tally.reached = true;
     if (!opts.dry_run) busy.hold(true);
     for (std::size_t i = 0; i < total; ++i) {
         const std::string& path = paths[i];
@@ -741,9 +800,10 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
         else log::write("download", {"start", server, path, util::path_to_utf8(targets[i]), "rule=" + d.rule});
         logged.clear();
         const auto started = std::chrono::steady_clock::now();
+        FolderDone folder_done;
         const int code = opts.mode == Mode::file
-                             ? fetch_file(s, path, id, targets[i])
-                             : fetch_folder(s, path, id, d, renamed ? targets[i].filename() : std::filesystem::path());
+                             ? fetch_file(s, path, id, targets[i], picks[i])
+                             : fetch_folder(s, path, id, d, renamed ? targets[i].filename() : std::filesystem::path(), folder_done);
         const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
         std::vector<std::string> ended{code == 0                    ? "done"
                                        : code == proc::exit_stopped ? "stopped"
@@ -752,21 +812,43 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
                                        server, path, std::format("{:.1f} s", static_cast<double>(took.count()) / 1000)};
         if (!logged.empty()) ended.push_back(logged);
         log::write("download", ended);
+        picks[i].row = code == 0 ? unpack_rows::Row::done : unpack_rows::Row::failed;
         if (code == 0) {
             ++tally.done;
-            continue;
+        } else {
+            if (tally.code == 0) tally.code = code;
+            tally.failed.push_back(path);
+            // Ctrl+C, or [q]uit at a question: the picks after it don't start (review G106).
+            if (code == proc::exit_stopped || code == exit_aborted) {
+                tally.stopped = code == proc::exit_stopped;
+                tally.quit = code == exit_aborted;
+                tally.not_started = total - i - 1;
+                break;
+            }
         }
-        if (tally.code == 0) tally.code = code;
-        tally.failed.push_back(path);
-        // Ctrl+C, or [q]uit at a question: the picks after it don't start (review G106).
-        if (code == proc::exit_stopped || code == exit_aborted) {
-            tally.stopped = code == proc::exit_stopped;
-            tally.quit = code == exit_aborted;
+        // The archive sets this pick completed (3.11), after its download and its check: a file's once it
+        // is in, a folder's whole sets once it ended, also when other files of it failed (section 2).
+        if (!unpacker || (code != 0 && folder_done.root.empty())) continue;
+        const auto went = opts.mode == Mode::file ? unpacker->after_file(picks, i, s.mapping)
+                          : folder_done.root.empty()
+                              ? cli_unpack::Went::ok
+                              : unpacker->after_folder(std::move(folder_done.entries), folder_done.root, folder_done.dir_is_dest,
+                                                       s.mapping);
+        // Ctrl+C during an unpack, or [q]uit at its question: the picks after it don't start.
+        if (went == cli_unpack::Went::stopped || went == cli_unpack::Went::quit) {
+            tally.stopped = went == cli_unpack::Went::stopped;
+            tally.quit = went == cli_unpack::Went::quit;
             tally.not_started = total - i - 1;
             break;
         }
     }
+    // -n: what would follow the downloads.
+    if (opts.dry_run && unpacking) std::println(stderr, "grab: then unpacks archives (on)");
+    // 130 (Ctrl+C) > a download's failure > 3 (quit at an unpack's question) > 7 (an unpack failed).
+    tally.unpacks_failed = unpacker ? unpacker->failures() : 0;
+    tally.code = cli_unpack::exit_code(tally.code, tally.stopped, tally.quit, tally.unpacks_failed > 0);
     end_run();
+    tally.pressed = ctrl_c.token().stop_requested();
     return tally;
 }
 

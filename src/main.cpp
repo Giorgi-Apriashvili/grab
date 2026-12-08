@@ -3,8 +3,10 @@
 // (cli_upload.hpp). See README.md.
 
 #include "cli.hpp"
+#include "cli_console.hpp"
 #include "cli_dest.hpp"
 #include "cli_download.hpp"
+#include "cli_then.hpp"
 #include "cli_upload.hpp"
 #include "config.hpp"
 #include "conn_budget.hpp"
@@ -18,7 +20,10 @@
 #include "log.hpp"
 #include "match.hpp"
 #include "notices.hpp"
+#include "power.hpp"
+#include "power_act.hpp"
 #include "process.hpp"
+#include "queue_end.hpp"
 #include "quote.hpp"
 #include "rclone_import.hpp"
 #include "remote.hpp"
@@ -32,6 +37,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <expected>
@@ -40,9 +46,13 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <print>
+#include <stop_token>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -333,14 +343,15 @@ std::expected<engine::Context, int> configure(const Options& opts) {
     return std::move(*ctx);
 }
 
-// `grab upload` (cli_upload.hpp).
-int run_upload_command(const Options& opts) {
+// `grab upload` (cli_upload.hpp); `ended`: how it ended, for --then.
+int run_upload_command(const Options& opts, cli_then::RunEnd& ended) {
     auto ctx = configure(opts);
     if (!ctx) return ctx.error();
-    return upload_with_grab(*ctx, opts);
+    return upload_with_grab(*ctx, opts, &ended);
 }
 
-int run(const Options& opts) {
+// A download run; `ended`: how it ended, for --then.
+int run(const Options& opts, cli_then::RunEnd& ended) {
     // 2. configuration -------------------------------------------------------------------
     auto ctx = configure(opts);
     if (!ctx) return ctx.error();
@@ -473,17 +484,108 @@ int run(const Options& opts) {
 
     // 4 + 5. download each chosen item -------------------------------------------------
     const DownloadTally tally = download_with_grab(*ctx, opts, *chosen, sizes, modified, *going, pools);
+    ended = cli_then::RunEnd{.reached = tally.reached,
+                             .dry_run = opts.dry_run,
+                             .stopped = tally.stopped || tally.pressed,
+                             .quit = tally.quit,
+                             .slept = false};
     if (opts.dry_run) return exit_ok;
 
     if (const std::size_t total = chosen->size(); total > 1) {
         std::string summary = std::format("grab: {} of {} done", tally.done, total);
         if (!tally.failed.empty()) summary += std::format("; failed: {}", util::join(tally.failed, ", "));
+        if (tally.unpacks_failed > 0) {
+            summary += std::format("; {} unpack{} failed", tally.unpacks_failed, tally.unpacks_failed == 1 ? "" : "s");
+        }
         if (tally.stopped) summary += "; stopped after Ctrl+C";
         if (tally.quit) summary += "; quit at the question";
         if (tally.not_started > 0) summary += std::format(", {} not started", tally.not_started);
         std::println(stderr, "{}", summary);
     }
     return tally.code;
+}
+
+#ifndef NDEBUG
+constexpr bool debug_build = true;
+#else
+constexpr bool debug_build = false;
+#endif
+
+// --then: the clock watched every second while the run goes on (cli_then::SleepWatch), so a PC that
+// slept during it isn't put to sleep as it ends (3.15).
+class RunWatch {
+public:
+    RunWatch()
+        : thread_([this](const std::stop_token& stop) {
+              std::mutex m;
+              std::condition_variable_any woken;
+              while (!stop.stop_requested()) {
+                  watch_.step(queue_end::Clock::now());
+                  std::unique_lock lock(m);
+                  woken.wait_for(lock, stop, std::chrono::seconds(1), [] { return false; });
+              }
+          }) {}
+    // Stops watching: whether the PC slept during the run, the last step its end's.
+    bool slept() {
+        thread_.request_stop();
+        if (thread_.joinable()) thread_.join();
+        watch_.step(queue_end::Clock::now());
+        return watch_.slept();
+    }
+
+private:
+    cli_then::SleepWatch watch_;
+    std::jthread thread_; // last: it starts once watch_ is made
+};
+
+// --then (AFTER-DOWNLOAD.md 3.17), after the run that ended with `code` as `ended` says (`dry_run`:
+// -n itself): cli_then::after decides; -n says what would follow; a run that got to its transfers and
+// wasn't stopped or quit, and the PC didn't sleep during it, waits for another grab, counts down on
+// stderr (Ctrl+C cancels it) and acts. Only this calls the act (src/power_act.hpp), which a debug
+// build or GRAB_NO_POWER never lets reach the PC. The run's exit code stays the command's.
+int then_after(queue_end::Action a, int code, const cli_then::RunEnd& ended, bool dry_run) {
+    switch (cli_then::after(ended, dry_run)) {
+    case cli_then::After::nothing: return code;
+    case cli_then::After::dry_run_line: std::println(stderr, "grab: {}", cli_then::dry_run_words(a)); return code;
+    case cli_then::After::slept:
+        std::println(stderr, "{}", cli_then::slept_words(a));
+        log::write("queue", {"run ended", std::format("exit code {}", code), "then " + std::string(queue_end::name(a))});
+        log::write("queue", {"dropped", "the PC slept during the run, or its clock moved"});
+        return code;
+    case cli_then::After::count_down: break;
+    }
+    StopOnCtrlC ctrl_c; // a fresh one: the run's own is gone, and so are its presses
+    const std::stop_token stop = ctrl_c.token();
+    LiveLine line;
+    std::mutex m;
+    std::condition_variable_any woken;
+    const power::BusyMark mark; // asks only: this run holds none any more
+    std::chrono::seconds length = queue_end::countdown_default;
+#ifndef NDEBUG
+    // Live checks: a shorter countdown (AFTER-DOWNLOAD.md 3.18); release builds have none.
+    length = cli_then::countdown_length(util::getenv_utf8("GRAB_TEST_COUNTDOWN"));
+#endif
+    const cli_then::World world{
+        .now = [] { return queue_end::Clock::now(); },
+        .pause =
+            [&](std::chrono::milliseconds wait) {
+                std::unique_lock lock(m);
+                woken.wait_for(lock, stop, wait, [] { return false; });
+            },
+        .stopped = [&] { return stop.stop_requested(); },
+        .other_busy = [&] { return mark.other(); },
+        .others_signed_in = [] { return power::others_signed_in(); },
+        .line = [&](const std::string& text) { line.message(text); },
+        .live = [&](const std::string& text) { line.show(text, true); },
+        .finish = [&](const std::string& text) { line.finish(text); },
+        .log = [](const std::vector<std::string>& fields) { log::write("queue", fields); },
+        .length = length};
+    if (cli_then::count_down(a, code, world) != cli_then::Ended::act) return code;
+    const power::Acted acted = power::act(a);
+    if (const auto words = cli_then::acted_words(a, acted.seam, debug_build, acted.refused); !words.empty()) {
+        std::println(stderr, "{}", words);
+    }
+    return code;
 }
 
 } // namespace
@@ -552,19 +654,32 @@ int main(int argc, char** argv) {
     log::write("start", start);
 
     int code = exit_usage;
-    switch (parsed->action) {
-    case CliAction::help:
-    case CliAction::version: break; // answered above
-    case CliAction::init: code = do_init(cfg_path); break;
-    case CliAction::config: code = do_config(cfg_path); break;
-    case CliAction::update: code = update::run(opts.check); break;
-    case CliAction::server: code = run_server_command(opts); break;
-    case CliAction::upload: code = run_upload_command(opts); break;
-    case CliAction::run: code = run(opts); break;
+    cli_then::RunEnd ended;
+    // --then a value this PC can't do: refused before any login (AFTER-DOWNLOAD.md 3.17).
+    const auto refused = opts.then ? cli_then::refused(*opts.then, power::ask()) : std::nullopt;
+    std::optional<RunWatch> watch;
+    if (refused) {
+        error(*refused);
+    } else {
+        if (opts.then && !opts.dry_run) watch.emplace();
+        switch (parsed->action) {
+        case CliAction::help:
+        case CliAction::version: break; // answered above
+        case CliAction::init: code = do_init(cfg_path); break;
+        case CliAction::config: code = do_config(cfg_path); break;
+        case CliAction::update: code = update::run(opts.check); break;
+        case CliAction::server: code = run_server_command(opts); break;
+        case CliAction::upload: code = run_upload_command(opts, ended); break;
+        case CliAction::run: code = run(opts, ended); break;
+        }
     }
     // The jump hosts' logins end now, never after their linger, and their threads are joined here,
-    // not by a static destructor (JUMPHOSTS.md 3.3).
+    // not by a static destructor (JUMPHOSTS.md 3.3): before --then's countdown, which can be long.
     jump::stop_all();
+    if (opts.then && !refused) {
+        if (watch) ended.slept = watch->slept();
+        code = then_after(*opts.then, code, ended, opts.dry_run); // -n never acts, whatever the run said
+    }
     log::write("stop", {std::format("exit code {}", code)});
     return code;
 }

@@ -20,6 +20,8 @@ add_executable(grab_tests
     test_cli.cpp
     test_cli_dest.cpp
     test_cli_upload.cpp
+    test_cli_then.cpp
+    test_cli_unpack.cpp
     test_config.cpp
     test_log.cpp
     test_remote.cpp

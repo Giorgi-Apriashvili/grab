@@ -6,12 +6,14 @@
 
 #include "cli.hpp"
 #include "cli_console.hpp"
+#include "cli_then.hpp"
 #include "cli_upload.hpp"
 #include "engine.hpp"
 #include "fake_md5sum.hpp"
 #include "fake_pool.hpp"
 #include "fake_sftp.hpp"
 #include "fetch.hpp"
+#include "power.hpp"
 #include "process.hpp"
 #include "rate.hpp"
 #include "upload.hpp"
@@ -20,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <set>
 #include <stop_token>
 #include <string>
@@ -194,6 +198,10 @@ struct Run {
         s.records_dir = dir.records();
         s.limiter = &limiter;
         s.line = &*line;
+        // A Local\grab-busy of the test's own: a test run never holds another grab's queue end.
+        static std::atomic<int> n{0};
+        static const unsigned run = std::random_device{}();
+        s.busy_name = std::format(L"Local\\grab-busy-test-upload-{}-{}", run, ++n);
         s.ask = [this](const std::string& prompt) -> std::optional<std::string> {
             prompts.push_back(prompt);
             if (answers.empty()) return std::nullopt;
@@ -936,5 +944,93 @@ TEST_CASE("grab upload: a file that turns up at its name during the run is asked
         CHECK(run({"upload", text(f), "/up"}) == exit_upload_not_found);
         run.close();
         CHECK(srv.file("/up/f/y.txt") == "theirs y.txt");
+    }
+}
+
+TEST_CASE("grab upload: Local\\grab-busy is held while it sends and let go while a question waits (AFTER-DOWNLOAD.md 3.12)") {
+    Dir d("busy");
+    const fs::path single = put_local(d.path / "src", "a.txt", "new a");
+    Server srv;
+    turns_up(srv, "/up", {"a.txt"});
+    Run run(srv, d, "busy.txt");
+    const std::wstring name = run.s.busy_name;
+    // Each open of the file's own upload: whether another grab would see this one busy then.
+    std::mutex m;
+    std::vector<bool> sending;
+    srv.fake.on_open = [&, theirs = srv.fake.on_open](test::FakeFiles& st, const std::string& path) {
+        if (path.starts_with("/up/.a.txt.")) {
+            const std::scoped_lock lock(m);
+            sending.push_back(power::BusyMark(name).other());
+        }
+        theirs(st, path);
+    };
+    std::vector<bool> asking;
+    run.s.console = true;
+    run.answers = {"k"};
+    run.s.ask = [&, answer = run.s.ask](const std::string& prompt) {
+        asking.push_back(power::BusyMark(name).other());
+        return answer(prompt);
+    };
+    CHECK(run({"upload", text(single), "/up"}) == 0);
+    run.close();
+    CHECK(srv.file("/up/a (2).txt") == "new a");
+    {
+        const std::scoped_lock lock(m);
+        REQUIRE_FALSE(sending.empty());
+        CHECK(std::ranges::all_of(sending, [](bool busy) { return busy; }));
+    }
+    CHECK(asking == std::vector<bool>{false}); // the question doesn't hold the window's queue end
+    CHECK_FALSE(power::BusyMark(name).other()); // nor does the run once it is over
+    CHECK(run.s.ended.reached);
+    CHECK_FALSE(run.s.ended.stopped);
+    CHECK_FALSE(run.s.ended.quit);
+    CHECK_FALSE(run.s.ended.dry_run);
+    CHECK(cli_then::goes_on(run.s.ended)); // --then goes on after it
+}
+
+TEST_CASE("grab upload: how the run ended, for --then: -n, a quit, Ctrl+C, and a run that never got to its uploads") {
+    Dir d("ended");
+    const fs::path single = put_local(d.path / "src", "a.txt", "new a");
+    {
+        Server srv;
+        Run run(srv, d, "dry.txt");
+        CHECK(run({"upload", text(single), "/up", "-n"}) == 0);
+        CHECK(run.s.ended.reached); // it said what would go
+        CHECK(run.s.ended.dry_run); // and --then never acts after it
+        CHECK_FALSE(cli_then::goes_on(run.s.ended));
+    }
+    {
+        Server srv;
+        turns_up(srv, "/up", {"a.txt"});
+        Run quit(srv, d, "quit.txt");
+        quit.s.console = true;
+        quit.answers = {"q"};
+        CHECK(quit({"upload", text(single), "/up"}) == exit_upload_not_found);
+        quit.close();
+        CHECK(quit.s.ended.reached);
+        CHECK(quit.s.ended.quit);
+        CHECK_FALSE(quit.s.ended.stopped);
+        CHECK_FALSE(cli_then::goes_on(quit.s.ended));
+    }
+    {
+        Server srv;
+        turns_up(srv, "/up", {"a.txt"});
+        Run pressed(srv, d, "pressed.txt");
+        pressed.s.console = true;
+        std::stop_source stop;
+        pressed.s.ask = [&stop](const std::string&) -> std::optional<std::string> {
+            stop.request_stop();
+            return std::nullopt;
+        };
+        CHECK(pressed({"upload", text(single), "/up"}, stop.get_token()) == proc::exit_stopped);
+        pressed.close();
+        CHECK(pressed.s.ended.stopped);
+        CHECK_FALSE(cli_then::goes_on(pressed.s.ended));
+    }
+    {
+        Server srv;
+        Run missing(srv, d, "missing.txt");
+        CHECK(missing({"upload", text(single), "/nowhere"}) == exit_upload_not_found);
+        CHECK_FALSE(missing.s.ended.reached);
     }
 }

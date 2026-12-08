@@ -40,6 +40,8 @@ add_library(grab_core STATIC
     src/cli_console.cpp
     src/cli_dest.cpp
     src/cli_upload.cpp
+    src/cli_then.cpp
+    src/cli_unpack.cpp
     src/config.cpp
     src/remote.cpp
     src/match.cpp

@@ -11,9 +11,11 @@
 
 #include "cli.hpp"
 #include "cli_console.hpp"
+#include "cli_then.hpp"
 #include "config.hpp"
 #include "engine.hpp"
 #include "fetch.hpp"
+#include "power.hpp"
 #include "rate.hpp"
 #include "upload_existing.hpp"
 
@@ -74,6 +76,10 @@ struct UploadSetup {
     std::filesystem::path records_dir;    // partial uploads' records (upload::Upload::records_dir)
     upload::Existing setting = upload::Existing::ask; // the window's: a file already on the server
     bool verify = false;                  // each upload against the server's checksum afterwards
+    // While the items upload: Local\grab-busy by this name (the tests use one of their own), and with
+    // the window's Keep awake the PC kept from sleeping for being idle (AFTER-DOWNLOAD.md 3.12, 3.16).
+    bool keep_awake = false;
+    std::wstring busy_name = std::wstring(power::busy_mark_name);
     int files_at_once = 4;                // a folder's files at once: the window's "At once"
     int retries = default_retries;        // [grab] retries (upload::Upload::retries)
     rate::RateLimiter* limiter = nullptr; // the upload speed limit
@@ -83,6 +89,8 @@ struct UploadSetup {
     std::function<std::optional<std::string>(const std::string& prompt)> ask;
     engine::CommandHook trace; // -v
     std::stop_token stop;      // Ctrl+C
+    // run_upload's: how the run ended, for --then (cli_then::goes_on).
+    cli_then::RunEnd ended = {};
 };
 
 // The run: LOCAL looked at (`locals`, expanded), REMOTE_DIR and the server's side, then each
@@ -91,8 +99,9 @@ struct UploadSetup {
 [[nodiscard]] int run_upload(const Options& opts, const std::vector<std::filesystem::path>& locals, UploadSetup& s);
 
 // The command: LOCAL expanded, the window's settings it follows (the speed schedule's ↑ speeds
-// without --limit, Verify, At once, what to do with a file already there, limits.json's learned
-// connection limits), Ctrl+C, the console, and the server's pool; then run_upload.
-[[nodiscard]] int upload_with_grab(const engine::Context& ctx, const Options& opts);
+// without --limit, Verify, At once, what to do with a file already there, Keep awake, limits.json's
+// learned connection limits), Ctrl+C, the console, and the server's pool; then run_upload. `ended`
+// gets how it ended, for --then.
+[[nodiscard]] int upload_with_grab(const engine::Context& ctx, const Options& opts, cli_then::RunEnd* ended = nullptr);
 
 } // namespace grab
