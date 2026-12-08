@@ -9,6 +9,7 @@
 #include "util.hpp"
 
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -18,6 +19,8 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -25,6 +28,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -421,6 +425,44 @@ std::optional<Line> parse_line(std::string_view line) {
     return e ? std::optional<Line>(std::move(*e)) : std::nullopt;
 }
 
+#ifndef NDEBUG
+std::function<void(const Event&)> hold_events(std::string_view spec, std::function<void(const Event&)> say,
+                                              std::chrono::milliseconds every) {
+    const auto first = spec.find(':');
+    const auto second = first == std::string_view::npos ? first : spec.find(':', first + 1);
+    if (second == std::string_view::npos) return say;
+    const auto stage = parse_stage(spec.substr(0, first));
+    const std::string_view number = spec.substr(first + 1, second - first - 1);
+    std::uint64_t percent = 0;
+    const auto [end, err] = std::from_chars(number.data(), number.data() + number.size(), percent);
+    const fs::path file = util::path_from_utf8(spec.substr(second + 1));
+    if (!stage || err != std::errc{} || end != number.data() + number.size() || percent > 100 || file.empty()) return say;
+    struct Hold {
+        Stage stage = Stage::unpack;
+        std::uint64_t percent = 0;
+        fs::path file;
+        std::chrono::milliseconds every{};
+        bool held = false; // once only
+    };
+    auto hold = std::make_shared<Hold>(Hold{.stage = *stage, .percent = percent, .file = file, .every = every, .held = false});
+    return [say = std::move(say), hold](const Event& e) {
+        const auto* p = std::get_if<Progress>(&e);
+        if (p == nullptr || hold->held || p->stage != hold->stage || p->total == 0) return say(e);
+        hold->held = true;
+        // <percent> of the total, rounded up: the row shows a percent rounded down.
+        const Progress at{.stage = hold->stage,
+                          .done = p->total / 100 * hold->percent + (p->total % 100 * hold->percent + 99) / 100,
+                          .total = p->total};
+        std::error_code ec;
+        while (!fs::exists(hold->file, ec)) {
+            say(at);
+            std::this_thread::sleep_for(hold->every);
+        }
+        say(e);
+    };
+}
+#endif
+
 int child_main() {
 #ifdef _WIN32
     // Bytes in and out as they are (no CRLF, no ^Z as an end), and never a dialog: a crash or a drive
@@ -461,6 +503,10 @@ int child_main() {
     }
     Seams seams = real_seams();
     seams.event = [&print](const Event& e) { print(event_line(e)); };
+#ifndef NDEBUG
+    // Live checks of the window: GRAB_TEST_UNPACK_HOLD holds the unpack at a stage (hold_events).
+    if (const auto hold = util::getenv_utf8("GRAB_TEST_UNPACK_HOLD")) seams.event = hold_events(*hold, std::move(seams.event), std::chrono::seconds(1));
+#endif
     try {
         const Unpacked result = run(*request, seams);
         print(result_line(result));

@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <format>
 #include <initializer_list>
 #include <ostream> // IWYU pragma: keep (doctest prints std::string through it)
 #include <span>
@@ -90,10 +91,13 @@ SetView view(State state, std::string name = "show") {
                    .total = 0,
                    .of = 4,
                    .more = 0,
+                   .sfv = 0,
                    .paused = 0,
                    .failed = {},
+                   .coming = {},
                    .error = {},
                    .note = {},
+                   .dropped = false,
                    .restart = false,
                    .asking = false,
                    .into = {},
@@ -158,12 +162,31 @@ TEST_CASE("unpack rows: 3.3's table, by how the download of the set's last part 
     }
 }
 
+TEST_CASE("unpack rows: the parts still to come are named, in the set's order, with an .sfv a download still brings (3.8's tooltip)") {
+    // The last part's row, however it stands while the set waits for it.
+    for (const Row row : {Row::queued, Row::retrying, Row::paused, Row::failed}) {
+        CAPTURE(static_cast<int>(row));
+        CHECK(decide_one(scene(row)).coming == std::vector<std::string>{"show.r02"});
+    }
+    // Two parts and the release's .sfv still coming, given out of order: the set's order, the .sfv last.
+    std::vector<Entry> entries{brought("show.r01", Row::paused, 3), fetched("show.rar", 1), brought("show.r00", Row::queued, 2),
+                               brought("show.sfv", Row::queued, 7)};
+    auto d = decide_one(entries);
+    CHECK(d.ready == Ready::waiting);
+    CHECK(d.more == 2); // the .sfv isn't a part
+    CHECK(d.sfv == 1);
+    CHECK(d.coming == std::vector<std::string>{"show.r00", "show.r01", "show.sfv"});
+    // Nothing to come once all are in; a dropped or missing set names none either.
+    CHECK(decide_one(scene(Row::done)).coming.empty());
+    CHECK(decide_one(scene(Row::cancelled)).coming.empty());
+}
+
 TEST_CASE("unpack rows: a part that isn't there and that no download brings fails the set") {
     // The .sfv names a last part nobody downloads: as a file row's, it can be.
     std::vector<Entry> entries{fetched("show.rar"), fetched("show.r00"), sfv("show.sfv", {"show.rar", "show.r00", "show.r01"})};
     auto d = decide_one(entries);
     CHECK(d.ready == Ready::missing);
-    CHECK(d.why == "show.r01 isn't here. Download it, then choose Unpack.");
+    CHECK(d.why == "show.r01 isn't here. Download it, then choose Retry unpack.");
     // A folder's: the server hasn't got it.
     d = decide_one(entries, false, false);
     CHECK(d.ready == Ready::missing);
@@ -242,7 +265,9 @@ TEST_CASE("unpack rows: an .sfv a download still brings to the set's folder hold
     entries.push_back(brought("show.sfv", Row::queued, 7));
     auto d = decide_one(entries);
     CHECK(d.ready == Ready::waiting);
-    CHECK(d.more == 1);
+    // Every part is in: it waits for the .sfv, which isn't counted as a part ("Waiting for its .sfv").
+    CHECK(d.more == 0);
+    CHECK(d.sfv == 1);
     CHECK(d.busy);
     entries.back().row = Row::paused;
     d = decide_one(entries);
@@ -446,6 +471,27 @@ TEST_CASE("unpack rows: a row with one set shows its state (3.8, 3.21)") {
     CHECK(text_of(unpack_rows::row_json(std::vector{parts})) ==
           R"({"state":"parts","set":"show","parts":{"have":1,"of":4,"paused":1,"failed":["show.r07"]}})");
     CHECK(text_of(unpack_rows::row_json(std::vector{view(State::turn)})) == R"({"state":"turn","set":"show"})");
+    // Which parts, for the tooltip: the first coming_shown of them (have and of tell how many in all).
+    parts.coming = {"show.r01", "show.r02", "show.r07"};
+    CHECK(text_of(unpack_rows::row_json(std::vector{parts})) ==
+          R"({"state":"parts","set":"show","parts":{"have":1,"of":4,"paused":1,"failed":["show.r07"],"coming":["show.r01","show.r02","show.r07"]}})");
+    SetView many = view(State::parts);
+    many.of = 30;
+    many.more = 12;
+    for (int k = 0; k < 12; ++k) many.coming.push_back(std::format("show.r{:02}", k + 10));
+    const json::Value shown = unpack_rows::row_json(std::vector{many});
+    const json::Value* coming = shown.find("parts")->find("coming");
+    REQUIRE(coming != nullptr);
+    CHECK(coming->items.size() == unpack_rows::coming_shown);
+    CHECK(coming->items.front().str == "show.r10");
+    CHECK(coming->items.back().str == "show.r19");
+    // An .sfv to come is named and counted apart from the parts.
+    SetView sfv = view(State::parts);
+    sfv.more = 1;
+    sfv.sfv = 1;
+    sfv.coming = {"show.r03", "show.sfv"};
+    CHECK(text_of(unpack_rows::row_json(std::vector{sfv})) ==
+          R"({"state":"parts","set":"show","parts":{"have":3,"of":4,"coming":["show.r03","show.sfv"],"sfv":1}})");
 
     SetView paused = view(State::paused);
     paused.restart = true;
@@ -478,8 +524,13 @@ TEST_CASE("unpack rows: a row with one set shows its state (3.8, 3.21)") {
     cannot.error = "Can't unpack: it's protected by a password. The archives are kept.";
     CHECK(text_of(unpack_rows::row_json(std::vector{cannot})).starts_with(R"({"state":"cannot",)"));
     SetView cancelled = view(State::cancelled);
+    cancelled.note = "The unpack was cancelled.";
+    CHECK(text_of(unpack_rows::row_json(std::vector{cancelled})) == R"({"state":"cancelled","set":"show","note":"The unpack was cancelled."})");
+    // Dropped by a part's cancelled download: said, as the menu's Unpack can't bring it back.
     cancelled.note = "show.r07 was cancelled";
-    CHECK(text_of(unpack_rows::row_json(std::vector{cancelled})) == R"({"state":"cancelled","set":"show","note":"show.r07 was cancelled"})");
+    cancelled.dropped = true;
+    CHECK(text_of(unpack_rows::row_json(std::vector{cancelled})) ==
+          R"({"state":"cancelled","set":"show","note":"show.r07 was cancelled","dropped":true})");
     SetView skipped = view(State::skipped);
     skipped.note = "Not unpacked: show.r07 wasn't downloaded by grab. Unpack does it on request.";
     CHECK(text_of(unpack_rows::row_json(std::vector{skipped})) ==
@@ -496,9 +547,15 @@ TEST_CASE("unpack rows: a row with several sets shows the one worked on and how 
     std::vector<SetView> sets{a, b, c};
     CHECK(text_of(unpack_rows::row_json(sets)) ==
           R"({"state":"unpacking","set":"e02","stage":"unpack","done":5,"total":10,"sets":{"done":1,"of":3,"failed":0,"cannot":0}})");
-    // One waits for an answer: the others go on first.
+    // One waits for an answer: the others go on first, then the row shows it ("Unpack paused (1 of 3)").
     sets[2] = view(State::paused, "e03");
     CHECK(text_of(unpack_rows::row_json(sets)).starts_with(R"({"state":"unpacking","set":"e02")"));
+    CHECK(text_of(unpack_rows::row_json(sets)).ends_with(R"("sets":{"done":1,"of":3,"failed":0,"cannot":0,"paused":1}})"));
+    std::vector<SetView> asking{a, view(State::done, "e02"), view(State::paused, "e03")};
+    asking[2].asking = true;
+    asking[2].error = "1 file from the archive is already there. Resume to choose: replace it, keep both, or skip.";
+    CHECK(text_of(unpack_rows::row_json(asking)) ==
+          R"({"state":"paused","set":"e03","error":"1 file from the archive is already there. Resume to choose: replace it, keep both, or skip.","sets":{"done":2,"of":3,"failed":0,"cannot":0,"paused":1}})");
     // All good.
     sets[1] = view(State::done, "e02");
     sets[1].note = "Unpacked e02.";
@@ -518,9 +575,14 @@ TEST_CASE("unpack rows: a row with several sets shows the one worked on and how 
     sets[2].error = "Unpack failed: the archive is damaged.";
     CHECK(text_of(unpack_rows::row_json(sets)) ==
           R"({"state":"failed","set":"e02","error":"Unpack failed: e02.r03 is missing.","moreFailed":1,"sets":{"done":1,"of":3,"failed":2,"cannot":0}})");
-    // A set left alone isn't counted among the row's sets.
-    const std::vector<SetView> alone{a, view(State::skipped, "extra")};
-    CHECK(text_of(unpack_rows::row_json(alone)) == R"({"state":"done","set":"e01","note":"Unpacked e01."})");
+    // A set left alone isn't counted among the row's sets, but said (`left`): the menu's Unpack does
+    // it, not Unpack again (unpacks_again: the row is open).
+    std::vector<SetView> alone{a, view(State::skipped, "extra")};
+    CHECK(text_of(unpack_rows::row_json(alone)) == R"({"state":"done","set":"e01","note":"Unpacked e01.","left":1})");
+    alone[0].archives = "gone";
+    CHECK(text_of(unpack_rows::row_json(alone)).ends_with(R"("archives":"gone","left":1})"));
+    // Only sets left alone: the state says so already.
+    CHECK(text_of(unpack_rows::row_json(std::vector{view(State::skipped, "extra")})) == R"({"state":"none","set":"extra"})");
 }
 
 TEST_CASE("unpack rows: the notification waits for the unpack and says how it went (3.8)") {

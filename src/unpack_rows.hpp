@@ -94,8 +94,12 @@ enum class Ready {
 struct Decision {
     Ready ready = Ready::waiting;
     std::size_t more = 0;   // parts still to come
-    std::size_t paused = 0; // of them, paused or waiting for an answer
+    std::size_t sfv = 0;    // .sfv files a download still brings to the set's folder: not parts, but the set waits for them
+    std::size_t paused = 0; // of the parts and .sfv files to come, paused or waiting for an answer
     std::vector<std::string> failed; // parts whose download failed with no retry to come
+    // Every part still to come (and an .sfv a download still brings), in the set's order: the row's
+    // tooltip names them (3.8).
+    std::vector<std::string> coming;
     // A part's download is queued, running or waits to be tried again by itself: the queue is busy
     // with the set (3.12).
     bool busy = false;
@@ -106,9 +110,9 @@ struct Decision {
 inline constexpr std::string_view declined_words = "Not unpacked: one of its downloads isn't set to unpack. Unpack does it on request.";
 // `asked`: the row menu's Unpack (Unpack again, Retry unpack), which unpacks a set that isn't grab's
 // own too, and one a download said "Don't unpack" for. `lone`: file rows' sets, whose missing part can
-// be downloaded as a row of its own ("show.r21 isn't here. Download it, then choose Unpack."). An
-// .sfv in the set's folder that a download still brings (queued, retrying or paused) counts as a
-// part to come: its names may tell of more parts.
+// be downloaded as a row of its own ("show.r21 isn't here. Download it, then choose Retry unpack."). An
+// .sfv in the set's folder that a download still brings (queued, retrying or paused) holds the set
+// (Decision::sfv, not a part): its names may tell of more parts.
 [[nodiscard]] Decision decide(const Found& found, std::span<const Entry> entries, bool asked, bool lone);
 
 // The child's request for a set (unpack_child.hpp): its parts and .sfv files under `root` (the
@@ -186,24 +190,34 @@ struct SetView {
     std::uint64_t total = 0;
     std::size_t of = 0;     // its parts
     std::size_t more = 0;   // waiting: parts still to come
+    std::size_t sfv = 0;    // waiting: .sfv files to come (Decision::sfv)
     std::size_t paused = 0; // of them, paused or waiting for an answer
     std::vector<std::string> failed; // waiting: parts whose download failed
+    std::vector<std::string> coming; // waiting: every part still to come (Decision::coming)
     std::string error;      // failed, cannot; paused: the clash question's words
     std::string note;       // done: what the unpack said; cancelled, skipped: why
+    bool dropped = false;   // cancelled because a part's download was: the menu's Unpack can't bring it back, that download's Retry can
     bool restart = false;   // paused by grab's closing: "Resume to unpack"
     bool asking = false;    // paused with the clash question (its files are the row's `ask`)
     std::string into;       // running, done: where its files go (UTF-8)
     std::string after;      // turn: the set ahead of it in the queue
     std::string archives;   // done: "kept" (still there: Unpack again can run) or "gone"
 };
-// The queue row's "unpack" (3.21): {state, set, stage, done, total, error, note, restart, into, after,
-// archives, moreFailed, parts: {have, of, paused, failed}, sets: {done, of, failed, cannot}}, `sets`
-// only for a row with more than one; done and total also for a paused set, as it was left.
+// The queue row's "unpack" (3.21): {state, set, stage, done, total, error, note, restart, dropped, into,
+// after, archives, moreFailed, left, parts: {have, of, paused, failed, coming, sfv}, sets: {done, of,
+// failed, cannot, cancelled, paused}}, `sets` only for a row with more than one (cancelled and paused
+// only when some are); done and total also for a paused set, as it was left. `coming`: the first
+// coming_shown names of the parts and .sfv files still to come, for the tooltip (the rest are of - have
+// - their count, plus `sfv`: how many .sfv files a download still brings, only when some are).
+// `dropped`: the shown cancelled set was dropped by a part's cancelled download (its note names it).
+// `left`: how many sets were left alone (not grab's own, already there, Don't unpack) beside the
+// state shown, only when some were and the state isn't "none"; the menu's Unpack does them.
 // `state` is the row's as 3.8 shows it: "parts" (Waiting for 3 more parts), "turn" (Waiting to
 // unpack), "checking" (the .sfv), "unpacking", "paused", "done", "failed", "cannot", "cancelled", or
 // "none" when its only sets were left alone (the note says why). Null without sets. Several sets: the
 // one being worked on, else waiting for its turn, paused, waiting for parts, failed; then done (and
 // "cannot" only when none could be unpacked, "cancelled" only when all were).
+inline constexpr std::size_t coming_shown = 10;
 [[nodiscard]] json::Value row_json(std::span<const SetView> sets);
 // The set whose clash question the row shows and an answer goes to (3.7: that set's clashes only):
 // the first paused one asking; nullopt: none asks.

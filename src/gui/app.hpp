@@ -1268,6 +1268,7 @@ private:
     bool queue_changed_ = true;      // downloads came, went or moved: the next flush sends "queue"
     std::map<int, std::string> item_sent_; // each download's row as last sent
     int parallel_sent_ = 0;
+    int unpacking_sent_ = 0; // archive sets being checked or unpacked, as last sent (the head's "1 unpacking")
     bool metering_ = false; // a download or upload moves bytes: every flush samples its meters
     bool metering_down_ = false; // a download does: the ↓ total is sampled
     bool metering_up_ = false;   // an upload does: the ↑ total is

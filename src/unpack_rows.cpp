@@ -129,7 +129,7 @@ Decision decide(const Found& found, std::span<const Entry> entries, bool asked, 
     }
     if (!missing.empty()) {
         d.ready = Ready::missing;
-        if (lone && missing_count == 1) d.why = std::format("{} isn't here. Download it, then choose Unpack.", missing);
+        if (lone && missing_count == 1) d.why = std::format("{} isn't here. Download it, then choose Retry unpack.", missing);
         else if (const auto why = unpack_set::problem(set); !why.empty()) d.why = std::format("Unpack failed: {}.", why);
         else d.why = std::format("Unpack failed: {} is missing.", missing);
         return d;
@@ -145,14 +145,17 @@ Decision decide(const Found& found, std::span<const Entry> entries, bool asked, 
         case Row::retrying:
             ++d.more;
             d.busy = true;
+            d.coming.push_back(name);
             break;
         case Row::paused:
             ++d.more;
             ++d.paused;
+            d.coming.push_back(name);
             break;
         case Row::failed:
             ++d.more;
             d.failed.push_back(name);
+            d.coming.push_back(name);
             break;
         case Row::cancelled:
             if (cancelled.empty()) cancelled = name;
@@ -168,12 +171,14 @@ Decision decide(const Found& found, std::span<const Entry> entries, bool asked, 
         }
     }
     // An .sfv a download still brings to the set's folder may name more parts: the set waits for it.
+    // It isn't a part, so it isn't counted as one ("Waiting for its .sfv").
     for (const auto& e : entries) {
         if (e.on_disk || !is_sfv(e.path) || key_of(folder_of(e.path)) != key_of(set.folder)) continue;
         if (e.row == Row::queued || e.row == Row::retrying || e.row == Row::paused) {
-            ++d.more;
+            ++d.sfv;
             d.busy = d.busy || e.row != Row::paused;
             if (e.row == Row::paused) ++d.paused;
+            d.coming.push_back(file_name(e.path));
         }
     }
     if (!cancelled.empty()) {
@@ -181,7 +186,7 @@ Decision decide(const Found& found, std::span<const Entry> entries, bool asked, 
         d.why = std::format("{} was cancelled", cancelled);
         return d;
     }
-    if (d.more > 0) return d; // waiting
+    if (d.more > 0 || d.sfv > 0) return d; // waiting
     if (!asked && !foreign.empty()) {
         d.ready = Ready::not_own;
         d.why = std::format("Not unpacked: {} wasn't downloaded by grab. Unpack does it on request.", foreign);
@@ -300,12 +305,14 @@ json::Value row_json(std::span<const SetView> sets) {
     std::size_t cannot = 0;
     std::size_t cancelled = 0;
     std::size_t skipped = 0;
+    std::size_t paused_sets = 0;
     for (const auto& s : sets) {
         done += s.state == State::done ? 1 : 0;
         failed += s.state == State::failed ? 1 : 0;
         cannot += s.state == State::cannot ? 1 : 0;
         cancelled += s.state == State::cancelled ? 1 : 0;
         skipped += s.state == State::skipped ? 1 : 0;
+        paused_sets += s.state == State::paused ? 1 : 0;
     }
     std::string state;
     switch (shown->state) {
@@ -347,6 +354,7 @@ json::Value row_json(std::span<const SetView> sets) {
     } else if (!shown->note.empty()) {
         v.set("note", str(shown->note));
     }
+    if (shown->state == State::cancelled && shown->dropped) v.set("dropped", Value::make_bool(true));
     if (shown->restart) v.set("restart", Value::make_bool(true));
     // Its tooltips (3.8): where it goes, the set ahead of it, and whether the archives are still there.
     if (!shown->into.empty() && (shown->state == State::running || shown->state == State::done)) v.set("into", str(shown->into));
@@ -355,22 +363,32 @@ json::Value row_json(std::span<const SetView> sets) {
     if (shown->state == State::parts) {
         Value parts = Value::make_object();
         std::size_t more = 0;
+        std::size_t sfv = 0;
         std::size_t paused = 0;
         std::size_t of = 0;
         Value failed_parts = Value::make_array();
+        Value coming = Value::make_array(); // which parts, for the tooltip (3.8)
         for (const auto& s : sets) {
             if (s.state != State::parts) continue;
             more += s.more;
+            sfv += s.sfv;
             paused += s.paused;
             of += s.of;
             for (const auto& f : s.failed) failed_parts.push(str(f));
+            for (const auto& c : s.coming) {
+                if (coming.items.size() < coming_shown) coming.push(str(c));
+            }
         }
         parts.set("have", num(static_cast<double>(of - std::min(of, more))));
         parts.set("of", num(static_cast<double>(of)));
         if (paused > 0) parts.set("paused", num(static_cast<double>(paused)));
         if (!failed_parts.items.empty()) parts.set("failed", std::move(failed_parts));
+        if (!coming.items.empty()) parts.set("coming", std::move(coming));
+        if (sfv > 0) parts.set("sfv", num(static_cast<double>(sfv)));
         v.set("parts", std::move(parts));
     }
+    // Sets left alone beside the ones shown: the menu's Unpack does them (unpacks_again).
+    if (skipped > 0 && state != "none") v.set("left", num(static_cast<double>(skipped)));
     if (sets.size() - skipped > 1) {
         Value counts = Value::make_object();
         counts.set("done", num(static_cast<double>(done)));
@@ -378,6 +396,7 @@ json::Value row_json(std::span<const SetView> sets) {
         counts.set("failed", num(static_cast<double>(failed)));
         counts.set("cannot", num(static_cast<double>(cannot)));
         if (cancelled > 0) counts.set("cancelled", num(static_cast<double>(cancelled)));
+        if (paused_sets > 0) counts.set("paused", num(static_cast<double>(paused_sets))); // "Unpack paused (1 of 10)"
         v.set("sets", std::move(counts));
     }
     return v;

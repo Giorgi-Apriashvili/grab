@@ -18,19 +18,23 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -617,3 +621,52 @@ TEST_CASE("unpack child: a decoder that wants more memory than the job allows: t
     CHECK(roomy.end == unpack::End::done);
     CHECK(fs::file_size(dir.path / "a.txt") == 460);
 }
+
+#ifndef NDEBUG
+TEST_CASE("unpack child: GRAB_TEST_UNPACK_HOLD holds a debug child at a stage, saying how far it is, until its file appears") {
+    const Dir dir("hold");
+    const fs::path go = dir.path / "go";
+    std::mutex m;
+    std::condition_variable heard;
+    std::vector<unpack::Event> said;
+    const std::function<void(const unpack::Event&)> say = [&](const unpack::Event& e) {
+        const std::scoped_lock lock(m);
+        said.push_back(e);
+        heard.notify_all();
+    };
+    const auto progress = [](unpack::Stage stage, std::uint64_t done, std::uint64_t total) {
+        return unpack::Event{unpack::Progress{.stage = stage, .done = done, .total = total}};
+    };
+    const auto at = [&](std::size_t k) {
+        const std::scoped_lock lock(m);
+        const auto& p = std::get<unpack::Progress>(said.at(k));
+        return std::format("{} {}/{}", unpack::stage_name(p.stage), p.done, p.total);
+    };
+    const auto held = unpack::hold_events(std::format("unpack:45:{}", util::path_to_utf8(go)), say, std::chrono::milliseconds(1));
+    // Another stage, and events that aren't progress, go through at once.
+    held(progress(unpack::Stage::sfv, 10, 100));
+    held(unpack::Event{unpack::Work{.path = dir.path / "w"}});
+    // The stage's first progress waits for the file, saying 45% of its total meanwhile.
+    std::jthread run([&] { held(progress(unpack::Stage::unpack, 3, 1000)); });
+    {
+        std::unique_lock lock(m);
+        REQUIRE(heard.wait_for(lock, std::chrono::seconds(30), [&] { return said.size() >= 4; })); // said twice: it waits
+    }
+    CHECK(at(2) == "unpack 450/1000");
+    CHECK(at(3) == "unpack 450/1000");
+    std::ofstream(go).put('x');
+    run.join();
+    CHECK(at(0) == "sfv 10/100");
+    CHECK(at(said.size() - 1) == "unpack 3/1000"); // then the real one, and the unpack goes on
+    // Held once only.
+    held(progress(unpack::Stage::unpack, 500, 1000));
+    CHECK(at(said.size() - 1) == "unpack 500/1000");
+    // Anything not of the form "<stage>:<percent>:<file>" is `say` itself.
+    for (const std::string_view bad : {"", "unpack", "unpack:45", "unpack:45:", "files:45:C:/x", "unpack:101:C:/x", "unpack:4x:C:/x",
+                                       "unpack:-1:C:/x"}) {
+        CAPTURE(bad);
+        CHECK(unpack::hold_events(bad, say, std::chrono::milliseconds(1)).target_type() == say.target_type());
+    }
+    CHECK(unpack::hold_events("move:0:C:/x", say, std::chrono::milliseconds(1)).target_type() != say.target_type());
+}
+#endif

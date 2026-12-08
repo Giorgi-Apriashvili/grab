@@ -3649,9 +3649,11 @@ void App::resolve_existing(int id, const Value& msg) {
             std::lock_guard lock(mutex_);
             for (auto& item : items_) {
                 if (item->id != id) continue;
-                // The set whose question the row shows (unpack_json); the next one's shows after.
+                // The set whose question the row shows (unpack_json); the next one's shows after. An
+                // answer to another set's question (one that asked since) is dropped: the row then
+                // shows the new one.
                 const auto k = unpack_rows::asking_set(unpack_views(*item));
-                if (!k) continue;
+                if (!k || msg.string_of("set") != item->sets[*k]->first) continue;
                 const auto& set = item->sets[*k];
                 set->existing = *down_choice;
                 set->ask.clear();
@@ -6304,6 +6306,7 @@ void App::flush() {
     std::vector<int> fresh; // shown folders with new names: their files go again
     std::size_t passed = 0; // files gone over
     int parallel = 0;
+    int unpacking = 0; // sets being checked or unpacked now: the head's "1 unpacking" (a set waiting its turn isn't)
     double held = 0;
     {
         std::lock_guard lock(mutex_);
@@ -6336,6 +6339,7 @@ void App::flush() {
         metering_up_ = metering_up;
         metering_ = metering_down || metering_up;
         parallel = parallel_;
+        unpacking = static_cast<int>(std::ranges::count_if(unpack_sets_, [](const auto& u) { return u->view.state == unpack_rows::State::running; }));
         held = ms_since(locked);
     }
     // The downloads: all of them when they came, went or moved, else the rows that changed.
@@ -6344,7 +6348,7 @@ void App::flush() {
     for (const auto& [id, v] : rows) texts.emplace_back(id, json::stringify(v));
     const auto changed = queue_view::changed_items(item_sent_, texts);
     std::size_t queue_bytes = 0;
-    if (full || !changed.empty() || parallel != parallel_sent_) {
+    if (full || !changed.empty() || parallel != parallel_sent_ || unpacking != unpacking_sent_) {
         std::string text = full ? R"({"type":"queue","items":[)" : R"({"type":"queueDelta","items":[)";
         bool first = true;
         auto add = [&](const std::string& t) {
@@ -6357,8 +6361,9 @@ void App::flush() {
         } else {
             for (const auto k : changed) add(texts[k].second);
         }
-        text += std::format(R"(],"parallel":{}}})", parallel);
+        text += std::format(R"(],"parallel":{},"unpacking":{}}})", parallel, unpacking);
         parallel_sent_ = parallel;
+        unpacking_sent_ = unpacking;
         queue_bytes = text.size();
         post_ui(std::move(text));
     }

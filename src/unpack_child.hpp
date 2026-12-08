@@ -95,6 +95,19 @@ using Line = std::variant<Event, Unpacked>;
 // writes its lines to standard output. Returns the exit code.
 [[nodiscard]] int child_main();
 
+#ifndef NDEBUG
+// Debug builds only, for live checks of the window (AFTER-DOWNLOAD.md chunk 3): the child's events
+// through `say`, but held at the first progress of one stage until a file appears. `spec` is
+// GRAB_TEST_UNPACK_HOLD's value, "<stage>:<percent>:<file>" (stage sfv, unpack or move; percent
+// 0-100; the file's full path): that progress line says <percent> of the stage's total, and goes
+// again every `every` while the file isn't there (the window stops a child that says nothing), then
+// the real one follows and the unpack goes on. A release build unpacks a test set in milliseconds,
+// too fast to see "Checking .sfv 40%" or to click Pause on "Unpacking 45%". `say` itself when `spec`
+// isn't of that form.
+[[nodiscard]] std::function<void(const Event&)> hold_events(std::string_view spec, std::function<void(const Event&)> say,
+                                                            std::chrono::milliseconds every);
+#endif
+
 // --- the parent's side (chunks 2 and 5) ---
 
 // The memory the child may commit (its job's limit), and how long it may say nothing.

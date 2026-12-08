@@ -1022,6 +1022,8 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
 .dl-word.muted { color: var(--muted); }
 .dl-word.bad { color: var(--danger); }
 .dl-count { flex: none; width: 74px; overflow: hidden; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+/* An unpack's words take the count's place too ("Waiting for 3 more parts"). */
+.c-status.wide .dl-count { display: none; }
 .dl-mark { flex: none; width: 16px; text-align: center; }
 .dl-mark.ok { color: var(--ok); }
 .dl-mark.warn { color: var(--warn); }
@@ -1254,6 +1256,7 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
    numbers' kind, saved the same way, with what a:b becomes beside it. */
 .num-set input.num.char { width: 40px; text-align: center; }
 .names-row { margin-top: 8px; }
+.afterdl-row { margin-top: 8px; } /* Settings → Transfers → After download: After unpacking */
 #name-replace-example { font-size: 12px; overflow-wrap: anywhere; }
 /* Settings → Logging (SETTINGS.md 3.9): the log file's path beside Choose… and Open folder, cut with
    … when the row is narrow (its tooltip has it whole); the status line in red while writing fails. */

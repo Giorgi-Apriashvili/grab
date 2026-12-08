@@ -344,8 +344,10 @@ void App::apply_decision(UnpackSet& set, const unpack_rows::Decision& d) {
     using unpack_rows::Ready;
     set.dropped = false;
     set.view.more = d.more;
+    set.view.sfv = d.sfv;
     set.view.paused = d.paused;
     set.view.failed = d.failed;
+    set.view.coming = d.coming;
     set.view.error.clear();
     set.view.note.clear();
     switch (d.ready) {
@@ -470,6 +472,7 @@ void App::stop_sets(Item& item, StopReason reason) {
             if (reason == StopReason::cancel && cancels) {
                 set->view.state = State::cancelled;
                 set->view.note = "The unpack was cancelled.";
+                set->view.error.clear(); // the clash question it waited with
                 set->dropped = false;
                 set->ask.clear();
                 set->ask_count = 0;
@@ -886,6 +889,7 @@ std::vector<unpack_rows::SetView> App::unpack_views(const Item& item) const {
     for (const auto& s : item.sets) {
         unpack_rows::SetView v = s->view;
         v.asking = !s->ask.empty();
+        v.dropped = s->dropped;
         if (v.state == State::turn) {
             // The set just ahead of it in the queue (3.8: "after show.s01e02").
             const UnpackSet* ahead = nullptr;
@@ -903,7 +907,11 @@ json::Value App::unpack_json(const Item& item) const {
     const auto views = unpack_views(item);
     Value v = unpack_rows::row_json(views);
     if (const auto k = unpack_rows::asking_set(views); k && v.kind == Value::Kind::object) {
-        v.set("ask", asked_json(item.sets[*k]->ask, item.sets[*k]->ask_count));
+        // Which set asks: an answer goes to it only (resolve_existing), never to another set's files
+        // that asked since the page showed the question.
+        Value ask = asked_json(item.sets[*k]->ask, item.sets[*k]->ask_count);
+        ask.set("set", Value::make_string(item.sets[*k]->first));
+        v.set("ask", std::move(ask));
     }
     return v;
 }

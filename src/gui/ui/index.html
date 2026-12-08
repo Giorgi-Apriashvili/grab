@@ -491,6 +491,36 @@
             either side since, or a server without md5sum, is kept as "not verified".</div>
         </section>
 
+        <!-- AFTER-DOWNLOAD.md 3.10 (decisions 3 and 4): gui.json's unpack (off) and afterUnpack (keep),
+             for downloads added from then on; a row's menu has Don't unpack and Unpack. Chunk 4b's
+             keep-awake switch (3.16) goes at the end of this section. -->
+        <section id="afterdl-panel" class="setting">
+          <div class="setting-row">
+            <span class="section-title">After download</span>
+            <label class="switch">
+              <input id="unpack-on" type="checkbox" role="switch" aria-describedby="afterdl-hint">
+              <span class="track" aria-hidden="true"></span>
+              <span>Unpack archives (rar, zip, 7z) once all their parts are in</span>
+            </label>
+          </div>
+          <div class="setting-row afterdl-row">
+            <label for="after-unpack-set">After unpacking</label>
+            <select id="after-unpack-set">
+              <option value="keep">Keep the archives (default)</option>
+              <option value="recycle">Move them to the Recycle Bin</option>
+              <option value="delete">Delete them for good</option>
+            </select>
+          </div>
+          <div class="hint" id="afterdl-hint">While this is on, archives grab has just downloaded unpack by themselves
+            once every part is in, never ones that were already on this PC; while it's off, nothing unpacks by
+            itself. It applies to downloads added from then on. A download that will unpack has Don't unpack in
+            its menu, and a finished one has Unpack. A release's .sfv is read first: a part that differs from it
+            stops the unpack. The files go beside the archive when it came in a downloaded folder or holds a
+            single file or folder, else into a new folder named after it. The archives are moved or deleted only
+            after an unpack in which every file proved whole; the .nfo, Sample and Subs stay. Archives unpack
+            one after another.</div>
+        </section>
+
         <section id="uploads-panel" class="setting">
           <div class="setting-row">
             <span class="section-title">Uploads</span>
