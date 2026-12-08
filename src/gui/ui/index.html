@@ -492,8 +492,8 @@
         </section>
 
         <!-- AFTER-DOWNLOAD.md 3.10 (decisions 3 and 4): gui.json's unpack (off) and afterUnpack (keep),
-             for downloads added from then on; a row's menu has Don't unpack and Unpack. Chunk 4b's
-             keep-awake switch (3.16) goes at the end of this section. -->
+             for downloads added from then on; a row's menu has Don't unpack and Unpack. At its end,
+             gui.json's keepAwake (decision 8, 3.16; on), which the host follows at once. -->
         <section id="afterdl-panel" class="setting">
           <div class="setting-row">
             <span class="section-title">After download</span>
@@ -519,6 +519,19 @@
             single file or folder, else into a new folder named after it. The archives are moved or deleted only
             after an unpack in which every file proved whole; the .nfo, Sample and Subs stay. Archives unpack
             one after another.</div>
+          <div id="keep-awake-panel" class="keep-awake">
+            <div class="setting-row">
+              <label class="switch">
+                <input id="keep-awake-on" type="checkbox" role="switch" aria-describedby="keep-awake-hint" checked>
+                <span class="track" aria-hidden="true"></span>
+                <span>Keep the PC awake while grab downloads, uploads or unpacks</span>
+              </label>
+            </div>
+            <div class="hint" id="keep-awake-hint">While grab has something to do, Windows doesn't put the PC to
+              sleep for being idle, so a download isn't cut in the middle. The screen can still turn off, and the
+              lid, the power button and Start → Sleep work as always. While this is off, a RAR archive still keeps
+              the PC awake while it unpacks.</div>
+          </div>
         </section>
 
         <section id="uploads-panel" class="setting">
@@ -904,6 +917,14 @@
       <span id="parallel" aria-live="polite">4</span>
       <button id="parallel-up" type="button" aria-label="More at once">+</button>
     </span>
+    <!-- What grab does when the queue ends, once (AFTER-DOWNLOAD.md decisions 6 and 7): grab's own menu
+         (app.js whenDoneMenu), the choices this PC can do; highlighted while one is set, an icon in a
+         narrow head. The tray menu has the same choices. -->
+    <button id="when-done" type="button" class="subtle when-done" aria-haspopup="menu" aria-expanded="false">
+      <svg class="wd-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.9v5.4"/><path d="M4.6 4.1a5.3 5.3 0 1 0 6.8 0"/></svg>
+      <span class="wd-text"><span class="wd-then">Then:</span> <span id="when-done-word">Do nothing</span></span>
+      <svg class="wd-caret" viewBox="0 0 8 8" aria-hidden="true"><path d="M1.5 3 4 5.5 6.5 3"/></svg>
+    </button>
     <button id="pause-all" type="button" class="subtle">Pause all</button>
     <button id="cancel-all" type="button" class="subtle">Cancel all</button>
     <button id="clear-finished" type="button" class="subtle">Clear finished</button>
@@ -1004,6 +1025,24 @@
     <div class="modal-actions">
       <button id="modal-cancel" type="button">Cancel</button>
       <button id="modal-ok" type="button" class="primary"></button>
+    </div>
+  </div>
+</div>
+
+<!-- The queue's end counting down (AFTER-DOWNLOAD.md 3.15): over everything, an open dialog too, and
+     not a dialog of the browser's own (the existing-file question may be open under it, and stays).
+     The host's whenDone gives the seconds left; Cancel has the focus, and Esc is Cancel. -->
+<div id="when-done-overlay" class="wd-overlay" hidden>
+  <div class="wd-box" role="alertdialog" aria-modal="true" aria-labelledby="wd-title" aria-describedby="wd-said">
+    <h2 id="wd-title">The queue is done</h2>
+    <div id="wd-said">
+      <p id="wd-counts" class="wd-counts"></p>
+      <ul id="wd-notes" class="wd-notes"></ul>
+      <p id="wd-going" class="wd-going"></p>
+    </div>
+    <div class="modal-actions">
+      <button id="wd-now" type="button"></button>
+      <button id="wd-cancel" type="button" class="primary">Cancel</button>
     </div>
   </div>
 </div>

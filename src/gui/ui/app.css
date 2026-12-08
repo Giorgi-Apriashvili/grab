@@ -602,10 +602,12 @@ button.toggle[aria-pressed=true] { color: var(--accent); background: var(--sel);
   display: flex;
   align-items: center;
   gap: 10px;
+  white-space: nowrap; /* nothing in it wraps: the summary gives way first (its words are the title's tooltip too) */
   padding: 10px 8px 6px 12px; /* the top 10 px: the grip's strip, clear of the controls */
   border-bottom: 1px solid var(--line);
 }
 .downloads-head .title { font-weight: 600; }
+#dl-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .downloads-head button { height: 26px; font-size: 12px; }
 .stepper { display: inline-flex; align-items: center; gap: 4px; margin-right: 6px; font-size: 12px; }
 .stepper .label { margin-right: 2px; }
@@ -672,11 +674,15 @@ html.split-drag, html.split-drag * { cursor: row-resize !important; }
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
+/* The box's colour is its frame's (.limit-box), which a change of theme sets at once; the box itself
+   is clear, and only the tint of its set flash fades. A fade of its own colour would show the old
+   theme's white for a moment in dark mode (and in a screenshot taken then). */
 .bar.status .limit-value {
   width: 64px;
   height: 26px;
   text-align: right;
-  transition: border-color 0.3s, background-color 0.3s, box-shadow 0.3s;
+  background-color: transparent;
+  transition: background-color 0.3s, box-shadow 0.3s;
 }
 .bar.status .limit-value:disabled { opacity: 0.5; }
 .bar.status .limit-value.bad { border-color: var(--danger); }
@@ -699,7 +705,8 @@ html.split-drag, html.split-drag * { cursor: row-resize !important; }
 /* The MiB/s box (app.js, "the MiB/s box"). What floats above it (why a typed speed doesn't set,
    "Enter to set", the badge saying it was set) is out of the flow, so nothing in the bar moves,
    and right-aligned with the box, so it never reaches the window's right edge. */
-.limit-box { position: relative; display: inline-flex; }
+.limit-box { position: relative; display: inline-flex; border-radius: 6px; background: var(--input); }
+.limit-box:has(.limit-value:disabled) { background: color-mix(in srgb, var(--input) 50%, transparent); }
 .limit-why, .limit-tip, .limit-badge {
   position: absolute;
   right: 0;
@@ -755,13 +762,13 @@ html.split-drag, html.split-drag * { cursor: row-resize !important; }
 }
 .bar.status .limit-box.set .limit-value {
   border-color: var(--ok);
-  background-color: color-mix(in srgb, var(--ok) 12%, var(--input));
+  background-color: color-mix(in srgb, var(--ok) 12%, transparent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 30%, transparent);
   animation: limit-flash 0.6s ease-out;
 }
 .limit-box.set::after { animation: limit-ring 0.9s ease-out; }
 .limit-box.set .limit-check { opacity: 1; transform: translateY(-50%); animation: limit-check 0.35s cubic-bezier(0.2, 1.6, 0.4, 1); }
-@keyframes limit-flash { from { background-color: color-mix(in srgb, var(--ok) 38%, var(--input)); } }
+@keyframes limit-flash { from { background-color: color-mix(in srgb, var(--ok) 38%, transparent); } }
 @keyframes limit-ring {
   from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 60%, transparent); }
   to { box-shadow: 0 0 0 11px color-mix(in srgb, var(--ok) 0%, transparent); }
@@ -892,17 +899,36 @@ html.split-drag, html.split-drag * { cursor: row-resize !important; }
 .downloads:is([data-step="2"], [data-step="3"], [data-step="4"]) .c-speed,
 .downloads:is([data-step="3"], [data-step="4"]) .c-prio,
 .downloads[data-step="4"] .dl-count { display: none; }
-/* Below about 900 px the head's summary goes into the title's tooltip. */
+/* Below about 1000 px Go to running says Running; below about 900 px the head's summary goes into the
+   title's tooltip. */
 .downloads.narrow-head #dl-summary { display: none; }
 /* A note from the table's keys (app.js dlNote) shows in the summary's place, narrow head or not. */
 .dl-show { display: inline-flex; flex: none; align-items: center; gap: 4px; font-size: 12px; }
 .dl-show select { width: 98px; height: 26px; font-size: 12px; }
 #dl-go { flex: none; }
-#dl-go .narrow, .downloads.narrow-head #dl-go .wide, .downloads.narrow-head .dl-show .label { display: none; }
-.downloads.narrow-head #dl-go .narrow { display: inline; }
+#dl-go .narrow, .downloads.mid-head #dl-go .wide, .downloads.narrow-head .dl-show .label { display: none; }
+.downloads.mid-head #dl-go .narrow { display: inline; }
 .dl-note { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12px; }
 .dl-note[hidden], .downloads.noting #dl-summary { display: none; }
 #pause-all { min-width: 90px; } /* "Pause all" and "Resume all" take the same room */
+/* When the queue ends (app.js renderWhenDone): "Then: Do nothing ▾", an icon in a narrow head (the
+   choice in its tooltip); while one is set, in the Limit set badge's colours. */
+.when-done { flex: none; display: inline-flex; align-items: center; gap: 5px; padding: 0 8px; }
+.when-done .wd-icon { display: none; width: 14px; height: 14px; }
+.when-done .wd-caret { width: 8px; height: 8px; }
+.when-done svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.downloads.narrow-head .when-done .wd-text { display: none; }
+.downloads.narrow-head .when-done .wd-icon { display: block; }
+/* The narrowest window's head (716 px) holds it on one line with less room between and inside the
+   controls. */
+.downloads.narrow-head .downloads-head { gap: 6px; }
+.downloads.narrow-head .downloads-head > button:not(.when-done) { padding: 0 9px; }
+.downloads.narrow-head .when-done { gap: 3px; padding: 0 6px; }
+.when-done[aria-expanded=true] { color: var(--text); }
+.when-done.armed { border-color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, var(--panel)); color: var(--text); font-weight: 600; }
+.when-done.armed:hover:not(:disabled) { background: color-mix(in srgb, var(--ok) 20%, var(--panel)); }
+.when-done.armed .wd-icon { color: var(--ok); }
+.when-done.armed .wd-then { font-weight: 400; color: var(--muted); }
 
 .queue { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .dl-grid {
@@ -1257,6 +1283,7 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
 .num-set input.num.char { width: 40px; text-align: center; }
 .names-row { margin-top: 8px; }
 .afterdl-row { margin-top: 8px; } /* Settings → Transfers → After download: After unpacking */
+.keep-awake { margin: 8px -6px -6px; padding: 6px; border-radius: 6px; } /* ... and Keep the PC awake, with its own hint (room for Find's outline) */
 #name-replace-example { font-size: 12px; overflow-wrap: anywhere; }
 /* Settings → Logging (SETTINGS.md 3.9): the log file's path beside Choose… and Open folder, cut with
    … when the row is narrow (its tooltip has it whole); the status line in red while writing fails. */
@@ -1589,3 +1616,30 @@ html.dropping .viewer-pdf { pointer-events: none; } /* a drag over the PDF reach
 .drop-overlay.refused { border-color: var(--muted); background: color-mix(in srgb, var(--muted) 10%, transparent); }
 .drop-overlay.refused .drop-label { font-weight: 400; }
 #rows .row.drop-target { background: var(--sel); box-shadow: inset 0 0 0 2px var(--accent); }
+/* The queue's end counting down (AFTER-DOWNLOAD.md 3.15, app.js renderWhenDoneCountdown): over
+   everything, an open dialog, a menu and a drop's overlay too. */
+.wd-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgb(0 0 0 / 0.35);
+}
+.wd-box {
+  width: min(440px, 100%);
+  max-height: 100%;
+  overflow-y: auto;
+  padding: 18px 20px 16px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 12px 40px rgb(0 0 0 / 0.25);
+}
+.wd-box h2 { margin: 0 0 10px; font-size: 15px; font-weight: 600; }
+.wd-box p { margin: 0 0 8px; }
+.wd-counts:empty, .wd-notes:empty { display: none; }
+.wd-notes { margin: 0 0 8px; padding-left: 18px; color: var(--warn); }
+.wd-going { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }

@@ -71,6 +71,10 @@ const state = {
   uploadExisting: 'ask', // Settings → Uploads: a file already on the server (ask, replace, different, newer, skip, both)
   theme: 'auto',         // Settings → Appearance: auto (follow Windows), light or dark
   browseLive: false,     // Settings → Interface: each folder opened is listed from the server (freshly)
+  // What grab does when the queue ends, as the host's whenDone says it (AFTER-DOWNLOAD.md 3.14): the
+  // choice, what this PC can do ({ sleep|hibernate|shutdown: { offered, ready, why } }) and the
+  // countdown while one runs.
+  whenDone: { action: 'none', power: {}, countdown: null },
   update: { state: '' }, // the backend's update banner: state, version, page, phase, error, completing, note
   lists: [],             // the last search's sources per server: age, live, refreshing, error, notes
   updateLater: '',       // "Later": the version it was pressed for, hidden until grab starts again
@@ -3613,6 +3617,7 @@ $('#exact').addEventListener('click', () => {
 
 let menuItems = null;  // the open menu's entries
 let menuReturn = null; // where the focus goes back to
+let menuClosed = null; // called once when the open menu closes or another takes its place (a menu button's aria-expanded)
 
 // items: { label, act, key, disabled, checked, why, note } entries, '-' for a separator, { heading }.
 // `checked` true or false makes an entry one of a group (a check mark on the current one). A
@@ -3620,6 +3625,7 @@ let menuReturn = null; // where the focus goes back to
 // by the menu key or Shift+F10, so the first entry starts shaded for Enter; opened by the mouse,
 // nothing is shaded until the pointer is on an entry.
 function showMenu(x, y, entries, byKeys = false) {
+  menuGone();
   // Separators only between entries: none first, last or twice in a row (a finished download has
   // no actions before "Show in folder", say).
   const items = [];
@@ -3667,6 +3673,13 @@ function closeMenu(restoreFocus = false) {
   menuItems = null;
   if (restoreFocus && menuReturn) menuReturn.focus();
   menuReturn = null;
+  menuGone();
+}
+
+function menuGone() {
+  const f = menuClosed;
+  menuClosed = null;
+  if (f) f();
 }
 
 $('#menu').addEventListener('click', (ev) => {
@@ -5334,6 +5347,7 @@ const DL_NEED = DL_HIDES.map((hide) => {
 });
 const DL_COMPACT = DL_HIDES.length; // the last step
 const DL_HEAD_NARROW = 900;         // px of panel: the head's summary moves into the title's tooltip
+const DL_HEAD_MID = 1000;           // px of panel: Go to running says Running
 
 // The status words (5.3); a running upload's is Uploading (UPLOADS.md 5.10).
 const DL_WORD = { queued: 'Queued', running: 'Downloading', paused: 'Paused', done: 'Done', failed: 'Failed',
@@ -6575,6 +6589,7 @@ function updateDlStep() {
     scheduleDl(); // compact sizes, the Status tooltip's priority and the grips' tooltip follow it
   }
   panel.classList.toggle('narrow-head', panel.clientWidth < DL_HEAD_NARROW);
+  panel.classList.toggle('mid-head', panel.clientWidth < DL_HEAD_MID);
 }
 
 function rowOfEl(el) {
@@ -7731,6 +7746,17 @@ function renderQueue() {
   // waiting its turn isn't counted), and the rows whose unpack runs, waits or is paused (AFTER-DOWNLOAD.md 3.8).
   const unpacking = state.unpacking || 0;
   const unpackActive = state.queue.filter(unpackBusy).length;
+  // Archive sets whose unpack is paused (the rows say "Unpack paused", with a question too), each once:
+  // a set split over several file rows shows on each of them, in one folder; a folder's row counts its own.
+  const pausedSets = new Set();
+  let pausedInFolders = 0;
+  for (const q of state.queue) {
+    if (!unpackPaused(q)) continue;
+    const u = unpackShown(q);
+    if (u.sets && u.sets.of > 1) pausedInFolders += Math.max(1, Number(u.sets.paused) || 0);
+    else pausedSets.add(`${q.dest}\n${u.set || q.id}`);
+  }
+  const unpackStopped = pausedSets.size + pausedInFolders;
   const unpackHeld = state.queue.filter((q) => unpackPaused(q) && !unpackShown(q).ask).length;
   // The title stays "Downloads"; running uploads have their own count (UPLOADS.md decision 2).
   const parts = [];
@@ -7739,6 +7765,7 @@ function renderQueue() {
   if (paused) parts.push(`${paused} paused`);
   if (uploading) parts.push(`${uploading} uploading`);
   if (unpacking) parts.push(`${unpacking} unpacking`);
+  if (unpackStopped) parts.push(`${unpackStopped} ${unpackStopped === 1 ? 'unpack' : 'unpacks'} paused`);
   const summary = parts.join(' · ');
   if ($('#dl-summary').textContent !== summary) $('#dl-summary').textContent = summary; // announced when it changes
   $('#downloads .title').title = summary; // a narrow panel shows it only here
@@ -7776,6 +7803,182 @@ function onQueueDelta(msg) {
   if (msg.parallel) state.parallel = msg.parallel;
   if (Number.isFinite(msg.unpacking)) state.unpacking = msg.unpacking;
   renderQueue();
+}
+
+// ---- when the queue ends (AFTER-DOWNLOAD.md part B, chunk 4b) ----------------------------------
+//
+// What grab does when the queue ends: Do nothing, Close grab, Sleep, Hibernate or Shut down, once
+// (decision 6: back to Do nothing after it acts, after Cancel and at every start). Chosen here in the
+// Downloads head (decision 7), "Then: Sleep", and in the tray menu. The host holds the choice and its
+// countdown: its whenDone ({ action, power, countdown?, error? }; init's whenDone the same) says how
+// things stand, on every change and each second of a countdown. The countdown shows over everything,
+// an open dialog too (3.15).
+
+const WHEN_DONE = [['none', 'Do nothing'], ['close', 'Close grab'], ['sleep', 'Sleep'], ['hibernate', 'Hibernate'], ['shutdown', 'Shut down']];
+const whenDoneLabel = (a) => (WHEN_DONE.find(([k]) => k === a) || WHEN_DONE[0])[1];
+// The countdown's words for each action: its Now button, and what happens at 0 ("… in 0:47.").
+const WHEN_DONE_NOW = { close: 'Close now', sleep: 'Sleep now', hibernate: 'Hibernate now', shutdown: 'Shut down now' };
+const WHEN_DONE_GOING = { close: 'grab closes in', sleep: 'The PC goes to sleep in', hibernate: 'The PC hibernates in',
+  shutdown: 'The PC shuts down in' };
+// `menu`: its menu is open; `pressed`: the press on the control closed it (the click then doesn't
+// open it again); `back`: where the focus goes when the countdown goes.
+const wd = { menu: false, pressed: false, back: null };
+
+function onWhenDone(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  const w = state.whenDone;
+  const was = JSON.stringify([w.action, w.power]);
+  w.action = WHEN_DONE.some(([k]) => k === msg.action) ? msg.action : 'none';
+  if (msg.power && typeof msg.power === 'object') w.power = msg.power;
+  const c = msg.countdown;
+  w.countdown = c && typeof c === 'object' && WHEN_DONE_NOW[c.action] ? c : null;
+  renderWhenDone();
+  // Its menu open (the host's answer to whenDoneLook, or the tray's choice): built again from the news.
+  if (wd.menu && !w.countdown && JSON.stringify([w.action, w.power]) !== was) refreshWhenDoneMenu();
+  if (typeof msg.error === 'string' && msg.error) whenDoneRefused(msg.error);
+}
+
+// Why a choice was refused, or Windows refused the act: beside the summary, unless the banner says it
+// already (the host's "error" for Windows' refusal comes first).
+function whenDoneRefused(text) {
+  const banner = $('#banner');
+  if (!banner.hidden && banner.textContent === bidiVisible(text)) return;
+  // An empty list hides the panel; a narrow head has no room for the note: the banner says it.
+  if ($('#downloads').hidden || $('#downloads').classList.contains('narrow-head')) showBanner(text);
+  else dlNote(text, 8000);
+}
+
+function renderWhenDone() {
+  const w = state.whenDone;
+  const label = whenDoneLabel(w.action);
+  const btn = $('#when-done');
+  $('#when-done-word').textContent = label;
+  btn.classList.toggle('armed', w.action !== 'none');
+  btn.setAttribute('aria-label', `Then: ${label}`);
+  btn.title = w.action === 'none'
+    ? 'When the queue ends: Do nothing. A choice is for once; paused rows and failures don\'t hold it.'
+    : `When the queue ends (once): ${label}. Paused rows and failures don't hold it.`;
+  renderWhenDoneCountdown();
+}
+
+// The choices, each one this PC can do (the host's power), the others greyed with the host's reason.
+function whenDoneMenu() {
+  const w = state.whenDone;
+  return WHEN_DONE.map(([a, label]) => {
+    const o = a === 'none' || a === 'close' ? { offered: true, ready: true } : (w.power[a] || { offered: false, ready: false });
+    const can = !!o.offered && !!o.ready;
+    return { label, checked: w.action === a, disabled: !can, why: can ? '' : String(o.why || ''), act: () => chooseWhenDone(a) };
+  });
+}
+
+function chooseWhenDone(action) {
+  if (action === state.whenDone.action) return; // armed again from now would forget an end already seen
+  send({ type: 'whenDone', action });
+}
+
+// `byKeys`: Enter, Space or ↓ on the control: the current choice shaded. By the mouse nothing is,
+// until the pointer is on an entry.
+function openWhenDoneMenu(byKeys) {
+  const btn = $('#when-done');
+  if (!wd.menu) send({ type: 'whenDoneLook' }); // who else is signed in, looked at again: its answer may change the menu
+  const r = btn.getBoundingClientRect();
+  showMenu(r.left, r.bottom + 2, whenDoneMenu(), byKeys);
+  wd.menu = true;
+  btn.setAttribute('aria-expanded', 'true');
+  menuClosed = () => {
+    wd.menu = false;
+    btn.setAttribute('aria-expanded', 'false');
+  };
+  const current = byKeys ? $('#menu').querySelector('button[aria-checked="true"]:not(:disabled)') : null;
+  if (current) current.focus();
+}
+
+// The open menu built again (the host's power data changed while it was open), the shaded entry
+// and where the focus goes back kept.
+function refreshWhenDoneMenu() {
+  const menu = $('#menu');
+  const shaded = menu.contains(document.activeElement) ? document.activeElement.dataset.i : undefined;
+  const back = menuReturn;
+  openWhenDoneMenu(false);
+  menuReturn = back;
+  const again = shaded === undefined ? null : menu.querySelector(`button[data-i="${shaded}"]:not(:disabled)`);
+  if (again) again.focus();
+}
+
+// The countdown, while the host's whenDone has one: "The queue is done", what it came to, the
+// notes, "The PC goes to sleep in 0:47.", and Sleep now and Cancel.
+function renderWhenDoneCountdown() {
+  const c = state.whenDone.countdown;
+  const overlay = $('#when-done-overlay');
+  if (!c) {
+    if (overlay.hidden) return;
+    overlay.hidden = true;
+    const back = wd.back;
+    wd.back = null;
+    if (back && back !== document.body && back.isConnected) back.focus({ preventScroll: true });
+    return;
+  }
+  const count = (n) => (Number.isFinite(n) && n > 0 ? n : 0);
+  const counts = [[c.downloaded, 'downloaded'], [c.uploaded, 'uploaded'], [c.unpacked, 'unpacked'], [c.failed, 'failed']]
+    .filter(([n]) => count(n)).map(([n, what]) => `${n} ${what}`);
+  $('#wd-counts').textContent = counts.length ? `${counts.join(', ')}.` : '';
+  $('#wd-notes').replaceChildren(...(Array.isArray(c.notes) ? c.notes : []).map((n) => {
+    const li = document.createElement('li');
+    li.textContent = String(n);
+    return li;
+  }));
+  $('#wd-going').textContent = `${WHEN_DONE_GOING[c.action]} ${fmtClock(Math.max(0, Math.round(count(c.left))))}.`;
+  $('#wd-now').textContent = WHEN_DONE_NOW[c.action];
+  if (!overlay.hidden) return;
+  // A menu open under it goes; the focus comes back where it was (in an open dialog, say).
+  wd.back = $('#menu').contains(document.activeElement) ? menuReturn : document.activeElement;
+  closeMenu();
+  overlay.hidden = false;
+  $('#wd-cancel').focus({ preventScroll: true });
+}
+
+const cancelWhenDone = () => send({ type: 'whenDoneCancel' });
+
+{
+  const btn = $('#when-done');
+  // The press that closes its open menu (the window's own mousedown closes it first) only closes it.
+  window.addEventListener('mousedown', (ev) => {
+    wd.pressed = wd.menu && ev.target instanceof Element && !!ev.target.closest('#when-done');
+  }, true);
+  btn.addEventListener('click', (ev) => {
+    // Only a pointer's click: a press dragged off the control left the flag, and Enter or Space opens.
+    const pressed = wd.pressed && ev.detail !== 0;
+    wd.pressed = false;
+    if (pressed) return;
+    openWhenDoneMenu(ev.detail === 0); // 0: Enter or Space
+  });
+  btn.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;
+    ev.preventDefault();
+    openWhenDoneMenu(true);
+  });
+  $('#wd-now').addEventListener('click', () => send({ type: 'whenDoneNow' }));
+  $('#wd-cancel').addEventListener('click', cancelWhenDone);
+  // A press outside the box leaves the focus on its buttons.
+  $('#when-done-overlay').addEventListener('mousedown', (ev) => {
+    if (!(ev.target instanceof Element) || !ev.target.closest('.wd-box button')) ev.preventDefault();
+  });
+  // While it shows, no key reaches the window under it: Esc is Cancel, Tab goes between its two
+  // buttons, Enter and Space press the one with the focus. First of all (the window's capture).
+  window.addEventListener('keydown', (ev) => {
+    if ($('#when-done-overlay').hidden) return;
+    ev.stopImmediatePropagation();
+    const buttons = [$('#wd-now'), $('#wd-cancel')];
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      cancelWhenDone();
+    } else if (ev.key === 'Tab') {
+      ev.preventDefault();
+      (document.activeElement === buttons[1] ? buttons[0] : buttons[1]).focus();
+    } else if (!buttons.includes(document.activeElement)) {
+      ev.preventDefault();
+    }
+  }, true);
 }
 
 // ---- the split between the view above (Browse or Settings) and Downloads -----------------------
@@ -8456,6 +8659,8 @@ function onInit(msg) {
   if (typeof msg.updateCheck === 'boolean') $('#update-auto').checked = msg.updateCheck;
   if (typeof msg.verifyDownloads === 'boolean') $('#verify-on').checked = msg.verifyDownloads;
   takeUnpackSettings(msg); // Settings → Transfers → After download
+  // The queue's end as the whenDone message has it: a page loaded again during a countdown shows it.
+  if (msg.whenDone && typeof msg.whenDone === 'object') onWhenDone(msg.whenDone);
   if (msg.uploadExisting) setUploadExisting(msg.uploadExisting, false);
   setTheme(msg.theme, false);
   takeInterface(msg); // browseLive, dateFormat, sizeFormat and Windows' date patterns (locale)
@@ -8568,14 +8773,15 @@ $('#verify-on').addEventListener('change', (ev) => {
   send({ type: 'setVerify', on: ev.target.checked });
 });
 
-// Settings → Transfers → After download (AFTER-DOWNLOAD.md 3.10): gui.json's unpack (the switch, off
-// by default) and afterUnpack ('keep', 'recycle' or 'delete'; keep by default), sent as setSetting;
-// the backend's answer ("setting") says what it holds, and the head says "Saved". A word this page
-// doesn't know is Keep.
+// Settings → Transfers → After download (AFTER-DOWNLOAD.md 3.10, 3.16): gui.json's unpack (the
+// switch, off by default), afterUnpack ('keep', 'recycle' or 'delete'; keep by default) and keepAwake
+// (on by default; the host follows it at once), sent as setSetting; the backend's answer ("setting")
+// says what it holds, and the head says "Saved". A word this page doesn't know is Keep.
 const AFTER_UNPACK = ['keep', 'recycle', 'delete'];
 function takeUnpackSettings(m) {
   if (typeof m.unpack === 'boolean') $('#unpack-on').checked = m.unpack;
   if ('afterUnpack' in m) $('#after-unpack-set').value = AFTER_UNPACK.includes(m.afterUnpack) ? m.afterUnpack : 'keep';
+  if (typeof m.keepAwake === 'boolean') $('#keep-awake-on').checked = m.keepAwake;
 }
 $('#unpack-on').addEventListener('change', (ev) => {
   askSaved('setting:unpack');
@@ -8584,6 +8790,10 @@ $('#unpack-on').addEventListener('change', (ev) => {
 $('#after-unpack-set').addEventListener('change', (ev) => {
   askSaved('setting:afterUnpack');
   send({ type: 'setSetting', key: 'afterUnpack', value: ev.target.value, token: ++conn.token });
+});
+$('#keep-awake-on').addEventListener('change', (ev) => {
+  askSaved('setting:keepAwake');
+  send({ type: 'setSetting', key: 'keepAwake', value: ev.target.checked, token: ++conn.token });
 });
 
 // Settings → Interface → Appearance: Auto (follow Windows), Light or Dark, a radio group. The window
@@ -9159,6 +9369,8 @@ const SETTINGS_FIND = [
   { page: 'transfers', id: 'afterdl-panel', label: 'Unpack archives after download',
     words: 'unpack unpacking unzip extract extraction decompress archive archives rar zip 7z 7-zip sfv parts part01 ' +
       'r00 release scene automatic automatically recycle bin delete keep remove after done finished' },
+  { page: 'transfers', id: 'keep-awake-panel', label: 'Keep the PC awake',
+    words: 'sleep sleeping idle awake wake power standby suspend hibernate laptop battery prevent stops cut keepawake' },
   { page: 'transfers', id: 'uploads-panel', label: 'When a file is already on the server',
     words: 'uploads existing overwrite replace skip keep both ask conflict duplicate same name' },
   { page: 'transfers', id: 'names-panel', label: 'Names Windows can\'t use',
@@ -9247,13 +9459,15 @@ function findWords(text) {
 }
 
 // A setting's words for Find, read once: its name and category (`name`), and all of them with its
-// keywords and hint (`all`).
+// keywords and hint (`all`). A setting inside another's element (Keep the PC awake in After
+// download) has its own hint: the outer one's words leave it out.
 const findHay = new Map();
 function findWordsOf(s) {
   let h = findHay.get(s.id);
   if (!h) {
     const el = document.getElementById(s.id);
-    const hints = el ? [...el.querySelectorAll('.hint')].map((x) => x.textContent).join(' ') : '';
+    const inner = SETTINGS_FIND.map((x) => document.getElementById(x.id)).filter((x) => x && x !== el && el && el.contains(x));
+    const hints = el ? [...el.querySelectorAll('.hint')].filter((x) => !inner.some((i) => i.contains(x))).map((x) => x.textContent).join(' ') : '';
     const name = findWords(`${s.label} ${findWhere(s)}`);
     h = { name, all: [...name, ...findWords(`${s.words} ${hints}`)] };
     findHay.set(s.id, h);
@@ -9529,7 +9743,7 @@ function onSetting(msg) {
     onLogSetting(msg);
   } else if (msg.key === 'browseLive' || msg.key in FORMAT_SETS) {
     takeInterface({ [msg.key]: msg.value });
-  } else if (msg.key === 'unpack' || msg.key === 'afterUnpack') {
+  } else if (msg.key === 'unpack' || msg.key === 'afterUnpack' || msg.key === 'keepAwake') {
     takeUnpackSettings({ [msg.key]: msg.value });
   } else if (msg.key in conn.values) {
     conn.values[msg.key] = msg.value ?? null;
@@ -10734,6 +10948,7 @@ if (webview) {
       case 'update': state.update = msg; renderUpdate(); break;
       case 'updateChecked': onUpdateChecked(msg); break;
       case 'limit': onLimit(msg); break;
+      case 'whenDone': onWhenDone(msg); break;
       case 'error':
         if (state.flash) state.flash.until = 0; // "Starting …" is over
         showBanner(msg.message);
@@ -11561,5 +11776,6 @@ if (webview) {
 renderSearchBox();
 renderSortHead();
 renderFilters();
+renderWhenDone();
 renderRows();
 renderSaveToList(); // "No rules yet" until the first init

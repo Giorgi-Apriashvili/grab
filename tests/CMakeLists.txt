@@ -128,6 +128,12 @@ add_test(NAME grab_tests COMMAND grab_tests)
 add_test(NAME power-guard COMMAND "${CMAKE_COMMAND}" "-DROOT=${PROJECT_SOURCE_DIR}" -P "${PROJECT_SOURCE_DIR}/cmake/power_guard.cmake")
 add_test(NAME power-guard-catches COMMAND "${CMAKE_COMMAND}" -DSELF_TEST=ON "-DWORK=${CMAKE_CURRENT_BINARY_DIR}" -P
                                           "${PROJECT_SOURCE_DIR}/cmake/power_guard.cmake")
+# grab-gui.exe links none of the unpacking readers (libarchive, UnRAR, liblzma, zlib's inflate): they
+# are for grab.exe's unpacking child (cmake/gui_without_readers.cmake reads the built program).
+if(TARGET grab-gui)
+    add_test(NAME gui-without-readers COMMAND "${CMAKE_COMMAND}" "-DEXE=$<TARGET_FILE:grab-gui>" -P
+                                              "${PROJECT_SOURCE_DIR}/cmake/gui_without_readers.cmake")
+endif()
 
 # The window's page logic (src/gui/ui) in a headless Microsoft Edge: tests/page/run_page_test.ps1
 # with PowerShell 7 (see tests/page/README.md). It builds nothing. Label "page": `ctest -L page`

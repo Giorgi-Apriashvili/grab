@@ -1175,6 +1175,12 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
         // The queue's end (AFTER-DOWNLOAD.md 3.14): {action}, answered with "whenDone".
         if (const auto a = queue_end::parse(msg->string_of("action").value_or(""))) choose_when_done(*a);
         else post_when_done("not a choice grab knows", false);
+    } else if (type == "whenDoneLook") {
+        // The page's menu opening (3.13: looked at when the menu opens): who else is signed in, asked
+        // again, as power_offers(true) does for the tray's menu; answered with "whenDone" (the page
+        // builds its open menu again when that changed what it offers).
+        caps_.others = power::others_signed_in();
+        post_when_done({}, false);
     } else if (type == "whenDoneNow") {
         when_done_now();
     } else if (type == "whenDoneCancel") {

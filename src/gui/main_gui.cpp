@@ -345,19 +345,20 @@ void show_for_countdown(HWND hwnd) {
 }
 
 // UI thread: the queue-end choice or its countdown changed (App::Host::when_done): the tip follows;
-// a countdown's start brings the window out and says so in a notification; a refusal is said when
-// the window isn't in front.
+// a countdown's start brings the window out and, unless it was in front already (the page shows the
+// countdown over everything there), says so in a notification; a refusal is said when the window
+// isn't in front.
 void on_when_done(HWND hwnd, const gui::App::WhenDone& w) {
     refresh_tray_tip();
-    if (!w.error.empty()) {
-        const bool in_front = IsWindowVisible(hwnd) && !IsIconic(hwnd) && GetForegroundWindow() == hwnd;
-        if (!in_front) notify(L"grab", util::to_wide(w.error), true);
-    }
+    const bool in_front = IsWindowVisible(hwnd) && !IsIconic(hwnd) && GetForegroundWindow() == hwnd;
+    if (!w.error.empty() && !in_front) notify(L"grab", util::to_wide(w.error), true);
     if (w.started && w.counting) {
         show_for_countdown(hwnd);
-        std::string text = queue_end::summary_words(w.summary);
-        for (const auto& note : queue_end::notes(w.summary)) text += "\n" + note;
-        notify(util::to_wide("grab: " + queue_end::going(*w.counting, w.seconds)), util::to_wide(text), false);
+        if (!in_front) {
+            std::string text = queue_end::summary_words(w.summary);
+            for (const auto& note : queue_end::notes(w.summary)) text += "\n" + note;
+            notify(util::to_wide("grab: " + queue_end::going(*w.counting, w.seconds)), util::to_wide(text), false);
+        }
     }
     if (w.action != queue_end::Action::none) {
         // Armed: the countdown decides when grab leaves the tray, not the last download's end.

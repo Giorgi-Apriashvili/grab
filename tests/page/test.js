@@ -12,7 +12,8 @@
 // rules in Browse's menus and Settings → Transfers, chunk 2a; where downloads go by them, shown in the
 // Save to field and sent, chunk 2b; a click on Browse's blank part picking nothing, as in Explorer;
 // unpacking in the window: the rows, their menu, the clash question and Settings → Transfers → After
-// download, AFTER-DOWNLOAD.md chunk 3), run in headless Edge by run_page_test.ps1.
+// download, AFTER-DOWNLOAD.md chunk 3; the queue's end in the window: the Downloads head's choice, the
+// countdown and Keep the PC awake, chunk 4b), run in headless Edge by run_page_test.ps1.
 const out = [];
 window.pageTestOut = out; // read by run_page_test.ps1 when test.js never finishes, to name where it stopped
 let failed = 0;
@@ -8962,9 +8963,21 @@ try {
     onQueue({ type: 'queue', items: [asking], unpacking: 0 });
     const askingHead = head();
     check('unpack: the head says "1 unpacking" (and a delta\'s new count); Pause all, Cancel all; Clear finished for a finished row only',
-      [busyHead, deltaHead[0], pausedHead, askingHead],
-      [['1 unpacking', 'Pause all', false, false, false], '2 unpacking', ['', 'Resume all', false, false, true, 'resumeAll'],
-        ['', 'Pause all', true, false, true]]);
+      [busyHead, deltaHead[0], pausedHead.slice(1), askingHead.slice(1)],
+      [['1 unpacking', 'Pause all', false, false, false], '2 unpacking', ['Resume all', false, false, true, 'resumeAll'],
+        ['Pause all', true, false, true]]);
+    // Only a paused unpack left: the summary says it beside Resume all (it was empty).
+    // A set split over file rows counts once; a folder's row its paused sets.
+    const film = (id) => done(id, { state: 'paused', set: 'film.2024', done: 5, total: 10 });
+    onQueue({ type: 'queue', items: [paused, film(332), film(334)], unpacking: 0 });
+    const twoHeld = head()[0];
+    onQueue({ type: 'queue', items: [season({ state: 'paused', sets: { done: 7, of: 10, failed: 0, cannot: 0, paused: 2 } })], unpacking: 0 });
+    const inFolder = head()[0];
+    onQueue({ type: 'queue', items: [paused, file(333, { status: 'paused', bytes: 5, total: 10 })], unpacking: 0 });
+    const withDownload = head().slice(0, 2);
+    check('unpack: the head counts paused unpacks (one with a question too), as the rows say "Unpack paused": each set once',
+      [pausedHead[0], askingHead[0], twoHeld, inFolder, withDownload], ['1 unpack paused', '1 unpack paused', '2 unpacks paused',
+        '2 unpacks paused', ['1 paused · 1 unpack paused', 'Resume all']]);
     check('unpack: sorted by Status, an unpack ranks as its look: unpacking with the running, a failed one with the failed; by Progress, its bar',
       [dlSortValue(unpacking, 'status') === DL_STATUS_RANK.running, dlSortValue(failed, 'status') === DL_STATUS_RANK.failed,
         dlSortValue(checking, 'progress'), dlSortValue(failed, 'progress')], [true, true, 0.4, 0]);
@@ -9023,6 +9036,358 @@ try {
     state.queue = queueWas;
     state.unpacking = 0;
     dl.show = showWas;
+    renderQueue();
+    sent.length = 0;
+  }
+
+  // ---- when the queue ends (AFTER-DOWNLOAD.md chunk 4b): the head's control, the countdown, keep-awake --
+  // The "Then:" control before Pause all: the choices the host's power allows, the others greyed with
+  // its reason; what a choice sends; the armed look; the icon in a narrow head; the keys. The countdown
+  // over an open dialog: its words, Cancel's focus, Esc, Tab, Now, the notes as text, gone with the
+  // host's word; init's whenDone. Settings → Transfers → After download → Keep the PC awake. The speed
+  // limits' boxes in a theme's colours at once.
+  {
+    const queueWas = state.queue;
+    const btn = $('#when-done');
+    const shown = (sel) => getComputedStyle($(sel)).display !== 'none';
+    const probe = (css, prop = 'color') => {
+      const p = document.createElement('span');
+      p.style[prop] = css;
+      document.body.append(p);
+      const c = getComputedStyle(p)[prop];
+      p.remove();
+      return c;
+    };
+    const power = {
+      sleep: { offered: true, ready: true },
+      hibernate: { offered: false, ready: false, why: 'Hibernation is off on this PC.' },
+      shutdown: { offered: true, ready: false, why: 'Someone else is signed in to this PC, so grab won\'t shut it down.' },
+    };
+    const host = (action, over = {}) => onWhenDone({ type: 'whenDone', action, power, ...over });
+    const key = (k, target = document.activeElement, mods = {}) => {
+      const ev = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...mods });
+      target.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+    const mouse = (target) => {
+      target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, detail: 1 }));
+      target.focus();
+      target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
+    };
+    const choices = () => sent.filter((m) => m.type !== 'whenDoneLook').map((m) => JSON.stringify(m)); // what was chosen
+    const entries = () => [...$('#menu').querySelectorAll('button')].map((b) =>
+      [b.querySelector('.text').textContent, b.getAttribute('role'), b.getAttribute('aria-checked'), b.disabled, b.title]);
+    state.queue = [file(400, { status: 'running', bytes: 5, total: 100, speed: 9, eta: 5 })];
+    panel.style.width = '1250px';
+    renderQueue();
+    updateDlStep();
+    host('none');
+    check('when done: the control sits before Pause all: "Then: Do nothing", a menu button, its tooltip in plain words',
+      [btn.parentElement.classList.contains('downloads-head'), btn.nextElementSibling === $('#pause-all'), btn.textContent.replace(/\s+/g, ' ').trim(),
+        btn.getAttribute('aria-haspopup'), btn.getAttribute('aria-expanded'), btn.getAttribute('aria-label'), btn.classList.contains('armed'), btn.title,
+        shown('#when-done .wd-text'), shown('#when-done .wd-icon')],
+      [true, true, 'Then: Do nothing', 'menu', 'false', 'Then: Do nothing', false,
+        'When the queue ends: Do nothing. A choice is for once; paused rows and failures don\'t hold it.', true, false]);
+    sent.length = 0;
+    mouse(btn);
+    const byMouse = [entries(), $('#menu').hidden, btn.getAttribute('aria-expanded'), document.activeElement === $('#menu')];
+    const looked = sent.map((m) => JSON.stringify(m));
+    check('when done: a click opens grab\'s menu under it, nothing shaded: the five choices, the current one checked; what this PC can\'t do greyed with the host\'s reason',
+      byMouse, [[['Do nothing', 'menuitemradio', 'true', false, ''], ['Close grab', 'menuitemradio', 'false', false, ''],
+        ['Sleep', 'menuitemradio', 'false', false, ''], ['Hibernate', 'menuitemradio', 'false', true, 'Hibernation is off on this PC.'],
+        ['Shut down', 'menuitemradio', 'false', true, 'Someone else is signed in to this PC, so grab won\'t shut it down.']], false, 'true', true]);
+    const sleepEntry = [...$('#menu').querySelectorAll('button')].find((b) => b.textContent.includes('Sleep'));
+    if (sleepEntry) sleepEntry.click();
+    const chose = [choices(), $('#menu').hidden, btn.getAttribute('aria-expanded'), document.activeElement === btn,
+      $('#when-done-word').textContent];
+    host('sleep');
+    check('when done: a choice sends whenDone; the menu goes, the focus back on the control, which shows the host\'s word, not its own',
+      [chose, $('#when-done-word').textContent], [[[JSON.stringify({ type: 'whenDone', action: 'sleep' })], true, 'false', true, 'Do nothing'], 'Sleep']);
+    check('when done: opening the menu asks the host to look again at what this PC can do (3.13)', looked, [JSON.stringify({ type: 'whenDoneLook' })]);
+    check('when done: set: "Then: Sleep" in the Limit set badge\'s colours, its tooltip saying it is for once',
+      [btn.textContent.replace(/\s+/g, ' ').trim(), btn.getAttribute('aria-label'), btn.classList.contains('armed'), btn.title,
+        getComputedStyle(btn).borderTopColor === probe('var(--ok)'), getComputedStyle(btn).backgroundColor === probe('color-mix(in srgb, var(--ok) 12%, var(--panel))', 'backgroundColor')],
+      ['Then: Sleep', 'Then: Sleep', true, 'When the queue ends (once): Sleep. Paused rows and failures don\'t hold it.', true, true]);
+    // The keys: Enter or Space (a click with no pointer) and ↓ open it with the current choice shaded.
+    sent.length = 0;
+    btn.focus();
+    btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 0 }));
+    const byEnter = document.activeElement && document.activeElement.textContent;
+    key('ArrowDown');
+    const next = document.activeElement.textContent;
+    key('Escape');
+    const escaped = [$('#menu').hidden, document.activeElement === btn, btn.getAttribute('aria-expanded')];
+    const arrowed = key('ArrowDown', btn);
+    const byArrow = [arrowed, !$('#menu').hidden, document.activeElement.textContent];
+    const again = [...$('#menu').querySelectorAll('button')].find((b) => b.textContent.includes('Sleep'));
+    if (again) again.click();
+    btn.focus();
+    const upKey = key('ArrowUp', btn);
+    const byUp = [upKey, !$('#menu').hidden, document.activeElement.textContent];
+    closeMenu(true);
+    check('when done: by the keys: Enter or Space and ↓ or ↑ open it on the current choice, ↓ goes on past the greyed ones, Esc goes back; the same choice sends nothing',
+      [byEnter, next, escaped, byArrow, byUp, choices()], ['✓Sleep', 'Do nothing', [true, true, 'false'], [true, true, '✓Sleep'], [true, true, '✓Sleep'], []]);
+    // The host's power data changing while the menu is open (its answer to whenDoneLook): built again,
+    // the shaded entry kept, the focus going back to the control.
+    btn.focus();
+    btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 0 }));
+    host('sleep', { power: { ...power, shutdown: { offered: true, ready: true } } });
+    const refreshed = [!$('#menu').hidden, wd.menu, btn.getAttribute('aria-expanded'), entries().map((e) => e[3]), document.activeElement.textContent];
+    key('Escape');
+    check('when done: news from the host while the menu is open builds it again: Shut down ready now; the shaded entry and the way back kept',
+      [refreshed, document.activeElement === btn], [[true, true, 'true', [false, false, false, true, false], '✓Sleep'], true]);
+    host('sleep');
+    // A press on the control with its menu open, dragged off it (no click): Enter opens it at once.
+    mouse(btn);
+    btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, detail: 1 }));
+    const closedByPress = $('#menu').hidden;
+    btn.focus();
+    btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 0 }));
+    check('when done: a press dragged off the control leaves nothing behind: the next Enter opens the menu',
+      [closedByPress, !$('#menu').hidden, wd.pressed], [true, true, false]);
+    closeMenu(true);
+    // A press on the control while its menu is open closes it, as a select's does.
+    mouse(btn);
+    const opened = !$('#menu').hidden;
+    mouse(btn);
+    check('when done: a second press on the control closes its menu', [opened, $('#menu').hidden, btn.getAttribute('aria-expanded')], [true, true, 'false']);
+    // Another menu taking its place: the control says it's closed.
+    mouse(btn);
+    showMenu(10, 10, [{ label: 'x', act: () => {} }]);
+    check('when done: another menu in its place: the control says closed', [btn.getAttribute('aria-expanded'), wd.menu], ['false', false]);
+    closeMenu();
+    // A narrow head: an icon, the choice in its name and tooltip; one line at 716 px.
+    panel.style.width = '716px';
+    updateDlStep();
+    const h = $('.downloads-head');
+    const narrow = [panel.classList.contains('narrow-head'), shown('#when-done .wd-text'), shown('#when-done .wd-icon'), btn.getAttribute('aria-label'),
+      btn.title.includes('Sleep'), h.scrollWidth <= h.clientWidth, getComputedStyle(btn.querySelector('.wd-icon')).color === probe('var(--ok)')];
+    panel.style.width = '1250px';
+    updateDlStep();
+    check('when done: below 900 px an icon (in the set colour), its name and tooltip saying the choice; the head on one line',
+      narrow, [true, false, true, 'Then: Sleep', true, true, true]);
+    // Every width from the narrowest window's up, with the longest choice set and a running row's
+    // summary: nothing spills out of the head and nothing in it wraps onto a second line.
+    host('close');
+    // The longest summary the head can have (it gives way first, with an ellipsis), shown (no note in its place).
+    $('#downloads').classList.remove('noting');
+    $('#dl-note').hidden = true;
+    $('#dl-summary').textContent = '12 running · 30 queued · 4 paused · 2 uploading · 1 unpacking · 3 unpacks paused';
+    const widths = [716, 760, 902, 916, 960, 1000, 1250];
+    const heads = widths.map((px) => {
+      panel.style.width = `${px}px`;
+      updateDlStep();
+      const tall = [...h.querySelectorAll('*')].filter((el) => el.getClientRects().length && el.getBoundingClientRect().height > 30)
+        .map((el) => el.id || el.className || el.tagName);
+      return [px, h.scrollWidth <= h.clientWidth, tall];
+    });
+    panel.style.width = '1250px';
+    updateDlStep();
+    renderQueue();
+    host('sleep');
+    check('when done: the head on one line at every width, "Then: Close grab" set and the longest summary shown', heads, widths.map((px) => [px, true, []]));
+    // Refused: why beside the summary, unless the banner says it already (Windows' refusal).
+    host('sleep', { error: 'Hibernation is off on this PC.' });
+    const noted = [$('#dl-note').hidden, $('#dl-note').textContent];
+    showBanner('Windows didn\'t let grab put the PC to sleep: no.');
+    $('#dl-note').hidden = true;
+    $('#dl-note').textContent = '';
+    host('none', { error: 'Windows didn\'t let grab put the PC to sleep: no.' });
+    check('when done: a refusal is said beside the summary, once (not again when the banner says it)',
+      [noted, $('#dl-note').hidden, $('#when-done-word').textContent], [[false, 'Hibernation is off on this PC.'], true, 'Do nothing']);
+    showBanner('');
+    $('#downloads').classList.remove('noting');
+    $('#dl-note').hidden = true;
+    // With no Downloads panel (an empty list) or no room in a narrow head, the banner says it.
+    $('#downloads').hidden = true;
+    host('none', { error: 'This PC can\'t hibernate.' });
+    const hiddenPanel = [$('#banner').hidden, $('#banner').textContent, $('#dl-note').hidden];
+    showBanner('');
+    $('#downloads').hidden = false;
+    panel.style.width = '716px';
+    updateDlStep();
+    host('none', { error: 'This PC can\'t hibernate.' });
+    const narrowNote = [$('#banner').hidden, $('#banner').textContent, $('#dl-note').hidden];
+    showBanner('');
+    panel.style.width = '1250px';
+    updateDlStep();
+    check('when done: a refusal with no Downloads panel or in a narrow head is the banner', [hiddenPanel, narrowNote],
+      [[false, 'This PC can\'t hibernate.', true], [false, 'This PC can\'t hibernate.', true]]);
+    // An action grab doesn't know is Do nothing.
+    onWhenDone({ type: 'whenDone', action: 'reboot', power });
+    check('when done: an action from the host grab doesn\'t know is Do nothing', [$('#when-done-word').textContent, btn.classList.contains('armed')], ['Do nothing', false]);
+    // Choices the PC can't do at all; nothing from the host yet: only Do nothing and Close grab.
+    host('none', { power: { ...power, sleep: { offered: false, ready: false, why: 'This PC uses Modern Standby; grab can\'t put it to sleep.' } } });
+    mouse(btn);
+    const greyed = entries().map((e) => [e[0], e[3], e[4]]);
+    closeMenu();
+    check('when done: the host\'s reasons for each choice it can\'t make; one it says nothing of is greyed', greyed,
+      [['Do nothing', false, ''], ['Close grab', false, ''], ['Sleep', true, 'This PC uses Modern Standby; grab can\'t put it to sleep.'],
+        ['Hibernate', true, 'Hibernation is off on this PC.'], ['Shut down', true, 'Someone else is signed in to this PC, so grab won\'t shut it down.']]);
+    state.whenDone.power = {};
+    mouse(btn);
+    const unknown = entries().map((e) => e[3]);
+    closeMenu();
+    check('when done: no power from the host yet: only Do nothing and Close grab', unknown, [false, false, true, true, true]);
+
+    // The countdown, over an open dialog.
+    showModal({ title: 'Already there', html: '<p>keep?</p>', ok: 'Replace', onOk: () => {}, onCancel: () => {} });
+    const inDialog = document.activeElement;
+    sent.length = 0;
+    const countdown = (over = {}) => ({ action: 'sleep', left: 47, of: 60, endsAt: Date.now() + 47000, downloaded: 12, uploaded: 0, unpacked: 3,
+      failed: 1, notes: ['Play is still streaming.', '1 download waits for your answer.'], ...over });
+    host('sleep', { countdown: countdown() });
+    const ov = $('#when-done-overlay');
+    const cancel = $('#wd-cancel');
+    const at = cancel.getBoundingClientRect();
+    const first = [ov.hidden, $('#wd-title').textContent, $('#wd-counts').textContent, [...$('#wd-notes').children].map((li) => li.textContent),
+      $('#wd-going').textContent, $('#wd-now').textContent, cancel.textContent, document.activeElement === cancel, $('#menu').hidden,
+      $('#modal').hidden, document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2) === cancel,
+      Number(getComputedStyle(ov).zIndex) > Number(getComputedStyle($('#modal')).zIndex), ov.tagName, $('.wd-box').getAttribute('role'),
+      $('.wd-box').getAttribute('aria-modal')];
+    check('when done: the countdown over the open dialog (which stays): what the queue came to, the notes, the time, Sleep now and Cancel; Cancel focused',
+      first, [false, 'The queue is done', '12 downloaded, 3 unpacked, 1 failed.', ['Play is still streaming.', '1 download waits for your answer.'],
+        'The PC goes to sleep in 0:47.', 'Sleep now', 'Cancel', true, true, false, true, true, 'DIV', 'alertdialog', 'true']);
+    check('when done: ... in the theme\'s colours', [getComputedStyle($('.wd-box')).backgroundColor === probe('var(--panel)', 'backgroundColor'),
+      getComputedStyle($('#wd-notes')).color === probe('var(--warn)'), getComputedStyle($('.wd-box')).color === probe('var(--text)')], [true, true, true]);
+    host('sleep', { countdown: countdown({ left: 46 }) });
+    const ticked = [$('#wd-going').textContent, document.activeElement === cancel];
+    const tabbed = [key('Tab'), document.activeElement === $('#wd-now')];
+    const tabbedBack = [key('Tab', document.activeElement, { shiftKey: true }), document.activeElement === cancel];
+    const settingsWas = settings.open;
+    key(',', document.activeElement, { ctrlKey: true });
+    key('f', document.activeElement, { ctrlKey: true });
+    const swallowed = [settings.open === settingsWas, document.activeElement === cancel];
+    // A key on a dialog button under it (the dialog took the focus) does nothing there.
+    sent.length = 0;
+    $('#modal-ok').focus();
+    const underKey = [key('Enter', $('#modal-ok')), sent.length, $('#modal').hidden];
+    cancel.focus();
+    // A press on the backdrop or the box's words keeps the focus on its buttons; on a button it doesn't.
+    const press = (el) => {
+      const ev = new MouseEvent('mousedown', { bubbles: true, cancelable: true, detail: 1 });
+      el.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+    const pressed = [press(ov), press($('.wd-box h2')), press($('#wd-going')), press(cancel), press($('#wd-now'))];
+    check('when done: under the countdown a dialog\'s button takes no key; a press outside its buttons keeps the focus on them',
+      [underKey, pressed, document.activeElement === cancel], [[true, 0, false], [true, true, true, false, false], true]);
+    const escaped2 = key('Escape');
+    check('when done: each second the host\'s seconds; Tab between its two buttons; no other key reaches the window; Esc is Cancel and the dialog under it stays',
+      [ticked, tabbed, tabbedBack, swallowed, escaped2, sent.map((m) => m.type), $('#modal').hidden, modal !== null],
+      [['The PC goes to sleep in 0:46.', true], [true, true], [true, true], [true, true], true, ['whenDoneCancel'], false, true]);
+    sent.length = 0;
+    $('#wd-now').click();
+    cancel.click();
+    check('when done: Sleep now sends whenDoneNow, Cancel whenDoneCancel; the overlay waits for the host\'s word',
+      [sent.map((m) => m.type), ov.hidden], [['whenDoneNow', 'whenDoneCancel'], false]);
+    host('none');
+    check('when done: gone with the host\'s word, the focus back in the dialog; the control says Do nothing',
+      [ov.hidden, document.activeElement === inDialog, $('#when-done-word').textContent, btn.classList.contains('armed')], [true, true, 'Do nothing', false]);
+    closeModal(false);
+    // A menu open when it starts goes, and the focus comes back to where the menu was opened from.
+    mouse(btn);
+    host('sleep', { countdown: countdown() });
+    const menuGone = [$('#menu').hidden, wd.menu, document.activeElement === cancel];
+    // No dialog under it this time: no key reaches the window either.
+    key(',', document.activeElement, { ctrlKey: true });
+    key('f', document.activeElement, { ctrlKey: true });
+    const swallowedAlone = [settings.open, document.activeElement === cancel];
+    host('none');
+    check('when done: a menu open as the countdown starts goes; the focus back where it was opened from afterwards',
+      [menuGone, document.activeElement === btn], [[true, false, true], true]);
+    check('when done: with no dialog under the countdown, Ctrl+, and Ctrl+F still don\'t reach the window', swallowedAlone, [false, true]);
+    // The other actions' words; nothing counted; names from the host as text.
+    const words = ['close', 'hibernate', 'shutdown'].map((a) => {
+      host(a, { countdown: countdown({ action: a, left: 60, downloaded: 0, unpacked: 0, failed: 0, notes: ['<b>x</b>'] }) });
+      return [$('#wd-going').textContent, $('#wd-now').textContent, $('#wd-counts').textContent, shown('#wd-counts'),
+        $('#wd-notes').children[0].textContent, $('#wd-notes').children[0].children.length];
+    });
+    host('none');
+    check('when done: Close grab, Hibernate and Shut down in their words; nothing to count, no line; a note as text',
+      words, [['grab closes in 1:00.', 'Close now', '', false, '<b>x</b>', 0], ['The PC hibernates in 1:00.', 'Hibernate now', '', false, '<b>x</b>', 0],
+        ['The PC shuts down in 1:00.', 'Shut down now', '', false, '<b>x</b>', 0]]);
+    host('sleep', { countdown: countdown({ uploaded: 2, notes: [] }) });
+    const withUploads = [$('#wd-counts').textContent, shown('#wd-notes')];
+    host('none');
+    check('when done: uploads counted; no notes, no list', withUploads, ['12 downloaded, 2 uploaded, 3 unpacked, 1 failed.', false]);
+    // A page loaded again during a countdown: init's whenDone, the message's object, shows it.
+    onInit({ type: 'init', version: '0.0.0', remotes: state.remotes, remote: state.remote, destinations: {}, theme: state.theme,
+      connection: { connectTimeout: null, ioTimeout: null, retries: null, nameReplace: null,
+        builtin: { connectTimeout: 30, ioTimeout: 30, retries: 6, maxRetries: 30, proxyConnect: 120 },
+        autoRetry: { on: false, times: 3, minutes: 5 } }, keepAwake: false, power,
+      whenDone: { action: 'hibernate', power, countdown: countdown({ action: 'hibernate', left: 12 }) } });
+    const reloaded = [ov.hidden, $('#wd-going').textContent, $('#when-done-word').textContent, document.activeElement === cancel];
+    host('none');
+    check('when done: init\'s whenDone during a countdown shows it', reloaded, [false, 'The PC hibernates in 0:12.', 'Hibernate', true]);
+
+    // Settings → Transfers → After download → Keep the PC awake (decision 8).
+    settings.asked.clear();
+    openSettings(false, 'transfers');
+    const status = () => $('#settings-status').textContent;
+    const quiet = () => { clearTimeout(settings.savedTimer); settings.saved = null; renderStatus(); };
+    quiet();
+    const flat = (sel) => $(sel).textContent.replace(/\s+/g, ' ').trim();
+    check('keep awake: a switch at the end of After download, as init says, in plain words',
+      [$('#keep-awake-on').checked, $('#keep-awake-on').getAttribute('role'), $('#keep-awake-panel').closest('section').id,
+        $('#afterdl-panel').lastElementChild === $('#keep-awake-panel'), flat('#keep-awake-panel .switch'), $('#keep-awake-on').tabIndex],
+      [false, 'switch', 'afterdl-panel', true, 'Keep the PC awake while grab downloads, uploads or unpacks', 0]);
+    check('keep awake: the hint: idle sleep only, the screen, the lid and Start, a RAR unpack',
+      ['Windows doesn\'t put the PC to sleep for being idle', 'The screen can still turn off', 'the lid, the power button and Start → Sleep',
+        'a RAR archive still keeps the PC awake while it unpacks'].map((w) => flat('#keep-awake-hint').includes(w)), [true, true, true, true]);
+    sent.length = 0;
+    $('#keep-awake-on').click();
+    const asked = [sent.map((m) => JSON.stringify(m)), status()];
+    onSetting({ type: 'setting', key: 'keepAwake', value: true, token: conn.token });
+    check('keep awake: the switch sends setSetting keepAwake; "✓ Saved" only with the backend\'s answer',
+      [asked, status(), $('#keep-awake-on').checked], [[[JSON.stringify({ type: 'setSetting', key: 'keepAwake', value: true, token: conn.token })], ''], '✓ Saved', true]);
+    quiet();
+    $('#keep-awake-on').click();
+    onSetting({ type: 'setting', key: 'keepAwake', value: true, token: conn.token, error: 'C:\\x\\gui.json: Access is denied.' });
+    check('keep awake: refused: what grab holds, and Not saved', [$('#keep-awake-on').checked, status()], [true, 'Not saved: C:\\x\\gui.json: Access is denied.']);
+    quiet();
+    check('keep awake: Find a setting reaches it by its words, not After download by its hint; After download keeps its own',
+      [['sleep', 'awake', 'standby', 'lid', 'battery', 'hibernate'].map((w) => (findSettings(w)[0] || {}).id), findSettings('lid').length,
+        ['unpack', 'after download'].map((w) => (findSettings(w)[0] || {}).id)],
+      [['keep-awake-panel', 'keep-awake-panel', 'keep-awake-panel', 'keep-awake-panel', 'keep-awake-panel', 'keep-awake-panel'], 1,
+        ['afterdl-panel', 'afterdl-panel']]);
+    // Find's outline (2 px, drawn inside) has room around the switch and the hint.
+    const ka = getComputedStyle($('#keep-awake-panel'));
+    check('keep awake: room inside it for Find\'s outline', ['paddingTop', 'paddingLeft', 'paddingBottom'].every((k) => parseFloat(ka[k]) >= 4), true);
+    revealSetting('keep-awake-panel');
+    check('keep awake: a match opens Transfers with the focus on the switch', [settings.page, document.activeElement === $('#keep-awake-on')],
+      ['transfers', true]);
+    clearTimeout(settings.foundTimer);
+    $('#keep-awake-panel').classList.remove('found');
+    closeSettings();
+
+    // The speed limits' boxes take a theme's colours at once (a fade of their own showed the light
+    // theme's white in dark mode).
+    const limitBox = $('#limit-value');
+    const disabledWas = limitBox.disabled;
+    $('#limit-box').classList.remove('set', 'pending');
+    limitBox.disabled = false;
+    const root = document.documentElement.style;
+    root.setProperty('--input', 'rgb(1, 2, 3)');
+    root.setProperty('--line', 'rgb(4, 5, 6)');
+    await frame();
+    await frame();
+    const seen = (e) => {
+      for (let x = e; x; x = x.parentElement) {
+        const bg = getComputedStyle(x).backgroundColor;
+        if (bg !== 'rgba(0, 0, 0, 0)') return bg;
+      }
+      return '';
+    };
+    const themed = [seen(limitBox), getComputedStyle(limitBox).borderTopColor];
+    limitBox.disabled = true;
+    const dimmed = getComputedStyle($('#limit-box')).backgroundColor === probe('color-mix(in srgb, rgb(1, 2, 3) 50%, transparent)', 'backgroundColor');
+    root.removeProperty('--input');
+    root.removeProperty('--line');
+    limitBox.disabled = disabledWas;
+    check('limits: the MiB/s boxes in the theme\'s colours at once, a greyed one dimmed', [themed, dimmed], [['rgb(1, 2, 3)', 'rgb(4, 5, 6)'], true]);
+
+    state.queue = queueWas;
     renderQueue();
     sent.length = 0;
   }

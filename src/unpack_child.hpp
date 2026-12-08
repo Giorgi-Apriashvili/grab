@@ -91,8 +91,13 @@ inline constexpr int child_cannot = 5;
 using Line = std::variant<Event, Unpacked>;
 [[nodiscard]] std::optional<Line> parse_line(std::string_view line);
 
+// An unpack that ended `end` with `message` and nothing more to tell: the child's own refusals, and
+// the parent's endings for a child that didn't end by itself (child_result).
+[[nodiscard]] Unpacked failure(End end, std::string message);
+
 // The child: reads the request from standard input, unpacks with the real disk and Recycle Bin,
-// writes its lines to standard output. Returns the exit code.
+// writes its lines to standard output. Returns the exit code. In src/unpack_child_main.cpp with
+// hold_events: run() brings the readers, which the parent's side here doesn't need (grab-gui.exe).
 [[nodiscard]] int child_main();
 
 #ifndef NDEBUG

@@ -113,7 +113,9 @@ add_library(grab_core STATIC
     src/unpack.cpp
     src/unpack_set.cpp
     src/unpack_write.cpp
+    src/unpack_common.cpp
     src/unpack_child.cpp
+    src/unpack_child_main.cpp
     src/unpack_rows.cpp
     src/trash.cpp
     src/part_file.cpp
@@ -183,7 +185,9 @@ set_property(SOURCE src/about.cpp APPEND PROPERTY COMPILE_DEFINITIONS GRAB_LIBSS
 # (vcpkg-configuration.json). Elsewhere libarchive is the system's and there is no UnRAR: such a
 # build reads no rar. Private to grab_core and used by src/unpack.cpp alone, so the linker takes them
 # into a program only when that program calls src/unpack.cpp: grab.exe (its unpacking child,
-# AFTER-DOWNLOAD.md 3.4), never grab-gui.exe.
+# AFTER-DOWNLOAD.md 3.4), never grab-gui.exe. Only unpack::run (src/unpack_write.cpp) calls it, and
+# only the child's main (src/unpack_child_main.cpp) calls run; what the window needs of the unpack is
+# in other files (src/unpack_common.hpp says which). The gui-without-readers test holds it.
 # ---------------------------------------------------------------------------
 if(WIN32)
     find_package(LibArchive 3.8 REQUIRED)

@@ -36,8 +36,12 @@ to field's Rule tag, "This time" and several folders; Download by them, the spac
 several drives and the existing-file dialog's folders), a click on Browse's blank part picking
 nothing as in Explorer (the keyboard's place kept; the keys, menus, Download and the Save to field
 with nothing picked; Enter and Space by the picks; Back bringing nothing picked back; Ctrl, Shift,
-the other buttons, the scroll bar and the header leaving the selection alone), and
-timing budgets for 10,000 and 177,191 files. It stubs what the host would send and records what the page sends back.
+the other buttons, the scroll bar and the header leaving the selection alone), unpacking after
+download (the rows' words, bars, slots, message rows and menus for each unpack state, the question
+about files an archive would replace, Settings → Transfers → After download), the queue's end (the
+Downloads head's "Then:" choice and its menu, greyed choices with the host's reason, the icon in a
+narrow head, the countdown over an open dialog with its keys, init's countdown, Keep the PC awake),
+and timing budgets for 10,000 and 177,191 files. It stubs what the host would send and records what the page sends back.
 
 `run_page_test.ps1` copies the page into a scratch folder with `test.js` loaded after `app.js`
 (and the Content-Security-Policy meta removed: its `script-src 'self'` does not cover a `file://`
