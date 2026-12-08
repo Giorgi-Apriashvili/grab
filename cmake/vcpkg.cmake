@@ -1,7 +1,8 @@
-# Windows builds take OpenSSL from vcpkg in manifest mode (vcpkg.json, vcpkg-configuration.json):
+# Windows builds take OpenSSL, libarchive (with zlib and liblzma) and UnRAR from vcpkg in manifest
+# mode (vcpkg.json, vcpkg-configuration.json):
 # the vcpkg at VCPKG_ROOT, else the one Visual Studio ships (its "vcpkg package manager"
 # component), so the presets keep working from a plain shell. Included before project(), where
-# the toolchain file has to be set. The first configure builds OpenSSL (several minutes); vcpkg
+# the toolchain file has to be set. The first configure builds them (several minutes); vcpkg
 # keeps the result in its binary cache (%LOCALAPPDATA%\vcpkg\archives) for every later build.
 if(NOT CMAKE_HOST_WIN32 OR DEFINED CMAKE_TOOLCHAIN_FILE)
     return()
@@ -20,7 +21,7 @@ if(NOT _grab_vcpkg)
     endif()
 endif()
 if(NOT _grab_vcpkg)
-    message(FATAL_ERROR "grab needs vcpkg for OpenSSL: install Visual Studio's \"vcpkg package manager\" "
+    message(FATAL_ERROR "grab needs vcpkg for OpenSSL, libarchive and UnRAR: install Visual Studio's \"vcpkg package manager\" "
                         "component, or set VCPKG_ROOT to a vcpkg checkout.")
 endif()
 

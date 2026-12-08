@@ -1,9 +1,21 @@
 {
-  "$comment": "Windows builds take OpenSSL (for libssh2) from vcpkg; the version is pinned by grab's overlay port in cmake/vcpkg-ports/openssl. cmake/vcpkg.cmake finds vcpkg.",
+  "$comment": "Windows builds take OpenSSL (for libssh2), libarchive (zip and 7z) and UnRAR (rar) from vcpkg, the last two for unpacking (src/unpack.cpp); all three are pinned by grab's overlay ports in cmake/vcpkg-ports. zlib and liblzma, which libarchive uses, come at the baseline's versions (vcpkg-configuration.json). cmake/vcpkg.cmake finds vcpkg.",
   "name": "grab",
   "dependencies": [
     {
       "name": "openssl",
+      "platform": "windows"
+    },
+    {
+      "name": "libarchive",
+      "default-features": false,
+      "features": [
+        "lzma"
+      ],
+      "platform": "windows"
+    },
+    {
+      "name": "unrar",
       "platform": "windows"
     }
   ]

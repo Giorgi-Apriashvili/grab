@@ -56,6 +56,12 @@ Source: "@GRAB_STAGE_DIR_NATIVE@\licenses\rclone.txt"; DestDir: "{app}\licenses"
 ; libssh2 (BSD-3-Clause) and OpenSSL (Apache-2.0), built into grab.exe and grab-gui.exe.
 Source: "@GRAB_STAGE_DIR_NATIVE@\licenses\libssh2.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "@GRAB_STAGE_DIR_NATIVE@\licenses\openssl.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+; UnRAR (its own licence), libarchive (BSD-2-Clause), zlib (Zlib) and liblzma (0BSD), built into grab.exe,
+; which unpacks archives.
+Source: "@GRAB_STAGE_DIR_NATIVE@\licenses\unrar.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "@GRAB_STAGE_DIR_NATIVE@\licenses\libarchive.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "@GRAB_STAGE_DIR_NATIVE@\licenses\zlib.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "@GRAB_STAGE_DIR_NATIVE@\licenses\liblzma.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "@GRAB_STAGE_DIR_NATIVE@\grab.conf.example"; DestDir: "{app}"; Flags: ignoreversion
 Source: "@GRAB_STAGE_DIR_NATIVE@\README.md"; DestDir: "{app}"; Flags: ignoreversion
 ; The full documentation, which README.md links to as docs/doc.md.

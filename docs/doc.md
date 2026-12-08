@@ -88,9 +88,10 @@ its file list 3.5 s against 9.6 s.
 ## Build
 
 Toolchain: CMake ≥ 3.28, Ninja, and either LLVM clang-cl (default presets) or MSVC, plus
-vcpkg for OpenSSL on Windows: the "vcpkg package manager" component of Visual Studio (found on
-its own), or any vcpkg checkout named by `VCPKG_ROOT`. The first configure builds OpenSSL
-(a few minutes); vcpkg keeps it in its cache for every later build. A build folder configured
+vcpkg on Windows for OpenSSL, libarchive (with zlib and liblzma) and UnRAR: the "vcpkg package
+manager" component of Visual Studio (found on its own), or any vcpkg checkout named by
+`VCPKG_ROOT`. The first configure builds them (a few minutes; UnRAR's source comes from
+rarlab.com); vcpkg keeps them in its cache for every later build. A build folder configured
 before vcpkg was needed must be configured once with `--fresh`.
 
 ```powershell
@@ -3215,11 +3216,13 @@ src/ssh_target.* a server's grab.conf section and saved password as an SSH login
 src/ssh_walk.*  a server's folder tree over SFTP: several folders in flight per connection
 src/ssh_find.*  searches and lists with the server's GNU find over a command; the find check
 src/ssh_hash.*  the server's MD5 for verification: md5sum over a command, batched; the hash check
-cmake/vcpkg*    OpenSSL from vcpkg; cmake/vcpkg-ports/openssl pins 3.5 LTS
+src/unpack.*    reading archives for unpacking: rar through UnRAR, zip and 7z through libarchive
+cmake/vcpkg*    vcpkg; its ports pin OpenSSL 3.5 LTS, libarchive and UnRAR (cmake/vcpkg-ports)
 src/gui/        grab-gui: WebView2 host, tray, settings backend, ui/ (HTML, CSS, JS)
 installer/      Inno Setup script           tools/         make_icon.py (src/gui/grab.ico)
 tests/          doctest unit tests (doctest and the tests' rclone fetched by CMake)
 tests/page/     the window's page logic in a headless Edge (run_page_test.ps1, test.js)
+tests/data/unpack/ the archives the unpack tests read (its README.md says how each was made)
 ```
 
 ## Releasing
@@ -3257,6 +3260,28 @@ installer when Inno Setup 6 is installed (`winget install JRSoftware.InnoSetup`)
     on to 3.6), checked by SHA-512 and built without automatic loading of `openssl.cnf`.
   - **To bump:** see the comments by the pins (`CMakeLists.txt`,
     `cmake/vcpkg-ports/openssl/portfile.cmake`). Both are checked at every grab release.
+- **[UnRAR](https://www.rarlab.com/rar_add.htm)** 7.23 (its source, unrarsrc 7.2.7), RARLAB's
+  UnRAR licence ([licenses/unrar.txt](../licenses/unrar.txt), with its acknowledgments): built into
+  grab.exe, statically, to read the rar archives it unpacks (RAR4 and RAR5, in one part or
+  several). It checks every checksum itself. Its licence lets any program use it to handle RAR
+  archives, but not to make a RAR packer; it isn't an open source licence.
+  - **Pins:** UnRAR comes from vcpkg through grab's own port, `cmake/vcpkg-ports/unrar`, checked by
+    SHA-512 and built as a static library from UnRAR's own sources, unchanged, with the defines of
+    RARLAB's unrar.dll (vcpkg's own port builds only the DLL).
+  - **To bump:** see the comment at the top of `cmake/vcpkg-ports/unrar/portfile.cmake`; take a
+    stable release, not a beta.
+- **[libarchive](https://www.libarchive.org)** 3.8.11, BSD-2-Clause
+  ([licenses/libarchive.txt](../licenses/libarchive.txt)), with **[zlib](https://zlib.net)** 1.3.2,
+  Zlib ([licenses/zlib.txt](../licenses/zlib.txt)), and **[liblzma](https://tukaani.org/xz/)**
+  5.8.4 of XZ Utils, 0BSD ([licenses/liblzma.txt](../licenses/liblzma.txt)): built into grab.exe,
+  statically, to read the zip and 7z archives it unpacks. grab-gui.exe holds none of the unpacking
+  libraries.
+  - **Pins:** libarchive comes from vcpkg through grab's copy of its port,
+    `cmake/vcpkg-ports/libarchive` (vcpkg's own is 3.8.9), checked by SHA-512 and built with zlib
+    and liblzma only, its own code unchanged. zlib and liblzma come at the vcpkg baseline's
+    versions (`vcpkg-configuration.json`).
+  - **To bump:** see the comment at the top of `cmake/vcpkg-ports/libarchive/portfile.cmake`; the
+    unpack tests (`tests/test_unpack.cpp`) say whether a changed byte still fails each format.
 
 ## License
 

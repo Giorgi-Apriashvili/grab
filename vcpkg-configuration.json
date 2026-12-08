@@ -1,5 +1,5 @@
 {
-  "$comment": "baseline: the microsoft/vcpkg commit vcpkg's own helper ports (vcpkg-cmake, ...) come from. OpenSSL itself comes from the overlay.",
+  "$comment": "baseline: the microsoft/vcpkg commit vcpkg's own helper ports (vcpkg-cmake, ...) and libarchive's zlib and liblzma come from. OpenSSL, libarchive and UnRAR themselves come from the overlay.",
   "default-registry": {
     "kind": "git",
     "repository": "https://github.com/microsoft/vcpkg",

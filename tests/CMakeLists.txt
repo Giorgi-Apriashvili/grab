@@ -97,11 +97,14 @@ add_executable(grab_tests
     test_ssh_keys.cpp)
 
 # OpenSSL's MD5 for the checks' own sums (test_ssh_hash.cpp, test_live_server.cpp,
-# test_live_upload.cpp, test_live_ops.cpp) and the local hash timing.
-target_link_libraries(grab_tests PRIVATE grab_core doctest::doctest OpenSSL::Crypto)
+# test_live_upload.cpp, test_live_ops.cpp) and the local hash timing. libarchive's writer for the
+# zip and 7z archives test_unpack.cpp reads (grab itself only reads with it, in src/unpack.cpp).
+target_link_libraries(grab_tests PRIVATE grab_core doctest::doctest OpenSSL::Crypto LibArchive::LibArchive)
 # grab.conf.example as shipped, compared with the example built into grab (test_config.cpp).
 target_compile_definitions(grab_tests PRIVATE GRAB_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 if(WIN32)
+    # The unpack tests read rar through UnRAR, which only Windows builds have, and \\?\ paths.
+    target_sources(grab_tests PRIVATE test_unpack.cpp)
     # The programs' manifest (long paths), so the tests see paths as grab does.
     target_sources(grab_tests PRIVATE grab_tests.rc)
     set_source_files_properties(grab_tests.rc PROPERTIES OBJECT_DEPENDS "${PROJECT_SOURCE_DIR}/src/grab.manifest")

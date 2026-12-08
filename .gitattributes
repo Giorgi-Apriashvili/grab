@@ -1,2 +1,7 @@
-# vcpkg applies these patches to LF sources: keep them byte for byte (no CRLF on checkout).
-cmake/vcpkg-ports/** -text
+# vcpkg applies these patches to LF sources: keep them byte for byte (no CRLF on checkout), with the
+# sources' own whitespace in their context lines.
+cmake/vcpkg-ports/** -text -whitespace
+# The archives the unpack tests read (tests/data/unpack/README.md): bytes as they are.
+tests/data/unpack/*.rar binary
+# RARLAB's licence text as RARLAB ships it, trailing spaces and all.
+licenses/unrar.txt -whitespace

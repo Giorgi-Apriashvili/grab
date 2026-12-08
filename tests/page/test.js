@@ -5083,10 +5083,12 @@ try {
     renderAbout();
 
     // The licences: asked by name, shown as text.
-    check('about: grab\'s licence and the three notices that ship, each with Show',
+    check('about: grab\'s licence and the seven notices that ship, each with Show',
       [...$('#licence-list').children].map((li) => [...li.children].map((x) => (x.tagName === 'BUTTON' ? `${x.dataset.licence}:${x.textContent}:${x.getAttribute('aria-label')}` : x.textContent))),
       [['grab', 'MIT License', 'grab:Show:Show grab\'s licence'], ['libssh2', 'BSD 3-Clause License', 'libssh2:Show:Show libssh2\'s licence'],
-        ['OpenSSL', 'Apache License 2.0', 'openssl:Show:Show OpenSSL\'s licence'], ['rclone', 'MIT License', 'rclone:Show:Show rclone\'s licence']]);
+        ['OpenSSL', 'Apache License 2.0', 'openssl:Show:Show OpenSSL\'s licence'], ['UnRAR', 'UnRAR License', 'unrar:Show:Show UnRAR\'s licence'],
+        ['libarchive', 'BSD 2-Clause License', 'libarchive:Show:Show libarchive\'s licence'], ['zlib', 'zlib License', 'zlib:Show:Show zlib\'s licence'],
+        ['liblzma', 'BSD Zero Clause License', 'liblzma:Show:Show liblzma\'s licence'], ['rclone', 'MIT License', 'rclone:Show:Show rclone\'s licence']]);
     sent.length = 0;
     for (const b of $('#licence-list').querySelectorAll('button')) b.click();
     const licAsked = sentNow();
@@ -5100,7 +5102,7 @@ try {
     $('#modal-ok').click();
     check('about: each Show asks for its licence by name; the text shows in a dialog as written (never as markup), scrolling in its box, with Close',
       [licAsked, wasModal, shownLicence, $('#modal').hidden, document.activeElement.dataset.licence],
-      [['grab', 'libssh2', 'openssl', 'rclone'].map((which) => JSON.stringify({ type: 'licence', which })), true,
+      [['grab', 'libssh2', 'openssl', 'unrar', 'libarchive', 'zlib', 'liblzma', 'rclone'].map((which) => JSON.stringify({ type: 'licence', which })), true,
         [false, 'OpenSSL: Apache License 2.0', '\n   Apache License\n<b onclick="x">bold</b> & "quoted"\n', 0, 'pre-wrap', 'auto', 'Close', true, true, 'modal-ok'],
         true, 'openssl']);
     onLicence({ type: 'licence', which: 'evil', text: 'x' });
@@ -5122,6 +5124,18 @@ try {
     check('about: the licences\' line says what each is for and that the notices ship beside the programs',
       ['MIT License', 'libssh2 and OpenSSL are built into it', 'rclone\'s file-name tables', 'LICENSE and the licenses folder']
         .map((w) => flat('#licences-panel .hint').includes(w)), [true, true, true, true]);
+    check('about: the licences\' line names the unpacking libraries with their versions and formats, in grab.exe',
+      ['UnRAR 7.23 (for rar), libarchive 3.8.11 (for zip and 7z), zlib 1.3.2 and liblzma 5.8.4 are built into grab.exe, to unpack archives',
+        'fixes'].map((w) => flat('#licences-panel .hint').includes(w)), [true, false]);
+    const unpackLicences = ['unrar', 'libarchive', 'zlib', 'liblzma'].map((which) => {
+      onLicence({ type: 'licence', which, text: `${which} text` });
+      const shown = [$('#modal').hidden, $('#modal-title').textContent, $('#modal-body pre').textContent];
+      $('#modal-ok').click();
+      return shown;
+    });
+    check('about: the unpacking libraries\' licences open with their own titles', unpackLicences,
+      [[false, 'UnRAR: UnRAR License', 'unrar text'], [false, 'libarchive: BSD 2-Clause License', 'libarchive text'], [false, 'zlib: zlib License', 'zlib text'],
+        [false, 'liblzma: BSD Zero Clause License', 'liblzma text']]);
 
     // The folders: the settings' from init, the log's as Logging has it; Open folder asks the backend.
     onLogStatus({ type: 'logStatus', status: { ...logStatusWas, folder: 'C:\\Users\\u\\AppData\\Local\\grab\\logs' } });
@@ -5150,6 +5164,9 @@ try {
 
     // Find, by the words people use.
     const found = (text) => findSettings(text).map((s) => s.id);
+    check('Find reaches the licences by the unpacking libraries\' names',
+      [found('unrar')[0], found('rarlab')[0], found('libarchive')[0], found('zlib')[0], found('liblzma')[0], found('xz')[0], found('0bsd')[0]],
+      ['licences-panel', 'licences-panel', 'licences-panel', 'licences-panel', 'licences-panel', 'licences-panel', 'licences-panel']);
     check('chunk 5: Find reaches Language, the last check, What\'s new, Privacy and About\'s parts',
       [found('language')[0], found('english')[0], found('translation')[0], found('last checked')[0], found('what\'s new')[0], found('release notes')[0],
         found('changelog')[0], found('privacy')[0], found('ip address')[0], found('telemetry')[0], found('about')[0], found('author')[0],

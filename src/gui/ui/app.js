@@ -8530,6 +8530,10 @@ const LICENCES = {
   grab: 'grab: MIT License',
   libssh2: 'libssh2: BSD 3-Clause License',
   openssl: 'OpenSSL: Apache License 2.0',
+  unrar: 'UnRAR: UnRAR License',
+  libarchive: 'libarchive: BSD 2-Clause License',
+  zlib: 'zlib: zlib License',
+  liblzma: 'liblzma: BSD Zero Clause License',
   rclone: 'rclone: MIT License',
 };
 $('#licence-list').addEventListener('click', (ev) => {
@@ -8870,7 +8874,8 @@ const SETTINGS_FIND = [
   { page: 'about', id: 'version-panel', label: 'Version info',
     words: 'copy clipboard windows webview2 runtime edge libssh2 openssl build number bug report' },
   { page: 'about', id: 'licences-panel', label: 'Licences',
-    words: 'licence license licenses mit apache bsd libssh2 openssl rclone third party notices legal copyright open source' },
+    words: 'licence license licenses mit apache bsd libssh2 openssl unrar rarlab libarchive zlib liblzma xz 0bsd rclone third ' +
+      'party notices legal copyright open source' },
   { page: 'about', id: 'about-folders-panel', label: 'Settings and log folders',
     words: 'folder open explorer config configuration grab.conf appdata logs path where location' },
   { page: '', id: 'open-config', label: 'Open grab.conf',
