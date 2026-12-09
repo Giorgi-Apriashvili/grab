@@ -139,6 +139,9 @@
   <footer class="bar action">
     <!-- The list's note ("2 folders, 38 files") and what is selected: an accent tag while ticking. -->
     <span id="summary" class="muted"><span id="summary-note"></span><span id="sel-count"></span></span>
+    <!-- Unselect all (SELECTION.md 3.7): beside the count while anything is selected, apart from the
+         summary so it never gives way in a narrow window. -->
+    <span id="sel-clear-box" class="sel-clear" hidden><span class="sel-sep" aria-hidden="true">·</span><button id="sel-clear" type="button" class="link">Clear</button></span>
     <!-- What grab is doing while it takes a while: a progress bar and the message. -->
     <span id="activity" class="activity" role="status" hidden>
       <span class="act-bar"><span id="act-fill" class="act-fill"></span></span>

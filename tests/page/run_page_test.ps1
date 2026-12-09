@@ -3,9 +3,9 @@
 # folder with test.js loaded after app.js (and the save-to rules' case table, tests/saveto-cases.json,
 # and Browse's selection table, selection-cases.json, as scripts before it) and the CSP meta removed,
 # opens it in a headless Microsoft Edge with a profile of its own on a free DevTools port, reads the
-# results (#test-out) over DevTools, replays the selection table with real mouse input
-# (Input.dispatchMouseEvent) in the same Edge, then closes that Edge (only the processes started
-# with this profile).
+# results (#test-out) over DevTools, replays the selection table with real mouse and key input
+# (Input.dispatchMouseEvent, Input.dispatchKeyEvent) in the same Edge, then closes that Edge (only
+# the processes started with this profile).
 # Prints the failures, the INFO lines and one summary line. Exit code: 0 every check passed,
 # 1 a check failed or no result, 77 skipped (no Microsoft Edge).
 [CmdletBinding()]
@@ -107,10 +107,39 @@ function Send-Move([double]$x, [double]$y) {
     [void](Invoke-Cdp 'Input.dispatchMouseEvent' @{ type = 'mouseMoved'; x = $x; y = $y })
 }
 
+# A real key as the keyboard makes it (Input.dispatchKeyEvent), to the focused element: keyDown with
+# its text for a character (a letter, Space, Enter), else rawKeyDown; then keyUp; with Ctrl (2) or
+# Shift (8) held, `count` times. `$k`: { key, code, vk, text, mods, count } (test.js's selTest.step).
+function Send-KeyPress($k) {
+    $mods = 0
+    if ($k.mods -contains 'ctrl') { $mods += 2 }
+    if ($k.mods -contains 'shift') { $mods += 8 }
+    for ($n = 0; $n -lt $k.count; $n++) {
+        $down = @{ type = 'rawKeyDown'; key = $k.key; code = $k.code; windowsVirtualKeyCode = $k.vk; nativeVirtualKeyCode = $k.vk; modifiers = $mods }
+        if ($k.text) {
+            $down.type = 'keyDown'
+            $down.text = $k.text
+            $down.unmodifiedText = $k.text
+        }
+        [void](Invoke-Cdp 'Input.dispatchKeyEvent' $down)
+        [void](Invoke-Cdp 'Input.dispatchKeyEvent' @{ type = 'keyUp'; key = $k.key; code = $k.code; windowsVirtualKeyCode = $k.vk; nativeVirtualKeyCode = $k.vk; modifiers = $mods })
+    }
+}
+
+# One row of the selection table set up by selTest, then each of its steps worked out when its turn
+# comes (a footer button shows only after the step before it) and sent: a press or a key.
+function Invoke-SelCase([string]$id) {
+    $steps = [int](Invoke-PageOrThrow "selTest.setup('$id')")
+    for ($k = 0; $k -lt $steps; $k++) {
+        $s = Invoke-PageOrThrow "JSON.stringify(selTest.step('$id', $k))" | ConvertFrom-Json
+        if ($s.vk) { Send-KeyPress $s } else { Send-Press $s }
+    }
+}
+
 # Browse's selection with real input (SELECTION.md 3.16), once test.js is done: every row of
 # selection-cases.json set up by test.js's selTest, pressed with Input.dispatchMouseEvent at the
-# same named points, and read back; then the hover look and the keys after Select all's strip.
-# Returns PASS/FAIL lines for the summary.
+# same named points and keyed with Input.dispatchKeyEvent, and read back; then the hover look and
+# the keys after Select all's strip. Returns PASS/FAIL lines for the summary.
 function Invoke-RealPass {
     $lines = [Collections.Generic.List[string]]::new()
     $ids = Invoke-PageOrThrow '(() => window.selTest ? JSON.stringify(selTest.ids()) : "")()'
@@ -118,11 +147,13 @@ function Invoke-RealPass {
         $lines.Add('FAIL selection real input: test.js left no selTest')
         return $lines
     }
+    # The keys reach the page as when its window is in front (a headless page has no focus of its own).
+    [void](Invoke-Cdp 'Emulation.setFocusEmulationEnabled' @{ enabled = $true })
     $room = Invoke-PageOrThrow 'selTest.prepare()'
     $ids = @($ids | ConvertFrom-Json)
     foreach ($id in $ids) {
         try {
-            foreach ($p in @(Invoke-PageOrThrow "JSON.stringify(selTest.setup('$id'))" | ConvertFrom-Json)) { Send-Press $p }
+            Invoke-SelCase $id
             $lines.Add((Invoke-PageOrThrow "selTest.verdict('$id', 'real input')"))
         } catch {
             $lines.Add("FAIL selection real input: ${id}: $_")
@@ -134,10 +165,10 @@ function Invoke-RealPass {
         # The hover look (3.7): a thicker ring on the box wherever a press would tick (its strip, or
         # anywhere on the row while ticking), over the thin outline every box has while ticking; none
         # on a name in Explorer's state; Select all's strip has it too.
-        [void](Invoke-PageOrThrow "JSON.stringify(selTest.setup('M1'))")
+        [void](Invoke-PageOrThrow "selTest.setup('M1')")
         & $point "{ row: 7, at: 'name' }"
         $got = @((& $outline 7), (& $outline 6))
-        [void](Invoke-PageOrThrow "JSON.stringify(selTest.setup('M8'))")
+        [void](Invoke-PageOrThrow "selTest.setup('M8')")
         & $point "{ row: 6, at: 'name' }"
         $got += & $outline 6
         & $point "{ row: 6, at: 'box+2x' }"
@@ -150,7 +181,8 @@ function Invoke-RealPass {
         $lines.Add($(if (($got -join '|') -eq ($want -join '|')) { "PASS $name" } else { "FAIL ${name}: got $($got -join ', '), want $($want -join ', ')" }))
         # 3.15 item 2: after a press on Select all's strip the Down arrow moves in the list (the focus
         # was left on the box before).
-        foreach ($p in @(Invoke-PageOrThrow "JSON.stringify(selTest.setup('M32'))" | ConvertFrom-Json)) { Send-Press $p }
+        [void](Invoke-PageOrThrow "selTest.setup('M32')")
+        Send-Press (Invoke-PageOrThrow "JSON.stringify(selTest.step('M32', 0))" | ConvertFrom-Json)
         foreach ($type in 'rawKeyDown', 'keyUp') {
             [void](Invoke-Cdp 'Input.dispatchKeyEvent' @{ type = $type; key = 'ArrowDown'; code = 'ArrowDown'; windowsVirtualKeyCode = 40; nativeVirtualKeyCode = 40 })
         }
@@ -160,7 +192,7 @@ function Invoke-RealPass {
     } catch {
         $lines.Add("FAIL selection real input: the hover look and the keys: $_")
     }
-    $lines.Add("INFO selection real input: $($ids.Count) rows and 2 more with Input.dispatchMouseEvent, the list $room px tall")
+    $lines.Add("INFO selection real input: $($ids.Count) rows and 2 more with Input.dispatchMouseEvent and Input.dispatchKeyEvent, the list $room px tall")
     return $lines
 }
 

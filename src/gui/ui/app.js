@@ -515,6 +515,8 @@ function drawRows() {
   const now = Date.now() / 1000;
   // The cursor row while nothing is picked: the keyboard's place only, framed without the bar.
   const unpicked = !state.cursorPicks && !state.picks.keys.size ? ' unpicked' : '';
+  // The row a right-click while ticking opened its own menu for: outlined while it shows (3.8).
+  const target = state.picks.menu;
   for (let i = first; i < last; ++i) {
     const h = state.hits[i];
     const sel = isPicked(i);
@@ -522,10 +524,12 @@ function drawRows() {
     if (under) {
       // A search result's folder, from the folder searched (its own name when the hit is right
       // in it), with its server under All servers: a link that opens it with the hit picked.
+      // While ticking it is part of the row (3.10): a press there ticks, the menu opens the folder.
       const parent = parentOf(h.path);
       const shown = under.whole ? (parent || '~') : (relativeTo(parent, under.path) || under.name);
+      const goTitle = state.picks.ticking ? 'Selecting: use Open folder location in the right-click menu' : `Open ${parent || '~'}`;
       third = `${under.all ? `<span class="srv">${esc(h.remote)}</span>` : ''}` +
-        `<span class="go" data-go="${i}" title="Open ${esc(parent || '~')}">${esc(shown)}</span>`;
+        `<span class="go" data-go="${i}" title="${esc(goTitle)}">${esc(shown)}</span>`;
     } else if (h.server) {
       third = esc(h.info);
     } else {
@@ -539,7 +543,8 @@ function drawRows() {
     const cut = ops.clip && ops.clip.keys.has(rowKey(h)); // faded until pasted
     // The tick strip (SELECTION.md 3.5): the row's left part around its box; the box itself takes
     // no pointer, the row's press decides.
-    html += `<div class="row${sel ? ' sel' : ''}${i === state.cursor ? ` cursor${unpicked}` : ''}${h.dir ? ' folder' : ''}${cut ? ' cut' : ''}" data-i="${i}">` +
+    const menuTarget = target !== null && rowKey(h) === target ? ' menu-target' : '';
+    html += `<div class="row${sel ? ' sel' : ''}${i === state.cursor ? ` cursor${unpicked}` : ''}${h.dir ? ' folder' : ''}${cut ? ' cut' : ''}${menuTarget}" data-i="${i}">` +
       `<span class="tick"><input type="checkbox" tabindex="-1"${sel ? ' checked' : ''}${h.server ? ' disabled' : ''}></span>` +
       `<span class="name" title="${esc(h.path || h.name)}">${itemIcon(h.name, h.dir)}${esc(h.name)}</span>` +
       `<span class="size">${fmtSize(h.size)}</span>` +
@@ -593,12 +598,20 @@ function renderEmpty() {
 //   it lasts a click anywhere on a row adds or removes that row; it ends with the last tick.
 //   Otherwise Explorer's rules: a plain click picks that row alone.
 // - `dropped`: what the last drop took (two or more picks gone in one step, or a Select all over two
-//   or more picked by hand), for Undo: { keys, anchor, cursorKey, ticking, why }. Nothing shows it yet
-//   (chunk 1b).
+//   or more picked by hand), for the footer's Undo and Ctrl+Z: { keys, anchor, base, cursorKey,
+//   ticking, why }.
+// - `menu`: the key of the row a right-click while ticking opened its menu for, when it isn't ticked
+//   (3.8): the menu acts on that row alone and it is outlined; null once the menu closes.
 // - `v`: counts the changes, which the numbers kept below follow.
 // A fresh list has no keys and its first row is the pick with no tick (`state.cursorPicks`).
 function newPicks() {
-  return { keys: new Set(), anchor: null, base: new Set(), ticking: false, dropped: null, v: 0 };
+  return { keys: new Set(), anchor: null, base: new Set(), ticking: false, dropped: null, menu: null, v: 0 };
+}
+
+// Whether Esc unselects (section 2): while ticking, or with two or more picked. One row picked by a
+// click is left alone, as in Explorer, so Esc goes on to close search results or leave Settings.
+function escUnselects() {
+  return state.picks.ticking || state.picks.keys.size >= 2;
 }
 
 const keyOf = (i) => (state.hits[i] ? rowKey(state.hits[i]) : null);
@@ -651,7 +664,8 @@ function anchorIndex() {
 
 // Every change of the picks goes through here: `keys` the new picks (a new Set). `drop`: the step
 // took two or more picks at once (or buried them under Select all), so what was there is kept for
-// Undo; every step that can drop says so here, so the Undo can't be forgotten (3.2).
+// Undo and the footer says so; every step that can drop says so here, so the Undo can't be
+// forgotten (3.2).
 function picksSet(keys, { ticking = state.picks.ticking, anchor = state.picks.anchor, base = keys, drop = false, why = '' } = {}) {
   const p = state.picks;
   if (drop) pickDrop(why);
@@ -660,13 +674,83 @@ function picksSet(keys, { ticking = state.picks.ticking, anchor = state.picks.an
   p.anchor = anchor;
   p.base = base;
   p.v += 1;
+  if (drop) sayDrop();
 }
 
-// What a drop took, before the step that takes it: the picks, the anchor, the cursor row and the
-// state, for Undo (chunk 1b shows it).
+// What a drop took, before the step that takes it: the picks, the anchor and its base, the cursor
+// row and the state, for Undo.
 function pickDrop(why) {
   const p = state.picks;
-  p.dropped = { keys: p.keys, anchor: p.anchor, cursorKey: keyOf(state.cursor), ticking: p.ticking, why };
+  p.dropped = { keys: p.keys, anchor: p.anchor, base: p.base, cursorKey: keyOf(state.cursor), ticking: p.ticking, why };
+}
+
+// The footer's line for the drop just made (decision 3, 3.6): "3 unselected · Undo", or after Select
+// all over picks made by hand "All 40 selected · Undo", for 8 s (opsSay: over a server change's
+// progress too); its Undo is Ctrl+Z's. An Undo that takes fewer than two is kept for Ctrl+Z only.
+function sayDrop() {
+  const d = state.picks.dropped;
+  const now = state.picks.keys;
+  let gone = 0;
+  for (const k of d.keys) if (!now.has(k)) gone += 1;
+  const all = d.why === 'all' && !gone;
+  if (!all && gone < 2) return;
+  const act = {
+    label: 'Undo',
+    picks: true, // the selection's own (dropLineGone)
+    run: () => {
+      if (pickUndo()) renderRows();
+    },
+  };
+  opsSay(all ? `All ${fmtNum(now.size)} selected` : `${fmtNum(gone)} unselected`, false,
+    all ? `Ctrl+Z brings back the ${fmtNum(d.keys.size)} you had` : 'Ctrl+Z brings them back', act);
+}
+
+// The footer's Undo line of a drop, while it shows: gone once its picks can't come back (a new
+// list), once they are back (Undo, Ctrl+Z), or with a double-click's first press put back. A result
+// waiting behind it comes now, with its own time (as #ops-act's click does).
+function dropLineGone() {
+  const mine = (said) => !!(said && said.act && said.act.picks);
+  let gone = false;
+  if (mine(ops.over)) {
+    ops.over = null;
+    const now = Date.now();
+    const res = ops.result;
+    if (res && res.from > now) {
+      res.until -= res.from - now;
+      res.from = now;
+    }
+    gone = true;
+  }
+  if (mine(ops.result)) {
+    ops.result = null;
+    gone = true;
+  }
+  if (gone) renderOps();
+}
+
+// Undo and Ctrl+Z (3.6): the picks before the last drop come back with their anchor, cursor and
+// state, the rows still in the list (by key). What they replace becomes the last drop when it held
+// two or more, so a second Ctrl+Z swaps back. False with nothing to bring back.
+function pickUndo() {
+  const p = state.picks;
+  const d = p.dropped;
+  if (!d) return false;
+  const shown = new Set(state.hits.map(rowKey));
+  const inList = (set) => new Set([...set].filter((k) => shown.has(k)));
+  const keys = inList(d.keys);
+  dropLineGone();
+  if (!keys.size) {
+    p.dropped = null;
+    return false;
+  }
+  const c = d.cursorKey === null ? -1 : state.hits.findIndex((h) => rowKey(h) === d.cursorKey);
+  const swap = p.keys.size >= 2;
+  if (!swap) p.dropped = null;
+  const anchor = d.anchor !== null && shown.has(d.anchor) ? d.anchor : keyOf(c >= 0 ? c : state.cursor);
+  picksSet(keys, { ticking: d.ticking, anchor, base: inList(d.base), drop: swap, why: 'undo' });
+  if (c >= 0) state.cursor = c;
+  state.cursorPicks = true;
+  return true;
 }
 
 // How many of the picks `keys` leaves out.
@@ -727,6 +811,21 @@ function pickRange(i, { tick = false, add = false } = {}) {
   return true;
 }
 
+// Ctrl+Space and Insert on row i: a tick, which starts the ticking state. Before it, one row picked
+// by a click on the cursor row is where the ticks start, as a fresh list's first-row pick is (K7): it
+// is ticked, not taken away, so a click, then Insert three times, ticks three rows.
+function pickTick(i) {
+  const p = state.picks;
+  const k = keyOf(i);
+  if (!p.ticking && p.keys.size === 1 && p.keys.has(k)) {
+    picksSet(new Set(p.keys), { ticking: true, anchor: k });
+    state.cursor = i;
+    state.cursorPicks = true;
+    return;
+  }
+  pickToggle(i, { tick: true });
+}
+
 // Every row but server rows, as Select all and its strip: the ticking state. Over two or more rows
 // picked by hand it buries them, so it counts as a drop (3.6).
 function pickAll() {
@@ -758,9 +857,10 @@ function picksNow() {
 }
 
 // A new list (a folder, a search or a server opened): nothing ticked, Explorer's state, nothing to
-// undo; the cursor row is the anchor.
+// undo (the footer's Undo line goes); the cursor row is the anchor.
 function picksNew() {
   state.picks = { ...newPicks(), anchor: keyOf(state.cursor), v: state.picks.v + 1 };
+  dropLineGone();
 }
 
 // The same list again (sorted, filtered, listed again, a search's update): the picks stay on their
@@ -783,6 +883,12 @@ function picksRenamed(server, from, to) {
     const path = k.slice(bar + 1);
     return bar >= 0 && k.slice(0, bar) === server && at(path) ? `${server}|${to}${path.slice(from.length)}` : k;
   };
+  // What the last drop took follows too, so Undo and Ctrl+Z bring the renamed row back.
+  const d = p.dropped;
+  if (d) {
+    p.dropped = { ...d, keys: new Set([...d.keys].map(move)), base: new Set([...d.base].map(move)),
+      anchor: d.anchor === null ? null : move(d.anchor), cursorKey: d.cursorKey === null ? null : move(d.cursorKey) };
+  }
   if (![...p.keys].some((k) => move(k) !== k)) return;
   picksSet(new Set([...p.keys].map(move)), { anchor: p.anchor === null ? null : move(p.anchor) });
 }
@@ -798,8 +904,12 @@ function renderSummary() {
   // The second cue of the ticking state (3.7): the count as an accent tag.
   const tag = $('#sel-count');
   tag.textContent = count;
+  $('#summary').classList.toggle('has-count', !!count); // the tag stays whole (app.css)
   tag.classList.toggle('ticking', ticking && n > 0);
-  tag.title = ticking && n > 0 ? 'Selecting: a click on a row adds or removes it.' : '';
+  tag.title = ticking && n > 0 ? 'Selecting: a click on a row adds or removes it. Esc unselects all.' : '';
+  // Clear (3.7) while anything is selected: what Esc does, which leaves one row picked by a click.
+  $('#sel-clear-box').hidden = !state.picks.keys.size;
+  $('#sel-clear').title = escUnselects() ? 'Unselect all (Esc)' : 'Unselect';
   const picks = selectedHits();
   const many = picks.length;
   renderDest(picks); // the Save to field follows the selection (SAVETO.md 3.6)
@@ -809,16 +919,18 @@ function renderSummary() {
   const all = $('#select-all');
   all.checked = state.hits.length > 0 && n === state.hits.length;
   all.indeterminate = n > 0 && n < state.hits.length;
-  $('#select-all-strip').title = all.checked ? 'Unselect all' : 'Select all (Ctrl+A)';
+  // "(Esc)" only where Esc unselects: one row picked by a click (a one-row list) is left alone.
+  $('#select-all-strip').title = all.checked ? (escUnselects() ? 'Unselect all (Esc)' : 'Unselect all') : 'Select all (Ctrl+A)';
 }
 
-// The keys' moves and picks (chunk 1b gives the ticking state its own): `extend` a Shift range from
-// the anchor, `toggle` the row added or removed, `keep` the cursor moved alone; else the row alone.
-function setCursor(i, { extend = false, toggle = false, keep = false } = {}) {
+// The keys' moves and picks: `extend` a Shift range from the anchor (`add`: Ctrl+Shift adds it in
+// Explorer's state), `toggle` the row added or removed, `keep` the cursor moved alone (Ctrl, and
+// every move while ticking); else the row alone.
+function setCursor(i, { extend = false, add = false, toggle = false, keep = false } = {}) {
   const n = state.hits.length;
   if (!n) return;
   i = Math.max(0, Math.min(n - 1, i));
-  if (!(extend && pickRange(i))) {
+  if (!(extend && pickRange(i, { add }))) {
     if (toggle) pickToggle(i);
     else if (!keep) pickOnly(i);
   }
@@ -4153,8 +4265,12 @@ function copyText(lines) {
   send({ type: 'copyText', text: lines.join('\n') });
 }
 
-// The rows a menu acts on: the selection, or the row under the cursor while it is the pick.
+// The rows a menu acts on: the selection, or the row under the cursor while it is the pick; while a
+// right-click's menu for a row outside the ticks shows (3.8), that row alone.
 function menuRows() {
+  const m = state.picks.menu;
+  const h = m === null ? null : state.hits.find((x) => rowKey(x) === m);
+  if (h) return [h];
   return pickIndexes().map((i) => state.hits[i]).filter(Boolean);
 }
 
@@ -4200,10 +4316,25 @@ function resultMenu() {
 }
 
 $('#rows').addEventListener('contextmenu', (ev) => {
-  if (rowIndex(ev) < 0) return;
+  const i = rowIndex(ev);
+  if (i < 0) return;
   ev.preventDefault();
+  // While ticking, a row outside the ticks is the menu's own (3.8): its entries take it alone (each
+  // keeps the rows it was built with), and it is outlined while the menu shows. showMenu ends any
+  // menu before it, whose close may have taken the target: it is put back.
+  const target = state.picks.ticking && !isPicked(i) ? keyOf(i) : null;
+  state.picks.menu = target;
   const items = resultMenu();
   if (items.length) showMenu(ev.clientX, ev.clientY, items);
+  state.picks.menu = items.length ? target : null;
+  if (target === null) return;
+  if (items.length) {
+    menuClosed = () => {
+      state.picks.menu = null;
+      drawRows();
+    };
+  }
+  drawRows();
 });
 // The list's empty part: the open folder's own menu (UPLOADS.md 5.10), its press having picked
 // nothing.
@@ -4891,6 +5022,10 @@ function renderOps() {
   el.classList.toggle('running', !!r);
   $('#ops-cancel').hidden = !r;
   const act = over ? over.act : res && res.act;
+  // The selection's Undo line keeps its words in a narrow window: the others give way first, and
+  // below 900 px Save to too while it shows, as it does for an activity (app.css).
+  el.classList.toggle('picks', !!act && !!act.picks);
+  el.closest('footer').classList.toggle('saying', !!act && !!act.picks);
   $('#ops-act').hidden = !act;
   $('#ops-sep').hidden = !act;
   if (act && $('#ops-act').textContent !== act.label) $('#ops-act').textContent = act.label;
@@ -4914,12 +5049,35 @@ $('#ops-cancel').addEventListener('click', () => {
   }
   send({ type: 'filesCancel', token: r.token });
 });
+// The action the line shows now ({ label, run }), or null: as renderOps picks it.
+function shownAct() {
+  const now = Date.now();
+  const over = ops.over && ops.over.until > now ? ops.over : null;
+  const res = !ops.running && !over && ops.result && (ops.result.from || 0) <= now && ops.result.until > now ? ops.result : null;
+  return (over ? over.act : res && res.act) || null;
+}
+// The selection's Undo leaves the focus in the list (SELECTION.md 3.6), so the arrows and Ctrl+Z go
+// on there: also when it was on a button (Download) before; a field being typed in keeps it.
+function focusListFromFooter() {
+  if (!textField(document.activeElement)) $('#results').focus();
+}
+$('#ops-act').addEventListener('mousedown', (ev) => {
+  const act = shownAct();
+  if (!act || !act.picks) return;
+  ev.preventDefault();
+  focusListFromFooter();
+});
 // A result's action (Undo): once, while it shows.
-$('#ops-act').addEventListener('click', () => {
+$('#ops-act').addEventListener('click', (ev) => {
   const now = Date.now();
   const over = liveAct(ops.over, now);
   const said = over || (!ops.over || ops.over.until <= now ? liveAct(ops.result, now) : null);
   if (!said) return;
+  // A double-click's second click would undo the Undo (the swap shows it again where the pointer
+  // is): only a single click, or keys (detail 0), press the selection's Undo.
+  if (said.act.picks && ev.detail > 1) return;
+  // Pressed by keys, the selection's Undo hands the focus back to the list as it goes.
+  if (said.act.picks && document.activeElement === ev.currentTarget) $('#results').focus();
   if (over) {
     ops.over = null;
     // A result waiting behind the Undo comes now, with its own time.
@@ -5540,8 +5698,6 @@ function opsKey(ev) {
     if (p.length > 1) opsSay('Properties shows one item at a time: pick one.', true);
     else if (p.length === 1) rowProps(p[0]);
     else folderProps();
-  } else if (k === 'Escape' && plain && ops.clip && !b.under) {
-    clearClip();
   } else {
     return false;
   }
@@ -11761,8 +11917,8 @@ function inStrip(x, i) {
 }
 
 // A left or right press on row i; `strip`: on its tick strip.
-// - Right: as in Explorer, a row outside the picks becomes the pick; inside, they stay (chunk 1b
-//   keeps the ticks while ticking).
+// - Right: inside the picks they stay; outside them, while ticking, the ticks stay too and the row
+//   is the menu's own (outlined while it shows, 3.8); else, as in Explorer, the row is the pick.
 // - Left on the strip: a tick, which starts the ticking state; with Shift, the range from the anchor.
 // - Left anywhere while ticking: the row added or removed (with Shift, the range).
 // - Else Explorer's: the row alone, Ctrl adds or removes it, Shift picks the range (Ctrl+Shift adds
@@ -11773,9 +11929,11 @@ function inStrip(x, i) {
 function rowPress(ev, i, strip) {
   const h = state.hits[i];
   $('#results').focus();
+  state.picks.menu = null;
   if (ev.button === 2) {
     pressBefore = null;
-    if (isPicked(i)) setCursor(i, { keep: true });
+    // The row outside the ticks is the menu's own (its contextmenu, below), only while it shows.
+    if (isPicked(i) || state.picks.ticking) setCursor(i, { keep: true });
     else setCursor(i);
     return;
   }
@@ -11789,6 +11947,7 @@ function rowPress(ev, i, strip) {
     && before.hits === state.hits && before.key === keyOf(i)) {
     pressBefore = null;
     if (before.picks.ticking || before.count >= 2) {
+      if (state.picks.dropped !== before.picks.dropped) dropLineGone(); // the first press's Undo line too
       pickRestore(before.picks);
       state.cursor = i;
       renderRows();
@@ -11812,15 +11971,21 @@ $('#rows').addEventListener('mousedown', (ev) => {
   if (i < 0 || ev.button === 3 || ev.button === 4) return; // the side buttons are Back and Forward
   ev.preventDefault(); // also keeps the middle button's scrolling from starting
   if (ev.button === 1) return; // a middle press changes nothing: the wheel's slip (3.15 item 1)
+  // The results' Folder link opens its folder on a plain left click in Explorer's state; while
+  // ticking, or with Ctrl or Shift, it is part of the row (3.10; 3.15 item 10).
   const go = ev.target.closest('[data-go]');
-  if (go && ev.button === 0) { openHitFolder(state.hits[Number(go.dataset.go)]); return; }
+  if (go && ev.button === 0 && !state.picks.ticking && !ev.ctrlKey && !ev.shiftKey) {
+    openHitFolder(state.hits[Number(go.dataset.go)]);
+    return;
+  }
   rowPress(ev, i, !!ev.target.closest('.tick'));
 });
 // A press on the list's blank part (below the rows, an empty folder's), as in Explorer: a left or
 // right click picks nothing (the right one's menu is the open folder's), the keyboard's place
-// staying, also while ticking (decision 4; what it took is kept for Undo); with Ctrl or Shift nothing
-// changes. A left press in the first 8 px under the last row is that row's. Not on the scroll bar,
-// nor on a button there; the middle button does nothing.
+// staying; a left one also while ticking (decision 4; the footer's Undo brings them back), while a
+// right one then keeps the ticks (3.8); with Ctrl or Shift nothing changes. A left press in the first
+// 8 px under the last row is that row's. Not on the scroll bar, nor on a button there; the middle
+// button does nothing.
 $('#results').addEventListener('mousedown', (ev) => {
   if ((ev.button !== 0 && ev.button !== 2) || ev.target.closest('.row, button') || onScrollBar(ev)) return;
   ev.preventDefault();
@@ -11831,7 +11996,7 @@ $('#results').addEventListener('mousedown', (ev) => {
   }
   $('#results').focus();
   pressBefore = null;
-  if (ev.ctrlKey || ev.shiftKey) return;
+  if (ev.ctrlKey || ev.shiftKey || (ev.button === 2 && state.picks.ticking)) return;
   pickClear('blank');
   renderRows();
 });
@@ -11853,6 +12018,21 @@ $('#select-all-strip').addEventListener('mousedown', (ev) => {
   else pickAll();
   renderRows();
 });
+// The footer's Clear (3.7): unselects all, as Esc does, the footer's Undo bringing two or more back.
+// Its press takes no focus, so the keys go on in the list; pressed by keys, it hands the focus to the
+// list as it goes.
+$('#sel-clear').addEventListener('mousedown', (ev) => {
+  ev.preventDefault();
+  focusListFromFooter();
+});
+$('#sel-clear').addEventListener('click', (ev) => {
+  // A double-click's second click would land on what shows in its place (the Undo line, or Clear
+  // again): only a single click, or keys (detail 0).
+  if (ev.detail > 1) return;
+  if (document.activeElement === ev.currentTarget) $('#results').focus();
+  pickClear('clear');
+  renderRows();
+});
 
 // ---- type-ahead: typing a name's first letters picks it, as in Explorer ------------------
 
@@ -11860,7 +12040,8 @@ const TYPE_PAUSE = 1000; // ms: after a longer pause the next letter starts over
 const typeAhead = { text: '', at: 0, timer: 0 };
 
 // A character typed in the list: the row whose name starts with what has been typed gets picked
-// (cursor and selection, as a click), searching on from the cursor and around. A new first letter
+// (cursor and selection, as a click; while ticking the cursor only moves there, 3.4), searching on
+// from the cursor and around. A new first letter
 // looks past the cursor row; more letters keep it while it still matches; the same letter again
 // and again steps through the rows starting with it. Space belongs to a prefix being typed
 // ("the m"), and otherwise ticks the checkbox as before. Returns whether the key was taken.
@@ -11882,7 +12063,7 @@ function typeAheadKey(ev) {
     const i = (from + k) % n;
     if (state.hits[i].name.toLowerCase().startsWith(want)) hit = i;
   }
-  if (hit >= 0) setCursor(hit);
+  if (hit >= 0) setCursor(hit, { keep: state.picks.ticking });
   showTypeHint(hit >= 0 || !n);
   return true;
 }
@@ -11916,40 +12097,103 @@ $('#results').addEventListener('keydown', (ev) => {
     browseUp();
     return;
   }
-  if (ev.key === 'Escape' && state.browse.under) {
-    ev.preventDefault();
-    closeBelow();
-    return;
+  // Esc does one thing per press (SELECTION.md section 2): a cut or copy held goes (outside search
+  // results); else, while ticking or with two or more picked, they are unselected (the footer's Undo
+  // brings two or more back) and nothing else happens: not the window's Esc, which stops a search;
+  // else search results close. One row picked by a click is left alone, so a search, a click on a hit
+  // and Esc still closes the results at once.
+  if (ev.key === 'Escape') {
+    const plain = !ev.ctrlKey && !ev.altKey && !ev.metaKey;
+    if (plain && ops.clip && !state.browse.under) {
+      ev.preventDefault();
+      clearClip();
+      return;
+    }
+    if (plain && escUnselects()) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      pickClear('esc');
+      renderRows();
+      return;
+    }
+    if (state.browse.under) {
+      ev.preventDefault();
+      closeBelow();
+      return;
+    }
   }
-  // Changes on the server: F2, Del, Ctrl+X/C/V, Ctrl+Shift+N, Alt+Enter, Esc (the clipboard).
+  // Changes on the server: F2, Del, Ctrl+X/C/V, Ctrl+Shift+N, Alt+Enter.
   if (opsKey(ev)) {
     ev.preventDefault();
     return;
   }
+  const ticking = state.picks.ticking;
+  const c = state.cursor;
   const page = Math.max(1, Math.floor($('#results').clientHeight / ROW) - 1);
   const move = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page }[ev.key];
+  // The moves (3.4): while ticking they only move the cursor (decision 1), as Ctrl's do in both
+  // states (Ctrl+Home and Ctrl+End too: 3.15 item 5); with Shift the range from the anchor to the
+  // cursor's new row, over the picks as they were when the anchor was set (Ctrl+Shift adds it in
+  // Explorer's state); else, in Explorer's state, the new row alone.
+  const how = { extend: ev.shiftKey, add: ev.shiftKey && ev.ctrlKey, keep: ev.ctrlKey || ticking };
   if (move !== undefined) {
     ev.preventDefault();
-    setCursor(Math.max(0, state.cursor) + move, { extend: ev.shiftKey, keep: ev.ctrlKey });
+    setCursor(Math.max(0, c) + move, how);
   } else if (ev.key === 'Home' || ev.key === 'End') {
     ev.preventDefault();
-    setCursor(ev.key === 'Home' ? 0 : state.hits.length - 1, { extend: ev.shiftKey });
+    setCursor(ev.key === 'Home' ? 0 : state.hits.length - 1, how);
   } else if (ev.key === ' ') {
-    // Space plays or previews the file under the cursor; Ctrl+Space, or Space on anything
-    // without a preview, ticks its checkbox. On a cursor row that isn't picked (nothing picked, or
-    // the row ticked off while others stay), plain Space picks it first, as in Explorer: the next
-    // Space plays or previews it.
     ev.preventDefault();
-    if (!ev.ctrlKey && state.cursor >= 0 && !pickIndexes().includes(state.cursor)) {
-      setCursor(state.cursor);
-      return;
+    const h = state.hits[c];
+    if (!h) return;
+    if (ev.shiftKey) {
+      // Shift+Space: what Shift+click on the cursor row's name does, the range from the anchor.
+      if (!pickRange(c, { add: ev.ctrlKey })) {
+        if (ticking) pickToggle(c);
+        else pickOnly(c);
+      }
+      renderRows();
+    } else if (ev.ctrlKey) {
+      // Ctrl+Space ticks or unticks the cursor row: a tick, which starts the ticking state
+      // (decision 2). A server row has nothing to tick.
+      if (!h.server) pickTick(c);
+      renderRows();
+    } else if (ticking) {
+      // While ticking Space never replaces the picks: an unticked row is ticked, a ticked file plays
+      // or previews, and a ticked row that can't is unticked.
+      if (!isPicked(c) || !openFile(h)) {
+        pickToggle(c);
+        renderRows();
+      }
+    } else if (!pickIndexes().includes(c)) {
+      // Explorer's state, as before: a cursor row that isn't the pick (nothing picked, or the row
+      // ticked off while others stay) is picked alone first, the next Space plays or previews it; a
+      // picked file plays or previews; anything else is ticked or unticked. Plain Space never
+      // starts ticking.
+      setCursor(c);
+    } else if (!openFile(h)) {
+      setCursor(c, { toggle: true });
     }
-    if (!ev.ctrlKey && openFile(state.hits[state.cursor])) return;
-    if (state.cursor >= 0) setCursor(state.cursor, { toggle: true });
-  } else if (ev.key === 'a' && ev.ctrlKey) {
+  } else if (ev.key === 'Insert' && !ev.ctrlKey && !ev.shiftKey && !ev.altKey && !ev.metaKey) {
+    // Insert ticks or unticks the cursor row as Ctrl+Space does, then moves down (Total Commander,
+    // Far, WinSCP).
     ev.preventDefault();
-    picksSet(new Set(state.hits.map(rowKey))); // every row (chunk 1b makes it Select all's)
+    const h = state.hits[c];
+    if (!h) return;
+    if (!h.server) pickTick(c);
+    state.cursor = Math.min(state.hits.length - 1, c + 1);
+    keepInView(state.cursor);
     renderRows();
+  } else if ((ev.key === 'a' || ev.key === 'A') && ev.ctrlKey && !ev.shiftKey && !ev.altKey && !ev.metaKey) {
+    // Select all (decision 2), with Caps Lock on too (3.15 item 6): every row but server rows,
+    // ticked; at All servers' top nothing (item 3).
+    ev.preventDefault();
+    pickAll();
+    renderRows();
+  } else if ((ev.key === 'z' || ev.key === 'Z') && ev.ctrlKey && !ev.shiftKey && !ev.altKey && !ev.metaKey) {
+    // Undo (decision 3): the picks before the last drop, until another list opens; again, back.
+    ev.preventDefault();
+    if (!ev.repeat && pickUndo()) renderRows(); // a held key doesn't swap back and forth
   } else if ((ev.key === 'F10' && ev.shiftKey) || ev.key === 'ContextMenu') {
     ev.preventDefault();
     // Nothing picked (an empty folder, or after a press on the list's blank part): the open

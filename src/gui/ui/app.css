@@ -165,10 +165,29 @@ button.dest-tag:hover:not(:disabled) { background: color-mix(in srgb, var(--acce
   .dest.tagged input { width: 170px; }
   .action.busy .dest.tagged input { width: 130px; }
 }
+/* The selection's Undo line (SELECTION.md 3.6) beside the count's tag and Clear: in a narrow window
+   Save to gives way while it shows (8 s), as for an activity, so "3 unselected · Undo" is read whole. */
+@media (max-width: 900px) {
+  .action.saying .dest input { width: 150px; }
+  .action.saying .dest.tagged input { width: 130px; }
+  .action.saying .dest .label { display: none; }
+}
 /* the results' summary: cut short in a narrow window rather than wrapping the bar. The list's note
-   gives way first, so the count (the ticking state's tag) stays whole; `pre` keeps the space after
-   the note's dot, which a flex item would drop. */
-#summary { display: flex; align-items: center; flex: 0 1 auto; min-width: 70px; overflow: hidden; white-space: nowrap; }
+   gives way first, so the count (the ticking state's tag) stays whole: the note's column may shrink
+   to nothing, so with a count the summary's least width is the tag's (`has-count`) and " · Clear"
+   after it never covers it. `pre` keeps the space after the note's dot, which a grid item would
+   drop. */
+#summary {
+  display: grid;
+  grid-auto-flow: column;
+  grid-template-columns: minmax(0, max-content) max-content;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 70px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+#summary.has-count { min-width: min-content; }
 #summary-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
 #sel-count { flex: none; }
 /* The ticking state's second cue (SELECTION.md 3.7): the count as an accent tag. */
@@ -181,6 +200,11 @@ button.dest-tag:hover:not(:disabled) { background: color-mix(in srgb, var(--acce
   font-size: 12px;
   font-weight: 600;
 }
+/* Clear (SELECTION.md 3.7): a link after the count, " · Clear", never cut short. */
+.sel-clear { display: inline-flex; align-items: center; gap: 6px; flex: none; margin-left: -4px; font-size: 12px; }
+.sel-sep { color: var(--muted); }
+#sel-clear { height: auto; padding: 0 2px; border: 0; background: none; color: var(--accent); font-size: 12px; cursor: pointer; }
+#sel-clear:hover { text-decoration: underline; }
 /* The rows' source gives way first in a narrow window, then the summary; the buttons never. */
 .action .browse-status, .action .list-status { flex: 0 100 auto; }
 .action > button { flex: none; }
@@ -215,6 +239,9 @@ button.dest-tag:hover:not(:disabled) { background: color-mix(in srgb, var(--acce
 .ops .spinner { flex: none; margin-right: 0; }
 .ops:not(.running) .spinner { display: none; }
 .ops-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The selection's Undo line ("3 unselected · Undo", SELECTION.md 3.6) keeps its words in a narrow
+   window: the list's note and the rows' source give way first. */
+.ops.picks { flex-shrink: 0.0001; }
 .ops.bad .ops-text { color: var(--danger); }
 #ops-cancel, #ops-act { flex: none; height: auto; padding: 0 2px; border: 0; background: none; color: var(--accent); font-size: 12px; cursor: pointer; }
 #ops-cancel:hover, #ops-act:hover { text-decoration: underline; }
@@ -390,6 +417,11 @@ svg.ico .mark { fill: var(--panel); }
 .row.cut > .name, .row.cut > .size, .row.cut > .modified, .row.cut > .dir { opacity: 0.5; }
 .row .go { color: inherit; cursor: pointer; }
 .row .go:hover { color: var(--accent); text-decoration: underline; }
+/* While ticking the results' Folder link is part of the row (SELECTION.md 3.10): no link look. */
+#results.ticking .row .go { cursor: default; }
+#results.ticking .row .go:hover { color: inherit; text-decoration: none; }
+/* The row a right-click while ticking opened its own menu for (3.8): outlined while the menu shows. */
+#rows .row.menu-target { outline: 1px solid var(--accent); outline-offset: -1px; }
 
 /* the toolbar: Back, Forward, Up, the address bar and the search box ------------------- */
 .toolbar { flex: none; gap: 8px; padding-top: 4px; }

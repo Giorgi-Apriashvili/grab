@@ -14,7 +14,8 @@
 // the queue's end in the window: the Downloads head's choice, the countdown and Keep the PC awake,
 // AFTER-DOWNLOAD.md chunk 4b; When done per download: the rows' submenu, the Move on the row and its
 // question, chunk 7b; the message strips' ×; Browse's selection by key, the tick strip and the
-// ticking state, SELECTION.md chunk 1a, with its case table), run in headless Edge by
+// ticking state, SELECTION.md chunk 1a, with its case table; its keys, Clear, the Undo line and
+// Ctrl+Z, the right-click target and the results' Folder link, chunk 1b), run in headless Edge by
 // run_page_test.ps1.
 const out = [];
 window.pageTestOut = out; // read by run_page_test.ps1 when test.js never finishes, to name where it stopped
@@ -8696,7 +8697,8 @@ try {
     const row = (i) => document.querySelector(`#rows .row[data-i="${i}"]`);
     const rect = (el) => el.getBoundingClientRect();
     const mid = (r) => [r.left + r.width / 2, r.top + r.height / 2];
-    const opening = ['browse', 'enqueue', 'play'];
+    // The messages a case's "sent" lists: those that open or download, and a search stopped.
+    const opening = ['browse', 'enqueue', 'play', 'cancelSearch'];
     const listOf = (kind) => {
       if (kind === 'allServers') {
         return state.remotes.map((r, i) => ({ name: r.name, path: '', dir: true, server: r.name, remote: r.name, info: `${r.user}@${r.host}`, ord: i }));
@@ -8712,6 +8714,9 @@ try {
         const s = rect($('#select-all-strip'));
         return [s.left + 5, s.top + s.height / 2];
       }
+      // The footer's Clear and its Undo line's Undo.
+      if (a.at === 'clear') return mid(rect($('#sel-clear')));
+      if (a.at === 'undo') return mid(rect($('#ops-act')));
       const n = state.hits.length;
       const last = () => rect(row(n - 1));
       if (a.at === 'under-last+4') return [mid(rect(row(n - 1).querySelector('.tick input')))[0], last().bottom + 4];
@@ -8743,10 +8748,34 @@ try {
       if (!points[a.at]) throw new Error(`no point "${a.at}"`);
       return points[a.at]();
     };
-    const presses = (c) => (Array.isArray(c.act) ? c.act : [c.act]).map((a) => {
+    const actsOf = (c) => (Array.isArray(c.act) ? c.act : [c.act]);
+    // A press's point and buttons, from the elements' rectangles as they are now.
+    const pressOf = (a) => {
       const [x, y] = pointOf(a);
       return { x, y, button: a.button || 'left', mods: a.mods || [], count: a.count || 1, first: a.second ? 2 : 1 };
-    });
+    };
+    const presses = (c) => actsOf(c).map(pressOf);
+    // A key as the keyboard gives it: its code, Windows' key code and the text it types (a letter,
+    // Space or Enter's CR, none with Ctrl), with Ctrl or Shift held, `count` times. A capital letter
+    // with Ctrl is Ctrl with Caps Lock on.
+    const KEY_CODES = { ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39, Home: 36, End: 35, PageUp: 33, PageDown: 34,
+      Escape: 27, Enter: 13, Insert: 45, F10: 121, ' ': 32 };
+    const keyStepOf = (a) => {
+      const k = a.key;
+      const letter = /^[a-z]$/i.test(k);
+      const vk = letter ? k.toUpperCase().charCodeAt(0) : KEY_CODES[k];
+      if (!vk) throw new Error(`no key "${k}"`);
+      const mods = a.mods || [];
+      const text = mods.includes('ctrl') ? '' : letter || k === ' ' ? k : k === 'Enter' ? '\r' : '';
+      return { key: k, code: letter ? `Key${k.toUpperCase()}` : k === ' ' ? 'Space' : k, vk, text, mods, count: a.count || 1 };
+    };
+    // A key as the keyboard sends it: to the focused element (the list, or a menu it opened).
+    const sendKey = ({ key, code, mods, count }) => {
+      for (let n = 0; n < count; ++n) {
+        (document.activeElement || document.body).dispatchEvent(new KeyboardEvent('keydown',
+          { key, code, bubbles: true, cancelable: true, ctrlKey: mods.includes('ctrl'), shiftKey: mods.includes('shift') }));
+      }
+    };
     // A press as the mouse makes it, on whatever is at that point (the rows are drawn anew on each).
     // `first` 2: only a double-click's second press.
     const press = ({ x, y, button, mods, count, first = 1 }) => {
@@ -8761,10 +8790,34 @@ try {
       }
     };
     const caseOf = (id) => SEL.cases.find((c) => c.id === id);
-    // Whether each of the case's points is on the list or its header (so a "nothing changes" row
-    // can't pass by missing them): set by setup, read by the verdict.
+    // Whether each of the case's steps landed (so a "nothing changes" row can't pass by missing):
+    // a press on the list, its header or the footer button it names, a key in the list or a menu it
+    // opened. Set as each step is worked out (stepOf), read by the verdict.
     let landed = [];
-    // The case's list and picks, as its "before" says; returns its presses.
+    // How often the list lost the focus since the case was set up: a press on Clear, Undo or the
+    // header's strip must leave it there throughout ("kept"; real input only moves the focus).
+    let blurs = 0;
+    L.addEventListener('blur', () => { blurs += 1; });
+    // The case's k-th step, worked out when its turn comes (Undo shows only after the step before
+    // it): a press's point and buttons, or a key.
+    const stepOf = (c, k) => {
+      const a = actsOf(c)[k];
+      if (a.key !== undefined) {
+        const el = document.activeElement;
+        landed[k] = !!el && !!el.closest('#results, #menu');
+        return keyStepOf(a);
+      }
+      const p = pressOf(a);
+      const el = document.elementFromPoint(p.x, p.y);
+      landed[k] = !!el && !!el.closest({ clear: '#sel-clear', undo: '#ops-act' }[a.at] || '#results, .results-head');
+      return p;
+    };
+    const runStep = (c, k) => {
+      const s = stepOf(c, k);
+      if (s.vk) sendKey(s);
+      else press(s);
+    };
+    // The case's list and picks, as its "before" says; returns how many steps it has.
     const setup = (id, kind) => {
       const c = caseOf(id);
       if (!c) throw new Error(`no case ${id}`);
@@ -8804,22 +8857,52 @@ try {
       }
       state.picks.dropped = null;
       pressBefore = null;
+      // Nothing said in the footer, no cut or copy held (`clip`: the picks cut), no search running
+      // (`searching`: one is), no name being typed.
+      ops.result = null;
+      ops.over = null;
+      ops.running = null;
+      renderOps();
+      ops.clip = be.clip ? { server: 'Main', op: 'cut', items: pickedNow().map((i) => ({ path: state.hits[i].path, name: state.hits[i].name, dir: !!state.hits[i].dir })),
+        keys: new Set(pickedNow().map((i) => rowKey(state.hits[i]))) } : null;
+      renderClip();
+      setSearching(!!be.searching);
+      endTypeAhead();
       renderRows();
-      if (document.activeElement) document.activeElement.blur();
+      // Keys go to the list, as after a click on it; a press on a footer button must leave it there.
+      const acts = actsOf(c);
+      if (acts.some((a) => a.key !== undefined || a.at === 'clear' || a.at === 'undo')) L.focus();
+      else if (document.activeElement) document.activeElement.blur();
+      // `focus`: download: the focus on Download, as after a click on it.
+      if (be.focus === 'download') $('#download').focus();
       sent.length = 0;
-      const ps = presses(c);
-      landed = ps.map(({ x, y }) => { const el = document.elementFromPoint(x, y); return !!(el && el.closest('#results, .results-head')); });
-      return ps;
+      landed = [];
+      blurs = 0;
+      return acts.length;
+    };
+    // The footer's line as it reads ("3 unselected · Undo"), '' while it is hidden.
+    const lineNow = () => ($('#ops').hidden ? '' : $('#ops-text').textContent + ($('#ops-act').hidden ? '' : ` · ${$('#ops-act').textContent}`));
+    // The open menu: 'folder' for the open folder's own, else its Download entry's words ("Download",
+    // "Download 2"); null with none open.
+    const menuNow = () => {
+      if ($('#menu').hidden) return null;
+      const labels = [...$('#menu').querySelectorAll('button .text')].map((t) => t.textContent);
+      if (labels.includes('New folder…') && !labels.some((l) => l.startsWith('Download'))) return 'folder';
+      return labels.find((l) => /^Download( \d+)?$/.test(l)) || labels.join('|');
     };
     // What the case's "after" says, beside what is there now: the picks (as Download and the menus
     // take them), the state, the rows drawn picked and their boxes, the two cues, the footer's count
-    // and Download's word, what the drop kept for Undo, the messages that open or download, the viewer.
+    // and Download's word, what the drop kept for Undo and the footer's line saying it (from chunk
+    // 1b), the messages that open or download, the viewer, the open menu, the right-click target's
+    // outline, a cut held.
     const result = (c) => {
       const a = c.after;
       const sel = [...document.querySelectorAll('#rows .row')];
       const opened = sent.filter((m) => opening.includes(m.type));
       const dropped = state.picks.dropped;
       const n = a.picks.filter((i) => !state.hits[i].server).length;
+      const drawn = a.fresh ? [] : a.picks; // a fresh list's first row is the pick with no tick
+      const gone = (a.undo || []).filter((i) => !a.picks.includes(i)).length;
       const got = {
         picks: pickIndexes(), ticking: state.picks.ticking,
         rows: sel.filter((r) => r.classList.contains('sel')).map((r) => Number(r.dataset.i)),
@@ -8827,21 +8910,41 @@ try {
         cue: L.classList.contains('ticking'), tag: $('#sel-count').classList.contains('ticking'),
         count: $('#sel-count').textContent.split(' ')[0], download: $('#download').textContent,
         undo: dropped ? state.hits.flatMap((h, i) => (dropped.keys.has(rowKey(h)) ? [i] : [])) : null,
+        line: lineNow(),
         sent: opened.map((m) => m.type), viewer: viewer.open ? state.hits.indexOf(viewer.list[viewer.index]) : null,
-        landed: landed.every(Boolean),
+        menu: menuNow(), target: sel.filter((r) => r.classList.contains('menu-target')).map((r) => Number(r.dataset.i)),
+        clip: !!ops.clip,
+        landed: landed.length === actsOf(c).length && landed.every(Boolean),
       };
       const want = {
-        picks: a.picks, ticking: a.ticking, rows: a.picks, boxes: a.picks, cue: a.ticking, tag: a.ticking,
-        count: a.picks.length ? String(a.picks.length) : '', download: n > 1 ? `Download ${n}` : 'Download',
-        undo: a.undo || null, sent: a.sent || [], viewer: a.viewer ?? null, landed: true,
+        picks: a.picks, ticking: a.ticking, rows: drawn, boxes: drawn, cue: a.ticking, tag: a.ticking,
+        count: drawn.length ? String(drawn.length) : '', download: n > 1 ? `Download ${n}` : 'Download',
+        undo: a.undo || null,
+        line: a.line ?? (!a.undo ? '' : gone ? `${gone} unselected · Undo` : `All ${a.picks.length} selected · Undo`),
+        sent: a.sent || [], viewer: a.viewer ?? null,
+        menu: a.menu ?? null, target: a.target || [], clip: !!a.clip,
+        landed: true,
       };
       if ('cursor' in a) {
         got.cursor = state.cursor;
         want.cursor = a.cursor;
       }
+      if ('anchor' in a) {
+        got.anchor = anchorIndex();
+        want.anchor = a.anchor;
+      }
+      // Whether the search results closed (Esc).
+      if ('closed' in a) {
+        got.closed = !b.under;
+        want.closed = a.closed;
+      }
       if (a.focus) {
         got.focus = document.activeElement === L ? 'list' : (document.activeElement && document.activeElement.id) || 'none';
         want.focus = a.focus;
+      }
+      if (a.kept) {
+        got.kept = blurs === 0;
+        want.kept = true;
       }
       if (a.queued) {
         got.queued = opened.filter((m) => m.type === 'enqueue').flatMap((m) => m.groups.flatMap((g) => g.items.map((it) => it.name)));
@@ -8863,7 +8966,10 @@ try {
         renderQueue();
         return L.clientHeight;
       },
+      // The case set up; how many steps it has, each worked out by step() when its turn comes: a
+      // press { x, y, button, mods, count, first } or a key { key, code, vk, text, mods, count }.
       setup: (id) => setup(id),
+      step: (id, k) => stepOf(caseOf(id), k),
       point: (a) => pointOf(a),
       verdict(id, how) {
         const c = caseOf(id);
@@ -8881,11 +8987,12 @@ try {
 
     check('selection: the case table is loaded, with the rows this chunk builds', [SEL.rows.length, SEL.cases.length > 30], [10, true]);
     for (const c of SEL.cases) {
-      for (const kind of c.list === 'folder' ? ['folder', 'results'] : [c.list]) {
+      for (const kind of c.lists || (c.list === 'folder' ? ['folder', 'results'] : [c.list])) {
         let got;
         let want;
         try {
-          setup(c.id, kind).forEach(press);
+          const steps = setup(c.id, kind);
+          for (let k = 0; k < steps; ++k) runStep(c, k);
           ({ got, want } = result(c));
         } catch (e) {
           got = String(e);
@@ -8934,7 +9041,7 @@ try {
     const explorerLook = [selTest.outline(0), selTest.outline(2), tagLook()];
     check('selection: while ticking every row\'s box has a thin accent outline and the count is an accent tag with its title; picks made by clicks show neither',
       [tickingLook, explorerLook],
-      [['solid 1px', 'solid 1px', 'none', ['solid', true, 'Selecting: a click on a row adds or removes it.']], ['none', 'none', ['none', false, '']]]);
+      [['solid 1px', 'solid 1px', 'none', ['solid', true, 'Selecting: a click on a row adds or removes it. Esc unselects all.']], ['none', 'none', ['none', false, '']]]);
     // In a narrow window the list's note gives way and the tag stays whole (it was cut to
     // "3 selecte..." at 760 DIP): the note is cut short, the tag ends inside the summary.
     setup('M1');
@@ -8955,8 +9062,8 @@ try {
     const titles = [$('#select-all-strip').title];
     press(presses(caseOf('M32'))[0]);
     titles.push($('#select-all-strip').title, $('#select-all').title);
-    check('selection: Select all\'s tooltip is on its strip: "Select all (Ctrl+A)", "Unselect all" once all are ticked', titles,
-      ['Select all (Ctrl+A)', 'Unselect all', '']);
+    check('selection: Select all\'s tooltip is on its strip: "Select all (Ctrl+A)", "Unselect all (Esc)" once all are ticked', titles,
+      ['Select all (Ctrl+A)', 'Unselect all (Esc)', '']);
     // A press right on Select all's box (which takes no pointer) is the strip's, once: all, then none.
     const onHeadBox = () => {
       const [x, y] = mid(rect($('#select-all')));
@@ -9020,6 +9127,225 @@ try {
     check('selection: 7 px under the last row is its strip (a tick), 9 px the blank part; at the name it is a click on the row: Explorer\'s (the row alone) or, while ticking, a tick; a blank part of 8 px or less is all blank',
       [underSeven, underNine, underName, underNameTicking, underBoxExplorer, shortBlank],
       [[[1, 3, 9], true], [[], false], [[9], false], [[1, 3, 9], true], [[4, 9], true], [6, [], false]]);
+
+    // Chunk 1b beside the table's rows: Clear's words and place, the Undo line's words and time (over
+    // a server change's progress too), Undo after a refresh and after another folder opened, a second
+    // Ctrl+Z, the Folder link's look while ticking, the right-click target's menu, where Esc goes,
+    // Clear and Undo pressed by keys.
+    const run = (id, kind) => {
+      const c = caseOf(id);
+      const steps = setup(id, kind);
+      for (let k = 0; k < steps; ++k) runStep(c, k);
+    };
+    const keyIn = (k, mods = []) => sendKey(keyStepOf({ key: k, mods }));
+    const clearNow = () => [$('#sel-clear-box').hidden, $('#sel-clear').title];
+    setup('M7');
+    const clearFresh = clearNow()[0];
+    setup('M8');
+    const clearOne = clearNow();
+    setup('M11');
+    const clearTwo = clearNow();
+    setup('M6');
+    const clearTick = clearNow();
+    check('selection: the footer\'s Clear shows while anything is selected, titled "Unselect" for one row picked by a click (Esc leaves it), "Unselect all (Esc)" for two or more or while ticking; none on a fresh list',
+      [clearFresh, clearOne, clearTwo, clearTick], [true, [false, 'Unselect'], [false, 'Unselect all (Esc)'], [false, 'Unselect all (Esc)']]);
+    setup('M1');
+    state.resultNote = '3 folders, 33 files, listed from the server';
+    renderSummary();
+    $('#summary').style.width = '160px';
+    const clearBox = rect($('#sel-clear'));
+    const clearWhole = [$('#sel-clear').scrollWidth <= Math.ceil(clearBox.width), clearBox.left >= rect($('#summary')).right - 0.5,
+      $('#sel-clear-box').textContent];
+    $('#summary').style.width = '';
+    state.resultNote = noteWas;
+    renderSummary();
+    check('selection: " · Clear" sits after the summary and stays whole when the summary is cut short', clearWhole, [true, true, '·Clear']);
+
+    run('M35');
+    const cleared = [lineNow(), $('#ops').title, ops.result && ops.result.until - ops.result.from];
+    run('M34');
+    const allLine = [lineNow(), $('#ops').title];
+    check('selection: the Undo line: "3 unselected · Undo" (its title: Ctrl+Z brings them back) for 8 s; after Select all over picks made by hand "All 10 selected · Undo" (the 2 you had)',
+      [cleared, allLine], [['3 unselected · Undo', '3 unselected\nCtrl+Z brings them back', 8000],
+        ['All 10 selected · Undo', 'All 10 selected\nCtrl+Z brings back the 2 you had']]);
+    setup('M35');
+    ops.running = { token: 999, op: 'copy', text: 'Copying holiday to Main:/srv', progress: null };
+    renderOps();
+    runStep(caseOf('M35'), 0);
+    const overProgress = [lineNow(), $('#ops').classList.contains('running')];
+    keyIn('z', ['ctrl']);
+    const progressBack = [names(), $('#ops-text').textContent, $('#ops-act').hidden];
+    ops.running = null;
+    renderOps();
+    check('selection: the Undo line shows over a server change\'s progress; Ctrl+Z brings the picks back and the progress shows again',
+      [overProgress, progressBack], [['3 unselected · Undo', true], [['beta', 'd.bin', 'f.bin'], 'Copying holiday to Main:/srv…', true]]);
+
+    // Undo brings back the rows still in the list (by key): the folder listed again without d.bin.
+    run('M35');
+    b.items = listOf('folder').filter((h) => h.name !== 'd.bin');
+    showFolder({ keep: true });
+    keyIn('z', ['ctrl']);
+    const refreshed = [names(), state.picks.ticking];
+    // Another folder opened: the line goes and Ctrl+Z has nothing to bring back.
+    run('M35');
+    browseTo('Main', `${dir}/alpha`, false);
+    onBrowseResult({ type: 'browseResult', id: b.id, remote: 'Main', path: `${dir}/alpha`, top: false, crumbs: [],
+      items: [{ name: 'x.bin', path: `${dir}/alpha/x.bin`, size: 1 }, { name: 'y.bin', path: `${dir}/alpha/y.bin`, size: 1 }] });
+    const lineGone = lineNow();
+    L.focus();
+    keyIn('z', ['ctrl']);
+    check('selection: Undo brings back the rows still in the list (a refresh dropped one); another folder opened ends it: the line goes, Ctrl+Z brings nothing',
+      [refreshed, [lineGone, pickIndexes(), state.picks.ticking, state.picks.dropped]], [[['beta', 'f.bin'], true], ['', [0], false, null]]);
+    // A second Ctrl+Z swaps back: Select all over two ticks, then Ctrl+Z, Ctrl+Z.
+    run('M34');
+    keyIn('z', ['ctrl']);
+    const undoOnce = [pickedNow(), lineNow()];
+    keyIn('z', ['ctrl']);
+    check('selection: a second Ctrl+Z swaps back: Select all over two ticks, Ctrl+Z gives the two ("8 unselected · Undo"), Ctrl+Z again all ten',
+      [undoOnce, [pickedNow(), lineNow(), state.picks.ticking]], [[[1, 3], '8 unselected · Undo'], [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], '', true]]);
+
+    // The results' Folder link: no link look while ticking, its tooltip saying how to open it.
+    const goLook = () => [getComputedStyle(row(5).querySelector('.go')).cursor, row(5).querySelector('.go').title];
+    setup('M29');
+    const goTicking = goLook();
+    setup('M30');
+    check('selection: while ticking the results\' Folder link has no link look and its tooltip says how to open the folder; otherwise a link',
+      [goTicking, goLook()], [['default', 'Selecting: use Open folder location in the right-click menu'], ['pointer', `Open ${dir}/sub`]]);
+
+    // The right-click target (M23): outlined, its own menu (one row's: Copy path, Properties
+    // enabled); an entry chosen acts on it alone after the menu has closed, and the ticks stay.
+    run('M23');
+    const outlined = `${getComputedStyle(row(5)).outlineStyle} ${getComputedStyle(row(5)).outlineWidth}`;
+    const entries = [...$('#menu').querySelectorAll('button')].map((x) => [x.querySelector('.text').textContent, x.disabled]);
+    sent.length = 0;
+    const downloadEntry = [...$('#menu').querySelectorAll('button')].find((x) => x.querySelector('.text').textContent === 'Download');
+    if (downloadEntry) downloadEntry.click();
+    const took = [sent.filter((m) => m.type === 'enqueue').flatMap((m) => m.groups.flatMap((g) => g.items.map((it) => it.name))), pickedNow(),
+      state.picks.ticking, $('#menu').hidden, document.querySelectorAll('#rows .row.menu-target').length];
+    check('selection: a right-click on an unticked row while ticking: the row outlined (1 px), its own menu (Copy path, Properties enabled), and Download there takes that row alone; the menu gone, the outline goes and the ticks stay',
+      [outlined, entries.find(([l]) => l.startsWith('Copy path')), entries.find(([l]) => l === 'Properties'), took],
+      ['solid 1px', ['Copy path', false], ['Properties', false], [['f.bin'], [1, 3], true, true, 0]]);
+    // A right press whose menu never opens (released outside the window: no contextmenu) leaves no
+    // menu row behind: no outline, and F2, Del and the menus take the ticks.
+    setup('M23');
+    {
+      const [x, y] = pointOf({ row: 5, at: 'name' });
+      document.elementFromPoint(x, y).dispatchEvent(new MouseEvent('mousedown',
+        { bubbles: true, cancelable: true, view: window, button: 2, detail: 1, clientX: x, clientY: y }));
+    }
+    check('selection: a right press whose menu never opens leaves no menu row: no outline, the keys and menus take the ticks',
+      [document.querySelectorAll('#rows .row.menu-target').length, menuRows().map((h) => h.name), pickedNow(), state.cursor], [0, ['beta', 'd.bin'], [1, 3], 5]);
+
+    // An Esc that unselects does nothing more: the window's own Esc (which stops a search) never sees
+    // it. With one row picked by a click it goes on there.
+    const escReach = (id) => {
+      setup(id);
+      L.focus();
+      let reached = false;
+      const spy = (ev) => { if (ev.key === 'Escape') reached = true; };
+      document.addEventListener('keydown', spy);
+      keyIn('Escape');
+      document.removeEventListener('keydown', spy);
+      return [reached, pickIndexes()];
+    };
+    check('selection: an Esc that unselects goes no further than the list; with one row picked by a click Esc goes on to the window',
+      [escReach('M19'), escReach('M8')], [[false, []], [true, [4]]]);
+
+    // Clear and Undo pressed by keys (Tab to them, Enter or Space): the focus goes back to the list.
+    setup('M35');
+    $('#sel-clear').focus();
+    $('#sel-clear').click();
+    const clearFocus = document.activeElement === L;
+    $('#ops-act').focus();
+    $('#ops-act').click();
+    check('selection: Clear and Undo pressed by keys hand the focus to the list as they go', [clearFocus, document.activeElement === L, pickedNow()],
+      [true, true, [1, 3, 5]]);
+
+    // A press on Undo hands the focus to the list also when it was on a button (Choose…; Download
+    // is greyed with nothing selected): the arrows and Ctrl+Z go on there. A field being typed in
+    // keeps it (its own Ctrl+Z).
+    run('M35');
+    $('#choose-dest').focus();
+    const onButton = document.activeElement === $('#choose-dest');
+    press(pressOf({ at: 'undo' }));
+    const undoFromButton = [onButton, document.activeElement === L, pickedNow()];
+    run('M35');
+    $('#query').focus();
+    press(pressOf({ at: 'undo' }));
+    const undoFromField = [document.activeElement === $('#query'), pickedNow()];
+    L.focus();
+    check('selection: a press on Undo puts the focus in the list when it was on a button, not when a field was being typed in',
+      [undoFromButton, undoFromField], [[true, true, [1, 3, 5]], [true, [1, 3, 5]]]);
+
+    // A double-click on Clear or Undo is one press: its second click (detail 2) lands on what shows
+    // in their place and must not press it (Undo after Clear, the swapped-back Undo, Clear again).
+    const clickDetail = (el, detail) => el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window, detail }));
+    run('M35');
+    clickDetail($('#ops-act'), 2);
+    const clearThenUndo2 = [pickedNow(), lineNow()];
+    run('M34');
+    clickDetail($('#ops-act'), 1);
+    clickDetail($('#ops-act'), 2);
+    const undoTwice = [pickedNow(), lineNow()];
+    setup('M35');
+    clickDetail($('#sel-clear'), 2);
+    check('selection: the second click of a double-click presses neither Undo nor Clear (Undo after Clear, the swapped-back Undo, Clear)',
+      [clearThenUndo2, undoTwice, pickedNow()], [[[], '3 unselected · Undo'], [[1, 3], '8 unselected · Undo'], [1, 3, 5]]);
+
+    // Select all's strip says "(Esc)" only where Esc unselects: a one-row list with its row picked
+    // by a click is "Unselect all".
+    setup('M8');
+    b.items = listOf('folder').slice(0, 1);
+    showFolder({ keep: true });
+    setPicks([0]);
+    renderRows();
+    const oneRowTitle = [$('#select-all').checked, $('#select-all-strip').title];
+    setPicks([0], true);
+    renderRows();
+    check('selection: Select all\'s tooltip says Esc only where Esc unselects: one row picked by a click "Unselect all", ticked "Unselect all (Esc)"',
+      [oneRowTitle, $('#select-all-strip').title], [[true, 'Unselect all'], 'Unselect all (Esc)']);
+
+    // A row renamed in the results while its pick is in the last drop: Undo brings it back under its
+    // new name with the others.
+    run('K14', 'results');
+    afterChange('Main', [], [[`${dir}/sub/d.bin`, `${dir}/sub/d2.bin`]]);
+    L.focus();
+    keyIn('z', ['ctrl']);
+    check('selection: a renamed row in the last drop comes back with Undo under its new name', [names().sort(), state.picks.ticking],
+      [['beta', 'd2.bin', 'f.bin'], true]);
+
+    // The footer in a narrow window with the tag, " · Clear" and the Undo line all showing (the live
+    // check at 744 px cut the Undo line to "3." and hid the tag's end under Clear): the list's note
+    // and the rows' source give way first, the tag stays whole and uncovered, the Undo line keeps its
+    // words, and Download stays inside.
+    const footer = $('footer.action');
+    const footerAt = (w) => {
+      run('M34b');
+      state.resultNote = '3 folders, 31 files, listed from the server';
+      renderSummary();
+      $('#browse-status').textContent = 'listed from the server 5 minutes ago';
+      footer.style.width = `${w}px`;
+      const tagBox = rect($('#sel-count'));
+      const text = $('#ops-text');
+      const got = [tagBox.right <= rect($('#summary')).right + 0.5, $('#sel-count').scrollWidth <= Math.ceil(tagBox.width),
+        rect($('#sel-clear')).left >= tagBox.right, text.scrollWidth <= text.clientWidth, rect($('#download')).right <= rect(footer).right + 0.5,
+        lineNow()];
+      footer.style.width = '';
+      state.resultNote = noteWas;
+      renderBrowseBar();
+      renderSummary();
+      return got;
+    };
+    // (Below 900 px Save to gives way while the line shows: a media query, which the live check
+    // covers at 760 DIP. Here Save to is at its wide size, so the narrower footer is checked for the
+    // tag only: the Undo line has no room left there.)
+    const narrowFooter = footerAt(840);
+    check('selection: in a narrow footer the tag stays whole and uncovered by Clear, the Undo line keeps its words (the note and the source give way first), Download stays inside',
+      [footerAt(960), [...narrowFooter.slice(0, 3), narrowFooter[4], $('footer.action').classList.contains('saying')]],
+      [[true, true, true, true, true, '8 unselected · Undo'], [true, true, true, true, true]]);
+    setPicks([]);
+    ops.result = null;
+    renderOps();
 
     // Timings on 10,000 rows (3.16): Select all and unselect all by the header's strip, a click
     // while all are ticked (one frame at most), and a scroll frame with all ticked against one with
@@ -9905,12 +10231,17 @@ try {
     click(btnOf('#menu', 'When done'));
     const nearEdge = besides();
     closeMenu();
-    window.innerWidth = 680; // [Replaceable]: shadowed for openSub, given back below
+    // [Replaceable]: shadowed for openSub, then the window's own put back. (A delete took it away for
+    // the rest of the page, so every menu opened later threw: the selection's real right-clicks did.)
+    const innerWidthWas = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+    window.innerWidth = 680;
     showMenu(200, 100, downloadsMenu(longRow));
     click(btnOf('#menu', 'When done'));
     const narrow = besides();
     closeMenu();
-    delete window.innerWidth;
+    if (innerWidthWas) Object.defineProperty(window, 'innerWidth', innerWidthWas);
+    else delete window.innerWidth;
+    check('row when done: the window\'s innerWidth is its own again after the narrow check', typeof innerWidth === 'number' && innerWidth > 680, true);
     check('row when done: the submenu beside its menu (to the left near the right edge), never over it; a long folder fits, cut in the middle, its end kept',
       [[wide.right, wide.fits, wide.label], [nearEdge.left, nearEdge.inside, nearEdge.fits],
         [narrow.right || narrow.left, narrow.inside, narrow.fits, narrow.label.startsWith('Move to E:\\'), narrow.label.includes('…'), narrow.label.endsWith('1')]],
