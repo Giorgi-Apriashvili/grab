@@ -6181,6 +6181,11 @@ const dl = {
   sel: new Set(),        // downloads' keys (a message row stands for its download)
   fsel: null,            // or files of one folder: { id, on: Uint8Array by index }
   anchor: '',
+  // The selection before the last step that took two or more rows at once, for Ctrl+Z and the
+  // head's Undo (SELECTION.md 3.11): dlSnap's { sel, fsel, anchor, cursor }, or null.
+  dropped: null,
+  // A plain left press on a row, for the double-click its next press may make: { key, before, count }.
+  press: null,
   // The cursor row's key ('' before the first click or key), and its download and index, where
   // it goes when its row goes (a folded folder's file goes to the folder).
   cursor: '',
@@ -6211,6 +6216,13 @@ const folderOpen = new Map(); // folder id -> expanded, as the user toggled it i
 // selection keeps to: downloads ('d'), or the files of one folder.
 const selKey = (r) => (r.kind === 'msg' ? `d${r.id}` : r.key);
 const scopeOf = (r) => (r.kind === 'file' ? r.scope : 'd');
+
+// Whether a key press is Ctrl's letter `c` (lower case) for the lists' Ctrl+A and Ctrl+Z. With a
+// non-Latin layout (Georgian, Russian) Chromium reports the layout's own letter in `key`, so the key's
+// place (`code`) stands in then; a Latin layout (AZERTY, Dvorak) keeps its own letter.
+function ctrlLetter(ev, c) {
+  return ev.key.toLowerCase() === c || (ev.code === `Key${c.toUpperCase()}` && !/^[a-z]$/i.test(ev.key));
+}
 
 // The table keeps the keyboard focus (one Tab stop, 5.8): a row's button never holds it.
 function dlFocus() { $('#queue').focus({ preventScroll: true }); }
@@ -6397,6 +6409,12 @@ function onFiles(msg) {
     st = newStore(msg.id, msg.gen, msg.total);
     dl.stores.set(msg.id, st);
     if (dl.fsel && dl.fsel.id === msg.id) dl.fsel = null;
+    // Files a drop took from an older listing can't come back: their Undo goes (SELECTION.md 3.11).
+    const d = dl.dropped;
+    if (d && d.fsel && d.fsel.id === msg.id && d.fsel.gen !== msg.gen) {
+      dl.dropped = null;
+      dlUndoNoteGone();
+    }
     renderDlSortHead(); // a big folder: the arrow of a live sort goes hollow
   } else if (!st || st.gen !== msg.gen || st.loaded !== msg.from) {
     send({ type: 'watchFiles', id: msg.id });
@@ -6530,6 +6548,12 @@ function buildDlRows() {
   dl.n = n;
   for (const key of dl.sel) if (!dl.topIndex.has(key)) dl.sel.delete(key);
   if (dl.fsel && !dl.blockAt.has(dl.fsel.id)) dl.fsel = null;
+  // The last drop's rows all gone (cleared, removed, folded, or the Show filter took them): nothing
+  // for Ctrl+Z to bring back, and its note goes (SELECTION.md 3.11).
+  if (dl.dropped && !dlDropThere(dl.dropped)) {
+    dl.dropped = null;
+    dlUndoNoteGone();
+  }
   if (dlIndexOf(dl.anchor) === undefined) dl.anchor = '';
   // A cursor row that went (a folded folder's file, one the filter took, a cleared download) goes
   // to its download, or else to the row now where it was.
@@ -6645,9 +6669,10 @@ function markSel(r, on = true) {
     if (on) dl.sel.add(selKey(r)); else dl.sel.delete(selKey(r));
   }
 }
-// The rows from `a` to `b` of one level (`scope`) become the selection.
-function selectRows(a, b, scope) {
-  clearSel();
+// The rows from `a` to `b` of one level (`scope`) become the selection; with `add` (Ctrl+Shift+click,
+// SELECTION.md 3.11) they join the rows of that level already selected.
+function selectRows(a, b, scope, add = false) {
+  if (!add) clearSel();
   if (a > b) [a, b] = [b, a];
   if (scope === 'd') {
     for (let k = dlEntryAt(a); k < dl.top.length && dl.starts[k] <= b; ++k) {
@@ -6661,7 +6686,10 @@ function selectRows(a, b, scope) {
   const st = dl.stores.get(id);
   if (k === undefined || !st) return;
   const start = dl.starts[k];
-  dl.fsel = { id, on: new Uint8Array(st.total) };
+  if (!add || !dl.fsel || dl.fsel.id !== id) {
+    dl.sel.clear();
+    dl.fsel = { id, on: new Uint8Array(st.total) };
+  }
   for (let i = Math.max(a, start); i <= Math.min(b, start + st.view.length - 1); ++i) dl.fsel.on[st.view[i - start]] = 1;
 }
 
@@ -6687,6 +6715,120 @@ function firstSelected() {
   if (files) return dlIndexOf(`f${files.q.id}:${files.list[0]}`);
   const rows = selectedDl();
   return rows.length ? dlIndexOf(rows[0].key) : undefined;
+}
+
+// ---- the selection's Undo (SELECTION.md 3.11) -------------------------------------------------
+// A step that takes two or more selected rows at once (a click, a key, a right-click outside the
+// selection, a pick at another level, Esc, a press on the blank part) keeps what was selected in
+// dl.dropped: Ctrl+Z in the table brings back the rows still in it, until they are all gone. Only
+// Esc and the blank part, the two ways to unselect, say so in the head ("3 unselected · Undo", 8 s):
+// the note takes the summary's place, which a click's everyday change would blink away. Browse's own
+// is pickDrop and pickUndo.
+
+// The selection now: the downloads' keys, or a copy of one folder's files with its listing's
+// generation; the anchor and the cursor.
+function dlSnap() {
+  const f = dl.fsel;
+  const st = f && dl.stores.get(f.id);
+  return { sel: new Set(dl.sel), fsel: f ? { id: f.id, gen: st ? st.gen : -1, on: f.on.slice() } : null, anchor: dl.anchor, cursor: dl.cursor };
+}
+
+// How many of its folder's files a file selection (`f`: { id, on }) marks among those shown.
+function filesShownOf(f) {
+  const st = f && dl.stores.get(f.id);
+  if (!st) return 0;
+  let n = 0;
+  for (const i of st.view) if (f.on[i]) n += 1;
+  return n;
+}
+
+// How many rows the table shows selected.
+const dlSelCount = () => dl.sel.size + filesShownOf(dl.fsel);
+
+// How many of the rows selected in `before` (a dlSnap) are selected no longer.
+function dlGone(before) {
+  let gone = 0;
+  for (const k of before.sel) if (!dl.sel.has(k)) gone += 1;
+  const f = before.fsel;
+  const st = f && dl.stores.get(f.id);
+  if (st) {
+    const now = dl.fsel && dl.fsel.id === f.id ? dl.fsel.on : null;
+    for (const i of st.view) if (f.on[i] && !(now && now[i])) gone += 1;
+  }
+  return gone;
+}
+
+// After a step that changed the selection: when it took two or more rows, `before` is kept for
+// Ctrl+Z. `say` (Esc, the blank part): the head's Undo note says so; otherwise an older note goes,
+// since its Undo would now bring back these.
+function dlTook(before, say = false) {
+  const gone = dlGone(before);
+  if (gone < 2) return;
+  dl.dropped = before;
+  if (say) dlNote(`${fmtNum(gone)} unselected`, OPS_RESULT_MS, { label: 'Undo', title: 'Ctrl+Z brings them back', picks: true, run: dlUndo });
+  else dlUndoNoteGone();
+}
+
+// Esc with two or more selected, and a press on the blank part: nothing selected, the cursor still
+// the keyboard's place.
+function dlUnselect() {
+  const before = dlSnap();
+  clearSel();
+  dlTook(before, true);
+  renderDlBody();
+}
+
+// The rows of a snapshot still in the table: its downloads by key, its folder's files while their
+// listing is the same one.
+function dlThere(s) {
+  const sel = new Set([...s.sel].filter((k) => dl.topIndex.has(k)));
+  const st = s.fsel && dl.blockAt.has(s.fsel.id) ? dl.stores.get(s.fsel.id) : null;
+  let fsel = null;
+  if (st && st.gen === s.fsel.gen) {
+    const on = new Uint8Array(st.total);
+    on.set(s.fsel.on.subarray(0, Math.min(st.total, s.fsel.on.length)));
+    fsel = { id: s.fsel.id, on };
+  }
+  return { sel, fsel };
+}
+
+// Whether a row of a snapshot may still be in the table: a cheap look for each new shape of the
+// rows (dlUndo counts them).
+function dlDropThere(s) {
+  for (const k of s.sel) if (dl.topIndex.has(k)) return true;
+  const st = s.fsel && dl.blockAt.has(s.fsel.id) ? dl.stores.get(s.fsel.id) : null;
+  // A folder's files: the same listing, and one of them still shown (Show may hide them all while
+  // their folder stays).
+  return !!st && st.gen === s.fsel.gen && filesShownOf(s.fsel) > 0;
+}
+
+// Ctrl+Z and the head's Undo: the rows selected before the last drop come back, those still in the
+// table, with the anchor and the cursor, the view where it is. What they replace is the next Undo
+// when it held two or more, so a second Ctrl+Z swaps back. False with nothing to bring back.
+function dlUndo() {
+  const d = dl.dropped;
+  if (!d) return false;
+  dlUndoNoteGone();
+  const { sel, fsel } = dlThere(d);
+  if (!sel.size && !filesShownOf(fsel)) {
+    dl.dropped = null;
+    return false;
+  }
+  dl.dropped = dlSelCount() >= 2 ? dlSnap() : null;
+  dl.sel.clear();
+  for (const k of sel) dl.sel.add(k);
+  dl.fsel = sel.size ? null : fsel;
+  const cursor = dlIndexOf(d.cursor);
+  if (cursor !== undefined) setDlCursor(dlRow(cursor));
+  dl.anchor = dlIndexOf(d.anchor) !== undefined ? d.anchor : selKey(dlRow(firstSelected()));
+  renderDlBody();
+  return true;
+}
+
+// The head's Undo note goes once it no longer says what Ctrl+Z brings back: its rows are back, gone,
+// or a later drop took its place.
+function dlUndoNoteGone() {
+  if (dlNoteAct && dlNoteAct.picks) dlNoteEnd();
 }
 
 // File indices as the ranges "fileAction" takes: [[from, to], ...], `to` included.
@@ -7787,16 +7929,21 @@ function applyDlView(v) {
 // ---- selection, menus, moves and the confirmation ------------------------------------------
 
 // A click selects a row, Ctrl+click toggles one, Shift+click extends from the last one clicked,
-// within one scope: downloads, or the files of one folder. A message row stands for its download.
-function selectDl(r, { toggle = false, extend = false } = {}) {
+// Ctrl+Shift+click adds that range (SELECTION.md 3.11), within one scope: downloads, or the files of
+// one folder. A message row stands for its download. Two or more rows taken at once can come back
+// with Ctrl+Z; `before`: the selection before the press (dlSnap), its cursor where it was.
+function selectDl(r, { toggle = false, extend = false, before = dlSnap() } = {}) {
   const key = selKey(r);
   const scope = scopeOf(r);
   const at = dlIndexOf(dl.anchor);
   const anchor = at === undefined ? null : dlRow(at);
   const same = anchor && scopeOf(anchor) === scope;
+  // The selection's level: its anchor's row may have gone (cleared, removed, hidden by Show) while
+  // the rest stay, and a Ctrl+click on that level still adds or drops one row.
+  const level = dl.fsel ? `f${dl.fsel.id}` : dl.sel.size ? 'd' : '';
   if (extend && same) {
-    selectRows(at, dlIndexOf(key), scope);
-  } else if (toggle && same) {
+    selectRows(at, dlIndexOf(key), scope, toggle);
+  } else if (toggle && (same || (!anchor && level === scope))) {
     markSel(r, !isSel(r));
     dl.anchor = key;
   } else {
@@ -7804,15 +7951,44 @@ function selectDl(r, { toggle = false, extend = false } = {}) {
     markSel(r);
     dl.anchor = key;
   }
+  dlTook(before);
   renderDlBody();
+}
+
+// Whether a double-click on row `r` does more than a click: a finished file opens (chunk H), an
+// upload's row or file opens Browse where it goes.
+function dlDoubleOpens(r) {
+  const q = dl.byId.get(r.id);
+  return dlOpenKind(r) === 'file' || (!!q && isUp(q) && r.kind !== 'msg');
+}
+
+// A double-click's first press put back (`first`: dl.press): the selection, its anchor and the last
+// drop as they were before it; the cursor stays on the row double-clicked.
+function dlPutBack(first) {
+  const { sel, fsel } = dlThere(first.before);
+  dl.sel.clear();
+  for (const k of sel) dl.sel.add(k);
+  dl.fsel = sel.size ? null : fsel;
+  dl.anchor = first.before.anchor;
+  dl.dropped = first.dropped;
+  renderDlBody();
+}
+
+// Whether a press on the table's body was on its scroll bar (the gutter beside or under the rows).
+function onDlScrollBar(ev) {
+  const body = $('#dl-body');
+  const r = body.getBoundingClientRect();
+  return ev.clientX - r.left >= body.clientLeft + body.clientWidth || ev.clientY - r.top >= body.clientTop + body.clientHeight;
 }
 
 // The keyboard's cursor to row `i` (5.8), kept in view: the row alone becomes the selection; with
 // `extend` (Shift) the rows of the anchor's level from the anchor to it; with `keep` (Ctrl) the
-// selection stays. The cursor goes through every row; a message row selects its download.
+// selection stays. The cursor goes through every row; a message row selects its download. Two or
+// more rows taken at once can come back with Ctrl+Z.
 function moveDlCursor(i, { extend = false, keep = false } = {}) {
   const n = dl.n;
   if (!n) return;
+  const before = dlSnap();
   i = Math.max(0, Math.min(n - 1, i));
   const at = dlIndexOf(dl.cursor);
   const from = at === undefined ? null : dlRow(at);
@@ -7827,16 +8003,18 @@ function moveDlCursor(i, { extend = false, keep = false } = {}) {
     markSel(r);
     dl.anchor = selKey(r);
   }
+  dlTook(before);
   dlKeepInView(i);
   renderDlBody();
 }
 
 // Ctrl+A: every row of the cursor row's level, all downloads or all files of its folder (those
-// the filter shows).
+// the filter shows). Rows of another level it takes can come back with Ctrl+Z.
 function selectDlLevel() {
   const at = dlIndexOf(dl.cursor);
   const r = dlRow(at === undefined ? 0 : at);
   if (!r) return;
+  const before = dlSnap();
   const scope = scopeOf(r);
   if (scope === 'd') {
     selectRows(0, dl.n - 1, 'd');
@@ -7846,6 +8024,7 @@ function selectDlLevel() {
   }
   const anchor = dlIndexOf(dl.anchor);
   if (anchor === undefined || scopeOf(dlRow(anchor)) !== scope) dl.anchor = selKey(r);
+  dlTook(before);
   renderDlBody();
 }
 
@@ -8229,26 +8408,51 @@ function endDrag(drop) {
   observer.observe($('#downloads'));
 
   body.addEventListener('mousedown', (ev) => {
-    const r = rowOfEl(ev.target.closest('.dl-row'));
-    if (!r || (ev.button !== 0 && ev.button !== 2)) return;
+    const el = ev.target.closest('.dl-row');
+    const r = rowOfEl(el);
+    // A double-click's first press, kept only until the next press or key of any kind: a stale one
+    // never pairs with a later press.
+    const first = dl.press;
+    dl.press = null;
+    if (!r) {
+      // The blank part under the rows (SELECTION.md 3.11, 3.15 item 12): a left press unselects, as
+      // in Browse and Explorer, two or more with the head's Undo; the cursor stays the keyboard's
+      // place. Not with Ctrl or Shift, nor the right or middle button, nor on the scroll bar, which
+      // scrolls and gives the table the focus, as before.
+      if (el || ev.button !== 0 || ev.ctrlKey || ev.shiftKey || onDlScrollBar(ev)) return;
+      ev.preventDefault();
+      dlFocus();
+      dlUnselect();
+      return;
+    }
+    if (ev.button !== 0 && ev.button !== 2) return;
     // A row's button acts on its click but never takes the focus: the table keeps it (one tab
     // stop, 5.8), so Delete and Alt+arrows go on working and no key lands on a recycled row.
     if (ev.target.closest('button')) { ev.preventDefault(); dlFocus(); return; }
     // The priority opens; the grip drags (in the queue order; sorted, it is part of the row).
     if (ev.target.closest('select') || (ev.target.closest('.dl-grip') && !dlSort.key)) return;
     ev.preventDefault();
+    const before = dlSnap(); // with the cursor where it was, for Ctrl+Z
+    const dropped = dl.dropped;
     setDlCursor(r); // first: taking the focus would otherwise put the cursor on a row in view
     dlFocus();
     // Right-click: a row outside the selection becomes the selection; inside, it stays.
-    if (ev.button === 2) { if (!isSel(r)) selectDl(r); else renderDlBody(); return; }
-    selectDl(r, { toggle: ev.ctrlKey, extend: ev.shiftKey });
+    if (ev.button === 2) { if (!isSel(r)) selectDl(r, { before }); else renderDlBody(); return; }
+    const plain = !ev.ctrlKey && !ev.shiftKey;
     // A double-click opens a finished file (chunk H), by the second press's click count, as in
     // Browse; a folder's row and an unfinished one do nothing more than a click. An upload's row
-    // (or file) opens Browse where it goes.
-    if (ev.button === 0 && ev.detail === 2 && !ev.ctrlKey && !ev.shiftKey) {
+    // (or file) opens Browse where it goes. Two or more rows selected before its first press on
+    // that row stay so (SELECTION.md 3.11): that press's change is put back. As in Browse, both
+    // presses must be on the same row: a second press alone (its first closed a menu over the
+    // table, or the rows moved between them) is a click.
+    const opens = ev.detail === 2 && plain && !!first && first.key === r.key && dlDoubleOpens(r);
+    if (opens && first.count >= 2) dlPutBack(first);
+    else selectDl(r, { toggle: ev.ctrlKey, extend: ev.shiftKey, before });
+    if (plain && ev.detail <= 1) dl.press = { key: r.key, before, dropped, count: before.sel.size + filesShownOf(before.fsel) };
+    if (opens) {
       const q = dl.byId.get(r.id);
       if (dlOpenKind(r) === 'file') dlOpen(r);
-      else if (q && isUp(q) && r.kind !== 'msg') showOnServer(q, r.kind === 'file' ? r.index : null);
+      else showOnServer(q, r.kind === 'file' ? r.index : null);
     }
   });
   body.addEventListener('contextmenu', (ev) => {
@@ -8291,11 +8495,14 @@ function endDrag(drop) {
   // The keys (5.8): the cursor goes through the rows, Shift extends the selection, Ctrl moves the
   // cursor alone, Ctrl+Space toggles its row; → and ← open and fold folders; Enter shows a
   // finished download, Ctrl+Enter opens it (chunk H); Delete cancels or skips; Alt+↑/↓ moves a
-  // waiting download; Shift+F10 or the menu key opens the menu. Space is left free (Browse plays
-  // with it).
+  // waiting download; Shift+F10 or the menu key opens the menu; Esc unselects two or more, Ctrl+Z
+  // brings back what a step took (SELECTION.md 3.11). Space is left free (Browse plays with it).
   grid.addEventListener('keydown', (ev) => {
     if (ev.target !== grid || modal) return; // a title's button keeps its own keys
-    if (!['Shift', 'Control', 'Alt', 'Meta'].includes(ev.key)) dl.keyAt = performance.now(); // holds a new order
+    if (!['Shift', 'Control', 'Alt', 'Meta'].includes(ev.key)) {
+      dl.keyAt = performance.now(); // holds a new order
+      dl.press = null; // a key between two presses makes them no double-click
+    }
     const n = dl.n;
     const at = dlIndexOf(dl.cursor);
     const r = at === undefined ? null : dlRow(at);
@@ -8311,6 +8518,18 @@ function endDrag(drop) {
       else moveDownload(q.id, ev.key === 'ArrowUp' ? 'up' : 'down');
     } else if (ev.altKey || ev.metaKey) {
       // not the table's
+    } else if (ev.key === 'Escape' && !ev.ctrlKey && dlSelCount() >= 2) {
+      // Esc with two or more selected unselects them, the head's Undo bringing them back, and does
+      // nothing else (SELECTION.md 3.11): not the window's Esc (Settings, a search). With one row
+      // selected or none it goes on there, as before: every click in the table selects a row.
+      ev.preventDefault();
+      ev.stopPropagation();
+      dlUnselect();
+    } else if (ctrlLetter(ev, 'z') && ev.ctrlKey && !ev.shiftKey) {
+      // Undo: the rows the last drop took, while they are in the table; again, back. A held key
+      // doesn't swap back and forth.
+      ev.preventDefault();
+      if (!ev.repeat) dlUndo();
     } else if (move !== undefined && n) {
       ev.preventDefault();
       moveDlCursor(at === undefined ? 0 : at + move, { extend: ev.shiftKey, keep: ev.ctrlKey && !ev.shiftKey });
@@ -8323,7 +8542,7 @@ function endDrag(drop) {
     } else if (ev.key === ' ') {
       ev.preventDefault(); // nothing scrolls
       if (ev.ctrlKey && r) selectDl(r, { toggle: true });
-    } else if ((ev.key === 'a' || ev.key === 'A') && ev.ctrlKey && !ev.shiftKey) {
+    } else if (ctrlLetter(ev, 'a') && ev.ctrlKey && !ev.shiftKey) {
       ev.preventDefault();
       selectDlLevel();
     } else if (ev.key === 'Enter' && !ev.ctrlKey && !ev.shiftKey) {
@@ -8390,21 +8609,52 @@ function endDrag(drop) {
 
 // A short note in the Downloads head, in place of the summary for `ms` (also in a narrow head).
 // Not the footer's flash: Settings or a running activity can hide that while the table has the keys.
+// `act`: its own action beside it while it shows ({ label, title, picks, run }: the selection's Undo,
+// SELECTION.md 3.11); a later note takes its place.
 let dlNoteTimer = 0;
-function dlNote(text, ms = 6000) {
+let dlNoteAct = null;
+function dlNote(text, ms = 6000, act = null) {
   const note = $('#dl-note');
+  const box = $('#dl-note-act-box');
   clearTimeout(dlNoteTimer);
+  dlNoteAct = act;
   note.hidden = false;
   note.textContent = text;
-  note.title = text;
+  note.title = act && act.title ? `${text}\n${act.title}` : text;
+  box.hidden = !act;
+  box.title = act && act.title ? act.title : '';
+  $('#dl-note-act').textContent = act ? act.label : '';
   $('#downloads').classList.add('noting');
-  dlNoteTimer = setTimeout(() => {
-    note.hidden = true;
-    note.textContent = '';
-    note.title = '';
-    $('#downloads').classList.remove('noting');
-  }, ms);
+  $('#downloads').classList.toggle('undoing', !!act && !!act.picks);
+  dlNoteTimer = setTimeout(dlNoteEnd, ms);
 }
+
+// The note gone, the summary back.
+function dlNoteEnd() {
+  const note = $('#dl-note');
+  clearTimeout(dlNoteTimer);
+  dlNoteAct = null;
+  note.hidden = true;
+  note.textContent = '';
+  note.title = '';
+  $('#dl-note-act-box').hidden = true;
+  $('#downloads').classList.remove('noting', 'undoing');
+}
+
+// The note's action (the selection's Undo), as Browse's footer Undo: a press leaves the focus in the
+// table (unless a field was being typed in), so the arrows and Ctrl+Z go on there; pressed by keys it
+// hands the focus back to the table as it goes; a double-click's second click doesn't press it again.
+$('#dl-note-act').addEventListener('mousedown', (ev) => {
+  ev.preventDefault();
+  if (!textField(document.activeElement)) dlFocus();
+});
+$('#dl-note-act').addEventListener('click', (ev) => {
+  const act = dlNoteAct;
+  if (!act || $('#dl-note').hidden || ev.detail > 1) return;
+  if (document.activeElement === ev.currentTarget) dlFocus();
+  dlNoteEnd();
+  act.run();
+});
 
 // 'Go to running' (decision 2): the next row downloading now below the one it went to last (or
 // below the top of the view, once scrolled since), around to the first: a running file of an open
@@ -12412,13 +12662,13 @@ $('#results').addEventListener('keydown', (ev) => {
     state.cursor = Math.min(state.hits.length - 1, c + 1);
     keepInView(state.cursor);
     renderRows();
-  } else if ((ev.key === 'a' || ev.key === 'A') && ev.ctrlKey && !ev.shiftKey && !ev.altKey && !ev.metaKey) {
+  } else if (ctrlLetter(ev, 'a') && ev.ctrlKey && !ev.shiftKey && !ev.altKey && !ev.metaKey) {
     // Select all (decision 2), with Caps Lock on too (3.15 item 6): every row but server rows,
     // ticked; at All servers' top nothing (item 3).
     ev.preventDefault();
     pickAll();
     renderRows();
-  } else if ((ev.key === 'z' || ev.key === 'Z') && ev.ctrlKey && !ev.shiftKey && !ev.altKey && !ev.metaKey) {
+  } else if (ctrlLetter(ev, 'z') && ev.ctrlKey && !ev.shiftKey && !ev.altKey && !ev.metaKey) {
     // Undo (decision 3): the picks before the last drop, until another list opens; again, back.
     ev.preventDefault();
     if (!ev.repeat && pickUndo()) renderRows(); // a held key doesn't swap back and forth

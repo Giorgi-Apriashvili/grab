@@ -68,7 +68,23 @@ tick, a drop, an Undo and a filter and the region left alone when nothing change
 folder again, a word that hides no pick, Back), the footer with picks hidden, Select all greyed at
 All servers' top, Back's scroll and its flag for every row of a long list picked (a shorter list's
 keys), Esc out of search results giving the folder's scroll and picks back, also for a search started
-from the words typed, and timings on 10,000 rows), and
+from the words typed, and timings on 10,000 rows), the Downloads table's selection (SELECTION.md 3.11,
+the same table's D rows: a table of ten downloads and a folder's five files, each row set up, pressed
+at its named point (a row's name, the blank part under the rows, the scroll bar, the head's Undo) or
+keyed, and read back: the rows selected, drawn so and aria-selected, what Ctrl+Z would bring back, the
+head's "3 unselected · Undo" in the summary's place, the messages that open a file or stop a search,
+the cursor, Settings, a menu, the focus; a press on the blank part and Esc unselecting with the note,
+Ctrl+Z after a click, an arrow, a right-click, Ctrl+A or a pick at another level replacing the
+selection (no note), Ctrl+Shift+click adding a range, a double-click opening a finished file keeping
+the selection, Esc going on to the window with one row or none, the scroll bar, the middle button and
+Ctrl or Shift on the blank part changing nothing, Ctrl+Esc and Ctrl+Shift+Z doing nothing there, a
+blank press taking the focus from Browse, a second press alone or after a key opening nothing, a
+Ctrl+click after the anchor's row went, the Show filter's rows and rows gone from the queue not coming
+back (a folder's files too); then the note's words, title and 8 s and the summary back after them,
+where Esc goes, the Undo pressed by keys, from a button or a field and by a double-click, a held
+Ctrl+Z, a later note, a click's drop taking an older note away, a folder listed anew, the menu after
+an Undo, the note in a narrow head and its dot's spacing, and Ctrl+Z and Ctrl+A by the key's place
+with a non-Latin layout in both lists), and
 timing budgets for 10,000 and 177,191 files. It stubs what the host would send and records what the
 page sends back.
 
@@ -79,8 +95,9 @@ page), with the save-to rules' case table `tests/saveto-cases.json` before `test
 `test_saveto.cpp` reads the same table), and Browse's selection table `selection-cases.json` the
 same way (`selection-cases.js`, `window.SELECTION_CASES`), opens it in a headless Microsoft Edge
 with a profile of its own on a free DevTools port, and waits for the results. Then it replays every
-row of the selection table that has a press or a key with real input (`Input.dispatchMouseEvent`:
-Chromium's own hit testing, focus and click counts; `Input.dispatchKeyEvent` for the keys, to the
+row of the selection table (Browse's and the Downloads table's) that has a press or a key with real
+input (`Input.dispatchMouseEvent`: Chromium's own hit testing, focus and click counts;
+`Input.dispatchKeyEvent` for the keys, to the
 focused element; a change of the list is the page's own call) through test.js's `selTest` (set a
 row up, work out each step when its turn comes, read the result), checks the hover ring and a key
 after Select all's strip the same way, reads Browse's list from the accessibility tree Edge builds

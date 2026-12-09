@@ -139,10 +139,11 @@ function Invoke-SelCase([string]$id) {
     }
 }
 
-# Browse's selection with real input (SELECTION.md 3.16), once test.js is done: every row of
-# selection-cases.json set up by test.js's selTest, pressed with Input.dispatchMouseEvent at the
-# same named points and keyed with Input.dispatchKeyEvent, and read back; then the hover look and
-# the keys after Select all's strip. Returns PASS/FAIL lines for the summary.
+# Browse's and the Downloads table's selection with real input (SELECTION.md 3.16, 3.11), once
+# test.js is done: every row of selection-cases.json set up by test.js's selTest, pressed with
+# Input.dispatchMouseEvent at the same named points and keyed with Input.dispatchKeyEvent, and read
+# back; then the hover look and the keys after Select all's strip. Returns PASS/FAIL lines for the
+# summary.
 function Invoke-RealPass {
     $lines = [Collections.Generic.List[string]]::new()
     $ids = Invoke-PageOrThrow '(() => window.selTest ? JSON.stringify(selTest.ids()) : "")()'

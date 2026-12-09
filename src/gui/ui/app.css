@@ -998,6 +998,18 @@ html.split-drag, html.split-drag * { cursor: row-resize !important; }
 .downloads.mid-head #dl-go .narrow { display: inline; }
 .dl-note { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12px; }
 .dl-note[hidden], .downloads.noting #dl-summary { display: none; }
+/* The note's action (the selection's Undo, SELECTION.md 3.11): " · Undo" after it, as the footer's
+   line reads, never cut short; it goes with the note. */
+.dl-note-act { display: inline-flex; flex: none; align-items: center; gap: 6px; margin-left: -4px; font-size: 12px; }
+.dl-note-act[hidden], .dl-note[hidden] + .dl-note-act { display: none; }
+/* 6 px before the dot whatever the head's gap: 10 px, 6 px in a narrow head. */
+.downloads.narrow-head .dl-note-act { margin-left: 0; }
+#dl-note-act { height: auto; padding: 0 2px; border: 0; background: none; color: var(--accent); font-size: 12px; cursor: pointer; }
+#dl-note-act:hover { text-decoration: underline; }
+/* In a narrow head the Undo's words keep their room for its 8 s: the title gives way (the summary is in
+   its tooltip there), and in the narrowest one At once's label too; no control goes. */
+.downloads.narrow-head.undoing .downloads-head .title,
+.downloads.narrow-head.undoing[data-step="4"] .stepper .label { display: none; }
 #pause-all { min-width: 90px; } /* "Pause all" and "Resume all" take the same room */
 /* When the queue ends (app.js renderWhenDone): "Then: Do nothing ▾", an icon in a narrow head (the
    choice in its tooltip); while one is set, in the Limit set badge's colours. */

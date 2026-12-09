@@ -15,8 +15,9 @@
 // AFTER-DOWNLOAD.md chunk 4b; When done per download: the rows' submenu, the Move on the row and its
 // question, chunk 7b; the message strips' ×; Browse's selection by key, the tick strip and the
 // ticking state, SELECTION.md chunk 1a, with its case table; its keys, Clear, the Undo line and
-// Ctrl+Z, the right-click target and the results' Folder link, chunk 1b), run in headless Edge by
-// run_page_test.ps1.
+// Ctrl+Z, the right-click target and the results' Folder link, chunk 1b; the Downloads table's
+// Ctrl+Z, Esc and blank part with the head's Undo, Ctrl+Shift+click and the double-click, chunk 2),
+// run in headless Edge by run_page_test.ps1.
 const out = [];
 window.pageTestOut = out; // read by run_page_test.ps1 when test.js never finishes, to name where it stopped
 let failed = 0;
@@ -8678,7 +8679,7 @@ try {
   // `selTest` once this file is done. Then the tick strip's size and place, the ticking state's two
   // cues, Select all's strip and its words, the 8 px under the last row, and timings on 10,000 rows.
   {
-    const SEL = window.SELECTION_CASES || { rows: [], servers: [], cases: [] };
+    const SEL = window.SELECTION_CASES || { rows: [], servers: [], downloads: [], cases: [] };
     const b = state.browse;
     const browseWas = { ...b };
     const hitsWas = state.hits;
@@ -8717,6 +8718,7 @@ try {
     // A row's box, or for a server row (no box) its strip.
     const boxOf = (el) => el.querySelector('.tick input') || el.querySelector('.tick');
     const pointOf = (a) => {
+      if (caseList === 'downloads') return dlPointOf(a);
       if (a.at === 'header-strip') {
         const s = rect($('#select-all-strip'));
         return [s.left + 5, s.top + s.height / 2];
@@ -8805,6 +8807,165 @@ try {
     // a press on the list, its header or the button it names, a key in the list or a menu, dialog or
     // viewer it opened. Set as each step is worked out (stepOf), read by the verdict.
     let landed = [];
+    // The list the case set up runs in: folder, results, allServers, or downloads (the D rows).
+    let caseList = '';
+
+    // The Downloads table's D rows (SELECTION.md 3.11, chunk 2): the fixture's downloads in the
+    // queue's order (ids 901, 902, ...), the folder's files open below it; the table tall enough for
+    // every row and 60 px of blank part under them (`scroll`: room for 4 rows, so it scrolls).
+    const grid = $('#queue');
+    const dlBody = $('#dl-body');
+    const dlPanel = $('#downloads');
+    const DL_ID = 900;
+    const dlQueue = () => SEL.downloads.map((d, k) => {
+      const running = d.status === 'running';
+      const q = { id: DL_ID + k + 1, remote: 'Main', mode: d.files ? 'folder' : 'file', path: `${dir}/${d.name}`, name: d.name, dest: 'C:\\D',
+        local: `C:\\D\\${d.name}`, status: d.status, bytes: d.status === 'done' ? 1000 : running ? 300 : 0, total: 1000, speed: running ? 1000 : 0,
+        eta: running ? 1 : null, connections: running ? 1 : 0, note: '', error: '', priority: 'normal', position: k + 1 };
+      if (d.files) {
+        const n = (s) => d.files.filter((f) => f[1] === s).length;
+        Object.assign(q, { gen: 1, files: { total: d.files.length, queued: n('queued'), running: n('running'), paused: 0, done: n('done'), failed: 0, skipped: 0 } });
+      }
+      return q;
+    });
+    // What the table and the window were before the first D row, put back by the next other row.
+    const dlCase = { on: false };
+    const dlCaseEnd = () => {
+      if (!dlCase.on) return;
+      dlCase.on = false;
+      closeMenu();
+      if (settings.open) closeSettings();
+      dlNoteEnd();
+      clearSel();
+      Object.assign(dl, { dropped: null, press: null, cursor: '', anchor: '' });
+      Object.assign(dlPanel.style, dlCase.style);
+      dlSort.key = dlCase.sort;
+      dl.show = dlCase.show;
+      $('#dl-show').value = dl.show;
+      state.queue = dlCase.queue;
+      folderOpen.clear();
+      renderQueue();
+      setDlShow(dl.show);
+      setSearching(false);
+    };
+    const dlSetup = (c) => {
+      if (!dlCase.on) {
+        Object.assign(dlCase, { on: true, queue: state.queue, show: dl.show, sort: dlSort.key,
+          style: { width: dlPanel.style.width, height: dlPanel.style.height, flex: dlPanel.style.flex } });
+      }
+      const be = c.before || {};
+      if (viewer.open) closeViewer();
+      closeMenu();
+      if (modal) closeModal(false);
+      if (be.settings && !settings.open) openSettings();
+      if (!be.settings && settings.open) closeSettings();
+      dlSort.key = '';
+      dl.show = 'all';
+      $('#dl-show').value = 'all';
+      folderOpen.clear();
+      state.queue = dlQueue();
+      renderQueue();
+      SEL.downloads.forEach((d, k) => {
+        if (!d.files) return;
+        onFiles({ type: 'files', id: DL_ID + k + 1, gen: 1, from: 0, total: d.files.length,
+          rows: d.files.map(([path, s]) => [path, 1000, FS[s], s === 'done' ? 1000 : 0, 2, null, null, 0, 0]) });
+      });
+      Object.assign(dlPanel.style, { width: '', flex: 'none', height: '600px' });
+      const fixed = dlPanel.offsetHeight - dlBody.clientHeight;
+      dlPanel.style.height = `${fixed + (be.scroll ? 4 * DL_ROW : dl.n * DL_ROW + 60)}px`;
+      updateDlStep();
+      dlBody.scrollTop = 0;
+      clearSel();
+      const picks = be.picks || [];
+      for (const i of picks) markSel(dlRow(i));
+      const last = picks.length ? picks[picks.length - 1] : null;
+      dl.anchor = be.anchor != null ? selKey(dlRow(be.anchor)) : last != null ? selKey(dlRow(last)) : '';
+      setDlCursor(dlRow(be.cursor ?? last ?? 0));
+      Object.assign(dl, { dropped: null, press: null });
+      dlNoteEnd();
+      setSearching(!!be.searching);
+      renderDlBody();
+      // `focus`: results: Browse's list has it (a press on the table must take it); else the table.
+      if (be.focus === 'results') $('#results').focus(); else grid.focus();
+      sent.length = 0;
+      landed = [];
+      return actsOf(c).length;
+    };
+    const dlRowEl = (i) => dl.bound.get(dlRow(i).key);
+    // A D row's named point (selection-cases.json's "about"), never on a <select> or its label (the
+    // Show filter, a row's priority).
+    const dlPointOf = (a) => {
+      const b = rect(dlBody);
+      const points = {
+        undo: () => mid(rect($('#dl-note-act'))),
+        'blank+40': () => [b.left + 120, rect(dlRowEl(dl.n - 1)).bottom + 40],
+        scrollbar: () => [b.left + dlBody.clientLeft + dlBody.clientWidth + (dlBody.offsetWidth - dlBody.clientWidth - 2 * dlBody.clientLeft) / 2,
+          b.top + dlBody.clientHeight / 2],
+        name: () => {
+          const t = rect(dlRowEl(a.row).querySelector('.dl-text'));
+          const r = rect(dlRowEl(a.row));
+          return [t.left + Math.min(12, t.width / 2), r.top + r.height / 2];
+        },
+      };
+      if (!points[a.at]) throw new Error(`no point "${a.at}" in Downloads`);
+      const [x, y] = points[a.at]();
+      const el = document.elementFromPoint(x, y);
+      if (el && el.closest('select, option, label')) throw new Error(`the point "${a.at}" is on a select or its label`);
+      return [x, y];
+    };
+    // Whether a D row's press is where it names: its row, the blank part, the scroll bar, the Undo.
+    const dlLanded = (a, x, y) => {
+      const el = document.elementFromPoint(x, y);
+      if (!el) return false;
+      if (a.at === 'undo') return !!el.closest('#dl-note-act');
+      if (a.at === 'name') return !!el.closest(`.dl-row[data-key="${CSS.escape(dlRow(a.row).key)}"]`);
+      if (a.at === 'blank+40') return el === dlBody;
+      return el === dlBody && onDlScrollBar({ clientX: x, clientY: y });
+    };
+    // What a D row's "after" says, beside the table now: the rows selected (as the menus take them),
+    // drawn so and aria-selected, what Ctrl+Z would bring back, the head's note in the summary's
+    // place, the messages that open or stop a search, the cursor, Settings, a menu, the focus.
+    const dlResult = (c) => {
+      const a = c.after;
+      const rows = Array.from({ length: dl.n }, (_, i) => dlRow(i));
+      const els = [...dlBody.querySelectorAll('.dl-row:not([hidden])')];
+      const drawn = (pred) => els.filter(pred).map((e) => dlIndexOf(e.dataset.key)).filter((i) => i !== undefined).sort((x, y) => x - y);
+      const d = dl.dropped;
+      const inDrop = (r) => (r.kind === 'file' ? !!d.fsel && d.fsel.id === r.id && !!d.fsel.on[r.index] : r.kind === 'dl' && d.sel.has(r.key));
+      const note = $('#dl-note');
+      const got = {
+        picks: rows.flatMap((r, i) => (r.kind !== 'msg' && isSel(r) ? [i] : [])),
+        rows: drawn((e) => e.classList.contains('sel')),
+        aria: drawn((e) => e.getAttribute('aria-selected') === 'true'),
+        undo: d ? rows.flatMap((r, i) => (inDrop(r) ? [i] : [])) : null,
+        line: note.hidden ? '' : note.textContent + ($('#dl-note-act-box').hidden ? '' : ` · ${$('#dl-note-act').textContent}`),
+        summary: getComputedStyle($('#dl-summary')).display !== 'none',
+        sent: sent.filter((m) => ['openFile', 'openDir', 'openFolder', 'showFile', 'cancelSearch', 'browse'].includes(m.type)).map((m) => m.type),
+        landed: landed.length === actsOf(c).length && landed.every(Boolean),
+      };
+      const want = { picks: a.picks, rows: a.picks, aria: a.picks, undo: a.undo || null, line: a.line || '', summary: !a.line, sent: a.sent || [], landed: true };
+      if ('cursor' in a) {
+        got.cursor = dlIndexOf(dl.cursor);
+        want.cursor = a.cursor;
+      }
+      if ('settings' in a) {
+        got.settings = settings.open;
+        want.settings = a.settings;
+      }
+      if ('menu' in a) {
+        got.menu = !$('#menu').hidden;
+        want.menu = a.menu;
+      }
+      if (a.focus) {
+        got.focus = document.activeElement === grid ? 'table' : (document.activeElement && document.activeElement.id) || 'none';
+        want.focus = a.focus;
+      }
+      if ('anchor' in a) {
+        got.anchor = dlIndexOf(dl.anchor) ?? null;
+        want.anchor = a.anchor;
+      }
+      return { got, want };
+    };
     // The folders a change step opens (selection-cases.json's "about"): the fixture's folder, its
     // parent (/tmp, holding it) and any other (two files).
     const itemsAt = (path) => (path === dir ? listOf('folder') : [
@@ -8893,6 +9054,27 @@ try {
           if (!b.under) answer(listOf('folder').map((h) => (h.path === rn.path ? { ...h, path: to, name: rn.name } : h)), true);
           break;
         }
+        case 'show':
+          // The Downloads table's Show filter, as its <select> sets it.
+          setDlShow(a.value);
+          break;
+        case 'finish': {
+          // Those files of a folder finished, as the backend's fileDelta says, drawn at once.
+          for (const i of a.rows) {
+            const r = dlRow(i);
+            onFileDelta({ type: 'fileDelta', id: r.id, gen: dl.stores.get(r.id).gen, rows: [[r.index, FS.done, 1000, 0, null, 2, null, 0]] });
+          }
+          cancelAnimationFrame(dl.filesFrame);
+          refreshFiles();
+          break;
+        }
+        case 'remove': {
+          // Those downloads gone from the queue (cleared, or removed by the backend).
+          const ids = new Set(a.rows.map((i) => dlRow(i).id));
+          state.queue = state.queue.filter((q) => !ids.has(q.id));
+          renderQueue();
+          break;
+        }
         default:
           throw new Error(`no change "${a.change}"`);
       }
@@ -8911,10 +9093,14 @@ try {
       }
       if (a.key !== undefined) {
         const el = document.activeElement;
-        landed[k] = !!el && !!el.closest('#results, #menu, #modal, #viewer');
+        landed[k] = !!el && !!el.closest(caseList === 'downloads' ? '#queue, #menu' : '#results, #menu, #modal, #viewer');
         return keyStepOf(a);
       }
       const p = pressOf(a);
+      if (caseList === 'downloads') {
+        landed[k] = dlLanded(a, p.x, p.y);
+        return p;
+      }
       const el = document.elementFromPoint(p.x, p.y);
       landed[k] = !!el && !!el.closest(BUTTONS[a.at] || (a.at === 'menu' ? '#menu' : '#results, .results-head'));
       return p;
@@ -8930,6 +9116,9 @@ try {
       const c = caseOf(id);
       if (!c) throw new Error(`no case ${id}`);
       kind = kind || c.list;
+      caseList = kind;
+      if (kind === 'downloads') return dlSetup(c);
+      dlCaseEnd(); // a D row's table and window put back
       if (viewer.open) closeViewer();
       closeMenu();
       if (modal) closeModal(false);
@@ -9010,6 +9199,7 @@ try {
     // 1b), the messages that open or download, the viewer, the open menu, the right-click target's
     // outline, a cut held.
     const result = (c) => {
+      if (caseList === 'downloads') return dlResult(c);
       const a = c.after;
       const sel = [...document.querySelectorAll('#rows .row')];
       const opened = sent.filter((m) => opening.includes(m.type));
@@ -9742,6 +9932,171 @@ try {
         [typedSearch('esc'), typedSearch('back')], [[4000, [130, 140], true, 130, true], [4000, [130, 140], true, 130, true]]);
     }
 
+    // Chunk 2 beside the D rows (SELECTION.md 3.11): the head's note (its words, title, 8 s, its Undo,
+    // the summary back after it), where Esc goes, the Undo pressed by keys, from a button or a field
+    // and by a double-click, a held Ctrl+Z, a later note, a click's drop taking an older note away, a
+    // folder listed anew, the menus after an Undo, the note in a narrow head.
+    {
+      const dlLine = () => ($('#dl-note').hidden ? '' : $('#dl-note').textContent + ($('#dl-note-act-box').hidden ? '' : ` · ${$('#dl-note-act').textContent}`));
+      const dlPicked = () => Array.from({ length: dl.n }, (_, i) => dlRow(i)).flatMap((r, i) => (isSel(r) ? [i] : []));
+      const shows = (el) => getComputedStyle(el).display !== 'none';
+      const ids = SEL.cases.filter((c) => c.list === 'downloads').map((c) => c.id);
+      check('selection downloads: the case table has the Downloads table and its D rows (D1-D10 of 3.11 and the ones chunk 2 adds)',
+        [SEL.downloads.length, ['D1', 'D2', 'D3', 'D4', 'D5', 'D6', 'D7', 'D8', 'D9', 'D10'].every((id) => ids.includes(id)), ids.length >= 30],
+        [11, true, true]);
+
+      // The note after a press on the blank part: its words and title, an Undo button, the summary's
+      // place for 8 s; then the summary back, the Undo gone, Ctrl+Z still bringing them back.
+      const timers = [];
+      const realTimeout = window.setTimeout;
+      window.setTimeout = (fn, ms, ...more) => {
+        timers.push({ fn, ms });
+        return realTimeout(fn, ms, ...more);
+      };
+      try {
+        run('D1');
+      } finally {
+        window.setTimeout = realTimeout;
+      }
+      const ends = timers.filter((t) => t.fn === dlNoteEnd);
+      const during = [dlLine(), $('#dl-note').title, $('#dl-note-act-box').title, $('#dl-note-act').tagName, shows($('#dl-note-act-box')),
+        shows($('#dl-summary')), dlPanel.classList.contains('noting'), ends.map((t) => t.ms)];
+      if (ends.length) ends[ends.length - 1].fn(); // the 8 s are up
+      const after8 = [dlLine(), shows($('#dl-note-act-box')), shows($('#dl-summary')), dlPanel.classList.contains('noting')];
+      keyIn('z', ['ctrl']);
+      check('selection downloads: after a press on the blank part the head says "3 unselected · Undo" (title: Ctrl+Z brings them back), an Undo button, in the summary\'s place for 8 s',
+        during, ['3 unselected · Undo', '3 unselected\nCtrl+Z brings them back', 'Ctrl+Z brings them back', 'BUTTON', true, false, true, [8000]]);
+      check('selection downloads: ... then the summary is back and the Undo gone; Ctrl+Z still brings the three back',
+        [after8, dlPicked()], [['', false, true, false], [2, 4, 5]]);
+
+      // Esc with two or more selected goes no further than the table (Settings, a search); with one or
+      // none it goes on to the window's, as before.
+      const escReach = (id) => {
+        setup(id);
+        let reached = false;
+        const spy = (ev) => { if (ev.key === 'Escape') reached = true; };
+        document.addEventListener('keydown', spy);
+        keyIn('Escape');
+        document.removeEventListener('keydown', spy);
+        return [reached, dlPicked()];
+      };
+      check('selection downloads: an Esc that unselects goes no further than the table; with one row selected or none it goes on to the window',
+        [escReach('D2'), escReach('D2o'), escReach('D2n')], [[false, []], [true, [3]], [true, []]]);
+
+      // aria-selected on the treegrid's rows follows an Undo.
+      run('D3');
+      const aria = [2, 3, 4, 5].map((i) => dlRowEl(i).getAttribute('aria-selected'));
+      check('selection downloads: after Ctrl+Z the treegrid\'s rows say aria-selected again', aria, ['true', 'false', 'true', 'true']);
+
+      // The Undo pressed by keys (Tab to it, Enter) hands the focus to the table; a press on it moves
+      // the focus there from a button, not from a field being typed in; a double-click's second click
+      // doesn't press it.
+      run('D1');
+      $('#dl-note-act').focus();
+      $('#dl-note-act').click();
+      const byKeys = [document.activeElement === grid, dlPicked(), dlLine()];
+      const pressUndo = (from) => {
+        run('D1');
+        from.focus();
+        const [x, y] = dlPointOf({ at: 'undo' });
+        press({ x, y, button: 'left', mods: [], count: 1 });
+        return [document.activeElement === grid, document.activeElement === from, dlPicked()];
+      };
+      const fromButton = pressUndo($('#pause-all'));
+      const fromField = pressUndo($('#query'));
+      run('D1');
+      clickDetail($('#dl-note-act'), 2);
+      const second = [dlPicked(), dlLine()];
+      check('selection downloads: the head\'s Undo pressed by keys hands the focus to the table; pressed, from a button too, not from a field; a double-click\'s second click is no press',
+        [byKeys, fromButton, fromField, second],
+        [[true, [2, 4, 5], ''], [true, false, [2, 4, 5]], [false, true, [2, 4, 5]], [[], '3 unselected · Undo']]);
+      $('#query').value = '';
+
+      // Ctrl+Z held down doesn't swap back and forth.
+      run('D5w');
+      grid.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', ctrlKey: true, repeat: true, bubbles: true, cancelable: true }));
+      check('selection downloads: a held Ctrl+Z (its repeats) swaps nothing', dlPicked(), [2, 4, 5]);
+
+      // A later note takes the Undo's place (no button), Ctrl+Z still working; a click that takes two or
+      // more takes an older note away (its Undo would bring back these now); a folder listed anew takes
+      // its files' Undo.
+      run('D1');
+      dlNote('Moves follow the queue order: click the Size title.');
+      const later = [dlLine(), shows($('#dl-note-act-box')), dlPanel.classList.contains('undoing')];
+      keyIn('z', ['ctrl']);
+      later.push(dlPicked());
+      dlNoteEnd();
+      run('D1');
+      for (const [i, mods] of [[7, ['ctrl']], [8, ['ctrl']], [9, []]]) press(pressOf({ row: i, at: 'name', mods }));
+      const replaced = [dlLine(), dlPicked()];
+      keyIn('z', ['ctrl']);
+      replaced.push(dlPicked());
+      run('D2f');
+      const folderId = dlRow(10).id;
+      onFiles({ type: 'files', id: folderId, gen: 2, from: 0, total: 5, rows: ['x1.bin', 'x2.bin', 'x3.bin', 'x4.bin', 'x5.bin'].map((p) => [p, 1000, FS.queued, 0, 2, null, null, 0, 0]) });
+      const anew = [dlLine(), dl.dropped];
+      keyIn('z', ['ctrl']);
+      anew.push(dlPicked());
+      check('selection downloads: a later note takes the Undo\'s place, Ctrl+Z still working; a click that takes two or more takes an older Undo away; a folder listed anew ends its files\' Undo',
+        [later, replaced, anew],
+        [['Moves follow the queue order: click the Size title.', false, false, [2, 4, 5]], ['', [9], [7, 8]], ['', null, []]]);
+
+      // The Downloads menu and When done act on the selection an Undo brought back (AFTER-DOWNLOAD.md 9.3).
+      run('D5z');
+      const labels = dlMenu().filter((m) => m.label).map((m) => m.label);
+      check('selection downloads: after an Undo the menu acts on the rows it brought back: Pause 3, Cancel 3, When done',
+        ['Pause 3', 'Cancel 3', 'When done'].map((l) => labels.includes(l)), [true, true, true]);
+
+      // A narrow head (716 px, a 760 DIP window): the title, and At once's label in the narrowest,
+      // give way while the Undo shows, so its words and button fit whole and nothing is pushed out;
+      // they come back with the summary.
+      run('D1');
+      // The dot sits as far from the note's words as from Undo, wide and narrow (the narrow head's
+      // gap is 6 px, not 10: the live check read "3 unselected· Undo" at 744 px).
+      const dotGaps = () => {
+        const dot = rect($('#dl-note-act-box .ops-sep'));
+        return Math.abs((dot.left - rect($('#dl-note')).right) - (rect($('#dl-note-act')).left - dot.right)) <= 1;
+      };
+      const wideDot = dotGaps();
+      dlPanel.style.width = '716px';
+      updateDlStep();
+      const narrowDot = dotGaps();
+      const head = $('.downloads-head');
+      const note = $('#dl-note');
+      const narrowNote = [head.scrollWidth <= head.clientWidth, note.scrollWidth <= note.clientWidth, rect($('#dl-note-act-box')).right <= rect($('.dl-show')).left,
+        shows($('.downloads-head .title')), shows($('.stepper .label')), rect($('#clear-finished')).right <= rect(head).right + 0.5];
+      dlNoteEnd();
+      const narrowAfter = [shows($('.downloads-head .title')), shows($('.stepper .label'))];
+      dlPanel.style.width = '';
+      updateDlStep();
+      check('selection downloads: in a narrow head (716 px) the note and its Undo fit whole, nothing pushed out (the title and At once\'s label give way meanwhile, and come back)',
+        [narrowNote, narrowAfter], [[true, true, true, false, false, true], [true, true]]);
+      check('selection downloads: "3 unselected · Undo" has the same room on both sides of its dot, wide and in a narrow head', [wideDot, narrowDot], [true, true]);
+
+      // Ctrl+Z and Ctrl+A by the key's place with a non-Latin layout active (Russian: Я on Z, Ф on A),
+      // in the table and in Browse; a Latin layout keeps its own letters (AZERTY: Q on the A key).
+      const ctrlAt = (el, key, code) => el.dispatchEvent(new KeyboardEvent('keydown', { key, code, bubbles: true, cancelable: true, ctrlKey: true }));
+      run('D1');
+      ctrlAt(grid, 'я', 'KeyZ');
+      const layoutDl = [dlPicked()];
+      ctrlAt(grid, 'ф', 'KeyA');
+      layoutDl.push(dlPicked().length);
+      run('D1');
+      ctrlAt(grid, 'q', 'KeyA');
+      layoutDl.push(dlPicked());
+      dlCaseEnd();
+      setup('M1');
+      setPicks([1, 3]);
+      renderRows();
+      L.focus();
+      ctrlAt(L, 'ф', 'KeyA');
+      const layoutBrowse = [pickedNow().length === state.hits.length];
+      ctrlAt(L, 'я', 'KeyZ');
+      layoutBrowse.push(pickedNow());
+      check('selection: with a non-Latin layout Ctrl+Z and Ctrl+A go by the key\'s place, in the Downloads table and in Browse; a Latin layout\'s own letter stays',
+        [layoutDl, layoutBrowse], [[[2, 4, 5], 11, []], [true, [1, 3]]]);
+    }
+
     // Timings on 10,000 rows (3.16): Select all and unselect all by the header's strip, a click
     // while all are ticked (one frame at most), and a scroll frame with all ticked against one with
     // none (no slower than 10 %, plus the timer's grain). Before this chunk, on the PC it was written
@@ -9802,6 +10157,7 @@ try {
         [m.all <= 50, m.clear <= 50, m.click <= 16, m.ticked <= m.none * 1.1 + 0.3, footerKept], [true, true, true, true, 'as it was']);
     }
 
+    dlCaseEnd();
     closeViewer();
     Object.assign(b, browseWas);
     state.hits = hitsWas;
