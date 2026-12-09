@@ -65,7 +65,14 @@ TEST_CASE("run_inherit: grandchildren die with the child unless released") {
             "start /b cmd.exe /d /c ping -n 2 127.0.0.1 ^>nul ^& echo x^>" + file.string();
         auto r = proc::run_inherit(shell(script.c_str()), contain);
         REQUIRE_MESSAGE(r.has_value(), r.error_or(""));
-        std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+        // A released grandchild writes the file about a second later, or several on a busy CI
+        // runner (a fixed 2.5 s wait failed there on 2026-12-09): wait for the file itself. A
+        // contained one died with the child, so its file never comes: 3 s, more than it needs here.
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(contain ? 3 : 30);
+        while (!std::filesystem::exists(file) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
         return std::filesystem::exists(file);
     };
     CHECK_FALSE(run("contained.txt", true));
