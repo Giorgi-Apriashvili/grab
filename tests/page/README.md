@@ -44,15 +44,27 @@ some or none, one setAfter per change, Move to… through the folder picker, Don
 pointer; the row's tooltip line; a Move's words, bar, buttons and message rows on a finished download;
 the head's counts, the filter and sort; the move's question in the existing-file dialog; afterSet),
 the message strips' × (the banners over Browse and Settings, the update banner, the import notice:
-the button, keys and pointer (a press keeps the keys where they were), where the keys go on, shown again by the next message, the update banner's buttons kept across queue changes), and timing budgets for 10,000 and 177,191 files. It stubs what the host would send and records what the page sends back.
+the button, keys and pointer (a press keeps the keys where they were), where the keys go on, shown again by the next message, the update banner's buttons kept across queue changes),
+Browse's selection (SELECTION.md 3.16: the behaviour table's rows in `selection-cases.json`, each set
+up, pressed with synthetic events at its named point, in a folder and again in search results, and
+read back: the picks, the ticking state, the rows and boxes drawn picked, the two cues, the footer's
+count, Download's word, what a drop keeps for Undo, the messages that open or download, the viewer,
+and that every point was on the list or its header; then the tick strip's size and place, the cues'
+looks, the footer's tag kept whole when the footer is narrow, Select all's strip and its tooltip, the
+8 px under the last row, and timings on 10,000 rows), and timing budgets for 10,000 and 177,191 files. It stubs what the host would send and records what the page sends back.
 
 `run_page_test.ps1` copies the page into a scratch folder with `test.js` loaded after `app.js`
 (and the Content-Security-Policy meta removed: its `script-src 'self'` does not cover a `file://`
 page), with the save-to rules' case table `tests/saveto-cases.json` before `test.js` as
 `saveto-cases.js`, a script that sets `window.SAVETO_CASES` (a `file://` page can't fetch a file;
-`test_saveto.cpp` reads the same table), opens it in a headless Microsoft Edge with a profile of
-its own on a free DevTools port, waits for the results, closes that Edge and prints the failures, the `INFO` lines and one summary
-line. Nothing is built.
+`test_saveto.cpp` reads the same table), and Browse's selection table `selection-cases.json` the
+same way (`selection-cases.js`, `window.SELECTION_CASES`), opens it in a headless Microsoft Edge
+with a profile of its own on a free DevTools port, and waits for the results. Then it replays every
+row of the selection table with real mouse input (`Input.dispatchMouseEvent`: Chromium's own hit
+testing, focus and click counts) through test.js's `selTest` (set a row up, get its points, read
+the result), checks the hover ring and a key after Select all's strip the same way, and counts
+those lines with test.js's. It closes that Edge and prints the failures, the `INFO` lines and one
+summary line. Nothing is built.
 
 ## Run
 

@@ -1,9 +1,11 @@
 #Requires -Version 7
 # Page-logic checks for the window (see README.md): copies the page (src/gui/ui) into a scratch
 # folder with test.js loaded after app.js (and the save-to rules' case table, tests/saveto-cases.json,
-# as a script before it) and the CSP meta removed, opens it in a headless Microsoft
-# Edge with a profile of its own on a free DevTools port, reads the results (#test-out) over
-# DevTools, then closes that Edge (only the processes started with this profile).
+# and Browse's selection table, selection-cases.json, as scripts before it) and the CSP meta removed,
+# opens it in a headless Microsoft Edge with a profile of its own on a free DevTools port, reads the
+# results (#test-out) over DevTools, replays the selection table with real mouse input
+# (Input.dispatchMouseEvent) in the same Edge, then closes that Edge (only the processes started
+# with this profile).
 # Prints the failures, the INFO lines and one summary line. Exit code: 0 every check passed,
 # 1 a check failed or no result, 77 skipped (no Microsoft Edge).
 [CmdletBinding()]
@@ -74,6 +76,94 @@ function Invoke-Page([string]$expression) {
 
 function Seconds { '{0:0.0} s' -f $clock.Elapsed.TotalSeconds }
 
+# The real-input pass's page calls: what the page threw is an error here.
+function Invoke-PageOrThrow([string]$expression) {
+    $reply = Invoke-Cdp 'Runtime.evaluate' @{ expression = $expression; returnByValue = $true }
+    if ($reply.exceptionDetails) {
+        $what = if ($reply.exceptionDetails.exception) { $reply.exceptionDetails.exception.description } else { $reply.exceptionDetails.text }
+        throw "the page threw: $what"
+    }
+    $reply.result.value
+}
+
+# A real press as the mouse makes it, through Chromium's own input (hit testing, focus, click counts):
+# moved there, then pressed and released (twice, with click counts 1 and 2, for a double-click), with
+# Ctrl (2) or Shift (8) held. `$p`: { x, y, button (left, middle, right), mods, count, first } (first 2:
+# only a double-click's second press).
+function Send-Press($p) {
+    $mask = @{ left = 1; right = 2; middle = 4 }[$p.button]
+    $mods = 0
+    if ($p.mods -contains 'ctrl') { $mods += 2 }
+    if ($p.mods -contains 'shift') { $mods += 8 }
+    [void](Invoke-Cdp 'Input.dispatchMouseEvent' @{ type = 'mouseMoved'; x = $p.x; y = $p.y; modifiers = $mods })
+    $first = if ($p.first) { [int]$p.first } else { 1 }
+    for ($k = $first; $k -le $p.count; $k++) {
+        [void](Invoke-Cdp 'Input.dispatchMouseEvent' @{ type = 'mousePressed'; x = $p.x; y = $p.y; button = $p.button; buttons = $mask; clickCount = $k; modifiers = $mods })
+        [void](Invoke-Cdp 'Input.dispatchMouseEvent' @{ type = 'mouseReleased'; x = $p.x; y = $p.y; button = $p.button; buttons = 0; clickCount = $k; modifiers = $mods })
+    }
+}
+
+function Send-Move([double]$x, [double]$y) {
+    [void](Invoke-Cdp 'Input.dispatchMouseEvent' @{ type = 'mouseMoved'; x = $x; y = $y })
+}
+
+# Browse's selection with real input (SELECTION.md 3.16), once test.js is done: every row of
+# selection-cases.json set up by test.js's selTest, pressed with Input.dispatchMouseEvent at the
+# same named points, and read back; then the hover look and the keys after Select all's strip.
+# Returns PASS/FAIL lines for the summary.
+function Invoke-RealPass {
+    $lines = [Collections.Generic.List[string]]::new()
+    $ids = Invoke-PageOrThrow '(() => window.selTest ? JSON.stringify(selTest.ids()) : "")()'
+    if (-not $ids) {
+        $lines.Add('FAIL selection real input: test.js left no selTest')
+        return $lines
+    }
+    $room = Invoke-PageOrThrow 'selTest.prepare()'
+    $ids = @($ids | ConvertFrom-Json)
+    foreach ($id in $ids) {
+        try {
+            foreach ($p in @(Invoke-PageOrThrow "JSON.stringify(selTest.setup('$id'))" | ConvertFrom-Json)) { Send-Press $p }
+            $lines.Add((Invoke-PageOrThrow "selTest.verdict('$id', 'real input')"))
+        } catch {
+            $lines.Add("FAIL selection real input: ${id}: $_")
+        }
+    }
+    $point = { param($json) $xy = Invoke-PageOrThrow "JSON.stringify(selTest.point($json))" | ConvertFrom-Json; Send-Move $xy[0] $xy[1] }
+    $outline = { param($i) Invoke-PageOrThrow "selTest.outline($i)" }
+    try {
+        # The hover look (3.7): a thicker ring on the box wherever a press would tick (its strip, or
+        # anywhere on the row while ticking), over the thin outline every box has while ticking; none
+        # on a name in Explorer's state; Select all's strip has it too.
+        [void](Invoke-PageOrThrow "JSON.stringify(selTest.setup('M1'))")
+        & $point "{ row: 7, at: 'name' }"
+        $got = @((& $outline 7), (& $outline 6))
+        [void](Invoke-PageOrThrow "JSON.stringify(selTest.setup('M8'))")
+        & $point "{ row: 6, at: 'name' }"
+        $got += & $outline 6
+        & $point "{ row: 6, at: 'box+2x' }"
+        $got += & $outline 6
+        & $point "{ at: 'header-strip' }"
+        $got += & $outline -1
+        Send-Move 1 1
+        $want = @('solid 2px', 'solid 1px', 'none', 'solid 2px', 'solid 2px')
+        $name = 'selection real input: the hover ring: on a hovered row''s box while ticking (the others thin), none on a name in Explorer''s state, on the strip and Select all''s strip'
+        $lines.Add($(if (($got -join '|') -eq ($want -join '|')) { "PASS $name" } else { "FAIL ${name}: got $($got -join ', '), want $($want -join ', ')" }))
+        # 3.15 item 2: after a press on Select all's strip the Down arrow moves in the list (the focus
+        # was left on the box before).
+        foreach ($p in @(Invoke-PageOrThrow "JSON.stringify(selTest.setup('M32'))" | ConvertFrom-Json)) { Send-Press $p }
+        foreach ($type in 'rawKeyDown', 'keyUp') {
+            [void](Invoke-Cdp 'Input.dispatchKeyEvent' @{ type = $type; key = 'ArrowDown'; code = 'ArrowDown'; windowsVirtualKeyCode = 40; nativeVirtualKeyCode = 40 })
+        }
+        $cursor = Invoke-PageOrThrow 'selTest.cursor()'
+        $name = 'selection real input: after a press on Select all''s strip, the Down arrow moves the cursor in the list'
+        $lines.Add($(if ($cursor -eq 1) { "PASS $name" } else { "FAIL ${name}: got cursor $cursor, want 1" }))
+    } catch {
+        $lines.Add("FAIL selection real input: the hover look and the keys: $_")
+    }
+    $lines.Add("INFO selection real input: $($ids.Count) rows and 2 more with Input.dispatchMouseEvent, the list $room px tall")
+    return $lines
+}
+
 $ui = [IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..', '..', 'src', 'gui', 'ui'))
 $edgeExe = if ($Edge) { $Edge } else { Find-Edge }
 if (-not $edgeExe -or -not (Test-Path -LiteralPath $edgeExe -PathType Leaf)) {
@@ -109,14 +199,17 @@ try {
     Get-ChildItem -LiteralPath $ui | Copy-Item -Destination $page -Recurse
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'test.js') -Destination $page
     # The save-to rules' case table (tests/saveto-cases.json, which test_saveto.cpp reads too) as a
-    # script that sets one global: a file:// page can't fetch a file (SAVETO.md 3.13).
+    # script that sets one global: a file:// page can't fetch a file (SAVETO.md 3.13). Browse's
+    # selection table (selection-cases.json, SELECTION.md 3.16) the same way.
     $cases = [IO.File]::ReadAllText([IO.Path]::Combine($PSScriptRoot, '..', 'saveto-cases.json'))
     [IO.File]::WriteAllText((Join-Path $page 'saveto-cases.js'), "window.SAVETO_CASES = $cases;`n", [Text.UTF8Encoding]::new($false))
+    $selection = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'selection-cases.json'))
+    [IO.File]::WriteAllText((Join-Path $page 'selection-cases.js'), "window.SELECTION_CASES = $selection;`n", [Text.UTF8Encoding]::new($false))
     $html = [IO.File]::ReadAllText((Join-Path $ui 'index.html'))
     $html = $html -replace '<meta http-equiv="Content-Security-Policy"[^>]*>', ''
     $appTag = '<script src="app.js"></script>'
     if (-not $html.Contains($appTag)) { throw "src/gui/ui/index.html has no $appTag" }
-    $html = $html.Replace($appTag, "$appTag`n<script src=`"saveto-cases.js`"></script>`n<script src=`"test.js`"></script>")
+    $html = $html.Replace($appTag, "$appTag`n<script src=`"saveto-cases.js`"></script>`n<script src=`"selection-cases.js`"></script>`n<script src=`"test.js`"></script>")
     [IO.File]::WriteAllText((Join-Path $page 'index.html'), $html, [Text.UTF8Encoding]::new($false))
     $url = ([Uri](Join-Path $page 'index.html')).AbsoluteUri
 
@@ -180,6 +273,14 @@ try {
         } catch { Write-Warning "no screenshots: $_" }
     }
 
+    # Browse's selection with real input, in this Edge (SELECTION.md 3.16).
+    $realLines = @()
+    if ($result) {
+        $realStart = $clock.Elapsed.TotalSeconds
+        try { $realLines = @(Invoke-RealPass) } catch { $realLines = @("FAIL selection real input: $_") }
+        $realLines += 'INFO selection real input: {0:0.0} s' -f ($clock.Elapsed.TotalSeconds - $realStart)
+    }
+
     if (-not $result) {
         # Where it stopped: the checks done so far (test.js's own list) and how Edge sees the page.
         try {
@@ -188,7 +289,8 @@ try {
         } catch { Write-Host "page-logic: the page did not answer: $_" }
         $summary = "FAILED: no result from test.js within $resultWait s (did app.js or test.js throw before it finished?)"
     } else {
-        $lines = $result -split "`r?`n"
+        # test.js's lines, then the real-input pass's, counted together.
+        $lines = @($result -split "`r?`n") + $realLines
         $passed = @($lines | Where-Object { $_ -like 'PASS *' }).Count
         $failed = @($lines | Where-Object { $_ -like 'FAIL *' }).Count
         $thrown = @($lines | Where-Object { $_ -like 'EXCEPTION *' }).Count

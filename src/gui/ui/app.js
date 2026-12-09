@@ -37,9 +37,9 @@ const state = {
   destinations: {},
   defaultDest: '',
   hits: [],
-  selected: new Set(),
-  cursor: -1,
-  anchor: -1,
+  // Browse's picks, by row key, and the ticking state (SELECTION.md; "selection" below).
+  picks: newPicks(),
+  cursor: -1, // the keyboard's place: a row index
   // Whether the cursor row is the pick while nothing is selected: false after a press on the list's
   // blank part, as in Explorer (nothing picked; the cursor stays the keyboard's place).
   cursorPicks: true,
@@ -413,8 +413,7 @@ function renderListStatus() {
 function onSearchResult(msg) {
   if (msg.id !== state.searchId) return;
   if (!state.browse.under) return; // the results were closed
-  // An update (the same search after a list refresh) keeps the selection and cursor by path.
-  const selectedKeys = msg.update ? new Set([...state.selected].map((i) => rowKey(state.hits[i]))) : null;
+  // An update (the same search after a list refresh) keeps the picks and cursor by path.
   const cursorKey = msg.update && state.hits[state.cursor] ? rowKey(state.hits[state.cursor]) : null;
   const shown = msg.update && cursorShown(); // a sorted update can move the cursor row far away
   msg.hits.forEach((h, i) => { h.ord = i; }); // best match first: the default order
@@ -423,15 +422,14 @@ function onSearchResult(msg) {
   state.hits = sortRows(applyFilters(msg.hits, false));
   state.lists = msg.lists || [];
   if (msg.update) {
-    state.selected = new Set();
-    state.hits.forEach((h, i) => { if (selectedKeys.has(rowKey(h))) state.selected.add(i); });
     const c = cursorKey ? state.hits.findIndex((h) => rowKey(h) === cursorKey) : -1;
     state.cursor = c >= 0 ? c : (state.hits.length ? 0 : -1);
+    picksFollowList();
   } else {
     state.cursor = state.hits.length ? 0 : -1;
     state.cursorPicks = true;
+    picksNew();
   }
-  state.anchor = state.cursor;
   // The hits' servers' accounts, for the menus' greying (each asked once a session): an All
   // servers search can hold hits of a server Browse hasn't opened.
   for (const s of new Set(msg.hits.map(serverOf))) if (state.remotes.some((r) => r.name === s)) askAccount(s);
@@ -461,11 +459,18 @@ function onSearchError(msg) {
 
 // ---- results list (virtualized: only rows in view exist in the DOM) ---------------------
 
+// A scroll or a new size: the rows in view drawn again, nothing else (the footer's numbers change
+// only with the picks or the list).
 let renderQueued = false;
 function scheduleRows() {
   if (renderQueued) return;
   renderQueued = true;
-  requestAnimationFrame(() => { renderQueued = false; renderRows(); });
+  requestAnimationFrame(scrollFrame);
+}
+
+function scrollFrame() {
+  renderQueued = false;
+  drawRows();
 }
 
 // The Modified column fits the dates as the window writes them: ISO's 108 px, wider for a Windows
@@ -489,7 +494,14 @@ function fitDateColumn() {
   document.documentElement.style.setProperty('--date-col', `${px}px`);
 }
 
+// The list after a change of its rows or picks: the rows in view, the empty list's words, the footer.
 function renderRows() {
+  drawRows();
+  renderEmpty();
+  renderSummary();
+}
+
+function drawRows() {
   const list = $('#results');
   const n = state.hits.length;
   $('#spacer').style.height = `${n * ROW}px`;
@@ -498,12 +510,14 @@ function renderRows() {
   let html = '';
   const under = state.browse.under;
   $('#dir-head').textContent = under ? (under.all ? 'Server · Folder' : 'Folder') : state.browse.server ? 'Contents' : 'Login';
+  // The first cue of the ticking state (SELECTION.md 3.7): every box outlined.
+  list.classList.toggle('ticking', state.picks.ticking);
   const now = Date.now() / 1000;
   // The cursor row while nothing is picked: the keyboard's place only, framed without the bar.
-  const unpicked = !state.cursorPicks && !state.selected.size ? ' unpicked' : '';
+  const unpicked = !state.cursorPicks && !state.picks.keys.size ? ' unpicked' : '';
   for (let i = first; i < last; ++i) {
     const h = state.hits[i];
-    const sel = state.selected.has(i);
+    const sel = isPicked(i);
     let third;
     if (under) {
       // A search result's folder, from the folder searched (its own name when the hit is right
@@ -523,8 +537,10 @@ function renderRows() {
     const age = now - h.modified;
     const dateTitle = date ? ` title="${esc(fmtDate(h.modified, true))} · ${age >= 0 ? `${fmtAge(age)} ago` : `in ${fmtAge(-age)}`}"` : '';
     const cut = ops.clip && ops.clip.keys.has(rowKey(h)); // faded until pasted
+    // The tick strip (SELECTION.md 3.5): the row's left part around its box; the box itself takes
+    // no pointer, the row's press decides.
     html += `<div class="row${sel ? ' sel' : ''}${i === state.cursor ? ` cursor${unpicked}` : ''}${h.dir ? ' folder' : ''}${cut ? ' cut' : ''}" data-i="${i}">` +
-      `<input type="checkbox" tabindex="-1"${sel ? ' checked' : ''}${h.server ? ' disabled' : ''}>` +
+      `<span class="tick"><input type="checkbox" tabindex="-1"${sel ? ' checked' : ''}${h.server ? ' disabled' : ''}></span>` +
       `<span class="name" title="${esc(h.path || h.name)}">${itemIcon(h.name, h.dir)}${esc(h.name)}</span>` +
       `<span class="size">${fmtSize(h.size)}</span>` +
       `<span class="modified"${dateTitle}>${esc(date)}</span>` +
@@ -533,8 +549,6 @@ function renderRows() {
   const rows = $('#rows');
   rows.style.transform = `translateY(${first * ROW}px)`;
   rows.innerHTML = html;
-  renderEmpty();
-  renderSummary();
 }
 
 function renderEmpty() {
@@ -567,66 +581,249 @@ function renderEmpty() {
   }
 }
 
-// The picked rows' indexes in the list's order: the selection, else the cursor row while it is the
+// ---- selection (SELECTION.md): Browse's picks, kept by row key ----------------------------
+
+// Browse's picks (3.2), for the list it shows (a folder, search results, All servers' top):
+// - `keys`: the picked rows' keys (rowKey), so the picks stay on their rows when the list is sorted,
+//   filtered or listed again. A Set that is replaced, never changed in place, so a snapshot or a drop
+//   keeps the old one as it was.
+// - `anchor`: the key a Shift range starts from, and `base`, the keys as they were when it was set:
+//   a range is laid over them, so moving its end redraws it.
+// - `ticking`: the ticking state. A tick (a press on a box or its strip, Select all) starts it; while
+//   it lasts a click anywhere on a row adds or removes that row; it ends with the last tick.
+//   Otherwise Explorer's rules: a plain click picks that row alone.
+// - `dropped`: what the last drop took (two or more picks gone in one step, or a Select all over two
+//   or more picked by hand), for Undo: { keys, anchor, cursorKey, ticking, why }. Nothing shows it yet
+//   (chunk 1b).
+// - `v`: counts the changes, which the numbers kept below follow.
+// A fresh list has no keys and its first row is the pick with no tick (`state.cursorPicks`).
+function newPicks() {
+  return { keys: new Set(), anchor: null, base: new Set(), ticking: false, dropped: null, v: 0 };
+}
+
+const keyOf = (i) => (state.hits[i] ? rowKey(state.hits[i]) : null);
+
+// Whether row i is picked (ticked): asked for the rows in view only.
+function isPicked(i) {
+  const keys = state.picks.keys;
+  return keys.size > 0 && !!state.hits[i] && keys.has(rowKey(state.hits[i]));
+}
+
+// The picked rows' indexes in the list's order and their bytes, kept per change of the picks or of
+// the list, never per scroll frame (search results can hold 10,000 rows).
+const pickCache = { v: -1, hits: null, n: -1, idx: [], bytes: 0, unknown: false };
+function pickedRows() {
+  const c = pickCache;
+  const p = state.picks;
+  if (c.v === p.v && c.hits === state.hits && c.n === state.hits.length) return c;
+  Object.assign(c, { v: p.v, hits: state.hits, n: state.hits.length, idx: [], bytes: 0, unknown: false });
+  if (p.keys.size) {
+    state.hits.forEach((h, i) => {
+      if (!p.keys.has(rowKey(h))) return;
+      c.idx.push(i);
+      c.bytes += h.size || 0;
+      if (h.size == null) c.unknown = true; // folders have no size: at least this much
+    });
+  }
+  return c;
+}
+
+// The picked rows' indexes in the list's order: the picks, else the cursor row while it is the
 // pick (none after a press on the list's blank part).
 function pickIndexes() {
-  if (state.selected.size) return [...state.selected].sort((a, b) => a - b);
-  return state.cursor >= 0 && state.cursorPicks ? [state.cursor] : [];
+  if (state.picks.keys.size) return pickedRows().idx.slice();
+  return state.cursor >= 0 && state.cursorPicks && state.hits[state.cursor] ? [state.cursor] : [];
+}
+
+function pickCount() {
+  return state.picks.keys.size ? pickedRows().idx.length : pickIndexes().length;
 }
 
 function selectedHits() {
   return pickIndexes().map((i) => state.hits[i]).filter((h) => h && !h.server); // a server row is not downloadable
 }
 
-function renderSummary() {
-  renderFilterStrip();
-  const sel = [...state.selected].map((i) => state.hits[i]);
-  const bytes = sel.reduce((sum, h) => sum + (h.size || 0), 0);
-  const unknown = sel.some((h) => h.size == null); // folders have no size: at least this much
-  let text = state.resultNote || '';
-  if (sel.length) text += `${text ? ' · ' : ''}${sel.length} selected${bytes ? ` (${fmtSize(bytes)}${unknown ? '+' : ''})` : ''}`;
-  $('#summary').textContent = bidiVisible(text);
-  const picks = selectedHits();
-  const count = picks.length;
-  renderDest(picks); // the Save to field follows the selection (SAVETO.md 3.6)
-  const btn = $('#download');
-  btn.disabled = count === 0 || !state.remote;
-  btn.textContent = count > 1 ? `Download ${count}` : 'Download';
-  const all = $('#select-all');
-  all.checked = state.hits.length > 0 && state.selected.size === state.hits.length;
-  all.indeterminate = state.selected.size > 0 && state.selected.size < state.hits.length;
+// The row the anchor is on, -1 when it isn't in the list.
+function anchorIndex() {
+  const a = state.picks.anchor;
+  return a === null ? -1 : state.hits.findIndex((h) => rowKey(h) === a);
 }
 
+// Every change of the picks goes through here: `keys` the new picks (a new Set). `drop`: the step
+// took two or more picks at once (or buried them under Select all), so what was there is kept for
+// Undo; every step that can drop says so here, so the Undo can't be forgotten (3.2).
+function picksSet(keys, { ticking = state.picks.ticking, anchor = state.picks.anchor, base = keys, drop = false, why = '' } = {}) {
+  const p = state.picks;
+  if (drop) pickDrop(why);
+  p.keys = keys;
+  p.ticking = ticking && keys.size > 0; // the last tick ends it
+  p.anchor = anchor;
+  p.base = base;
+  p.v += 1;
+}
+
+// What a drop took, before the step that takes it: the picks, the anchor, the cursor row and the
+// state, for Undo (chunk 1b shows it).
+function pickDrop(why) {
+  const p = state.picks;
+  p.dropped = { keys: p.keys, anchor: p.anchor, cursorKey: keyOf(state.cursor), ticking: p.ticking, why };
+}
+
+// How many of the picks `keys` leaves out.
+function picksGone(keys) {
+  let gone = 0;
+  for (const k of state.picks.keys) if (!keys.has(k)) gone += 1;
+  return gone;
+}
+
+// Row i alone, as Explorer's plain click: Explorer's state.
+function pickOnly(i) {
+  const k = keyOf(i);
+  const keys = new Set([k]);
+  picksSet(keys, { ticking: false, anchor: k, drop: picksGone(keys) >= 2, why: 'click' });
+  state.cursor = i;
+  state.cursorPicks = true;
+}
+
+// Row i added or removed: a tick (`tick`: a press on its box or strip, which starts the ticking
+// state), a Ctrl+click, or any click while ticking. A fresh list's first-row pick (the pick with no
+// tick) goes with the first one. The last one removed leaves nothing picked, as Explorer's blank
+// click does. The anchor moves there, with the row's new state.
+function pickToggle(i, { tick = false } = {}) {
+  const k = keyOf(i);
+  const keys = new Set(state.picks.keys);
+  if (keys.has(k)) keys.delete(k); else keys.add(k);
+  picksSet(keys, { ticking: state.picks.ticking || tick, anchor: k });
+  state.cursor = i;
+  state.cursorPicks = keys.size > 0;
+}
+
+// A Shift range from the anchor to row i, laid over the picks as they were when the anchor was set:
+// - while ticking, or from a tick (`tick`: Shift on a box or its strip, which starts it), the rows
+//   take the anchor's state and the other picks stay (Explorer's state has no unticked anchor of its
+//   own to give: its range picks);
+// - a Ctrl+Shift click (`add`) adds the range to the picks, as in Explorer;
+// - else, as Explorer's Shift+click, the range replaces the picks.
+// The anchor stays: while ticking the next range is drawn over the same picks; an Explorer range
+// leaves its result as what a later range (or a tick with Shift) is laid over. False without an
+// anchor in the list (the press is then a press without Shift).
+function pickRange(i, { tick = false, add = false } = {}) {
+  const a = anchorIndex();
+  if (a < 0) return false;
+  const p = state.picks;
+  const over = tick || p.ticking;
+  const on = p.ticking ? p.keys.has(p.anchor) : true;
+  // Explorer's ranges leave their own result underneath, so a later Ctrl+Shift range adds to it.
+  const base = over ? p.base : add ? p.keys : new Set();
+  const keys = new Set(base);
+  const [lo, hi] = a < i ? [a, i] : [i, a];
+  for (let k = lo; k <= hi; ++k) {
+    const key = rowKey(state.hits[k]);
+    if (on) keys.add(key); else keys.delete(key);
+  }
+  picksSet(keys, { ticking: over, base: over ? base : keys, drop: picksGone(keys) >= 2, why: 'range' });
+  state.cursor = i;
+  state.cursorPicks = keys.size > 0;
+  return true;
+}
+
+// Every row but server rows, as Select all and its strip: the ticking state. Over two or more rows
+// picked by hand it buries them, so it counts as a drop (3.6).
+function pickAll() {
+  const p = state.picks;
+  const keys = new Set();
+  for (const h of state.hits) if (!h.server) keys.add(rowKey(h));
+  if (!keys.size) return; // All servers' top: servers can't be selected
+  picksSet(keys, { ticking: true, drop: p.keys.size >= 2 && keys.size > p.keys.size, why: 'all' });
+  state.cursorPicks = true;
+}
+
+// Nothing picked, as after a click on Explorer's blank part or Select all unticked: the cursor
+// row stays the keyboard's place, no longer the pick (the arrows go on from it).
+function pickClear(why) {
+  picksSet(new Set(), { ticking: false, drop: state.picks.keys.size >= 2, why });
+  state.cursorPicks = false;
+}
+
+// The picks as a snapshot (picksNow) had them: a double-click's first press put back.
+function pickRestore(s) {
+  Object.assign(state.picks, { keys: s.keys, anchor: s.anchor, base: s.base, ticking: s.ticking, dropped: s.dropped });
+  state.picks.v += 1;
+  state.cursorPicks = s.cursorPicks;
+}
+
+function picksNow() {
+  const p = state.picks;
+  return { keys: p.keys, anchor: p.anchor, base: p.base, ticking: p.ticking, dropped: p.dropped, cursorPicks: state.cursorPicks };
+}
+
+// A new list (a folder, a search or a server opened): nothing ticked, Explorer's state, nothing to
+// undo; the cursor row is the anchor.
+function picksNew() {
+  state.picks = { ...newPicks(), anchor: keyOf(state.cursor), v: state.picks.v + 1 };
+}
+
+// The same list again (sorted, filtered, listed again, a search's update): the picks stay on their
+// rows by key, and a pick whose row the list no longer shows goes (as does the ticking state with
+// the last of them). The anchor stays on its row, else it goes to the cursor's.
+function picksFollowList() {
+  const p = state.picks;
+  const shown = new Set(state.hits.map(rowKey));
+  const keys = new Set();
+  for (const k of p.keys) if (shown.has(k)) keys.add(k);
+  picksSet(keys, { anchor: p.anchor !== null && shown.has(p.anchor) ? p.anchor : keyOf(state.cursor) });
+}
+
+// A row renamed on the server where search results show it: its pick follows it to its new path.
+function picksRenamed(server, from, to) {
+  const p = state.picks;
+  const at = (path) => path === from || path.startsWith(from.endsWith('/') ? from : `${from}/`);
+  const move = (k) => {
+    const bar = k.indexOf('|'); // none in a server row's key
+    const path = k.slice(bar + 1);
+    return bar >= 0 && k.slice(0, bar) === server && at(path) ? `${server}|${to}${path.slice(from.length)}` : k;
+  };
+  if (![...p.keys].some((k) => move(k) !== k)) return;
+  picksSet(new Set([...p.keys].map(move)), { anchor: p.anchor === null ? null : move(p.anchor) });
+}
+
+function renderSummary() {
+  renderFilterStrip();
+  const c = pickedRows();
+  const n = c.idx.length;
+  const ticking = state.picks.ticking;
+  const note = state.resultNote || '';
+  const count = n ? `${n} selected${c.bytes ? ` (${fmtSize(c.bytes)}${c.unknown ? '+' : ''})` : ''}` : '';
+  $('#summary-note').textContent = bidiVisible(note + (note && count ? ' · ' : ''));
+  // The second cue of the ticking state (3.7): the count as an accent tag.
+  const tag = $('#sel-count');
+  tag.textContent = count;
+  tag.classList.toggle('ticking', ticking && n > 0);
+  tag.title = ticking && n > 0 ? 'Selecting: a click on a row adds or removes it.' : '';
+  const picks = selectedHits();
+  const many = picks.length;
+  renderDest(picks); // the Save to field follows the selection (SAVETO.md 3.6)
+  const btn = $('#download');
+  btn.disabled = many === 0 || !state.remote;
+  btn.textContent = many > 1 ? `Download ${many}` : 'Download';
+  const all = $('#select-all');
+  all.checked = state.hits.length > 0 && n === state.hits.length;
+  all.indeterminate = n > 0 && n < state.hits.length;
+  $('#select-all-strip').title = all.checked ? 'Unselect all' : 'Select all (Ctrl+A)';
+}
+
+// The keys' moves and picks (chunk 1b gives the ticking state its own): `extend` a Shift range from
+// the anchor, `toggle` the row added or removed, `keep` the cursor moved alone; else the row alone.
 function setCursor(i, { extend = false, toggle = false, keep = false } = {}) {
   const n = state.hits.length;
   if (!n) return;
   i = Math.max(0, Math.min(n - 1, i));
-  if (extend && state.anchor >= 0) {
-    state.selected.clear();
-    const [a, b] = state.anchor < i ? [state.anchor, i] : [i, state.anchor];
-    for (let k = a; k <= b; ++k) state.selected.add(k);
-  } else if (toggle) {
-    if (state.selected.has(i)) state.selected.delete(i); else state.selected.add(i);
-    state.anchor = i;
-  } else if (!keep) {
-    state.selected.clear();
-    state.selected.add(i);
-    state.anchor = i;
+  if (!(extend && pickRange(i))) {
+    if (toggle) pickToggle(i);
+    else if (!keep) pickOnly(i);
   }
-  // As in Explorer: a row ticked off leaving nothing selected picks nothing; Ctrl with an arrow
-  // moves the keyboard's place only; anything else picks.
-  if (toggle) state.cursorPicks = state.selected.size > 0;
-  else if (!keep) state.cursorPicks = true;
   state.cursor = i;
   keepInView(i);
-  renderRows();
-}
-
-// Nothing picked, as after a click on Explorer's blank part: no row selected, and the cursor row
-// no longer the pick while it stays the keyboard's place (the arrows go on from it).
-function pickNothing() {
-  state.selected.clear();
-  state.cursorPicks = false;
   renderRows();
 }
 
@@ -779,22 +976,12 @@ function renderSortHead() {
   }
 }
 
-// The rows in the current order: the selection, cursor and anchor stay on the same rows, and the
-// cursor row in view.
+// The rows in the current order: the picks and anchor (by key) and the cursor stay on the same
+// rows, and the cursor row in view.
 function resort() {
-  const keyAt = (i) => (state.hits[i] ? rowKey(state.hits[i]) : null);
-  const picked = new Set([...state.selected].map(keyAt));
-  const cursorKey = keyAt(state.cursor);
-  const anchorKey = keyAt(state.anchor);
+  const cursorKey = keyOf(state.cursor);
   state.hits = sortRows(state.hits);
-  state.selected = new Set();
-  state.cursor = state.anchor = -1;
-  state.hits.forEach((h, i) => {
-    const k = rowKey(h);
-    if (picked.has(k)) state.selected.add(i);
-    if (k === cursorKey && state.cursor < 0) state.cursor = i;
-    if (k === anchorKey && state.anchor < 0) state.anchor = i;
-  });
+  state.cursor = cursorKey === null ? -1 : state.hits.findIndex((h) => rowKey(h) === cursorKey);
   if (state.cursor >= 0) keepInView(state.cursor);
   renderSortHead();
   renderRows();
@@ -817,11 +1004,10 @@ function clickSort(key) {
   send({ type: 'prefs', sort: sortToSave(state.sort) });
 }
 
-// The mouse leaves the focus where it was (the arrow keys go on moving in the results); Tab
-// reaches the headers, and Enter or Space clicks them.
-$('.results-head').addEventListener('mousedown', (ev) => {
-  if (!ev.target.closest('#select-all')) ev.preventDefault();
-});
+// The mouse leaves the focus where it was (the arrow keys go on moving in the results; Select all's
+// strip puts it in the list); Tab reaches the headers and Select all's box, and Enter or Space
+// clicks them.
+$('.results-head').addEventListener('mousedown', (ev) => ev.preventDefault());
 $('.results-head').addEventListener('click', (ev) => {
   const b = ev.target.closest('button[data-sort]');
   if (b && !b.disabled) clickSort(b.dataset.sort);
@@ -1298,14 +1484,11 @@ function refilter() {
   if (!state.browse.under) {
     showFolder({ keep: true });
   } else {
-    const picked = new Set([...state.selected].map((i) => state.hits[i] && rowKey(state.hits[i])));
     const cursorKey = state.hits[state.cursor] ? rowKey(state.hits[state.cursor]) : null;
     state.hits = sortRows(applyFilters(state.results, false));
-    state.selected = new Set();
-    state.hits.forEach((h, i) => { if (picked.has(rowKey(h))) state.selected.add(i); });
     const c = cursorKey ? state.hits.findIndex((h) => rowKey(h) === cursorKey) : -1;
     state.cursor = c >= 0 ? c : (state.hits.length ? 0 : -1);
-    state.anchor = state.cursor;
+    picksFollowList();
     renderRows();
   }
   renderFilters();
@@ -1499,29 +1682,26 @@ function filteredItems() {
   return applyFilters(named, true);
 }
 
-// Shows the folder in the results table. `keep`: the selection and cursor stay on the same
-// items (a filter change, a refreshed list); `select`: the item with that path (or server)
-// gets the cursor, picked unless `unpicked` (a place left with nothing picked, come back to by
-// Back or Forward).
+// Shows the folder in the results table. `keep`: the picks and cursor stay on the same items (a
+// filter change, a refreshed list); `select`: the item with that path (or server) gets the cursor,
+// picked alone unless `unpicked` (a place left with nothing picked, come back to by Back or Forward).
 function showFolder({ keep = false, select = null, unpicked = false } = {}) {
-  const picked = keep ? new Set([...state.selected].map((i) => state.hits[i] && rowKey(state.hits[i]))) : new Set();
   const cursorKey = keep && state.hits[state.cursor] ? rowKey(state.hits[state.cursor]) : null;
   const shown = keep && select === null && cursorShown();
   state.hits = sortRows(filteredItems());
-  state.selected = new Set();
-  state.hits.forEach((h, i) => { if (picked.has(rowKey(h))) state.selected.add(i); });
   let cursor = cursorKey ? state.hits.findIndex((h) => rowKey(h) === cursorKey) : -1;
   if (!keep) state.cursorPicks = true; // nothing picked stays so only in the same list
+  let selected = -1; // the row asked for, found
   if (select !== null) {
-    const i = state.hits.findIndex((h) => (h.server ? h.server === select : h.path === select));
-    if (i >= 0) {
-      cursor = i;
-      state.selected = new Set(unpicked ? [] : [i]);
+    selected = state.hits.findIndex((h) => (h.server ? h.server === select : h.path === select));
+    if (selected >= 0) {
+      cursor = selected;
       if (unpicked) state.cursorPicks = false;
     }
   }
   state.cursor = cursor >= 0 ? cursor : (state.hits.length ? 0 : -1);
-  state.anchor = state.cursor;
+  if (keep) picksFollowList(); else picksNew();
+  if (selected >= 0) picksSet(new Set(unpicked ? [] : [keyOf(selected)]), { ticking: false, anchor: keyOf(selected) });
   const folders = state.hits.filter((h) => h.dir).length;
   const files = state.hits.length - folders;
   const count = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
@@ -1804,8 +1984,8 @@ function searchBelow(query) {
   state.lastQuery = query;
   state.searchStarted = performance.now();
   state.hits = [];
-  state.selected.clear();
-  state.cursor = state.anchor = -1;
+  state.cursor = -1;
+  picksNew();
   state.lists = [];
   renderListStatus();
   renderBrowseBar();
@@ -4842,6 +5022,7 @@ function afterChange(server, gone, renamed = []) {
       if (h.path === to) h.name = baseName(to);
       changed = true;
     }
+    picksRenamed(server, from, to); // a picked row stays picked under its new name
   }
   if (!changed) return;
   state.filterTotal = state.results.length;
@@ -11534,7 +11715,7 @@ function pickRemote(name, enter = true) {
   state.remote = name;
   $('#remote').value = name;
   state.hits = [];
-  state.selected.clear();
+  picksNew();
   state.resultNote = '';
   state.lastQuery = '';
   state.lists = [];
@@ -11552,47 +11733,124 @@ $('#results').addEventListener('scroll', scheduleRows, { passive: true });
 $('#results').addEventListener('blur', endTypeAhead);
 window.addEventListener('resize', scheduleRows);
 
-$('#rows').addEventListener('mousedown', (ev) => {
-  const i = rowIndex(ev);
-  if (i < 0 || ev.button === 3 || ev.button === 4) return; // the side buttons are Back and Forward
-  ev.preventDefault();
+// ---- the mouse on Browse's list (SELECTION.md 3.3) ----------------------------------------
+
+// A left press's row and the picks before it, so a double-click's second press can put them back.
+let pressBefore = null;
+
+// The first 8 px under the last row count as that row for the left button (decision 4): a slight
+// miss below a box ticks it rather than unselecting. Only while the blank part is taller than that.
+const UNDER_LAST = 8;
+
+// The row a press below the rows counts as (the last), else -1.
+function underLastRow(ev) {
+  const list = $('#results');
+  const n = state.hits.length;
+  if (!n) return -1;
+  const below = ev.clientY - list.getBoundingClientRect().top - list.clientTop + list.scrollTop - n * ROW;
+  const blank = list.clientHeight - (n * ROW - list.scrollTop);
+  return below >= 0 && below < UNDER_LAST && blank > UNDER_LAST ? n - 1 : -1;
+}
+
+// Whether a point's x is over row i's tick strip.
+function inStrip(x, i) {
+  const t = document.querySelector(`#rows .row[data-i="${i}"] .tick`);
+  if (!t) return false;
+  const r = t.getBoundingClientRect();
+  return x >= r.left && x < r.right;
+}
+
+// A left or right press on row i; `strip`: on its tick strip.
+// - Right: as in Explorer, a row outside the picks becomes the pick; inside, they stay (chunk 1b
+//   keeps the ticks while ticking).
+// - Left on the strip: a tick, which starts the ticking state; with Shift, the range from the anchor.
+// - Left anywhere while ticking: the row added or removed (with Shift, the range).
+// - Else Explorer's: the row alone, Ctrl adds or removes it, Shift picks the range (Ctrl+Shift adds
+//   it).
+// - A double-click (the second press) opens the row: a folder or server opens, a file plays or
+//   previews, anything else downloads alone. While ticking, or with two or more picked, the first
+//   press's change is put back first, so it never drops picks. On the strip it is two ticks.
+function rowPress(ev, i, strip) {
+  const h = state.hits[i];
+  $('#results').focus();
   if (ev.button === 2) {
-    // As in Explorer: a row outside the selection becomes the selection; inside, it stays.
-    $('#results').focus();
-    if (state.selected.has(i)) setCursor(i, { keep: true });
+    pressBefore = null;
+    if (isPicked(i)) setCursor(i, { keep: true });
     else setCursor(i);
     return;
   }
-  const go = ev.target.closest('[data-go]');
-  if (go && ev.button === 0) { openHitFolder(state.hits[Number(go.dataset.go)]); return; }
-  $('#results').focus();
-  const onBox = ev.target.matches('input[type=checkbox]');
-  // A double-click: every press draws the rows anew, so the browser's own dblclick event never
-  // reaches a row; the second press's click count says it instead. A folder opens (Browse), a
-  // file downloads.
-  if (ev.detail === 2 && ev.button === 0 && !onBox && !ev.shiftKey && !ev.ctrlKey) {
-    const h = state.hits[i];
+  const tick = strip && !h.server; // a server row can't be ticked: its strip is the row's
+  // Every press draws the rows anew, so the browser's own dblclick event never reaches a row; the
+  // second press's click count says it instead.
+  // Only a pair of presses on the same row of the same list, both off the strip, is a double-click:
+  // one that starts on the strip, on another row or on a list since replaced is two presses.
+  const before = pressBefore;
+  if (ev.detail === 2 && !tick && !ev.shiftKey && !ev.ctrlKey && before && before.i === i && !before.strip
+    && before.hits === state.hits && before.key === keyOf(i)) {
+    pressBefore = null;
+    if (before.picks.ticking || before.count >= 2) {
+      pickRestore(before.picks);
+      state.cursor = i;
+      renderRows();
+    }
     if (h.dir || h.server) openRow(h);
     else if (!openFile(h)) download([h]);
     return;
   }
-  setCursor(i, { extend: ev.shiftKey, toggle: onBox || ev.ctrlKey });
+  pressBefore = { i, key: keyOf(i), strip: tick, hits: state.hits, picks: picksNow(), count: pickCount() };
+  if (!(ev.shiftKey && pickRange(i, { tick, add: ev.ctrlKey }))) {
+    if (tick || state.picks.ticking) pickToggle(i, { tick });
+    else if (ev.ctrlKey) pickToggle(i);
+    else pickOnly(i);
+  }
+  keepInView(i);
+  renderRows();
+}
+
+$('#rows').addEventListener('mousedown', (ev) => {
+  const i = rowIndex(ev);
+  if (i < 0 || ev.button === 3 || ev.button === 4) return; // the side buttons are Back and Forward
+  ev.preventDefault(); // also keeps the middle button's scrolling from starting
+  if (ev.button === 1) return; // a middle press changes nothing: the wheel's slip (3.15 item 1)
+  const go = ev.target.closest('[data-go]');
+  if (go && ev.button === 0) { openHitFolder(state.hits[Number(go.dataset.go)]); return; }
+  rowPress(ev, i, !!ev.target.closest('.tick'));
 });
 // A press on the list's blank part (below the rows, an empty folder's), as in Explorer: a left or
 // right click picks nothing (the right one's menu is the open folder's), the keyboard's place
-// staying; with Ctrl or Shift nothing changes. Not on the scroll bar, nor on a button there.
+// staying, also while ticking (decision 4; what it took is kept for Undo); with Ctrl or Shift nothing
+// changes. A left press in the first 8 px under the last row is that row's. Not on the scroll bar,
+// nor on a button there; the middle button does nothing.
 $('#results').addEventListener('mousedown', (ev) => {
   if ((ev.button !== 0 && ev.button !== 2) || ev.target.closest('.row, button') || onScrollBar(ev)) return;
   ev.preventDefault();
+  const last = ev.button === 0 ? underLastRow(ev) : -1;
+  if (last >= 0) {
+    rowPress(ev, last, inStrip(ev.clientX, last));
+    return;
+  }
   $('#results').focus();
-  if (!ev.ctrlKey && !ev.shiftKey) pickNothing();
+  pressBefore = null;
+  if (ev.ctrlKey || ev.shiftKey) return;
+  pickClear('blank');
+  renderRows();
 });
 
-// Unticked: nothing picked, as a click on the list's blank part.
+// Select all by its box (Tab to it, Space): every row but server rows, ticked (the ticking state);
+// unticked, nothing picked, as a click on the list's blank part.
 $('#select-all').addEventListener('change', (ev) => {
-  state.selected.clear();
-  if (ev.target.checked) state.hits.forEach((h, i) => { if (!h.server) state.selected.add(i); });
-  state.cursorPicks = ev.target.checked;
+  if (ev.target.checked) pickAll();
+  else pickClear('all');
+  renderRows();
+});
+// Its strip, the header's left part (SELECTION.md 3.5): a press there ticks or unticks all. It takes
+// no focus, so the keys go on in the list (3.15 item 2).
+$('#select-all-strip').addEventListener('mousedown', (ev) => {
+  if (ev.button !== 0) return;
+  ev.preventDefault();
+  $('#results').focus();
+  if ($('#select-all').checked) pickClear('all');
+  else pickAll();
   renderRows();
 });
 
@@ -11690,7 +11948,7 @@ $('#results').addEventListener('keydown', (ev) => {
     if (state.cursor >= 0) setCursor(state.cursor, { toggle: true });
   } else if (ev.key === 'a' && ev.ctrlKey) {
     ev.preventDefault();
-    state.hits.forEach((_, i) => state.selected.add(i));
+    picksSet(new Set(state.hits.map(rowKey))); // every row (chunk 1b makes it Select all's)
     renderRows();
   } else if ((ev.key === 'F10' && ev.shiftKey) || ev.key === 'ContextMenu') {
     ev.preventDefault();

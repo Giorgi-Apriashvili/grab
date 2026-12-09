@@ -121,7 +121,8 @@
 
   <main class="results-wrap">
     <div class="results-head row">
-      <input id="select-all" type="checkbox" title="Select all" aria-label="Select all">
+      <!-- Select all's tick strip (SELECTION.md 3.5): a press anywhere on the header's left part. -->
+      <span id="select-all-strip" class="tick" title="Select all (Ctrl+A)"><input id="select-all" type="checkbox" aria-label="Select all"></span>
       <button type="button" class="sort name" data-sort="name" title="Sort by name">Name</button>
       <button type="button" class="sort size" data-sort="size" title="Sort files by size; folders follow them in the earlier order">Size</button>
       <button type="button" class="sort modified" data-sort="modified" title="Sort by date modified">Modified</button>
@@ -136,7 +137,8 @@
   </main>
 
   <footer class="bar action">
-    <span id="summary" class="muted"></span>
+    <!-- The list's note ("2 folders, 38 files") and what is selected: an accent tag while ticking. -->
+    <span id="summary" class="muted"><span id="summary-note"></span><span id="sel-count"></span></span>
     <!-- What grab is doing while it takes a while: a progress bar and the message. -->
     <span id="activity" class="activity" role="status" hidden>
       <span class="act-bar"><span id="act-fill" class="act-fill"></span></span>

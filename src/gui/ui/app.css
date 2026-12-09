@@ -165,8 +165,22 @@ button.dest-tag:hover:not(:disabled) { background: color-mix(in srgb, var(--acce
   .dest.tagged input { width: 170px; }
   .action.busy .dest.tagged input { width: 130px; }
 }
-/* the results' summary: cut short in a narrow window rather than wrapping the bar */
-#summary { flex: 0 1 auto; min-width: 70px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* the results' summary: cut short in a narrow window rather than wrapping the bar. The list's note
+   gives way first, so the count (the ticking state's tag) stays whole; `pre` keeps the space after
+   the note's dot, which a flex item would drop. */
+#summary { display: flex; align-items: center; flex: 0 1 auto; min-width: 70px; overflow: hidden; white-space: nowrap; }
+#summary-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+#sel-count { flex: none; }
+/* The ticking state's second cue (SELECTION.md 3.7): the count as an accent tag. */
+#sel-count.ticking {
+  padding: 0 7px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent-hover);
+  font-size: 12px;
+  font-weight: 600;
+}
 /* The rows' source gives way first in a narrow window, then the summary; the buttons never. */
 .action .browse-status, .action .list-status { flex: 0 100 auto; }
 .action > button { flex: none; }
@@ -338,6 +352,25 @@ button.primary.danger:hover:not(:disabled) { background: color-mix(in srgb, var(
    only its frame, while the list has the focus. */
 #rows .row.cursor.unpicked { box-shadow: none; }
 .results:focus #rows .row.cursor.unpicked { box-shadow: inset 0 0 0 1px var(--sel-line); }
+/* The tick strip (SELECTION.md 3.5): the row's first cell stretched into its padding and the gap,
+   from the row's left edge to where the name's icon starts, at full row height (44 x 32 px); a
+   press anywhere on it ticks. The box (16 px) stays where the 22 px column had it and takes no
+   pointer: the row's press decides. The header's Select all has the same strip. */
+.row .tick {
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0 -10px -1px -12px;
+  padding: 0 10px 1px 12px;
+}
+.row .tick input { width: 16px; height: 16px; margin: 0; pointer-events: none; }
+/* The ticking state's first cue (3.7): every box outlined thinly. Where a press would tick (the
+   strip, or anywhere on the row while ticking) the box gets a thicker ring, so the two don't merge. */
+#results.ticking #rows .tick input:not(:disabled) { outline: 1px solid var(--accent); outline-offset: 1px; }
+#rows .row .tick:hover input:not(:disabled),
+#results.ticking #rows .row:hover .tick input:not(:disabled),
+.results-head .tick:hover input:not(:disabled) { outline: 2px solid var(--accent); outline-offset: 1px; }
 .name, .dir, .modified { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* A right-to-left name keeps to its own box: it can't reorder what's around it (review G51). */
 .name, .dir, .dl-text, .dl-dest, .c-msg, #viewer-name { unicode-bidi: isolate; }

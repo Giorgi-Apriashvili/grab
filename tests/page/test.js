@@ -13,7 +13,9 @@
 // Save to field and sent, chunk 2b; a click on Browse's blank part picking nothing, as in Explorer;
 // the queue's end in the window: the Downloads head's choice, the countdown and Keep the PC awake,
 // AFTER-DOWNLOAD.md chunk 4b; When done per download: the rows' submenu, the Move on the row and its
-// question, chunk 7b; the message strips' ×), run in headless Edge by run_page_test.ps1.
+// question, chunk 7b; the message strips' ×; Browse's selection by key, the tick strip and the
+// ticking state, SELECTION.md chunk 1a, with its case table), run in headless Edge by
+// run_page_test.ps1.
 const out = [];
 window.pageTestOut = out; // read by run_page_test.ps1 when test.js never finishes, to name where it stopped
 let failed = 0;
@@ -30,6 +32,15 @@ send = (m) => sent.push(m);
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const frame = () => new Promise((r) => requestAnimationFrame(() => r()));
+
+// Browse's picks as a check sets them (SELECTION.md 3.16): rows by index, in Explorer's state (as
+// if picked with Ctrl) unless `ticking`; the anchor on the last of them. `pickedNow()`: the ticked
+// rows' indexes, in the list's order.
+const setPicks = (idx, ticking = false) => {
+  const keys = new Set(idx.map((i) => rowKey(state.hits[i])));
+  picksSet(keys, { ticking, anchor: idx.length ? rowKey(state.hits[idx[idx.length - 1]]) : state.picks.anchor });
+};
+const pickedNow = () => state.hits.flatMap((h, i) => (state.picks.keys.has(rowKey(h)) ? [i] : []));
 
 (async () => {
 try {
@@ -2274,7 +2285,7 @@ try {
       crumbs: [{ name: 'srv', path: '/srv' }] });
     state.hits = [{ name: 'tv', path: '/srv/tv', dir: true, remote: 'Main' }, { name: 'a.txt', path: '/srv/a.txt', remote: 'Main', size: 3 }];
     const pick = (i) => {
-      state.selected = new Set([i]);
+      setPicks([i]);
       state.cursor = i;
     };
     const entries = () => resultMenu().filter((m) => m.label && m.label.startsWith('Upload')).map((m) => m.label);
@@ -2289,7 +2300,7 @@ try {
     // the list has no empty part to right-click).
     pick(1);
     check('up: a file row: the open folder\'s', entries(), ['Upload files to srv…', 'Upload folder to srv…']);
-    state.selected = new Set([0, 1]);
+    setPicks([0, 1]);
     check('up: several rows: the open folder\'s', entries(), ['Upload files to srv…', 'Upload folder to srv…']);
     pick(1);
     sent.length = 0;
@@ -2300,7 +2311,7 @@ try {
     // Shift+F10 or the menu key with no row under the cursor (an empty folder): the open folder's menu.
     const hitsWas = state.hits;
     state.hits = [];
-    state.selected = new Set();
+    setPicks([]);
     state.cursor = -1;
     $('#results').dispatchEvent(new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true }));
     check('up: Shift+F10 in an empty folder opens its menu', [$('#menu').hidden,
@@ -2629,7 +2640,7 @@ try {
 
     Object.assign(b, browseWas);
     state.hits = [];
-    state.selected = new Set();
+    setPicks([]);
     state.remotes = remotesWas;
     state.remote = remoteWas;
     clearSel();
@@ -4299,7 +4310,7 @@ try {
     state.hits = [{ name: 'a.mkv', path: '/srv/a.mkv', size: 1572864, modified: t, remote: 'Main' },
       { name: 'sub', path: '/srv/sub', dir: true, items: 3, modified: t, remote: 'Main' }];
     state.resultNote = '1 folder, 1 file';
-    state.selected = new Set([0]);
+    setPicks([0]);
     state.cursor = 0;
     const rowCells = () => {
       const r = $('#rows .row[data-i="0"]');
@@ -4630,7 +4641,7 @@ try {
     state.remotes = remotesWas;
     state.remote = remoteWas;
     state.resultNote = '';
-    state.selected = new Set();
+    setPicks([]);
     state.cursor = -1;
     renderRows();
     renderBrowseBar();
@@ -5236,7 +5247,7 @@ try {
     };
     state.remotes = [{ name: 'Main', host: 'h', user: 'u' }];
     state.remote = 'Main';
-    state.selected = new Set();
+    setPicks([]);
     state.cursor = -1;
     reset();
     // A drag made by a page has no entries behind its files; Explorer's files and folders have.
@@ -5630,7 +5641,7 @@ try {
     const labels = (items) => items.map((m) => (m === '-' ? '-' : m.heading ? `# ${m.heading}` : `${m.label}${m.disabled ? ' (off)' : ''}`));
     const entry = (items, label) => items.find((m) => m.label === label);
     const pick = (...i) => {
-      state.selected = new Set(i);
+      setPicks(i);
       state.cursor = i[0];
       renderRows();
     };
@@ -5640,7 +5651,7 @@ try {
       Object.assign(b, { server, path: '/srv', top: false, under: null, loading: false, error: '', uploadable: true, severalRoots: false,
         crumbs: [{ name: 'srv', path: '/srv' }], items: items.map((it) => ({ ...it, remote: server })), pendingSelect: null });
       state.hits = b.items.slice();
-      state.selected = new Set();
+      setPicks([]);
       state.cursor = 0;
       renderRows();
     };
@@ -6249,7 +6260,7 @@ try {
     state.remotes = remotesWas;
     state.remote = remoteWas;
     state.results = [];
-    state.selected = new Set();
+    setPicks([]);
     state.cursor = -1;
     renderRows();
   }
@@ -6295,14 +6306,14 @@ try {
         typed: null, crumbs: path.split('/').filter(Boolean).map((n, i, a) => ({ name: n, path: `/${a.slice(0, i + 1).join('/')}` })),
         items: items.map((it) => ({ ...it, remote: server })), pendingSelect: null, ...more });
       state.hits = b.items.slice();
-      state.selected = new Set();
+      setPicks([]);
       state.cursor = 0;
       state.flash = null; // an earlier test's note in the footer
       renderRows();
       renderBrowseBar();
     };
     const pick = (i) => {
-      state.selected = new Set([i]);
+      setPicks([i]);
       state.cursor = i;
       renderRows();
     };
@@ -6485,7 +6496,7 @@ try {
     check('pins: ... it sends pinsAdd for that row', lastOf('pinsAdd'), { type: 'pinsAdd', server: 'Main', path: '/srv/movies' });
     pick(2);
     check('pins: a file row: no Quick access', labels(resultMenu()).filter((l) => l.includes('Quick access')), []);
-    state.selected = new Set([0, 1]);
+    setPicks([0, 1]);
     check('pins: several rows: none', labels(resultMenu()).filter((l) => l.includes('Quick access')), []);
     reset('', '', { top: true });
     state.hits = [{ name: 'Main', path: '', dir: true, server: 'Main', remote: 'Main' }];
@@ -7210,7 +7221,7 @@ try {
     state.hits = hitsWas;
     state.remotes = remotesWas;
     state.remote = remoteWas;
-    state.selected = new Set();
+    setPicks([]);
     state.cursor = -1;
     renderRows();
     renderBrowseBar();
@@ -7375,13 +7386,13 @@ try {
         typed: null, crumbs: path.split('/').filter(Boolean).map((n, i, a) => ({ name: n, path: a.slice(0, i + 1).join('/') })),
         items: items.map((it) => ({ ...it, remote: server })), pendingSelect: null, ...more });
       state.hits = b.items.slice();
-      state.selected = new Set();
+      setPicks([]);
       state.cursor = 0;
       renderRows();
       renderBrowseBar();
     };
     const pick = (i) => {
-      state.selected = new Set([i]);
+      setPicks([i]);
       state.cursor = i;
       renderRows();
     };
@@ -7425,7 +7436,7 @@ try {
     takeSaveTo({ servers: tvRule() });
     pick(2);
     const fileRow = ruled(resultMenu());
-    state.selected = new Set([0, 1]);
+    setPicks([0, 1]);
     check('save-to: none on a file row or on several rows', [fileRow, ruled(resultMenu())], [[], []]);
     // Server rows, root rows of several, the login folder '~', '/', and the login folder spelled from '/'.
     reset('', '', { top: true });
@@ -7894,7 +7905,7 @@ try {
     state.hits = hitsWas;
     state.remotes = remotesWas;
     state.remote = remoteWas;
-    state.selected = new Set();
+    setPicks([]);
     state.cursor = -1;
     renderRows();
     renderBrowseBar();
@@ -7939,13 +7950,13 @@ try {
         typed: null, crumbs: path.split('/').filter(Boolean).map((n, i, a) => ({ name: n, path: a.slice(0, i + 1).join('/') })),
         items: items.map((it) => ({ ...it, remote: server })), pendingSelect: null, ...more });
       state.hits = b.items.slice();
-      state.selected = new Set();
+      setPicks([]);
       state.cursor = -1;
       renderRows();
       renderBrowseBar();
     };
     const pick = (...idx) => {
-      state.selected = new Set(idx);
+      setPicks(idx);
       state.cursor = idx.length ? idx[0] : -1;
       renderRows();
     };
@@ -8033,7 +8044,7 @@ try {
     b.under = { query: 'x', path: '', all: true, whole: true, name: 'All servers' };
     state.hits = [{ name: 'x.mkv', path: 'downloads/tv/Show/x.mkv', remote: 'Main', size: 1 }, { name: 'y.mkv', path: 'downloads/anime/y.mkv', remote: 'Main', size: 1 },
       { name: 'z.mkv', path: 'downloads/tv/Show/z.mkv', remote: 'Main2', size: 1 }];
-    state.selected = new Set();
+    setPicks([]);
     state.cursor = -1;
     renderRows();
     const noneHit = field();
@@ -8313,7 +8324,7 @@ try {
     // 10 000 picks under a rule (Ctrl+A over a search's results): the field follows at once.
     b.under = { query: 'e', path: 'downloads/tv', all: false, whole: false, name: 'tv' };
     state.hits = Array.from({ length: 10000 }, (_, i) => ({ name: `e${i}.mkv`, path: `downloads/tv/S${i % 100}/e${i}.mkv`, remote: 'Main', size: 1 }));
-    state.selected = new Set(state.hits.keys());
+    setPicks([...state.hits.keys()]);
     let t0 = performance.now();
     renderSummary();
     const cold = performance.now() - t0;
@@ -8335,7 +8346,7 @@ try {
     state.hits = hitsWas;
     state.remotes = remotesWas;
     state.remote = remoteWas;
-    state.selected = new Set();
+    setPicks([]);
     state.cursor = -1;
     $('#results').focus();
     renderRows();
@@ -8381,10 +8392,10 @@ try {
     const row = (i, mods) => pressAt(box().left + 120, rowY(i), mods);
     const blankY = () => box().top + list.clientTop + state.hits.length * ROW - list.scrollTop + 12;
     const blank = (mods) => pressAt(box().left + 120, blankY(), mods);
-    const now = () => ({ sel: [...state.selected].sort((x, y) => x - y), cursor: state.cursor, picks: selectedHits().map((h) => h.name),
+    const now = () => ({ sel: pickedNow(), cursor: state.cursor, picks: selectedHits().map((h) => h.name),
       selected: $('#summary').textContent.includes('selected'), download: [$('#download').disabled, $('#download').textContent],
       dest: $('#dest').value, rule: !$('#dest-rule').hidden });
-    const sel = () => [...state.selected].sort((x, y) => x - y);
+    const sel = () => pickedNow();
     const cursorRow = () => document.querySelector('#rows .row.cursor');
     const unpicked = () => !!cursorRow() && cursorRow().classList.contains('unpicked');
     const bar = (el) => !!el && getComputedStyle(el).boxShadow.includes('2px 0px 0px');
@@ -8651,9 +8662,443 @@ try {
     state.filters = filtersWas;
     $('#query').value = queryWas;
     takeSaveTo({ servers: saveToWas });
-    state.selected = new Set();
+    setPicks([]);
     state.cursor = -1;
     state.cursorPicks = true;
+    renderRows();
+    renderBrowseBar();
+    sent.length = 0;
+  }
+
+  // ---- selection (SELECTION.md 3.16): the behaviour table's rows as data -------------------------
+  // tests/page/selection-cases.json (window.SELECTION_CASES, from run_page_test.ps1): each row set up,
+  // pressed with synthetic events at its named point (and again in search results, which keep the
+  // same rules), and its result read; run_page_test.ps1 replays every row with real input through
+  // `selTest` once this file is done. Then the tick strip's size and place, the ticking state's two
+  // cues, Select all's strip and its words, the 8 px under the last row, and timings on 10,000 rows.
+  {
+    const SEL = window.SELECTION_CASES || { rows: [], servers: [], cases: [] };
+    const b = state.browse;
+    const browseWas = { ...b };
+    const hitsWas = state.hits;
+    const remotesWas = state.remotes;
+    const remoteWas = state.remote;
+    const destinationsWas = { ...state.destinations };
+    const sortWas = state.sort;
+    const filtersWas = state.filters;
+    const saveToWas = state.saveTo;
+    const navWas = state.nav;
+    state.nav = { back: [], fwd: [], cur: null }; // a folder opened here goes into a history of its own
+    const pathsWas = { ...state.browsePaths };
+    const lastWas = lastDownload;
+    const L = $('#results');
+    const dir = '/tmp/grab-sel-t';
+    const row = (i) => document.querySelector(`#rows .row[data-i="${i}"]`);
+    const rect = (el) => el.getBoundingClientRect();
+    const mid = (r) => [r.left + r.width / 2, r.top + r.height / 2];
+    const opening = ['browse', 'enqueue', 'play'];
+    const listOf = (kind) => {
+      if (kind === 'allServers') {
+        return state.remotes.map((r, i) => ({ name: r.name, path: '', dir: true, server: r.name, remote: r.name, info: `${r.user}@${r.host}`, ord: i }));
+      }
+      // Search results: the same rows, one folder down, so the Folder column has its link.
+      const at = kind === 'results' ? `${dir}/sub` : dir;
+      return SEL.rows.map((r, i) => ({ name: r.name, path: `${at}/${r.name}`, dir: !!r.dir, ...(r.size == null ? {} : { size: r.size }),
+        modified: 1764500000 + i * 3600, remote: 'Main', ord: i }));
+    };
+    // A case's named point (selection-cases.json's "about"), from the elements' rectangles.
+    const pointOf = (a) => {
+      if (a.at === 'header-strip') {
+        const s = rect($('#select-all-strip'));
+        return [s.left + 5, s.top + s.height / 2];
+      }
+      const n = state.hits.length;
+      const last = () => rect(row(n - 1));
+      if (a.at === 'under-last+4') return [mid(rect(row(n - 1).querySelector('.tick input')))[0], last().bottom + 4];
+      if (a.at === 'blank+40') return [last().left + 120, last().bottom + 40];
+      if (a.at === 'scrollbar') {
+        const r = rect(L);
+        return [r.left + L.clientLeft + L.clientWidth + (L.offsetWidth - L.clientWidth - 2 * L.clientLeft) / 2, last().bottom + 40];
+      }
+      const el = row(a.row);
+      const r = rect(el);
+      const box = rect(el.querySelector('.tick input'));
+      const [bx, by] = mid(box);
+      const cy = r.top + r.height / 2;
+      const points = {
+        box: () => [bx, by],
+        'box+2x': () => [box.right + 2, by],
+        'box-2y': () => [bx, box.top - 2],
+        'box-2x': () => [box.left - 2, by],
+        'box+2y': () => [bx, box.bottom + 2],
+        'strip-left': () => [r.left + 1, cy],
+        'strip-right': () => [rect(el.querySelector('.tick')).right - 1, cy],
+        'strip-top': () => [bx, r.top + 1],
+        'strip-bottom': () => [bx, r.top + 30],
+        name: () => [rect(el.querySelector('.name')).left + 40, cy],
+        size: () => mid(rect(el.querySelector('.size'))),
+        date: () => mid(rect(el.querySelector('.modified'))),
+        go: () => mid(rect(el.querySelector('.go'))),
+      };
+      if (!points[a.at]) throw new Error(`no point "${a.at}"`);
+      return points[a.at]();
+    };
+    const presses = (c) => (Array.isArray(c.act) ? c.act : [c.act]).map((a) => {
+      const [x, y] = pointOf(a);
+      return { x, y, button: a.button || 'left', mods: a.mods || [], count: a.count || 1, first: a.second ? 2 : 1 };
+    });
+    // A press as the mouse makes it, on whatever is at that point (the rows are drawn anew on each).
+    // `first` 2: only a double-click's second press.
+    const press = ({ x, y, button, mods, count, first = 1 }) => {
+      const which = { left: 0, middle: 1, right: 2 }[button];
+      for (let d = first; d <= count; ++d) {
+        const at = { bubbles: true, cancelable: true, view: window, button: which, detail: d, clientX: x, clientY: y,
+          ctrlKey: mods.includes('ctrl'), shiftKey: mods.includes('shift') };
+        document.elementFromPoint(x, y).dispatchEvent(new MouseEvent('mousedown', at));
+        const up = document.elementFromPoint(x, y);
+        up.dispatchEvent(new MouseEvent('mouseup', at));
+        up.dispatchEvent(new MouseEvent(which === 0 ? 'click' : which === 2 ? 'contextmenu' : 'auxclick', at));
+      }
+    };
+    const caseOf = (id) => SEL.cases.find((c) => c.id === id);
+    // Whether each of the case's points is on the list or its header (so a "nothing changes" row
+    // can't pass by missing them): set by setup, read by the verdict.
+    let landed = [];
+    // The case's list and picks, as its "before" says; returns its presses.
+    const setup = (id, kind) => {
+      const c = caseOf(id);
+      if (!c) throw new Error(`no case ${id}`);
+      kind = kind || c.list;
+      if (viewer.open) closeViewer();
+      closeMenu();
+      if (modal) closeModal(false);
+      state.remotes = SEL.servers.map((name) => ({ name, host: 'h', user: 'u' }));
+      state.remote = 'Main';
+      state.destinations = { Main: 'C:\\Downloads' };
+      state.sort = { key: '', dir: 'asc', then: null };
+      state.filters = { kinds: new Set(), min: null, max: null, minText: '', maxText: '' };
+      takeSaveTo({ servers: {} });
+      $('#query').value = '';
+      L.scrollTop = 0;
+      const folder = { inited: true, server: 'Main', path: dir, top: false, loading: false, error: '', uploadable: true, severalRoots: false,
+        typed: null, crumbs: [{ name: 'tmp', path: '/tmp' }, { name: 'grab-sel-t', path: dir }], pendingSelect: null };
+      if (kind === 'results') {
+        Object.assign(b, folder, { items: listOf('folder'), under: { query: 'x', path: dir, all: false, whole: false, name: 'grab-sel-t' } });
+        state.searchId += 1;
+        onSearchResult({ type: 'searchResult', id: state.searchId, hits: listOf('results'), lists: [], elapsedMs: 5 });
+      } else if (kind === 'allServers') {
+        Object.assign(b, { server: '', path: '', top: true, crumbs: [], under: null, error: '', loading: false, uploadable: false, items: listOf(kind) });
+        showFolder();
+      } else {
+        Object.assign(b, folder, { under: null, items: listOf(kind) });
+        showFolder();
+      }
+      renderBrowseBar();
+      const be = c.before || {};
+      if (!be.fresh) {
+        const picks = be.picks || [];
+        setPicks(picks, !!be.ticking);
+        if (be.anchor != null) state.picks.anchor = rowKey(state.hits[be.anchor]);
+        state.cursor = be.cursor ?? (picks.length ? picks[picks.length - 1] : 0);
+        state.cursorPicks = true;
+      }
+      state.picks.dropped = null;
+      pressBefore = null;
+      renderRows();
+      if (document.activeElement) document.activeElement.blur();
+      sent.length = 0;
+      const ps = presses(c);
+      landed = ps.map(({ x, y }) => { const el = document.elementFromPoint(x, y); return !!(el && el.closest('#results, .results-head')); });
+      return ps;
+    };
+    // What the case's "after" says, beside what is there now: the picks (as Download and the menus
+    // take them), the state, the rows drawn picked and their boxes, the two cues, the footer's count
+    // and Download's word, what the drop kept for Undo, the messages that open or download, the viewer.
+    const result = (c) => {
+      const a = c.after;
+      const sel = [...document.querySelectorAll('#rows .row')];
+      const opened = sent.filter((m) => opening.includes(m.type));
+      const dropped = state.picks.dropped;
+      const n = a.picks.filter((i) => !state.hits[i].server).length;
+      const got = {
+        picks: pickIndexes(), ticking: state.picks.ticking,
+        rows: sel.filter((r) => r.classList.contains('sel')).map((r) => Number(r.dataset.i)),
+        boxes: sel.filter((r) => r.querySelector('.tick input').checked).map((r) => Number(r.dataset.i)),
+        cue: L.classList.contains('ticking'), tag: $('#sel-count').classList.contains('ticking'),
+        count: $('#sel-count').textContent.split(' ')[0], download: $('#download').textContent,
+        undo: dropped ? state.hits.flatMap((h, i) => (dropped.keys.has(rowKey(h)) ? [i] : [])) : null,
+        sent: opened.map((m) => m.type), viewer: viewer.open ? state.hits.indexOf(viewer.list[viewer.index]) : null,
+        landed: landed.every(Boolean),
+      };
+      const want = {
+        picks: a.picks, ticking: a.ticking, rows: a.picks, boxes: a.picks, cue: a.ticking, tag: a.ticking,
+        count: a.picks.length ? String(a.picks.length) : '', download: n > 1 ? `Download ${n}` : 'Download',
+        undo: a.undo || null, sent: a.sent || [], viewer: a.viewer ?? null, landed: true,
+      };
+      if ('cursor' in a) {
+        got.cursor = state.cursor;
+        want.cursor = a.cursor;
+      }
+      if (a.focus) {
+        got.focus = document.activeElement === L ? 'list' : (document.activeElement && document.activeElement.id) || 'none';
+        want.focus = a.focus;
+      }
+      if (a.queued) {
+        got.queued = opened.filter((m) => m.type === 'enqueue').flatMap((m) => m.groups.flatMap((g) => g.items.map((it) => it.name)));
+        want.queued = a.queued;
+      }
+      return { got, want };
+    };
+    const nameOf = (c, how) => `selection${how ? ` ${how}` : ''}: ${c.id}${c.note ? ` (${c.note})` : ''}`;
+    // For run_page_test.ps1's real-input pass, once this file is done (SELECTION.md 3.16).
+    window.selTest = {
+      ids: () => SEL.cases.map((c) => c.id),
+      // The page as the pass needs it: Browse with the room the list's rows and 48 px under them need.
+      prepare() {
+        const done = $('#test-out');
+        if (done) done.hidden = true;
+        if (settings.open) closeSettings();
+        $('#downloads').style.width = '';
+        state.queue = [];
+        renderQueue();
+        return L.clientHeight;
+      },
+      setup: (id) => setup(id),
+      point: (a) => pointOf(a),
+      verdict(id, how) {
+        const c = caseOf(id);
+        const { got, want } = result(c);
+        const ok = JSON.stringify(got) === JSON.stringify(want);
+        return `${ok ? 'PASS' : 'FAIL'} ${nameOf(c, how)}${ok ? '' : `: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`}`;
+      },
+      // A box's outline as drawn now (row i, or -1 for Select all's): the cues and the hover look.
+      outline(i) {
+        const s = getComputedStyle(i < 0 ? $('#select-all') : row(i).querySelector('.tick input'));
+        return s.outlineStyle === 'none' ? 'none' : `${s.outlineStyle} ${s.outlineWidth}`;
+      },
+      cursor: () => state.cursor,
+    };
+
+    check('selection: the case table is loaded, with the rows this chunk builds', [SEL.rows.length, SEL.cases.length > 30], [10, true]);
+    for (const c of SEL.cases) {
+      for (const kind of c.list === 'folder' ? ['folder', 'results'] : [c.list]) {
+        let got;
+        let want;
+        try {
+          setup(c.id, kind).forEach(press);
+          ({ got, want } = result(c));
+        } catch (e) {
+          got = String(e);
+          want = 'no error';
+        }
+        check(nameOf(c, kind === c.list ? '' : 'in search results'), got, want);
+      }
+    }
+
+    // The strip: the row's left 44 x 32 px, from its edge to the name's icon; the box 16 px in it,
+    // where the 22 px column had it; the header's the same. A point 1 px inside each edge is on it;
+    // the name's first pixel and the row under it are not.
+    setup('M1');
+    const r2 = rect(row(2));
+    const strip2 = rect(row(2).querySelector('.tick'));
+    const box2 = rect(row(2).querySelector('.tick input'));
+    const head = rect($('.results-head'));
+    const headStrip = rect($('#select-all-strip'));
+    const rel = (r, o) => [r.left - o.left, r.top - o.top, r.width, r.height].map((v) => Math.round(v));
+    const [bx, by] = mid(box2);
+    const on = (x, y) => !!document.elementFromPoint(x, y).closest('#rows .row[data-i="2"] .tick');
+    check('selection: the tick strip is a row\'s left 44 x 32 px, to the name\'s icon; its box 16 px where the column had it; Select all\'s strip the same in the header',
+      [rel(strip2, r2), rel(box2, r2), Math.round(rect(row(2).querySelector('.name')).left - r2.left), rel(headStrip, head), rel(rect($('#select-all')), head)],
+      [[0, 0, 44, 32], [15, 8, 16, 16], 44, [0, 0, 44, 32], [15, 8, 16, 16]]);
+    check('selection: ... 1 px inside each of its edges is on it; the name\'s first pixel and the row below are not',
+      [on(r2.left + 1, by), on(strip2.right - 1, by), on(bx, r2.top + 1), on(bx, r2.bottom - 1), on(r2.left + 44, by), on(bx, r2.bottom)],
+      [true, true, true, true, false, false]);
+
+    // The ticking state's two cues: every box outlined thinly in the accent, the count an accent tag
+    // with its title. Picks made by clicks (Explorer's state) show neither.
+    const accentHover = (() => {
+      const probe = document.createElement('span');
+      probe.style.color = 'var(--accent-hover)';
+      document.body.append(probe);
+      const c = getComputedStyle(probe).color;
+      probe.remove();
+      return c;
+    })();
+    const tagLook = () => {
+      const s = getComputedStyle($('#sel-count'));
+      return [s.borderTopStyle, s.color === accentHover, $('#sel-count').title];
+    };
+    setup('M1');
+    const tickingLook = [selTest.outline(0), selTest.outline(3), selTest.outline(-1), tagLook()];
+    setup('M11');
+    const explorerLook = [selTest.outline(0), selTest.outline(2), tagLook()];
+    check('selection: while ticking every row\'s box has a thin accent outline and the count is an accent tag with its title; picks made by clicks show neither',
+      [tickingLook, explorerLook],
+      [['solid 1px', 'solid 1px', 'none', ['solid', true, 'Selecting: a click on a row adds or removes it.']], ['none', 'none', ['none', false, '']]]);
+    // In a narrow window the list's note gives way and the tag stays whole (it was cut to
+    // "3 selecte..." at 760 DIP): the note is cut short, the tag ends inside the summary.
+    setup('M1');
+    const noteWas = state.resultNote;
+    state.resultNote = '3 folders, 33 files, listed from the server';
+    renderSummary();
+    $('#summary').style.width = '160px';
+    const tagBox = rect($('#sel-count'));
+    const noteEl = $('#summary-note');
+    const narrow = [tagBox.right <= rect($('#summary')).right + 0.5, $('#sel-count').scrollWidth <= Math.ceil(tagBox.width),
+      noteEl.scrollWidth > noteEl.clientWidth, noteEl.textContent.endsWith(' · ')];
+    $('#summary').style.width = '';
+    state.resultNote = noteWas;
+    renderSummary();
+    check('selection: in a narrow footer the list\'s note is cut short and the count\'s tag stays whole', narrow, [true, true, true, true]);
+    // Select all's strip: its tooltip says what a press does.
+    setup('M32');
+    const titles = [$('#select-all-strip').title];
+    press(presses(caseOf('M32'))[0]);
+    titles.push($('#select-all-strip').title, $('#select-all').title);
+    check('selection: Select all\'s tooltip is on its strip: "Select all (Ctrl+A)", "Unselect all" once all are ticked', titles,
+      ['Select all (Ctrl+A)', 'Unselect all', '']);
+    // A press right on Select all's box (which takes no pointer) is the strip's, once: all, then none.
+    const onHeadBox = () => {
+      const [x, y] = mid(rect($('#select-all')));
+      press({ x, y, button: 'left', mods: [], count: 1 });
+      return [pickIndexes().length, state.picks.ticking, $('#select-all').checked];
+    };
+    setup('M32');
+    const headBox = [onHeadBox(), onHeadBox()];
+    // A server row (All servers' top) has nothing to tick: a press on its strip picks it as a click.
+    setup('M38');
+    press(presses({ act: { row: 2, at: 'box' } })[0]);
+    const serverStrip = [pickIndexes(), state.picks.ticking];
+    check('selection: a press on Select all\'s box ticks all, the next unticks all (never twice at once); a server row\'s strip picks the server alone, no ticking',
+      [headBox, serverStrip], [[[10, true, true], [0, false, false]], [[2], false]]);
+    // Picks by key: a sort, a search's update and a rename in the results keep the same rows ticked
+    // (and the ticking state); a new list starts in Explorer's state with its first row the pick.
+    setup('M1', 'results');
+    const names = () => pickIndexes().map((i) => state.hits[i].name);
+    clickSort('size');
+    const sorted = [names(), state.picks.ticking];
+    clickSort('size');
+    clickSort('size');
+    onSearchResult({ type: 'searchResult', id: state.searchId, update: true, hits: listOf('results').reverse(), lists: [], elapsedMs: 5 });
+    const updated = [names(), state.picks.ticking];
+    afterChange('Main', [], [[`${dir}/sub/d.bin`, `${dir}/sub/d2.bin`]]);
+    const renamed = [names(), state.picks.ticking];
+    setup('M1');
+    browseTo('Main', `${dir}/alpha`, false);
+    onBrowseResult({ type: 'browseResult', id: b.id, remote: 'Main', path: `${dir}/alpha`, top: false, crumbs: [],
+      items: [{ name: 'x.bin', path: `${dir}/alpha/x.bin`, size: 1 }, { name: 'y.bin', path: `${dir}/alpha/y.bin`, size: 1 }] });
+    const opened = [pickIndexes(), state.picks.keys.size, state.picks.ticking, state.picks.dropped];
+    state.sort = { key: '', dir: 'asc', then: null };
+    check('selection: the picks are kept by row key: a sort, a search\'s update and a rename in the results keep the same rows ticked and the ticking state; a folder opened starts over in Explorer\'s state, its first row the pick',
+      [sorted, updated, renamed, opened],
+      [[['f.bin', 'd.bin', 'beta'], true], [['f.bin', 'd.bin', 'beta'], true], [['f.bin', 'd2.bin', 'beta'], true], [[0], 0, false, null]]);
+
+    // The 8 px under the last row: a press there is the last row's, with the same x rules (on the
+    // strip a tick; elsewhere a click, which ticks while ticking); 9 px under, the blank part; none
+    // when the blank part is 8 px or less.
+    const under = (id, dy, atBox) => {
+      setup(id);
+      const n = state.hits.length;
+      const last = rect(row(n - 1));
+      const x = atBox ? mid(rect(row(n - 1).querySelector('.tick input')))[0] : last.left + 120;
+      press({ x, y: last.bottom + dy, button: 'left', mods: [], count: 1 });
+      return [pickIndexes(), state.picks.ticking];
+    };
+    const underSeven = under('M27', 7, true);
+    const underNine = under('M27', 9, true);
+    const underName = under('M8', 4, false);
+    const underNameTicking = under('M27', 4, false);
+    const underBoxExplorer = under('M8', 4, true);
+    setup('M27');
+    L.style.flex = 'none';
+    L.style.height = `${state.hits.length * ROW + 6 + L.offsetHeight - L.clientHeight}px`;
+    const lastRow = rect(row(state.hits.length - 1));
+    press({ x: lastRow.left + 120, y: lastRow.bottom + 3, button: 'left', mods: [], count: 1 });
+    const shortBlank = [L.clientHeight - state.hits.length * ROW, pickIndexes(), state.picks.ticking];
+    L.style.flex = '';
+    L.style.height = '';
+    check('selection: 7 px under the last row is its strip (a tick), 9 px the blank part; at the name it is a click on the row: Explorer\'s (the row alone) or, while ticking, a tick; a blank part of 8 px or less is all blank',
+      [underSeven, underNine, underName, underNameTicking, underBoxExplorer, shortBlank],
+      [[[1, 3, 9], true], [[], false], [[9], false], [[1, 3, 9], true], [[4, 9], true], [6, [], false]]);
+
+    // Timings on 10,000 rows (3.16): Select all and unselect all by the header's strip, a click
+    // while all are ticked (one frame at most), and a scroll frame with all ticked against one with
+    // none (no slower than 10 %, plus the timer's grain). Before this chunk, on the PC it was written
+    // on: Select all 1.9 ms, a click 0.8 ms, a scroll frame 0.8 ms, unselect all 1.0 ms.
+    {
+      setup('M1');
+      Object.assign(b, { items: Array.from({ length: 10000 }, (_, i) => ({ name: `e${String(i).padStart(5, '0')}.bin`, path: `${dir}/e${i}.bin`,
+        size: 1000 + i, modified: 1700000000 + i, remote: 'Main', ord: i })) });
+      L.scrollTop = 0;
+      showFolder();
+      await frame();
+      const [hx, hy] = pointOf({ at: 'header-strip' });
+      const at = (x, y) => document.elementFromPoint(x, y).dispatchEvent(new MouseEvent('mousedown',
+        { bubbles: true, cancelable: true, view: window, button: 0, detail: 1, clientX: x, clientY: y }));
+      const med = (v) => [...v].sort((x, y) => x - y)[Math.floor(v.length / 2)];
+      const runs = { all: [], click: [], ticked: [], none: [], clear: [] };
+      // What a scroll runs once a frame (scheduleRows' frame), measured as such.
+      const frames = (into) => {
+        const each = [];
+        for (let k = 1; k <= 40; ++k) {
+          L.scrollTop = k * 7 * ROW;
+          const t0 = performance.now();
+          scrollFrame();
+          each.push(performance.now() - t0);
+        }
+        into.push(med(each));
+        L.scrollTop = 0;
+        scrollFrame();
+      };
+      for (let rep = 0; rep < 7; ++rep) {
+        frames(runs.none);
+        let t0 = performance.now();
+        at(hx, hy);
+        runs.all.push(performance.now() - t0);
+        const [nx, ny] = pointOf({ row: 5, at: 'name' });
+        t0 = performance.now();
+        at(nx, ny);
+        runs.click.push(performance.now() - t0);
+        at(nx, ny); // ticked again
+        pressBefore = null;
+        frames(runs.ticked);
+        t0 = performance.now();
+        at(hx, hy);
+        runs.clear.push(performance.now() - t0);
+        await frame();
+      }
+      const m = Object.fromEntries(Object.entries(runs).map(([k, v]) => [k, med(v)]));
+      out.push(`INFO selection: 10,000 rows: Select all ${m.all.toFixed(2)} ms, a click while all are ticked ${m.click.toFixed(2)} ms, ` +
+        `a scroll frame ${m.ticked.toFixed(2)} ms ticked / ${m.none.toFixed(2)} ms not, unselect all ${m.clear.toFixed(2)} ms`);
+      // A scroll frame draws the rows only: the footer's numbers (and Save to's, Download's) are kept
+      // per change, never worked out again per frame.
+      at(hx, hy);
+      $('#sel-count').textContent = 'as it was';
+      scrollFrame();
+      const footerKept = $('#sel-count').textContent;
+      renderSummary();
+      check('selection: 10,000 rows: Select all and unselect all by the strip <= 50 ms, a click while all are ticked <= one frame (16 ms), a scroll frame with all ticked no slower than with none (10 % and 0.3 ms), and it leaves the footer alone',
+        [m.all <= 50, m.clear <= 50, m.click <= 16, m.ticked <= m.none * 1.1 + 0.3, footerKept], [true, true, true, true, 'as it was']);
+    }
+
+    closeViewer();
+    Object.assign(b, browseWas);
+    state.hits = hitsWas;
+    state.remotes = remotesWas;
+    state.remote = remoteWas;
+    state.destinations = destinationsWas;
+    state.sort = sortWas;
+    state.filters = filtersWas;
+    takeSaveTo({ servers: saveToWas });
+    state.nav = navWas;
+    state.browsePaths = pathsWas;
+    lastDownload = lastWas;
+    $('#query').value = '';
+    L.scrollTop = 0;
+    setPicks([]);
+    state.cursor = -1;
+    state.cursorPicks = true;
+    pressBefore = null;
     renderRows();
     renderBrowseBar();
     sent.length = 0;
