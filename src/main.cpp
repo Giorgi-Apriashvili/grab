@@ -31,7 +31,6 @@
 #include "server_cli.hpp"
 #include "server_ops.hpp"
 #include "ssh_pool.hpp"
-#include "unpack_child.hpp"
 #include "update.hpp"
 #include "util.hpp"
 
@@ -494,9 +493,6 @@ int run(const Options& opts, cli_then::RunEnd& ended) {
     if (const std::size_t total = chosen->size(); total > 1) {
         std::string summary = std::format("grab: {} of {} done", tally.done, total);
         if (!tally.failed.empty()) summary += std::format("; failed: {}", util::join(tally.failed, ", "));
-        if (tally.unpacks_failed > 0) {
-            summary += std::format("; {} unpack{} failed", tally.unpacks_failed, tally.unpacks_failed == 1 ? "" : "s");
-        }
         if (tally.stopped) summary += "; stopped after Ctrl+C";
         if (tally.quit) summary += "; quit at the question";
         if (tally.not_started > 0) summary += std::format(", {} not started", tally.not_started);
@@ -591,16 +587,12 @@ int then_after(queue_end::Action a, int code, const cli_then::RunEnd& ended, boo
 } // namespace
 
 int main(int argc, char** argv) {
-    const auto args = collect_args(argc, argv);
-    // grab's own unpacking child (unpack_child.hpp): exactly `grab unpack --for-window`, run by the
-    // window and the command with the request on its standard input. It reads no settings and
-    // writes no log: its parent does both.
-    if (unpack::is_child_command(args)) return unpack::child_main();
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
     update::clean_up_at_start();
 #endif
+    const auto args = collect_args(argc, argv);
     auto parsed = parse_args(args);
     if (!parsed) {
         error(parsed.error());

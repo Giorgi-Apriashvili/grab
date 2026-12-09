@@ -108,7 +108,7 @@ struct Globals {
 // notification it replaced, and the new one has not been seen yet.
 constexpr std::uint64_t notice_min_ms = 2000;
 
-// Downloads or uploads running or queued, an unpack, a failure waiting to be tried again, or a change
+// Downloads or uploads running or queued, a Move, a failure waiting to be tried again, or a change
 // to a server's files still going: closing the window leaves grab-gui working in the tray, and it
 // leaves by itself once none is left.
 bool keeps_running() { return g.app && grab::keeps_running(g.app->tray_status()); }
@@ -299,11 +299,11 @@ void on_download_finished(HWND hwnd, const std::string& name, bool ok, const std
     leave_when_done(hwnd);
 }
 
-// UI thread: the unpack a download's notification waited for ended (AFTER-DOWNLOAD.md 3.8):
-// "Downloaded and unpacked", or "Downloaded; not unpacked" and why.
-// No title: the last unpack waiting or running ended with nothing to say (grab leaves the tray once
+// UI thread: When done's Move a download's notification waited for ended, or won't run
+// (AFTER-DOWNLOAD.md section 9): "Downloaded and moved", or "Downloaded; not moved" and why.
+// No title: the last Move waiting or running ended with nothing to say (grab leaves the tray once
 // nothing else keeps it there).
-void on_unpack_finished(HWND hwnd, const std::string& title, const std::string& text, bool ok) {
+void on_move_finished(HWND hwnd, const std::string& title, const std::string& text, bool ok) {
     const bool in_front = IsWindowVisible(hwnd) && !IsIconic(hwnd) && GetForegroundWindow() == hwnd;
     if (!in_front && !title.empty()) notify(util::to_wide(title), util::to_wide(text), !ok);
     refresh_tray_tip();
@@ -319,8 +319,7 @@ void on_change_finished(HWND hwnd, const std::string& what, bool ok, const std::
 }
 
 // The PC kept awake while grab is busy and Keep awake is on (AFTER-DOWNLOAD.md 3.16), and released
-// otherwise; grab.log says each time it turns on or off. (A RAR unpack keeps the PC awake while it
-// reads whatever this says: UnRAR's own reading asks Windows for it in the unpacking child.)
+// otherwise; grab.log says each time it turns on or off.
 void follow_busy(bool busy) {
     const bool want = busy && g.app && g.app->state().keep_awake;
     std::string failed;
@@ -891,9 +890,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int show)
             if (g.hwnd != nullptr) on_download_finished(g.hwnd, name, ok, error, up);
         });
     };
-    host.on_unpacked = [defer = host.defer](const std::string& title, const std::string& text, bool ok) {
+    host.on_move_ended = [defer = host.defer](const std::string& title, const std::string& text, bool ok) {
         defer([title, text, ok] {
-            if (g.hwnd != nullptr) on_unpack_finished(g.hwnd, title, text, ok);
+            if (g.hwnd != nullptr) on_move_finished(g.hwnd, title, text, ok);
         });
     };
     host.on_change_ended = [defer = host.defer](const std::string& what, bool ok, const std::string& said) {

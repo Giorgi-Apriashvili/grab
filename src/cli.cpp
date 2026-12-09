@@ -111,18 +111,13 @@ Options:
       --verify         check each download (or upload) against the server's checksum (MD5)
       --no-verify      afterwards, or don't. Without either, the setting in grab's window
                        applies (off at first)
-      --unpack         unpack the archives a download brings (rar, zip, 7z) once all their
-      --no-unpack      parts are in, or don't. Without either, the setting in grab's window
-                       applies (off at first), and so does what happens to the archives
-                       afterwards (kept at first)
       --existing WHAT  a different file already where a download goes (another size, or
-                       older than the server's), or where an unpacked file goes: replace
-                       it, both (keep yours and save the new one as "name (2).ext") or skip
-                       it. Without it grab asks first, or stops when there is no console to
-                       ask on (an unpack skips those files then). grab upload: a file
-                       already on the server: ask, replace, different (replace it if it
-                       differs), newer (if yours is newer), skip or both; without it the
-                       window's setting (Ask at first)
+                       older than the server's): replace it, both (keep yours and save the
+                       new one as "name (2).ext") or skip it. Without it grab asks first, or
+                       stops when there is no console to ask on. grab upload: a file already
+                       on the server: ask, replace, different (replace it if it differs),
+                       newer (if yours is newer), skip or both; without it the window's
+                       setting (Ask at first)
       --bind ADDRESS   connect from this local address, over the server's bind; a blank one
                        (--bind=) connects from any address this time
       --contimeout TIME
@@ -131,9 +126,9 @@ Options:
       --timeout TIME   the longest wait for the server once connected (1s to 24h), over its
                        io_timeout
       --then WHAT      sleep, hibernate or shutdown: what the PC does once the downloads (or
-                       uploads) and their unpacking are over, after a 60 s countdown that
-                       Ctrl+C cancels. It waits while grab's window is busy, and goes ahead
-                       after a failure too; never after -n, Ctrl+C or a quit at a question
+                       uploads) are over, after a 60 s countdown that Ctrl+C cancels. It
+                       waits while grab's window is busy, and goes ahead after a failure
+                       too; never after -n, Ctrl+C or a quit at a question
   -n, --dry-run        resolve the target and show what would be fetched, transfer nothing
                        (grab upload: what would go where, and what is there already; nothing
                        is written on the server or here)
@@ -151,21 +146,10 @@ Downloads run over several connections at once and survive interruptions: Ctrl+C
 what is on disk, and the same command later continues from there. A file or folder file
 already on disk (same size, not older than the server's) is not fetched again.
 
-With --unpack (or the window's setting), the archive sets the downloads bring are unpacked
-once all their parts are in, each set after the pick that completed it, and only what this
-run downloaded: archives that were already there are left alone. The files go beside the
-archive, or for a lone archive of several things into a folder of its name. When an
-archive's files would land on different files already there, --existing says what to do;
-otherwise grab asks once per set (with no console to ask on, they are skipped). An archive
-that needs a password is left as it is. An unpack cut short by Ctrl+C, or one that failed,
-is not redone by the same command (its archives are then already there): use Unpack in
-grab's window.
-
 Exit codes: 0 ok (an upload: also nothing to send), 1 usage, 2 config, 3 target not found /
-pick aborted / quit at a question (upload: a LOCAL or REMOTE_DIR not found), 4 remote
+pick aborted (upload: a LOCAL or REMOTE_DIR not found, or quit at the question), 4 remote
 lookup (search or file list) failed, 5 update failed, 6 download or upload failed (also a
-server that refuses writing), 7 the downloads went well but an unpack failed, 130 stopped
-by Ctrl+C.
+server that refuses writing), 130 stopped by Ctrl+C.
 )";
 }
 
@@ -182,10 +166,9 @@ namespace {
 }
 
 // The long options that take no value.
-constexpr auto switches = std::to_array<std::string_view>({"--file", "--folder", "--verify", "--no-verify", "--unpack",
-                                                           "--no-unpack", "--first", "--all", "--exact", "--fresh",
-                                                           "--dry-run", "--verbose", "--check", "--init", "--help",
-                                                           "--version"});
+constexpr auto switches = std::to_array<std::string_view>({"--file", "--folder", "--verify", "--no-verify", "--first",
+                                                           "--all", "--exact", "--fresh", "--dry-run", "--verbose",
+                                                           "--check", "--init", "--help", "--version"});
 
 // The search's options, which `grab upload` doesn't take.
 constexpr auto search_options = std::to_array<std::string_view>({"-s", "--file", "-f", "--folder", "--depth", "--first",
@@ -282,7 +265,6 @@ std::expected<CliResult, std::string> parse_args(std::span<const std::string> ar
     std::optional<std::size_t> ended; // `--` came before positionals[*ended]
     bool rclone_copy = false;         // --rclone, which is gone
     bool connect_given = false;       // --bind, --contimeout or --timeout
-    std::optional<std::string_view> unpack_given; // --unpack or --no-unpack, as given
 
     // `grab config`, `grab update`, `grab server` and `grab upload` are subcommands only as the
     // first argument, so a file or folder literally named so is still found with a mode flag
@@ -367,9 +349,6 @@ std::expected<CliResult, std::string> parse_args(std::span<const std::string> ar
             result.opts.limit = *bytes;
         } else if (name == "--verify" || name == "--no-verify") {
             result.opts.verify = name == "--verify";
-        } else if (name == "--unpack" || name == "--no-unpack") {
-            result.opts.unpack = name == "--unpack";
-            unpack_given = name;
         } else if (name == "--then") {
             // What the PC does once the run is over (AFTER-DOWNLOAD.md 3.17): no Close grab, which the
             // command does by itself, and no Do nothing, which is leaving --then out.
@@ -493,12 +472,7 @@ std::expected<CliResult, std::string> parse_args(std::span<const std::string> ar
     if (connect_given) {
         if (auto refused = no_connect()) return util::fail(*refused);
     }
-    // Only a download unpacks, and only a download or an upload goes on to --then (refused, never
-    // ignored).
-    if (unpack_given && result.action != CliAction::run) {
-        return util::failf("`grab {}` takes no {}{}", command_word(result.action), *unpack_given,
-                           uploading ? ": only downloads are unpacked" : "");
-    }
+    // Only a download or an upload goes on to --then (refused, never ignored).
     if (result.opts.then && result.action != CliAction::run && !uploading) {
         return util::failf("`grab {}` takes no --then", command_word(result.action));
     }

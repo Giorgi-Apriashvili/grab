@@ -41,7 +41,6 @@ add_library(grab_core STATIC
     src/cli_dest.cpp
     src/cli_upload.cpp
     src/cli_then.cpp
-    src/cli_unpack.cpp
     src/config.cpp
     src/remote.cpp
     src/match.cpp
@@ -112,18 +111,8 @@ add_library(grab_core STATIC
     src/queue_row.cpp
     src/open_file.cpp
     src/speed.cpp
-    src/unpack.cpp
-    src/unpack_set.cpp
-    src/unpack_write.cpp
-    src/unpack_common.cpp
-    src/unpack_child.cpp
-    src/unpack_child_main.cpp
-    src/unpack_rows.cpp
     src/after_done.cpp
     src/move_to.cpp
-    src/trash.cpp
-    src/part_file.cpp
-    src/sfv.cpp
     src/queue_end.cpp
     src/power.cpp)
 
@@ -132,12 +121,8 @@ target_include_directories(grab_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # crypt32: DPAPI, which encrypts the saved file lists for the current user.
 # ws2_32: Play's local HTTP server (play_stream.cpp).
 # shlwapi: a file type's "open" command and Windows' list of unsafe types (open_file.cpp).
-# ole32, shell32, advapi32: the Recycle Bin for an unpacked set's archives (IFileOperation, and the
-# bin's size from Explorer's settings; trash.cpp).
 target_link_libraries(grab_core PUBLIC $<$<PLATFORM_ID:Windows>:bcrypt> $<$<PLATFORM_ID:Windows>:crypt32>
-                                       $<$<PLATFORM_ID:Windows>:ws2_32> $<$<PLATFORM_ID:Windows>:shlwapi>
-                                       $<$<PLATFORM_ID:Windows>:ole32> $<$<PLATFORM_ID:Windows>:shell32>
-                                       $<$<PLATFORM_ID:Windows>:advapi32>)
+                                       $<$<PLATFORM_ID:Windows>:ws2_32> $<$<PLATFORM_ID:Windows>:shlwapi>)
 target_compile_features(grab_core PUBLIC cxx_std_23)
 target_compile_definitions(grab_core PUBLIC
     GRAB_VERSION="${PROJECT_VERSION}"
@@ -182,32 +167,6 @@ string(SUBSTRING "${GRAB_LIBSSH2_COMMIT}" 0 7 GRAB_LIBSSH2_SHORT)
 set_property(SOURCE src/about.cpp APPEND PROPERTY COMPILE_DEFINITIONS GRAB_LIBSSH2_COMMIT="${GRAB_LIBSSH2_SHORT}")
 
 # ---------------------------------------------------------------------------
-# Unpacking: RARLAB's UnRAR (its own licence, licenses/unrar.txt) reads rar; libarchive (BSD-2-Clause)
-# reads zip and 7z, with zlib (Zlib) and liblzma (0BSD) for their compressed data. All static, and
-# Windows gets them from vcpkg: UnRAR 7.23 and libarchive 3.8.11 through grab's ports in
-# cmake/vcpkg-ports (unrar, libarchive), zlib and liblzma at the vcpkg baseline's versions
-# (vcpkg-configuration.json). Elsewhere libarchive is the system's and there is no UnRAR: such a
-# build reads no rar. Private to grab_core and used by src/unpack.cpp alone, so the linker takes them
-# into a program only when that program calls src/unpack.cpp: grab.exe (its unpacking child,
-# AFTER-DOWNLOAD.md 3.4), never grab-gui.exe. Only unpack::run (src/unpack_write.cpp) calls it, and
-# only the child's main (src/unpack_child_main.cpp) calls run; what the window needs of the unpack is
-# in other files (src/unpack_common.hpp says which). The gui-without-readers test holds it.
-# ---------------------------------------------------------------------------
-if(WIN32)
-    find_package(LibArchive 3.8 REQUIRED)
-else()
-    find_package(LibArchive REQUIRED)
-endif()
-target_link_libraries(grab_core PRIVATE LibArchive::LibArchive)
-# zlib's CRC32 for the .sfv check (src/sfv.cpp): the zlib libarchive reads zip with.
-find_package(ZLIB REQUIRED)
-target_link_libraries(grab_core PRIVATE ZLIB::ZLIB)
-if(WIN32)
-    find_package(unofficial-unrar CONFIG REQUIRED)
-    target_link_libraries(grab_core PRIVATE unofficial::unrar::unrar)
-endif()
-
-# ---------------------------------------------------------------------------
 # Executable
 # ---------------------------------------------------------------------------
 # src/power_act.cpp, the calls that can put the PC to sleep or shut it down when the queue ends
@@ -232,13 +191,11 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Third-party notices, shipped with the programs: libssh2 (BSD-3-Clause) and OpenSSL (Apache-2.0)
-# are linked into grab statically, as are UnRAR (its own licence), libarchive (BSD-2-Clause), zlib
-# (Zlib) and liblzma (0BSD) into grab.exe for unpacking, and grab reuses rclone's (MIT) file-name
-# encoding tables and password-obscuring key (src/rclone_encoding.cpp, src/secrets_reveal.cpp). No
-# rclone program ships since 0.21; the tests download their own (tests/CMakeLists.txt).
+# are linked into grab statically, and grab reuses rclone's (MIT) file-name encoding tables and
+# password-obscuring key (src/rclone_encoding.cpp, src/secrets_reveal.cpp). No rclone program
+# ships since 0.21; the tests download their own (tests/CMakeLists.txt).
 # ---------------------------------------------------------------------------
-install(FILES licenses/rclone.txt licenses/libssh2.txt licenses/openssl.txt licenses/unrar.txt
-              licenses/libarchive.txt licenses/zlib.txt licenses/liblzma.txt DESTINATION licenses)
+install(FILES licenses/rclone.txt licenses/libssh2.txt licenses/openssl.txt DESTINATION licenses)
 
 # ---------------------------------------------------------------------------
 # Install: <prefix>/bin/grab.exe plus the commented example config. On Windows the user
@@ -278,7 +235,6 @@ if(WIN32 AND GRAB_BUILD_GUI)
         src/gui/app.cpp
         src/gui/app_upload.cpp
         src/gui/app_files.cpp
-        src/gui/app_unpack.cpp
         src/gui/app_after.cpp
         src/gui/tray.cpp
         src/gui/webview.cpp
@@ -291,10 +247,6 @@ if(WIN32 AND GRAB_BUILD_GUI)
         ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE
         ${CMAKE_CURRENT_SOURCE_DIR}/licenses/libssh2.txt
         ${CMAKE_CURRENT_SOURCE_DIR}/licenses/openssl.txt
-        ${CMAKE_CURRENT_SOURCE_DIR}/licenses/unrar.txt
-        ${CMAKE_CURRENT_SOURCE_DIR}/licenses/libarchive.txt
-        ${CMAKE_CURRENT_SOURCE_DIR}/licenses/zlib.txt
-        ${CMAKE_CURRENT_SOURCE_DIR}/licenses/liblzma.txt
         ${CMAKE_CURRENT_SOURCE_DIR}/licenses/rclone.txt)
     # The .rc embeds the UI files, the icon and those licences; rebuild it whenever one of them changes.
     set_source_files_properties(src/gui/grab-gui.rc PROPERTIES
@@ -374,10 +326,6 @@ if(WIN32)
         "${GRAB_STAGE_DIR}/licenses/rclone.txt"
         "${GRAB_STAGE_DIR}/licenses/libssh2.txt"
         "${GRAB_STAGE_DIR}/licenses/openssl.txt"
-        "${GRAB_STAGE_DIR}/licenses/unrar.txt"
-        "${GRAB_STAGE_DIR}/licenses/libarchive.txt"
-        "${GRAB_STAGE_DIR}/licenses/zlib.txt"
-        "${GRAB_STAGE_DIR}/licenses/liblzma.txt"
         "${GRAB_STAGE_DIR}/grab.conf.example"
         "${GRAB_STAGE_DIR}/README.md"
         "${GRAB_STAGE_DIR}/docs/doc.md"
@@ -385,11 +333,7 @@ if(WIN32)
     set(GRAB_LICENSES
         "${CMAKE_CURRENT_SOURCE_DIR}/licenses/rclone.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/licenses/libssh2.txt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/licenses/openssl.txt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/licenses/unrar.txt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/licenses/libarchive.txt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/licenses/zlib.txt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/licenses/liblzma.txt")
+        "${CMAKE_CURRENT_SOURCE_DIR}/licenses/openssl.txt")
     add_custom_command(OUTPUT ${GRAB_STAGED}
         COMMAND ${CMAKE_COMMAND} -E make_directory "${GRAB_STAGE_DIR}/licenses"
         COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:grab>" "$<TARGET_FILE:grab-gui>"
@@ -405,8 +349,7 @@ if(WIN32)
     add_custom_command(OUTPUT "${GRAB_ZIP}"
         COMMAND ${CMAKE_COMMAND} -E tar cf "${GRAB_ZIP}" --format=zip --
                 grab.exe grab-gui.exe licenses/rclone.txt licenses/libssh2.txt
-                licenses/openssl.txt licenses/unrar.txt licenses/libarchive.txt licenses/zlib.txt
-                licenses/liblzma.txt grab.conf.example README.md docs/doc.md LICENSE
+                licenses/openssl.txt grab.conf.example README.md docs/doc.md LICENSE
         WORKING_DIRECTORY "${GRAB_STAGE_DIR}"
         DEPENDS ${GRAB_STAGED}
         COMMENT "Packing ${GRAB_ZIP}"

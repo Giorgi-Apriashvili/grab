@@ -2,6 +2,7 @@
 
 #include "log.hpp"
 #include "power.hpp"
+#include "process.hpp"
 #include "queue_end.hpp"
 
 #include <algorithm>
@@ -197,6 +198,8 @@ Ended count_down(Action a, int code, const World& w) {
         w.pause(wait);
     }
 }
+
+int exit_code(int first_failure, bool stopped) { return stopped ? proc::exit_stopped : first_failure; }
 
 std::string acted_words(Action a, bool seam, bool debug, const std::string& refused) {
     if (!refused.empty()) return "grab: error: " + queue_end::refused_words(a, refused);

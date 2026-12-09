@@ -153,6 +153,14 @@ TEST_CASE("--then goes on after a run's transfers, failures too; never after -n,
     CHECK(cli_then::dry_run_words(Action::shutdown) == "then: shutdown");
 }
 
+TEST_CASE("the run's exit code: 130 (Ctrl+C) before an earlier pick's failure, else the first failure's") {
+    CHECK(cli_then::exit_code(0, false) == 0);
+    CHECK(cli_then::exit_code(6, false) == 6);
+    CHECK(cli_then::exit_code(3, false) == 3);
+    CHECK(cli_then::exit_code(6, true) == 130);
+    CHECK(cli_then::exit_code(0, true) == 130);
+}
+
 TEST_CASE("--then: the run's exit code is logged first, then 60 s by the clock, then it acts, once") {
     for (const auto& [a, doing] : {std::pair{Action::sleep, "going to sleep"}, std::pair{Action::hibernate, "going to hibernate"},
                                    std::pair{Action::shutdown, "shutting down"}}) {
@@ -188,9 +196,9 @@ TEST_CASE("--then: Ctrl+C cancels the countdown at any moment; nothing acts, and
         CAPTURE(at);
         Fake f;
         f.ctrl_c_at = t0 + seconds(at);
-        CHECK(cli_then::count_down(Action::sleep, 7, f.world()) == Ended::cancelled);
+        CHECK(cli_then::count_down(Action::sleep, 6, f.world()) == Ended::cancelled);
         CHECK(f.t - t0 == seconds(at));
-        CHECK(f.logged.front() == std::vector<std::string>{"run ended", "exit code 7", "then sleep"});
+        CHECK(f.logged.front() == std::vector<std::string>{"run ended", "exit code 6", "then sleep"});
         CHECK(f.logged.back() == std::vector<std::string>{"countdown cancelled", "Ctrl+C"});
         CHECK(f.said.back() == (at == 0 ? "line: grab: cancelled: the PC stays on" : "finish: cancelled: the PC stays on"));
         CHECK_FALSE(f.has("finish: going to sleep now"));

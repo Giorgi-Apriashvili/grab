@@ -1,11 +1,11 @@
 #pragma once
 
 // The grab command's part in the queue's end (AFTER-DOWNLOAD.md 3.12, 3.16, 3.17):
-// - Busy: while its picks transfer or unpack it holds Local\grab-busy, so the window's queue end
+// - Busy: while its picks transfer it holds Local\grab-busy, so the window's queue end
 //   waits for it, and with gui.json's keepAwake it keeps the PC from sleeping for being idle; neither
 //   while a question waits for the user (decision 5: a question at 3 am doesn't hold the end).
 // - --then sleep|hibernate|shutdown: refused before any login when this PC can't (refused); after the
-//   run's last pick and its unpacks, never after -n, Ctrl+C or a quit (goes_on); then it waits while
+//   run's last pick, never after -n, Ctrl+C or a quit (goes_on); then it waits while
 //   another grab is busy and counts down 60 s on stderr, Ctrl+C cancelling (count_down). The clock,
 //   the console and the other grab are passed in (World), so grab_tests hold every rule; main.cpp
 //   makes the real ones and only it calls the act itself (src/power_act.hpp), at the end.
@@ -21,7 +21,7 @@
 
 namespace grab::cli_then {
 
-// Local\grab-busy and the keep-awake request together, for the command's transfers and unpacks.
+// Local\grab-busy and the keep-awake request together, for the command's transfers.
 class Busy {
 public:
     // Turns the keep-awake request on or off: whether it changed, and why turning it on failed
@@ -80,6 +80,10 @@ enum class After {
     count_down,   // count_down, then the act
 };
 [[nodiscard]] After after(const RunEnd& end, bool dry_run_flag);
+
+// The run's exit code: 130 when Ctrl+C stopped it, before an earlier pick's own failure; else the
+// first failure's code (0 when none failed).
+[[nodiscard]] int exit_code(int first_failure, bool stopped);
 
 // Watches the clock while the run before --then goes on: steps (every second, main.cpp's) more than
 // queue_end::gap apart mean the PC slept, or its clock moved, as the countdown's own rule (3.15).

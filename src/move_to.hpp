@@ -1,7 +1,7 @@
 #pragma once
 
 // "Move to" when a download is done (AFTER-DOWNLOAD.md 9.3, chunk 7a): the result moves to the folder
-// the row's when-done names, once its download and its unpack are over.
+// the row's when-done names, once its download is over.
 // - On one volume it is a rename. To another, a copy with progress into a temp name in the target,
 //   each file's size checked, then renamed into place, and only then the original removed. The free
 //   space is checked before a copy.
@@ -28,7 +28,16 @@
 namespace grab::move_to {
 
 // What a path holds, as the move sees it (without following a link).
-enum class On { none, file, folder, link };
+enum class On {
+    none,   // nothing
+    file,   // a file (or something there that can't be looked at)
+    folder, // a real folder
+    link,   // a symbolic link, a junction or a mount point: a name for another place
+};
+[[nodiscard]] On what_is(const std::filesystem::path& p);
+// Removes `p` and everything below it, never following a link: a link (or junction) is removed
+// itself. "" when it is gone, else the first error's words.
+[[nodiscard]] std::string remove_tree(const std::filesystem::path& p);
 
 // What the disk says about moving `from` into `folder`. Where the two are is decided by what Windows
 // opens, not by the paths' text: a mapped drive and its share, a subst drive, a junction and an 8.3 name
@@ -52,7 +61,7 @@ struct Look {
 // volume, so a subst drive over a folder on this one tries the copy.
 [[nodiscard]] Look look(const std::filesystem::path& from, const std::filesystem::path& folder);
 
-// Room kept free on the target's drive beyond a copy's bytes, as for an unpack.
+// Room kept free on the target's drive beyond a copy's bytes.
 inline constexpr std::uint64_t reserve = std::uint64_t{64} << 20;
 
 enum class Step {

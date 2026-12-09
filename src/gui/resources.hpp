@@ -15,8 +15,8 @@ struct EmbeddedFile {
 [[nodiscard]] std::optional<EmbeddedFile> find_embedded(std::wstring_view path);
 
 // A licence compiled into grab-gui.exe, for Settings → About: `which` is "grab" (LICENSE),
-// "libssh2", "openssl", "unrar", "libarchive", "zlib", "liblzma" or "rclone"
-// (licenses\<which>.txt, the notices that ship beside the programs). nullopt for any other name.
+// "libssh2", "openssl" or "rclone" (licenses\<which>.txt, the notices that ship beside the
+// programs). nullopt for any other name.
 [[nodiscard]] std::optional<std::string_view> find_licence(std::string_view which);
 
 } // namespace grab::gui

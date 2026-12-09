@@ -5,12 +5,12 @@
 // Pure, with the time passed in, so grab_tests hold every rule without a clock or a PC to act on:
 //
 // - The queue ends when nothing is left for grab to do by itself (decision 5, 3.12): `busy` is the
-//   window's own (App::busy: transfers queued or running, unpacks waiting or running, a retry waiting,
+//   window's own (App::busy: transfers queued or running, a Move waiting or running, a retry waiting,
 //   a Browse change, an update), and `other_busy` another grab's (Local\grab-busy, asked only while
 //   this one isn't busy). Paused rows, rows waiting for an answer and failures don't hold it.
 // - Only a queue that ends by itself counts down (Fixed): after at least one row ended by itself since
-//   the choice was made (done, failed, an unpack ended), and only when the latest stop was such an end,
-//   not the user's (Pause, Cancel, Clear finished, the same on unpacks). An end right after a user's
+//   the choice was made (done, failed, a Move ended), and only when the latest stop was such an end,
+//   not the user's (Pause, Cancel, Clear finished). An end right after a user's
 //   stop doesn't count down; the next end by itself does.
 // - The countdown goes by the clock (60 s; State::length), the wall clock that moves on while the PC
 //   sleeps. The queue busy again (a download added, a Resume, a Retry, another grab) stops it and keeps
@@ -68,7 +68,7 @@ struct State {
 struct Inputs {
     bool busy = false;            // this grab has something to do by itself
     bool other_busy = false;      // another grab has (asked only while this one isn't busy)
-    bool ended_by_itself = false; // a row or an unpack ended by itself (done, failed) since the last step
+    bool ended_by_itself = false; // a row or a Move ended by itself (done, failed) since the last step
     bool by_user = false;         // the user paused, cancelled or cleared something since the last step
 };
 
@@ -122,14 +122,12 @@ bool suspended(State& s);
 struct Summary {
     int downloaded = 0;
     int uploaded = 0;
-    int unpacked = 0; // archive sets
-    int failed = 0;   // rows failed (downloads and uploads)
-    bool streaming = false;   // Play is still streaming (it doesn't hold the end)
-    int waiting_answer = 0;   // rows (and unpacks) paused with a question for the user
+    int failed = 0;         // rows failed (downloads and uploads)
+    bool streaming = false; // Play is still streaming (it doesn't hold the end)
+    int waiting_answer = 0; // rows paused with a question for the user
     bool operator==(const Summary&) const = default;
 };
-// "The queue is done. 12 downloaded, 3 unpacked, 1 failed." ("The queue is done." with nothing to
-// count).
+// "The queue is done. 12 downloaded, 1 failed." ("The queue is done." with nothing to count).
 [[nodiscard]] std::string summary_words(const Summary& s);
 // The notes beside it: "Play is still streaming.", "1 download waits for your answer."
 [[nodiscard]] std::vector<std::string> notes(const Summary& s);

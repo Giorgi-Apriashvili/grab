@@ -319,7 +319,7 @@ TEST_CASE("queue end: the countdown's length is the state's (GRAB_TEST_COUNTDOWN
 TEST_CASE("queue end: the tray tip, the countdown's words and the summary") {
     CHECK(queue_end::tip("grab: 2 downloading, 43%", Action::sleep, std::nullopt, 0) == "grab: 2 downloading, 43%; then sleep");
     CHECK(queue_end::tip("grab", Action::shutdown, std::nullopt, 0) == "grab: then shut down");
-    CHECK(queue_end::tip("grab: 1 unpacking", Action::none, std::nullopt, 0) == "grab: 1 unpacking");
+    CHECK(queue_end::tip("grab: 1 moving", Action::none, std::nullopt, 0) == "grab: 1 moving");
     CHECK(queue_end::tip("grab", Action::close, std::nullopt, 0) == "grab: then close");
     CHECK(queue_end::tip("grab", Action::sleep, Action::sleep, 45) == "grab: going to sleep in 45 s");
     CHECK(queue_end::tip("grab: 1 paused", Action::hibernate, Action::hibernate, 3) == "grab: going to hibernate in 3 s");
@@ -337,21 +337,21 @@ TEST_CASE("queue end: the tray tip, the countdown's words and the summary") {
     CHECK(queue_end::refused_words(Action::hibernate, "") == "Windows didn't let grab hibernate the PC.");
     CHECK(queue_end::refused_words(Action::shutdown, "x") == "Windows didn't let grab shut down the PC: x.");
     using queue_end::Summary;
-    CHECK(queue_end::summary_words(Summary{.downloaded = 12, .uploaded = 0, .unpacked = 3, .failed = 1, .streaming = false,
-                                           .waiting_answer = 0}) == "The queue is done. 12 downloaded, 3 unpacked, 1 failed.");
+    CHECK(queue_end::summary_words(Summary{.downloaded = 12, .uploaded = 0, .failed = 1, .streaming = false, .waiting_answer = 0}) ==
+          "The queue is done. 12 downloaded, 1 failed.");
     CHECK(queue_end::summary_words(Summary{}) == "The queue is done.");
-    CHECK(queue_end::summary_words(Summary{.downloaded = 0, .uploaded = 2, .unpacked = 0, .failed = 0, .streaming = false,
-                                           .waiting_answer = 0}) == "The queue is done. 2 uploaded.");
+    CHECK(queue_end::summary_words(Summary{.downloaded = 0, .uploaded = 2, .failed = 0, .streaming = false, .waiting_answer = 0}) ==
+          "The queue is done. 2 uploaded.");
     CHECK(queue_end::notes(Summary{}).empty());
-    CHECK(queue_end::notes(Summary{.downloaded = 0, .uploaded = 0, .unpacked = 0, .failed = 0, .streaming = true, .waiting_answer = 1}) ==
+    CHECK(queue_end::notes(Summary{.downloaded = 0, .uploaded = 0, .failed = 0, .streaming = true, .waiting_answer = 1}) ==
           std::vector<std::string>{"Play is still streaming.", "1 download waits for your answer."});
-    CHECK(queue_end::notes(Summary{.downloaded = 0, .uploaded = 0, .unpacked = 0, .failed = 0, .streaming = false,
-                                   .waiting_answer = 3}) == std::vector<std::string>{"3 downloads wait for your answer."});
+    CHECK(queue_end::notes(Summary{.downloaded = 0, .uploaded = 0, .failed = 0, .streaming = false, .waiting_answer = 3}) ==
+          std::vector<std::string>{"3 downloads wait for your answer."});
 }
 
 TEST_CASE("queue end: a row that ends paused with a question counts as an end by itself (decision 5)") {
-    // The worker and the unpack thread feed a row paused with a question (a file there that differs, an
-    // unpack's clash) as ended_by_itself: a question at 3 am doesn't keep the PC on, and the row waits
+    // The worker and the mover feed a row paused with a question (a file there that differs, a Move's
+    // name taken) as ended_by_itself: a question at 3 am doesn't keep the PC on, and the row waits
     // paused in the morning. The user's own Pause is a stop by the user, which doesn't count down.
     State s;
     queue_end::choose(s, Action::sleep, t0);

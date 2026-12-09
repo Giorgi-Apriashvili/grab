@@ -62,11 +62,6 @@ connections, building and releasing) is in the full documentation,
   (downloads/tv on Main → E:\Series): right-click it in the window's Browse, or add it in
   Settings. The server's folders below it follow under it, the Save to field shows where each
   download goes, and the `grab` command goes by the rules when it is given no `DEST`.
-- **Unpacking after download.** Switch it on in Settings, and the rar, zip and 7z archives a
-  download brings unpack once every part is in, checked against the release's .sfv first: a scene
-  release's RAR set lands as its .mkv beside the archives, which are kept, or moved to the Recycle
-  Bin or deleted, as you choose. Only archives grab has just downloaded, all or nothing, and
-  `grab --unpack` does the same.
 - **Sleep or shut down when the queue ends.** Choose Then: Sleep (or Hibernate, Shut down, Close
   grab) in the Downloads head or the tray, for once: when nothing is left to do, a 60-second
   countdown you can cancel, then the PC sleeps. Paused rows and questions don't keep it on, an app
@@ -195,10 +190,9 @@ uploads: [Uploading](docs/doc.md#uploading).
 ## Build from source
 
 Toolchain: CMake ≥ 3.28, Ninja, and either LLVM clang-cl (default presets) or MSVC, plus
-vcpkg on Windows for OpenSSL, libarchive (with zlib and liblzma) and UnRAR: the "vcpkg package
-manager" component of Visual Studio (found on its own), or any vcpkg checkout named by
-`VCPKG_ROOT`. The first configure builds them (a few minutes; UnRAR's source comes from
-rarlab.com).
+vcpkg for OpenSSL on Windows: the "vcpkg package manager" component of Visual Studio (found on
+its own), or any vcpkg checkout named by `VCPKG_ROOT`. The first configure builds OpenSSL
+(a few minutes).
 
 ```powershell
 cmake --preset clang-cl-debug
@@ -253,14 +247,6 @@ PATH. More in [Build](docs/doc.md#build) and [From source](docs/doc.md#from-sour
   ([licenses/libssh2.txt](licenses/libssh2.txt)): built into grab, statically.
 - **[OpenSSL](https://openssl-library.org)** 3.5 LTS, Apache-2.0
   ([licenses/openssl.txt](licenses/openssl.txt)): built into grab, statically.
-- **[UnRAR](https://www.rarlab.com/rar_add.htm)** 7.23, RARLAB's UnRAR licence
-  ([licenses/unrar.txt](licenses/unrar.txt)): built into grab.exe, statically, to read the rar
-  archives it unpacks.
-- **[libarchive](https://www.libarchive.org)** 3.8.11, BSD-2-Clause
-  ([licenses/libarchive.txt](licenses/libarchive.txt)), with **[zlib](https://zlib.net)** 1.3.2, Zlib
-  ([licenses/zlib.txt](licenses/zlib.txt)), and **[liblzma](https://tukaani.org/xz/)** 5.8.4 of XZ
-  Utils, 0BSD ([licenses/liblzma.txt](licenses/liblzma.txt)): built into grab.exe, statically, to
-  read the zip and 7z archives it unpacks.
 
 Pins and how to bump them: [Third-party software](docs/doc.md#third-party-software).
 

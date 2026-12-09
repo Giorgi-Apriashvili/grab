@@ -6,8 +6,6 @@
 #include "conn_budget.hpp"
 #include "json.hpp"
 #include "local_name.hpp"
-#include "unpack_rows.hpp"
-#include "unpack_write.hpp"
 #include "upload_existing.hpp"
 #include "util.hpp"
 
@@ -270,10 +268,6 @@ GuiState gui_state_from(const json::Value* doc) {
     }
     if (const auto f = doc->string_of("dateFormat"); f && is_date_format(*f)) s.date_format = *f;
     if (const auto f = doc->string_of("sizeFormat"); f && is_size_format(*f)) s.size_format = *f;
-    // Settings → Transfers → After download: missing, or of another kind or a word this grab
-    // doesn't know, the default (off; keep the archives).
-    if (const auto* on = doc->find("unpack"); on != nullptr && on->kind == json::Value::Kind::boolean) s.unpack = on->boolean;
-    if (const auto f = unpack::parse_fate(doc->string_of("afterUnpack").value_or(""))) s.after_unpack = std::string(unpack::fate_name(*f));
     // Keep-awake: on unless gui.json says off (decision 8).
     if (const auto* on = doc->find("keepAwake"); on != nullptr && on->kind == json::Value::Kind::boolean) s.keep_awake = on->boolean;
     return s;
@@ -322,21 +316,11 @@ std::string transfers_words(const TrayStatus& s) {
                            : std::format("{} failed downloads wait to be tried again", s.retrying);
 }
 
-// What goes on after the downloads: "an archive is unpacking", "3 archives are unpacking" (waiting for
-// their turn among them), "a download is moving", "2 downloads are moving" (AFTER-DOWNLOAD.md 9), or
-// both joined: "an archive is unpacking and a download is moving".
-std::string after_words(const TrayStatus& s) {
-    std::string out;
-    if (s.unpacking > 0) out = s.unpacking == 1 ? "an archive is unpacking" : std::format("{} archives are unpacking", s.unpacking);
-    if (s.moving > 0) {
-        out += std::format("{}{}", out.empty() ? "" : " and ",
-                           s.moving == 1 ? std::string("a download is moving") : std::format("{} downloads are moving", s.moving));
-    }
-    return out;
+// What goes on after the downloads (AFTER-DOWNLOAD.md 9): "a download is moving" (its When done's Move,
+// waiting for its turn or moving), "2 downloads are moving".
+std::string moving_words(const TrayStatus& s) {
+    return s.moving == 1 ? std::string("a download is moving") : std::format("{} downloads are moving", s.moving);
 }
-
-// Unpacking or moving after the downloads.
-bool after_active(const TrayStatus& s) { return s.unpacking + s.moving > 0; }
 
 std::string capitalized(std::string words) {
     if (!words.empty() && words[0] >= 'a' && words[0] <= 'z') words[0] = static_cast<char>(words[0] - 'a' + 'A');
@@ -351,7 +335,6 @@ std::string tray_tip(const TrayStatus& s) {
     if (active > 0) transfers += std::format(" {} downloading", active);
     if (s.paused > 0) transfers += std::format("{} {} paused", active > 0 ? "," : "", s.paused);
     if (!transfers.empty() && s.total > 0) transfers += std::format(", {}%", s.bytes * 100 / s.total);
-    if (s.unpacking > 0) transfers += std::format("{} {} unpacking", transfers.empty() ? "" : ",", s.unpacking);
     if (s.moving > 0) transfers += std::format("{} {} moving", transfers.empty() ? "" : ",", s.moving);
     if (s.retrying > 0) transfers += std::format("{} {} waiting to try again", transfers.empty() ? "" : ",", s.retrying);
     if (transfers.empty() && s.change.empty()) return "grab";
@@ -360,34 +343,27 @@ std::string tray_tip(const TrayStatus& s) {
     return std::format("grab:{}; {}", transfers, mid_sentence(s.change));
 }
 
-bool keeps_running(const TrayStatus& s) { return transfers_active(s) || after_active(s) || !s.change.empty(); }
+bool keeps_running(const TrayStatus& s) { return transfers_active(s) || s.moving > 0 || !s.change.empty(); }
 
 std::string quit_question(const TrayStatus& s) {
     // Only failed transfers waiting for their next try (3.20): quitting drops the try (they come back
     // paused at the next start).
-    if (s.retrying > 0 && s.running + s.queued == 0 && !after_active(s) && s.change.empty()) {
+    if (s.retrying > 0 && s.running + s.queued == 0 && s.moving == 0 && s.change.empty()) {
         return s.retrying == 1 ? "A failed download waits to be tried again by itself.\n\nQuit anyway?"
                                : std::format("{} failed downloads wait to be tried again by themselves.\n\nQuit anyway?", s.retrying);
     }
-    // An archive unpacking (AFTER-DOWNLOAD.md 3.8): stopped, its work folder removed, it comes back
-    // paused at the next start. A download moving (section 9) the same: its temp copy removed.
-    if (after_active(s) && !transfers_active(s) && s.change.empty()) {
-        if (s.moving == 0) {
-            return s.unpacking == 1 ? "An archive is still unpacking.\n\nStop it and quit?"
-                                    : std::format("{} archives are still unpacking.\n\nStop them and quit?", s.unpacking);
-        }
-        if (s.unpacking == 0) {
-            return s.moving == 1 ? "A download is still moving.\n\nStop it and quit?"
-                                 : std::format("{} downloads are still moving.\n\nStop them and quit?", s.moving);
-        }
-        return std::format("{}.\n\nStop them and quit?", capitalized(after_words(s)));
+    // A download moving (AFTER-DOWNLOAD.md section 9): stopped, its temp copy removed, it comes back
+    // paused at the next start.
+    if (s.moving > 0 && !transfers_active(s) && s.change.empty()) {
+        return s.moving == 1 ? "A download is still moving.\n\nStop it and quit?"
+                             : std::format("{} downloads are still moving.\n\nStop them and quit?", s.moving);
     }
-    if (after_active(s)) {
+    if (s.moving > 0) {
         const std::string others = transfers_active(s) && !s.change.empty()
                                        ? std::format("{}, {} is still going, and", transfers_words(s), mid_sentence(s.change))
                                    : transfers_active(s) ? std::format("{}, and", transfers_words(s))
                                                          : std::format("{} is still going, and", s.change);
-        return std::format("{} {}.\n\nStop them and quit?", others, after_words(s));
+        return std::format("{} {}.\n\nStop them and quit?", others, moving_words(s));
     }
     if (transfers_active(s) && !s.change.empty()) {
         return std::format("{}, and {} is still going.\n\nStop them and quit?", transfers_words(s), mid_sentence(s.change));
@@ -408,7 +384,7 @@ TrayNotice tray_notice(const TrayStatus& s) {
     // Failed transfers waiting for their next try, none running or queued: said with what else goes on.
     if (s.retrying > 0 && s.running + s.queued == 0) {
         std::string also;
-        if (after_active(s)) also += ", " + after_words(s);
+        if (s.moving > 0) also += ", " + moving_words(s);
         if (!s.change.empty()) also += std::format(", {} is still going", mid_sentence(s.change));
         return TrayNotice{.title = "grab waits to try again",
                           .text = std::format("{} tried again in the background{}, and grab closes when it is done. {}",
@@ -416,10 +392,10 @@ TrayNotice tray_notice(const TrayStatus& s) {
                                                               : std::format("{} failed downloads are", s.retrying),
                                               also, again)};
     }
-    if (after_active(s) && !transfers_active(s)) {
-        return TrayNotice{.title = s.unpacking > 0 ? "grab is still unpacking" : "grab is still moving",
+    if (s.moving > 0 && !transfers_active(s)) {
+        return TrayNotice{.title = "grab is still moving",
                           .text = std::format("{} in the background, and grab closes when it is done. {}",
-                                              capitalized(after_words(s)), again)};
+                                              capitalized(moving_words(s)), again)};
     }
     if (!s.change.empty()) {
         return TrayNotice{.title = "grab is still working",
@@ -506,11 +482,7 @@ std::string gui_state_to_json(const GuiState& state) {
     if (state.size_format != "iec" && is_size_format(state.size_format)) {
         root.set("sizeFormat", Value::make_string(state.size_format));
     }
-    // Settings → Transfers → After download: not the defaults only, as the theme.
-    if (state.unpack) root.set("unpack", Value::make_bool(true));
-    if (const auto f = unpack::parse_fate(state.after_unpack); f && *f != unpack::Fate::keep) {
-        root.set("afterUnpack", Value::make_string(state.after_unpack));
-    }
+    // Keep-awake: not the default only, as the theme.
     if (!state.keep_awake) root.set("keepAwake", Value::make_bool(false));
     return json::stringify(root);
 }
@@ -604,37 +576,14 @@ std::vector<SavedDownload> queue_from(const json::Value* doc) {
             d.dir_is_dest = o->boolean && d.mode == "folder"; // a file lands in dest under its name anyway
         }
         d.rule = v.string_of("rule").value_or("");
-        // Unpacking (since 0.31): each true/false only when it is one; a set only with its first part
-        // and a state this grab knows.
+        // When done (since 0.31): each true/false only when it is one; a choice or a state this grab
+        // knows, else none. A folder's files have their own server mark.
         const auto flag_of = [](const json::Value& o, const char* key) {
             const auto* b = o.find(key);
             return b != nullptr && b->kind == json::Value::Kind::boolean && b->boolean;
         };
-        d.unpack = flag_of(v, "unpack");
         d.done = flag_of(v, "done");
-        // A folder's files have their own.
-        d.fetched = flag_of(v, "fetched") && d.mode == "file";
         d.servers = flag_of(v, "servers") && d.mode == "file";
-        d.verified = flag_of(v, "verified") && d.mode == "file";
-        if (const auto* sets = v.find("unpackSets"); sets != nullptr && sets->kind == json::Value::Kind::array) {
-            for (const auto& u : sets->items) {
-                auto first = u.string_of("first");
-                auto state = u.string_of("state");
-                if (!first || first->empty() || !state || !unpack_rows::parse_saved(*state)) continue;
-                auto answer = u.string_of("existing");
-                if (answer != "replace" && answer != "both" && answer != "skip") answer.reset();
-                auto archives = u.string_of("archives");
-                if (archives != "kept" && archives != "gone") archives.reset();
-                d.unpack_sets.push_back(SavedDownload::UnpackSet{.first = *first,
-                                                                 .state = *state,
-                                                                 .error = u.string_of("error").value_or(""),
-                                                                 .existing = answer.value_or(""),
-                                                                 .archives = archives.value_or(""),
-                                                                 .asked = flag_of(u, "asked"),
-                                                                 .resume = flag_of(u, "resume")});
-            }
-        }
-        // When done (since 0.31): a choice or a state this grab knows, else none.
         d.open = flag_of(v, "open");
         d.show = flag_of(v, "show");
         d.move_to = v.string_of("moveTo").value_or("");
@@ -867,26 +816,8 @@ std::string queue_to_json(const std::vector<SavedDownload>& items) {
         if (!d.name_replace.empty()) v.set("nameReplace", Value::make_string(d.name_replace));
         if (d.dir_is_dest) v.set("dirIsDest", Value::make_bool(true));
         if (!d.rule.empty()) v.set("rule", Value::make_string(d.rule));
-        if (d.unpack) v.set("unpack", Value::make_bool(true));
-        if (d.fetched && d.mode == "file") v.set("fetched", Value::make_bool(true));
         if (d.servers && d.mode == "file") v.set("servers", Value::make_bool(true));
-        if (d.verified && d.mode == "file") v.set("verified", Value::make_bool(true));
         if (d.done) v.set("done", Value::make_bool(true));
-        if (!d.unpack_sets.empty()) {
-            Value sets = Value::make_array();
-            for (const auto& u : d.unpack_sets) {
-                Value e = Value::make_object();
-                e.set("first", Value::make_string(u.first));
-                e.set("state", Value::make_string(u.state));
-                if (!u.error.empty()) e.set("error", Value::make_string(u.error));
-                if (!u.existing.empty()) e.set("existing", Value::make_string(u.existing));
-                if (!u.archives.empty()) e.set("archives", Value::make_string(u.archives));
-                if (u.asked) e.set("asked", Value::make_bool(true));
-                if (u.resume) e.set("resume", Value::make_bool(true));
-                sets.push(std::move(e));
-            }
-            v.set("unpackSets", std::move(sets));
-        }
         if (d.open) v.set("open", Value::make_bool(true));
         if (d.show) v.set("show", Value::make_bool(true));
         if (!d.move_to.empty()) v.set("moveTo", Value::make_string(d.move_to));

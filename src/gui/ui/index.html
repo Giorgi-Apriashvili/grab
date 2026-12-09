@@ -491,47 +491,20 @@
             either side since, or a server without md5sum, is kept as "not verified".</div>
         </section>
 
-        <!-- AFTER-DOWNLOAD.md 3.10 (decisions 3 and 4): gui.json's unpack (off) and afterUnpack (keep),
-             for downloads added from then on; a row's menu has Don't unpack and Unpack. At its end,
-             gui.json's keepAwake (decision 8, 3.16; on), which the host follows at once. -->
-        <section id="afterdl-panel" class="setting">
+        <!-- AFTER-DOWNLOAD.md 3.16 (decision 8): gui.json's keepAwake (on), which the host follows at once. -->
+        <section id="keep-awake-panel" class="setting">
           <div class="setting-row">
-            <span class="section-title">After download</span>
+            <span class="section-title">Sleep</span>
             <label class="switch">
-              <input id="unpack-on" type="checkbox" role="switch" aria-describedby="afterdl-hint">
+              <input id="keep-awake-on" type="checkbox" role="switch" aria-describedby="keep-awake-hint" checked>
               <span class="track" aria-hidden="true"></span>
-              <span>Unpack archives (rar, zip, 7z) once all their parts are in</span>
+              <span>Keep the PC awake while grab downloads or uploads</span>
             </label>
           </div>
-          <div class="setting-row afterdl-row">
-            <label for="after-unpack-set">After unpacking</label>
-            <select id="after-unpack-set">
-              <option value="keep">Keep the archives (default)</option>
-              <option value="recycle">Move them to the Recycle Bin</option>
-              <option value="delete">Delete them for good</option>
-            </select>
-          </div>
-          <div class="hint" id="afterdl-hint">While this is on, archives grab has just downloaded unpack by themselves
-            once every part is in, never ones that were already on this PC; while it's off, nothing unpacks by
-            itself. It applies to downloads added from then on. A download that will unpack has Don't unpack in
-            its menu, and a finished one has Unpack. A release's .sfv is read first: a part that differs from it
-            stops the unpack. The files go beside the archive when it came in a downloaded folder or holds a
-            single file or folder, else into a new folder named after it. The archives are moved or deleted only
-            after an unpack in which every file proved whole; the .nfo, Sample and Subs stay. Archives unpack
-            one after another.</div>
-          <div id="keep-awake-panel" class="keep-awake">
-            <div class="setting-row">
-              <label class="switch">
-                <input id="keep-awake-on" type="checkbox" role="switch" aria-describedby="keep-awake-hint" checked>
-                <span class="track" aria-hidden="true"></span>
-                <span>Keep the PC awake while grab downloads, uploads or unpacks</span>
-              </label>
-            </div>
-            <div class="hint" id="keep-awake-hint">While grab has something to do, Windows doesn't put the PC to
-              sleep for being idle, so a download isn't cut in the middle. The screen can still turn off, and the
-              lid, the power button and Start → Sleep work as always. While this is off, a RAR archive still keeps
-              the PC awake while it unpacks.</div>
-          </div>
+          <div class="hint" id="keep-awake-hint">While grab has something to do (a download, an upload, a finished
+            download it moves to its folder), Windows doesn't put the PC to sleep for being idle, so a download isn't
+            cut in the middle. The screen can still turn off, and the lid, the power button and Start → Sleep work
+            as always.</div>
         </section>
 
         <section id="uploads-panel" class="setting">
@@ -855,16 +828,11 @@
             <li><span class="l-name">grab</span><span class="l-kind muted">MIT License</span><button type="button" data-licence="grab" aria-label="Show grab's licence">Show</button></li>
             <li><span class="l-name">libssh2</span><span class="l-kind muted">BSD 3-Clause License</span><button type="button" data-licence="libssh2" aria-label="Show libssh2's licence">Show</button></li>
             <li><span class="l-name">OpenSSL</span><span class="l-kind muted">Apache License 2.0</span><button type="button" data-licence="openssl" aria-label="Show OpenSSL's licence">Show</button></li>
-            <li><span class="l-name">UnRAR</span><span class="l-kind muted">UnRAR License</span><button type="button" data-licence="unrar" aria-label="Show UnRAR's licence">Show</button></li>
-            <li><span class="l-name">libarchive</span><span class="l-kind muted">BSD 2-Clause License</span><button type="button" data-licence="libarchive" aria-label="Show libarchive's licence">Show</button></li>
-            <li><span class="l-name">zlib</span><span class="l-kind muted">zlib License</span><button type="button" data-licence="zlib" aria-label="Show zlib's licence">Show</button></li>
-            <li><span class="l-name">liblzma</span><span class="l-kind muted">BSD Zero Clause License</span><button type="button" data-licence="liblzma" aria-label="Show liblzma's licence">Show</button></li>
             <li><span class="l-name">rclone</span><span class="l-kind muted">MIT License</span><button type="button" data-licence="rclone" aria-label="Show rclone's licence">Show</button></li>
           </ul>
-          <div class="hint">grab is free software under the MIT License. libssh2 and OpenSSL are built into it.
-            UnRAR 7.23 (for rar), libarchive 3.8.11 (for zip and 7z), zlib 1.3.2 and liblzma 5.8.4 are built into
-            grab.exe, to unpack archives. grab reuses rclone's file-name tables and its key for the passwords of an
-            rclone.conf. Their notices also ship beside the programs: LICENSE and the licenses folder.</div>
+          <div class="hint">grab is free software under the MIT License. libssh2 and OpenSSL are built into it, and it
+            reuses rclone's file-name tables and its key for the passwords of an rclone.conf. Their notices also
+            ship beside the programs: LICENSE and the licenses folder.</div>
         </section>
 
         <section id="about-folders-panel" class="setting">

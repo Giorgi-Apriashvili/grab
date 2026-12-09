@@ -32,10 +32,6 @@ constexpr std::array licences{
     Licence{.which = "grab", .resource = L"LICENCE_GRAB"},
     Licence{.which = "libssh2", .resource = L"LICENCE_LIBSSH2"},
     Licence{.which = "openssl", .resource = L"LICENCE_OPENSSL"},
-    Licence{.which = "unrar", .resource = L"LICENCE_UNRAR"},
-    Licence{.which = "libarchive", .resource = L"LICENCE_LIBARCHIVE"},
-    Licence{.which = "zlib", .resource = L"LICENCE_ZLIB"},
-    Licence{.which = "liblzma", .resource = L"LICENCE_LIBLZMA"},
     Licence{.which = "rclone", .resource = L"LICENCE_RCLONE"},
 };
 

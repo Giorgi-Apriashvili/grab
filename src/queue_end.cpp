@@ -219,7 +219,6 @@ std::string summary_words(const Summary& s) {
     };
     add(s.downloaded, "downloaded");
     add(s.uploaded, "uploaded");
-    add(s.unpacked, "unpacked");
     add(s.failed, "failed");
     return counts.empty() ? std::string("The queue is done.") : std::format("The queue is done. {}.", counts);
 }

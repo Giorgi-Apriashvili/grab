@@ -4,8 +4,7 @@
 //                 pauseItem, resumeItem, retryItem, pauseAll, resumeAll, cancelAll,
 //                 setParallel, setLimit, setSchedule, setVerify, moveItem, setPriority, clearFinished, openFolder, copyText,
 //                 watchFiles, unwatchFiles, fileAction, setFilePriority, showFile, openFile, openDir, setExpanded,
-//                 resolveExisting (an unpack's: {unpack: true, set}), play, previewCancel, uploadPick, uploadDrop,
-//                 uploadCheckCancel, uploadStart, unpack and noUnpack (a download's archives, AFTER-DOWNLOAD.md 3.21),
+//                 resolveExisting, play, previewCancel, uploadPick, uploadDrop, uploadCheckCancel, uploadStart,
 //                 setUploadExisting, setTheme,
 //                 Browse's changes on servers: filesAccount, filesRename, filesMkdir, filesLook, filesPaste,
 //                 filesSize, filesDelete, filesProps, filesHash, filesCancel,
@@ -61,7 +60,6 @@ const state = {
   lastQuery: '',
   queue: [],
   parallel: 4,
-  unpacking: 0,          // archive sets being checked or unpacked now (the queue messages' 'unpacking')
   totalSpeed: 0,         // what all downloads receive now, bytes/s (the backend's 'speed')
   upSpeed: 0,            // what the servers acknowledged of all uploads now (its 'up')
   // The two limits that apply now, downloads' (↓) and uploads' (↑), as the backend's "limit"
@@ -5271,10 +5269,8 @@ function onSpaceShort(msg) {
 // Different files already where a download goes (another size, or older than the server's):
 // replace them, keep both (the new one as "name (2).ext"), or skip them and keep yours.
 // `ask`: {count, files: [{name, size, modified, mineSize, mineModified, folder?}]}; `folder` when the
-// picks go to several folders (save-to rules, SAVETO.md 3.7), dimmed under the name. `unpack`: the
-// files of an archive set (AFTER-DOWNLOAD.md 3.7), named by their paths in the archive, against the
-// archive's copies; the answer goes for that set's files only.
-function existingDialog(ask, onChoice, unpack = false) {
+// picks go to several folders (save-to rules, SAVETO.md 3.7), dimmed under the name.
+function existingDialog(ask, onChoice) {
   const when = (sec) => (fmtDate(sec) ? ` · ${esc(fmtDate(sec))}` : '');
   const where = (f) => (f.folder ? `<span class="ex-folder">in ${esc(f.folder)}</span>` : '');
   const rows = ask.files.map((f) => `<tr><td>${esc(f.name)}${where(f)}</td><td>${esc(fmtSize(f.mineSize))}${when(f.mineModified)}</td>` +
@@ -5282,16 +5278,11 @@ function existingDialog(ask, onChoice, unpack = false) {
   const more = ask.count > ask.files.length ? `<p class="muted">…and ${ask.count - ask.files.length} more.</p>` : '';
   const one = ask.count === 1;
   const folders = ask.files.some((f) => f.folder);
-  const theirs = unpack ? 'The archive’s' : 'The server’s';
-  const skip = unpack ? `Skip keeps yours and unpacks the rest; the archives are kept then.`
-    : `Skip keeps yours and doesn’t download ${one ? 'it' : 'them'}.`;
   showModal({
-    title: one && ask.files.length ? `“${ask.files[0].name}” is already there`
-      : `${ask.count} files${unpack ? ' from the archive' : ''} are already there`,
-    html: `<p>${one ? 'A different file of that name is' : 'Different files of those names are'} already ` +
-      `${unpack ? 'where the archive unpacks' : folders ? 'there' : 'in the folder'}:</p>` +
-      `<table class="existing"><tr><th></th><th>Yours</th><th>${theirs}</th></tr>${rows}</table>${more}` +
-      `<p class="muted">Keep both saves the new ${one ? 'one' : 'ones'} as “name (2)”. ${skip}</p>`,
+    title: one && ask.files.length ? `“${ask.files[0].name}” is already there` : `${ask.count} files are already there`,
+    html: `<p>${one ? 'A different file of that name is' : 'Different files of those names are'} already ${folders ? 'there' : 'in the folder'}:</p>` +
+      `<table class="existing"><tr><th></th><th>Yours</th><th>The server’s</th></tr>${rows}</table>${more}` +
+      `<p class="muted">Keep both saves the new ${one ? 'one' : 'ones'} as “name (2)”. Skip keeps yours and doesn’t download ${one ? 'it' : 'them'}.</p>`,
     ok: 'Replace',
     danger: true,
     onOk: () => onChoice('replace'),
@@ -5309,16 +5300,11 @@ function onExisting(msg) {
   });
 }
 
-// Resume; a download waiting with that question asks it first, an upload its own (upLateDialog), and
-// an unpack paused with the question about its files already there asks that (AFTER-DOWNLOAD.md 3.7).
+// Resume; a download waiting with that question asks it first, an upload its own (upLateDialog).
 function resumeItem(q) {
-  const u = unpackShown(q);
   if (q.ask && isUp(q)) upLateDialog(q);
   else if (q.ask) existingDialog(q.ask, (choice) => send({ type: 'resolveExisting', id: q.id, choice }));
-  else if (u && u.state === 'paused' && u.ask) {
-    // The set that asks, so the answer never goes to another set's files that asked since.
-    existingDialog(u.ask, (choice) => send({ type: 'resolveExisting', id: q.id, choice, unpack: true, set: u.ask.set }), true);
-  } else send({ type: 'resumeItem', id: q.id });
+  else send({ type: 'resumeItem', id: q.id });
 }
 
 // ---- the Downloads table (DOWNLOADS-UI.md 5): a header row over a virtual body ---------------
@@ -5372,7 +5358,6 @@ const SLOT_ICONS = {
   pause: slotSvg('<path d="M4.5 3h2.5v10H4.5zM9 3h2.5v10H9z"/>'),
   resume: slotSvg('<path d="M5 2.8v10.4L13 8z"/>'),
   retry: slotSvg('<path d="M12.8 8.6a4.8 4.8 0 1 1-1.4-4"/><path d="M12 1.8v3h-3"/>', true),
-  unpack: slotSvg('<path d="M12.8 8.6a4.8 4.8 0 1 1-1.4-4"/><path d="M12 1.8v3h-3"/>', true), // Retry unpack
   cancel: slotSvg('<path d="M4 4l8 8M12 4l-8 8"/>', true),
   show: slotSvg('<path d="M1.8 4.2c0-.7.5-1.2 1.2-1.2h3l1.4 1.4H13c.7 0 1.2.5 1.2 1.2v6.2c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2z"/>', true),
   skip: slotSvg('<path d="M3 3v10l7-5z"/><path d="M11 3h2v10h-2z"/>'),
@@ -5513,18 +5498,14 @@ function fileOf(st, i) {
 const fileSize = (st, i) => (st.status[i] === FS.done ? st.bytes[i] || st.size[i] : st.size[i]);
 
 // The filter (decision 2): what a download or a file must be to show. Unfinished is what still
-// comes (queued, running, paused, failed), and an unpack waiting, running or paused; Failed the failed
-// ones, folders with failed files and failed unpacks (AFTER-DOWNLOAD.md 3.8); Downloads and Uploads
-// one direction (UPLOADS.md 5.10), every file of its folders.
+// comes (queued, running, paused, failed); Failed the failed ones, and folders with failed files;
+// Downloads and Uploads one direction (UPLOADS.md 5.10), every file of its folders.
 function dlMatches(q) {
   if (dl.show === 'all') return true;
   if (dl.show === 'downloads') return !isUp(q);
   if (dl.show === 'uploads') return isUp(q);
-  const u = unpackOf(q);
-  if (dl.show === 'failed') {
-    return q.status === 'failed' || !!(q.files && q.files.failed > 0) || !!(u && (u.state === 'failed' || (u.sets && u.sets.failed > 0)));
-  }
-  return UNFINISHED.includes(q.status) || !!(u && UNPACK_OPEN.includes(u.state));
+  if (dl.show === 'failed') return q.status === 'failed' || !!(q.files && q.files.failed > 0);
+  return UNFINISHED.includes(q.status);
 }
 function fileMatches(st, i) {
   if (dl.show === 'all' || dl.show === 'downloads' || dl.show === 'uploads') return true;
@@ -5731,8 +5712,6 @@ function dlMessages(q) {
   // Why it waits paused: the question about different files already there, or the free space.
   if (q.status === 'paused' && q.waiting) out.push('note');
   if (q.unreadable) out.push('unreadable');
-  // Its archives' unpack: the question, why it failed or can't (AFTER-DOWNLOAD.md 3.8).
-  if (unpackMessage(q)) out.push('unpack');
   return out;
 }
 
@@ -5965,235 +5944,10 @@ function retryText(r) {
   return `Failed · trying again in ${r.minutes} min (${r.next} of ${r.of})`;
 }
 
-// ---- unpacking per download (AFTER-DOWNLOAD.md 3.8, chunk 3) ----------------------------------
-// The host's `unpack` on a download's row (3.21), only while the download has archive sets: {state,
-// set, stage, done, total, error, note, restart, dropped, into, after, archives, moreFailed, left, ask
-// (with `set`, the asking set, echoed in the answer), parts: {have, of, paused, failed, coming, sfv},
-// sets: {done, of, failed, cannot, cancelled, paused}}. `state`: 'parts' (waiting for parts, and `sfv`
-// .sfv files that aren't parts), 'turn' (for its turn), 'checking' (the .sfv), 'unpacking', 'paused',
-// 'done', 'failed', 'cannot', 'cancelled' (Done · not unpacked; `dropped`: a part's download was
-// cancelled) or 'none' (left alone: the note says why); `left`: sets left alone beside the state shown.
-// `unpackOn`: the download unpacks once its parts are in. Names from archives and the server reach
-// the page as text only (textContent, esc).
-const UNPACK_BUSY = ['turn', 'checking', 'unpacking'];                    // waiting for its turn or unpacking
-const UNPACK_OPEN = ['parts', 'turn', 'checking', 'unpacking', 'paused']; // unfinished: Clear finished keeps the row
-// The row by the unpack's state, as a download of that status: its bar's colour (UNPACK_AS, app.css
-// .st-*) and its rank in the Status sort (UNPACK_RANK).
-const UNPACK_AS = { parts: 'done', turn: 'done', checking: 'running', unpacking: 'running', paused: 'paused', done: 'done',
-  failed: 'failed', cannot: 'failed', cancelled: 'done' };
-const UNPACK_RANK = { parts: 'queued', turn: 'queued', checking: 'running', unpacking: 'running', paused: 'paused',
-  done: 'done', failed: 'failed', cannot: 'failed', cancelled: 'done' };
-
-const unpackOf = (q) => (!isUp(q) && q.unpack && typeof q.unpack === 'object' && q.unpack.state ? q.unpack : null);
-const countOf = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
-
-// Whether the unpack takes the row's status word, bar and slots: on a finished download (its own
-// status stays truthful underneath, 3.8), and on a folder that failed while one of its sets is being
-// worked on or waits paused. Otherwise it is a line in the status tooltip (and a message row when
-// it failed). The unpack, or null.
-function unpackShown(q) {
-  const u = unpackOf(q);
-  if (!u || u.state === 'none') return null;
-  if (q.status === 'done') return u;
-  return q.mode === 'folder' && q.status === 'failed' && [...UNPACK_BUSY, 'paused'].includes(u.state) ? u : null;
-}
-
-// A row with several sets (a folder's): their counts and `at`, the set worked on now ("3 of 10");
-// null for one set.
-function unpackSets(u) {
-  const s = u.sets;
-  if (!s || !(s.of > 1)) return null;
-  const n = (k) => (Number.isFinite(s[k]) ? s[k] : 0);
-  const out = { of: s.of, done: n('done'), failed: n('failed'), cannot: n('cannot'), cancelled: n('cancelled'), paused: n('paused') };
-  out.at = Math.min(out.of, out.done + out.failed + out.cannot + out.cancelled + 1);
-  return out;
-}
-
-// The parts a set waits for: how many, the .sfv files still to come (not parts), how many of them are
-// paused, the failed ones' names, and the first names of them all (the host sends up to 10).
-function unpackParts(u) {
-  const p = u.parts || {};
-  const of = Number.isFinite(p.of) ? p.of : 0;
-  return { more: Math.max(0, of - (Number.isFinite(p.have) ? p.have : 0)), sfv: p.sfv > 0 ? p.sfv : 0, paused: p.paused > 0 ? p.paused : 0,
-    failed: Array.isArray(p.failed) ? p.failed : [], coming: Array.isArray(p.coming) ? p.coming : [] };
-}
-
-// The status word (3.8, 3.21): "Waiting for 3 more parts (1 paused)", "Unpacking 45%", "Unpacking 3 of
-// 10 · 45%", "Unpacked (10 sets)"...
-function unpackWord(u) {
-  const s = unpackSets(u);
-  const pct = u.stage === 'move' ? '100%' : u.total > 0 ? fmtPct(u.done || 0, u.total) : '';
-  switch (u.state) {
-    case 'parts': {
-      const p = unpackParts(u);
-      if (!p.more && !p.sfv) return 'Waiting for its download';
-      const why = p.failed.length === 1 ? ` (${p.failed[0]} failed)` : p.failed.length > 1 ? ` (${p.failed.length} failed)`
-        : p.paused ? ` (${p.paused} paused)` : '';
-      const what = [p.more ? countOf(p.more, 'more part', 'more parts') : '', p.sfv ? 'its .sfv' : ''].filter(Boolean).join(' and ');
-      return `Waiting for ${what}${why}`;
-    }
-    case 'turn': return s && s.at > 1 ? `Waiting to unpack ${s.at} of ${s.of}` : 'Waiting to unpack';
-    case 'checking':
-    case 'unpacking': {
-      const what = u.state === 'checking' ? 'Checking .sfv' : 'Unpacking';
-      if (s) return `${what} ${s.at} of ${s.of}${pct ? ` · ${pct}` : ''}`;
-      return pct ? `${what} ${pct}` : what;
-    }
-    case 'paused': return s ? `Unpack paused (${Math.max(1, s.paused)} of ${s.of})` : 'Unpack paused';
-    case 'done': return s ? (s.done === s.of ? `Unpacked (${s.of} sets)` : `Unpacked (${s.done} of ${s.of})`) : 'Unpacked';
-    case 'failed': return s ? `Unpack failed (${s.failed} of ${s.of})` : 'Unpack failed';
-    case 'cannot': return 'Can’t unpack';
-    case 'cancelled': return u.dropped && u.note ? `Done · not unpacked (${u.note})` : 'Done · not unpacked';
-    default: return '';
-  }
-}
-
-// The status tooltip's lines about the unpack, after its word: which parts it waits for, the set
-// ahead, the set and where it goes, what the unpack did or why not; with several sets, how far.
-function unpackTip(u) {
-  const s = unpackSets(u);
-  const name = u.set || 'The archive';
-  const lines = [];
-  const of = (done, total) => (total > 0 ? `: ${fmtSize(done || 0)} of ${fmtSize(total)}` : '');
-  switch (u.state) {
-    case 'parts': {
-      const p = unpackParts(u);
-      if (!p.more && !p.sfv) {
-        lines.push(`${name} unpacks once its download is done`);
-        break;
-      }
-      lines.push(p.more ? `${name} unpacks once all its parts are in` : `${name} unpacks once its .sfv is in: it may name more parts`);
-      if (p.coming.length) {
-        const rest = p.more + p.sfv - p.coming.length;
-        const names = p.coming.map((c) => (p.failed.includes(c) ? `${c} (failed)` : c));
-        lines.push(`Still to come: ${names.join(', ')}${rest > 0 ? ` and ${rest} more` : ''}`);
-      }
-      if (p.paused) lines.push(`${p.paused === 1 ? '1 of them is' : `${p.paused} of them are`} paused`);
-      break;
-    }
-    case 'turn': lines.push(u.after ? `${name} unpacks after ${u.after}` : `${name} unpacks next`); break;
-    case 'checking': lines.push(`Checking ${name} against its .sfv${of(u.done, u.total)}`); break;
-    case 'unpacking':
-      if (u.stage === 'move') lines.push(`Moving ${name}’s files into place${u.total > 0 ? `: ${u.done || 0} of ${u.total}` : ''}`);
-      else lines.push(`Unpacking ${name}${u.into ? ` into ${u.into}` : ''}${of(u.done, u.total)}`);
-      break;
-    case 'paused':
-      if (u.ask) lines.push(u.error || 'Files from the archive are already there. Resume to choose.');
-      else if (u.restart) lines.push(`${name} was waiting or unpacking when grab closed. Resume to unpack.`);
-      else lines.push(`${name} is paused. Resume unpacks it from the start.`);
-      break;
-    case 'failed':
-    case 'cannot':
-      if (u.error) lines.push(u.error);
-      if (u.moreFailed > 0) lines.push(`${countOf(u.moreFailed, 'more set')} failed too`);
-      break;
-    case 'cancelled': // by the user, or dropped by a part's cancelled download (the note names it)
-      if (u.note) lines.push(u.dropped ? `Not unpacked: ${u.note}.` : u.note);
-      break;
-    default: // done (the story of each set unpacked, and a set that can't) and none (why not)
-      if (u.note) lines.push(u.note);
-      if (u.error) lines.push(u.error);
-  }
-  if (u.left > 0 && u.state !== 'none') lines.push(`${countOf(u.left, 'set')} left alone: Unpack does ${u.left === 1 ? 'it' : 'them'} on request`);
-  if (s) {
-    const more = [['failed', s.failed], ['can’t be unpacked', s.cannot], ['paused', s.paused], ['cancelled', s.cancelled]]
-      .filter(([, n]) => n > 0).map(([w, n]) => `${n} ${w}`);
-    lines.push([`${s.done} of ${s.of} sets unpacked`, ...more].join(' · '));
-  }
-  return lines;
-}
-
-// The bar and percent while the unpack shows (3.8): filling while checking and unpacking, as left
-// when paused, empty after a failure, else whole (the download's, all in).
-function unpackBar(u) {
-  switch (u.state) {
-    case 'checking':
-    case 'unpacking': return u.stage === 'move' ? { frac: 1, pct: '100%' } : progressOf(u.done || 0, u.total || 0, false);
-    case 'paused': return u.total > 0 ? progressOf(u.done || 0, u.total, false) : { frac: 0, pct: '' };
-    case 'failed':
-    case 'cannot': return { frac: 0, pct: '' };
-    default: return { frac: 1, pct: '100%' };
-  }
-}
-
-// The two slots while the unpack shows (3.8). Cancel on a finished download stops only the unpack
-// (the archives stay); on a failed folder it cancels the download too, as there.
-function unpackSlots(q, u) {
-  const show = ['show', 'Show', 'Show in folder'];
-  const cancel = ['cancel', 'Cancel', q.status === 'done' ? 'Cancel the unpack: the archives stay' : 'Cancel the download and its unpack'];
-  switch (u.state) {
-    case 'parts':
-    case 'turn': return [show, cancel];
-    case 'checking':
-    case 'unpacking': return [['pause', 'Pause', 'Pause the unpack'], cancel];
-    case 'paused': return [['resume', 'Resume', u.ask ? 'Choose what happens to the files already there' : 'Unpack it from the start'], cancel];
-    case 'failed': return [['unpack', 'Retry', 'Retry unpack'], show];
-    default: return [show, null];
-  }
-}
-
-// The message row under a download whose unpack needs words (3.8): the question about files already
-// there, why it failed or can't (without the status word's "Unpack failed: "), a set among several
-// that can't, a damaged part to fetch again. { msg, cls } or null.
-function unpackMessage(q) {
-  const u = unpackOf(q);
-  if (!u) return null;
-  // A sentence ("it's protected by a password", "split zip archives ...") starts with a capital; a name
-  // ("the.show.r07 is missing", "grab.exe isn't next to ...", "grab's ...") stays as it is: a first word
-  // with a dot, a path character or grab in front. With several sets, the set it is about first.
-  const s = unpackSets(u);
-  const why = (t) => {
-    const rest = String(t).replace(/^(Unpack failed|Can't unpack|Can’t unpack): /, '');
-    const first = rest.split(' ')[0];
-    const text = /[.\\/:]/.test(first) || /^grab/i.test(first) ? rest : rest.charAt(0).toUpperCase() + rest.slice(1);
-    return s && u.set ? `${u.set}: ${text}` : text;
-  };
-  switch (u.state) {
-    case 'paused': return u.ask && u.error && unpackShown(q) ? { msg: u.error, cls: 'm-note' } : null;
-    case 'failed':
-      if (!u.error) return null;
-      return { msg: `${why(u.error)}${u.moreFailed > 0 ? ` ${countOf(u.moreFailed, 'more set')} failed too.` : ''}`, cls: 'm-error' };
-    case 'cannot':
-    case 'done': return u.error ? { msg: why(u.error), cls: 'm-warn' } : null;
-    case 'parts': return u.error && u.error !== q.error ? { msg: u.error, cls: 'm-warn' } : null;
-    default: return null;
-  }
-}
-
-// What the row menu's unpack entries do for a download (3.8, 3.10), as the host allows them:
-// 'no' (Don't unpack: it would unpack once its parts are in, or its set waits, unpacks or is paused),
-// 'unpack' (a finished download with a set not unpacked: left alone, cancelled, the switch off),
-// 'again' (every set unpacked, the archives still there), 'retry' (a set failed or can't); '' none.
-function unpackAct(q) {
-  if (isUp(q)) return '';
-  const u = unpackOf(q);
-  const ended = q.status === 'done' || (q.mode === 'folder' && q.status === 'failed');
-  if (q.unpackOn && ((!ended && UNFINISHED.includes(q.status)) || (u && UNPACK_OPEN.includes(u.state)))) return 'no';
-  if (!u || !ended || UNPACK_OPEN.includes(u.state)) return '';
-  if (u.state === 'failed' || u.state === 'cannot') return 'retry';
-  // A set dropped by a part's cancelled download comes back with that download's Retry, not here.
-  if (u.state === 'cancelled') return u.dropped ? '' : 'unpack';
-  if (u.state === 'none') return 'unpack';
-  const s = unpackSets(u);
-  if (s && s.cannot > 0) return 'retry';
-  if (s && s.cancelled > 0 && !u.dropped) return 'unpack';
-  // Sets left alone beside unpacked ones: Unpack does those (the host's Unpack again would too).
-  if (u.left > 0) return 'unpack';
-  return u.archives === 'kept' ? 'again' : '';
-}
-
-// The rows' head and buttons count these: an unpack running or waiting its turn, one paused (Resume
-// all resumes those without a question), and one Cancel stops (3.8).
-const unpackBusy = (q) => { const u = unpackShown(q); return !!u && UNPACK_BUSY.includes(u.state); };
-const unpackPaused = (q) => { const u = unpackShown(q); return !!u && u.state === 'paused'; };
-const unpackCancels = (q) => { const u = unpackShown(q); return !!u && UNPACK_OPEN.includes(u.state); };
-
 // The two action slots (5.4): [act, label, tooltip] or null, which keeps its place. A finished
 // upload's Show opens Browse where it went. A failed one waiting to be tried again by itself:
-// Retry now and Stop (Cancel stays in its menu and on Delete). An unpack that shows: its own.
+// Retry now and Stop (Cancel stays in its menu and on Delete).
 function dlSlots(q) {
-  const u = unpackShown(q);
-  if (u) return unpackSlots(q, u);
   const up = isUp(q);
   const cancel = ['cancel', 'Cancel', up ? 'Cancel the upload' : 'Cancel the download'];
   if (q.status === 'failed' && q.retry) {
@@ -6244,7 +5998,7 @@ function dlView(q) {
   if (dl.step >= 3 && UNFINISHED.includes(st)) tip.push(`Priority: ${prioLabel(q.priority)}`); // its column is hidden
   const full = st === 'done' || phase === 'verifying';
   const mark = q.check === 'ok' ? '✓' : q.check === 'warn' ? '⚠︎' : '';
-  const v = {
+  return {
     // Dimmed while it waits to leave under the filter.
     cls: `st-${up && st === 'running' ? 'uploading' : st}${up ? ' up' : ''}${dlMatches(q) ? '' : ' leave'}`,
     grip: true,
@@ -6271,29 +6025,7 @@ function dlView(q) {
     prio: UNFINISHED.includes(st) ? q.priority : '',
     prioTip: 'Bandwidth priority: how running downloads share the speed',
     slots: dlSlots(q),
-    statusCls: '',
   };
-  // Its archives (AFTER-DOWNLOAD.md 3.8): the unpack's word, bar and slots on a finished download, the
-  // download's own lines after its own in the tooltip; else a line or two in the tooltip.
-  const u = unpackOf(q);
-  if (u) {
-    const shown = unpackShown(q);
-    const lines = unpackTip(u);
-    if (shown) {
-      v.word = unpackWord(u);
-      v.wordCls = u.state === 'failed' ? 'bad' : u.state === 'cannot' ? 'warn' : '';
-      v.statusCls = 'wide'; // the words take the count's place
-      v.count = '';
-      v.statusTip = [v.word, ...lines, ...tip.slice(1)].join('\n');
-      v.cls = `st-${UNPACK_AS[u.state] || 'done'}${dlMatches(q) ? '' : ' leave'}`;
-      Object.assign(v, unpackBar(u));
-    } else if (lines.length) {
-      v.statusTip = [...tip, ...lines].join('\n');
-    }
-  }
-  // Where Open and Show go once its set unpacked (3.8).
-  if (q.unpacked) v.nameTip += `\nUnpacked: ${q.unpacked}`;
-  return v;
 }
 
 // A file's status follows its folder's (5.3): queued under a paused folder it is Paused (it read
@@ -6383,7 +6115,6 @@ function msgView(q, r) {
     case 'retry': return { msg: retryText(q.retry), cls: 'm-note' };
     case 'note': return { msg: q.waiting, cls: 'm-note' };
     case 'unreadable': return { msg: q.unreadable, cls: 'm-warn' };
-    case 'unpack': return unpackMessage(q) || { msg: '', cls: 'm-note' };
     default: { // the list of a folder's files on its way
       const st = dl.stores.get(q.id);
       const total = st ? st.total : q.files ? q.files.total : 0;
@@ -6477,10 +6208,9 @@ function paintDlRow(el, r, i) {
   put(el, 'text', view.text, (t) => { c.text.textContent = bidiVisible(t); });
   put(el, 'dest', view.dest, (t) => { c.dest.textContent = bidiVisible(t); });
   put(el, 'nameTip', view.nameTip, (t) => { c.name.title = bidiVisible(t); });
-  put(el, 'word', view.word, (t) => { c.word.textContent = bidiVisible(t); }); // an unpack's word can hold a part's name
+  put(el, 'word', view.word, (t) => { c.word.textContent = t; });
   put(el, 'wordCls', view.wordCls, (v) => { c.word.className = `dl-word ${v}`; });
   put(el, 'statusTip', view.statusTip, (t) => { c.status.title = bidiVisible(t); });
-  put(el, 'statusCls', view.statusCls || '', (v) => { c.status.className = v ? `c-status ${v}` : 'c-status'; });
   put(el, 'count', view.count, (t) => { c.count.textContent = t; });
   put(el, 'mark', view.mark, (t) => { c.mark.textContent = t; });
   put(el, 'markCls', view.markCls, (v) => { c.mark.className = `dl-mark ${v}`; });
@@ -6638,12 +6368,8 @@ const dlFetching = (q) => q.status === 'running' && !PHASE_WORD[q.phase];
 function dlSortValue(q, key) {
   switch (key) {
     case 'name': return asciiLower(q.name);
-    case 'status': {
-      const u = unpackShown(q); // an unpack sorts as a download of its look: unpacking with the running ones
-      return DL_STATUS_RANK[u ? UNPACK_RANK[u.state] : q.status] ?? Object.keys(DL_STATUS_RANK).length;
-    }
+    case 'status': return DL_STATUS_RANK[q.status] ?? Object.keys(DL_STATUS_RANK).length;
     case 'progress':
-      if (unpackShown(q)) return unpackBar(unpackShown(q)).frac;
       if (q.status === 'done' || (q.status === 'running' && q.phase === 'verifying')) return 1;
       return q.total > 0 ? Math.min(1, q.bytes / q.total) : null;
     case 'size': return q.total > 0 ? q.total : null;
@@ -7159,8 +6885,7 @@ function confirmDelete(ask, started, title, what, ok, go, gone = 'their partly d
 }
 
 function cancelDownloads(qs, ask) {
-  // And an unpack waiting, running or paused on a finished download: it stops, the archives stay.
-  const list = qs.filter((q) => UNFINISHED.includes(q.status) || unpackCancels(q));
+  const list = qs.filter((q) => UNFINISHED.includes(q.status));
   if (!list.length) return;
   const one = list.length === 1;
   const ups = list.filter(isUp).length;
@@ -7214,45 +6939,29 @@ function deleteSelection() {
   if (rows.length) cancelDownloads(rows.map((r) => dl.byId.get(r.id)).filter(Boolean), true);
 }
 
-// Downloads: pause, resume or retry, cancel, unpack, priority, the moves (one waiting download), show
-// it, copy its path or its error. With several selected, each entry acts on the ones it applies to.
-// Pause, Resume and Cancel act on an unpack too, where it shows (AFTER-DOWNLOAD.md 3.8).
+// Downloads: pause, resume or retry, cancel, priority, the moves (one waiting download), show it,
+// copy its path or its error. With several selected, each entry acts on the ones it applies to.
 function downloadsMenu(qs) {
   const n = qs.length;
   const one = n === 1 ? qs[0] : null;
   const counted = (label, list) => (n > 1 ? `${label} ${list.length}` : label);
   const items = [];
-  const pausing = qs.filter((q) => q.status === 'queued' || q.status === 'running' || unpackBusy(q));
+  const pausing = qs.filter((q) => q.status === 'queued' || q.status === 'running');
   // Several: those without the question about files already there (its own Resume asks it).
-  const asks = (q) => !!q.ask || !!(unpackPaused(q) && unpackShown(q).ask);
-  const resuming = qs.filter((q) => (q.status === 'paused' || unpackPaused(q)) && (one || !asks(q)));
+  const resuming = one ? qs.filter((q) => q.status === 'paused') : qs.filter((q) => q.status === 'paused' && !q.ask);
   const retrying = qs.filter((q) => q.status === 'failed' || q.status === 'cancelled');
   const cancelling = qs.filter((q) => UNFINISHED.includes(q.status));
-  const stopping = qs.filter((q) => UNFINISHED.includes(q.status) || unpackCancels(q));
-  // The unpack's own entries (3.8, 3.10), each by what the host allows for the row (unpackAct).
-  const unpacks = { unpack: [], again: [], retry: [], no: [] };
-  for (const q of qs) unpacks[unpackAct(q)]?.push(q);
   // One finished download opens (chunk H): a file in its app, a folder in Explorer.
   if (one && dlOpenKind({ kind: 'dl', id: one.id })) {
     items.push({ label: one.mode === 'folder' ? 'Open folder' : 'Open', key: 'Ctrl+Enter', act: () => dlOpen({ kind: 'dl', id: one.id }) }, '-');
   }
-  // A failed folder showing its sets' unpack: each entry says what it acts on, the unpack or the download.
-  const both = !!one && one.status === 'failed' && !!unpackShown(one);
-  if (pausing.length) {
-    items.push({ label: both ? 'Pause unpack' : counted('Pause', pausing), act: () => pausing.forEach((q) => send({ type: 'pauseItem', id: q.id })) });
-  }
-  if (resuming.length) items.push({ label: both ? 'Resume unpack' : counted('Resume', resuming), act: () => resuming.forEach(resumeItem) });
+  if (pausing.length) items.push({ label: counted('Pause', pausing), act: () => pausing.forEach((q) => send({ type: 'pauseItem', id: q.id })) });
+  if (resuming.length) items.push({ label: counted('Resume', resuming), act: () => resuming.forEach(resumeItem) });
   if (retrying.length) {
-    const again = one && one.status === 'failed' && one.bytes > 0 ? 'Resume' : 'Retry';
-    items.push({ label: one ? (both ? `${again} download` : again) : `Retry ${retrying.length}`,
+    items.push({ label: one ? (one.status === 'failed' && one.bytes > 0 ? 'Resume' : 'Retry') : `Retry ${retrying.length}`,
       act: () => retrying.forEach((q) => send({ type: 'retryItem', id: q.id })) });
   }
-  if (stopping.length) items.push({ label: counted('Cancel', stopping), key: 'Delete', act: () => cancelDownloads(stopping, n > 1) });
-  for (const [k, label, type] of [['unpack', 'Unpack', 'unpack'], ['again', 'Unpack again', 'unpack'], ['retry', 'Retry unpack', 'unpack'],
-    ['no', 'Don’t unpack', 'noUnpack']]) {
-    const list = unpacks[k];
-    if (list.length) items.push({ label: counted(label, list), act: () => send({ type, ids: list.map((q) => q.id) }) });
-  }
+  if (cancelling.length) items.push({ label: counted('Cancel', cancelling), key: 'Delete', act: () => cancelDownloads(cancelling, n > 1) });
   if (cancelling.length) {
     items.push('-', { heading: 'Priority' });
     for (const [p, label] of PRIORITIES) {
@@ -7403,8 +7112,6 @@ function dlAct(r, act) {
     showOnServer(q);
   } else if (act === 'resume') {
     resumeItem(q);
-  } else if (act === 'unpack') {
-    send({ type: 'unpack', ids: [q.id] }); // Retry unpack (AFTER-DOWNLOAD.md 3.8)
   } else {
     const type = { pause: 'pauseItem', retry: 'retryItem', cancel: 'cancelItem', show: 'openFolder', stopretry: 'stopRetry' }[act];
     if (type) send({ type, id: q.id });
@@ -7742,44 +7449,23 @@ function renderQueue() {
   const running = count('running');
   const queued = count('queued');
   const paused = count('paused');
-  // Archive sets being checked or unpacked now, as the host counts them (one set at a time; a set
-  // waiting its turn isn't counted), and the rows whose unpack runs, waits or is paused (AFTER-DOWNLOAD.md 3.8).
-  const unpacking = state.unpacking || 0;
-  const unpackActive = state.queue.filter(unpackBusy).length;
-  // Archive sets whose unpack is paused (the rows say "Unpack paused", with a question too), each once:
-  // a set split over several file rows shows on each of them, in one folder; a folder's row counts its own.
-  const pausedSets = new Set();
-  let pausedInFolders = 0;
-  for (const q of state.queue) {
-    if (!unpackPaused(q)) continue;
-    const u = unpackShown(q);
-    if (u.sets && u.sets.of > 1) pausedInFolders += Math.max(1, Number(u.sets.paused) || 0);
-    else pausedSets.add(`${q.dest}\n${u.set || q.id}`);
-  }
-  const unpackStopped = pausedSets.size + pausedInFolders;
-  const unpackHeld = state.queue.filter((q) => unpackPaused(q) && !unpackShown(q).ask).length;
   // The title stays "Downloads"; running uploads have their own count (UPLOADS.md decision 2).
   const parts = [];
   if (running - uploading) parts.push(`${running - uploading} running`);
   if (queued) parts.push(`${queued} queued`);
   if (paused) parts.push(`${paused} paused`);
   if (uploading) parts.push(`${uploading} uploading`);
-  if (unpacking) parts.push(`${unpacking} unpacking`);
-  if (unpackStopped) parts.push(`${unpackStopped} ${unpackStopped === 1 ? 'unpack' : 'unpacks'} paused`);
   const summary = parts.join(' · ');
   if ($('#dl-summary').textContent !== summary) $('#dl-summary').textContent = summary; // announced when it changes
   $('#downloads .title').title = summary; // a narrow panel shows it only here
-  // Pause all while anything runs or waits (an unpack too); otherwise Resume all for paused ones.
+  // Pause all while anything runs or waits; otherwise Resume all for paused ones.
   const pauseAll = $('#pause-all');
-  const active = running + queued + unpackActive;
-  const resuming = active === 0 && paused + unpackHeld > 0;
+  const resuming = running + queued === 0 && paused > 0;
   pauseAll.textContent = resuming ? 'Resume all' : 'Pause all';
   pauseAll.dataset.act = resuming ? 'resumeAll' : 'pauseAll';
-  pauseAll.disabled = active + paused + unpackHeld === 0;
-  $('#cancel-all').disabled = running + queued + paused + count('failed') + state.queue.filter(unpackCancels).length === 0;
-  // A finished row whose set waits, unpacks or is paused stays: Clear finished leaves it.
-  $('#clear-finished').disabled = !state.queue.some((q) => ['done', 'failed', 'cancelled'].includes(q.status) &&
-    !(unpackOf(q) && UNPACK_OPEN.includes(unpackOf(q).state)));
+  pauseAll.disabled = running + queued + paused === 0;
+  $('#cancel-all').disabled = running + queued + paused + count('failed') === 0;
+  $('#clear-finished').disabled = !state.queue.some((q) => ['done', 'failed', 'cancelled'].includes(q.status));
   $('#dl-go').disabled = running === 0;
   renderParallel();
   renderTotalSpeed();
@@ -7789,7 +7475,6 @@ function renderQueue() {
 function onQueue(msg) {
   state.queue = msg.items;
   if (msg.parallel) state.parallel = msg.parallel;
-  if (Number.isFinite(msg.unpacking)) state.unpacking = msg.unpacking; // sets unpacking or waiting their turn
   renderQueue();
 }
 
@@ -7801,7 +7486,6 @@ function onQueueDelta(msg) {
     if (k !== undefined) state.queue[k] = item;
   }
   if (msg.parallel) state.parallel = msg.parallel;
-  if (Number.isFinite(msg.unpacking)) state.unpacking = msg.unpacking;
   renderQueue();
 }
 
@@ -7919,7 +7603,7 @@ function renderWhenDoneCountdown() {
     return;
   }
   const count = (n) => (Number.isFinite(n) && n > 0 ? n : 0);
-  const counts = [[c.downloaded, 'downloaded'], [c.uploaded, 'uploaded'], [c.unpacked, 'unpacked'], [c.failed, 'failed']]
+  const counts = [[c.downloaded, 'downloaded'], [c.uploaded, 'uploaded'], [c.failed, 'failed']]
     .filter(([n]) => count(n)).map(([n, what]) => `${n} ${what}`);
   $('#wd-counts').textContent = counts.length ? `${counts.join(', ')}.` : '';
   $('#wd-notes').replaceChildren(...(Array.isArray(c.notes) ? c.notes : []).map((n) => {
@@ -8658,7 +8342,7 @@ function onInit(msg) {
   $('#version').textContent = `v${msg.version}`;
   if (typeof msg.updateCheck === 'boolean') $('#update-auto').checked = msg.updateCheck;
   if (typeof msg.verifyDownloads === 'boolean') $('#verify-on').checked = msg.verifyDownloads;
-  takeUnpackSettings(msg); // Settings → Transfers → After download
+  takeKeepAwake(msg); // Settings → Transfers → Sleep
   // The queue's end as the whenDone message has it: a page loaded again during a countdown shows it.
   if (msg.whenDone && typeof msg.whenDone === 'object') onWhenDone(msg.whenDone);
   if (msg.uploadExisting) setUploadExisting(msg.uploadExisting, false);
@@ -8773,24 +8457,12 @@ $('#verify-on').addEventListener('change', (ev) => {
   send({ type: 'setVerify', on: ev.target.checked });
 });
 
-// Settings → Transfers → After download (AFTER-DOWNLOAD.md 3.10, 3.16): gui.json's unpack (the
-// switch, off by default), afterUnpack ('keep', 'recycle' or 'delete'; keep by default) and keepAwake
-// (on by default; the host follows it at once), sent as setSetting; the backend's answer ("setting")
-// says what it holds, and the head says "Saved". A word this page doesn't know is Keep.
-const AFTER_UNPACK = ['keep', 'recycle', 'delete'];
-function takeUnpackSettings(m) {
-  if (typeof m.unpack === 'boolean') $('#unpack-on').checked = m.unpack;
-  if ('afterUnpack' in m) $('#after-unpack-set').value = AFTER_UNPACK.includes(m.afterUnpack) ? m.afterUnpack : 'keep';
+// Settings → Transfers → Sleep (AFTER-DOWNLOAD.md 3.16): gui.json's keepAwake (on by default; the host
+// follows it at once), sent as setSetting; the backend's answer ("setting") says what it holds, and the
+// head says "Saved".
+function takeKeepAwake(m) {
   if (typeof m.keepAwake === 'boolean') $('#keep-awake-on').checked = m.keepAwake;
 }
-$('#unpack-on').addEventListener('change', (ev) => {
-  askSaved('setting:unpack');
-  send({ type: 'setSetting', key: 'unpack', value: ev.target.checked, token: ++conn.token });
-});
-$('#after-unpack-set').addEventListener('change', (ev) => {
-  askSaved('setting:afterUnpack');
-  send({ type: 'setSetting', key: 'afterUnpack', value: ev.target.value, token: ++conn.token });
-});
 $('#keep-awake-on').addEventListener('change', (ev) => {
   askSaved('setting:keepAwake');
   send({ type: 'setSetting', key: 'keepAwake', value: ev.target.checked, token: ++conn.token });
@@ -9063,10 +8735,6 @@ const LICENCES = {
   grab: 'grab: MIT License',
   libssh2: 'libssh2: BSD 3-Clause License',
   openssl: 'OpenSSL: Apache License 2.0',
-  unrar: 'UnRAR: UnRAR License',
-  libarchive: 'libarchive: BSD 2-Clause License',
-  zlib: 'zlib: zlib License',
-  liblzma: 'liblzma: BSD Zero Clause License',
   rclone: 'rclone: MIT License',
 };
 $('#licence-list').addEventListener('click', (ev) => {
@@ -9366,9 +9034,6 @@ const SETTINGS_FIND = [
     words: 'at once parallel simultaneous concurrent transfers downloads uploads queue' },
   { page: 'transfers', id: 'downloads-panel', label: 'Verify downloads and uploads',
     words: 'checksum md5 md5sum integrity hash corrupt check' },
-  { page: 'transfers', id: 'afterdl-panel', label: 'Unpack archives after download',
-    words: 'unpack unpacking unzip extract extraction decompress archive archives rar zip 7z 7-zip sfv parts part01 ' +
-      'r00 release scene automatic automatically recycle bin delete keep remove after done finished' },
   { page: 'transfers', id: 'keep-awake-panel', label: 'Keep the PC awake',
     words: 'sleep sleeping idle awake wake power standby suspend hibernate laptop battery prevent stops cut keepawake' },
   { page: 'transfers', id: 'uploads-panel', label: 'When a file is already on the server',
@@ -9412,8 +9077,7 @@ const SETTINGS_FIND = [
   { page: 'about', id: 'version-panel', label: 'Version info',
     words: 'copy clipboard windows webview2 runtime edge libssh2 openssl build number bug report' },
   { page: 'about', id: 'licences-panel', label: 'Licences',
-    words: 'licence license licenses mit apache bsd libssh2 openssl unrar rarlab libarchive zlib liblzma xz 0bsd rclone third ' +
-      'party notices legal copyright open source' },
+    words: 'licence license licenses mit apache bsd libssh2 openssl rclone third party notices legal copyright open source' },
   { page: 'about', id: 'about-folders-panel', label: 'Settings and log folders',
     words: 'folder open explorer config configuration grab.conf appdata logs path where location' },
   { page: '', id: 'open-config', label: 'Open grab.conf',
@@ -9459,15 +9123,13 @@ function findWords(text) {
 }
 
 // A setting's words for Find, read once: its name and category (`name`), and all of them with its
-// keywords and hint (`all`). A setting inside another's element (Keep the PC awake in After
-// download) has its own hint: the outer one's words leave it out.
+// keywords and hint (`all`).
 const findHay = new Map();
 function findWordsOf(s) {
   let h = findHay.get(s.id);
   if (!h) {
     const el = document.getElementById(s.id);
-    const inner = SETTINGS_FIND.map((x) => document.getElementById(x.id)).filter((x) => x && x !== el && el && el.contains(x));
-    const hints = el ? [...el.querySelectorAll('.hint')].filter((x) => !inner.some((i) => i.contains(x))).map((x) => x.textContent).join(' ') : '';
+    const hints = el ? [...el.querySelectorAll('.hint')].map((x) => x.textContent).join(' ') : '';
     const name = findWords(`${s.label} ${findWhere(s)}`);
     h = { name, all: [...name, ...findWords(`${s.words} ${hints}`)] };
     findHay.set(s.id, h);
@@ -9743,8 +9405,8 @@ function onSetting(msg) {
     onLogSetting(msg);
   } else if (msg.key === 'browseLive' || msg.key in FORMAT_SETS) {
     takeInterface({ [msg.key]: msg.value });
-  } else if (msg.key === 'unpack' || msg.key === 'afterUnpack' || msg.key === 'keepAwake') {
-    takeUnpackSettings({ [msg.key]: msg.value });
+  } else if (msg.key === 'keepAwake') {
+    takeKeepAwake({ [msg.key]: msg.value });
   } else if (msg.key in conn.values) {
     conn.values[msg.key] = msg.value ?? null;
   }

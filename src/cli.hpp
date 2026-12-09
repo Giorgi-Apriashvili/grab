@@ -38,14 +38,10 @@ struct Options {
     // Without it, the speed schedule.
     std::optional<std::uint64_t> limit;
     std::optional<bool> verify;      // --verify / --no-verify; without either, the window's setting
-    // --unpack / --no-unpack: unpack the archive sets the downloads bring (AFTER-DOWNLOAD.md 3.11);
-    // without either, the window's setting.
-    std::optional<bool> unpack;
     // --then sleep|hibernate|shutdown: what the PC does once the run is over (AFTER-DOWNLOAD.md 3.17),
     // on a download run and `grab upload`; never Do nothing or Close grab (the command ends by itself).
     std::optional<queue_end::Action> then;
-    // --existing: a different file already where a download goes (an unpacked file too); without
-    // it, grab asks.
+    // --existing: a different file already where a download goes; without it, grab asks.
     std::optional<existing::Choice> existing;
     // `grab upload LOCAL... REMOTE_DIR`: the local files and folders as typed ('*' and '?' in a
     // last part are expanded when it runs), the server folder they go into in grab's form ("" the

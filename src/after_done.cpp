@@ -2,16 +2,13 @@
 
 #include "json.hpp"
 #include "local_name.hpp"
-#include "unpack_rows.hpp"
 #include "util.hpp"
 
-#include <algorithm>
 #include <cstddef>
 #include <filesystem>
 #include <format>
 #include <functional>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -21,25 +18,13 @@ namespace grab::after_done {
 namespace {
 
 using json::Value;
-using unpack_rows::State;
 
 Value str(std::string s) { return Value::make_string(std::move(s)); }
 Value num(double n) { return Value::make_number(n); }
 
-bool digits(std::string_view s) { return !s.empty() && std::ranges::all_of(s, [](char c) { return c >= '0' && c <= '9'; }); }
-
-// Why an unpack of the row's sets that didn't end well stops Move and Open; "" when none.
-std::string_view unpack_trouble(std::span<const State> sets) {
-    if (std::ranges::contains(sets, State::failed)) return "the unpack failed";
-    if (std::ranges::contains(sets, State::cannot)) return "it can't be unpacked";
-    if (std::ranges::contains(sets, State::cancelled)) return "the unpack was cancelled";
-    return {};
-}
-
 } // namespace
 
 std::optional<What> parse_what(std::string_view text) {
-    if (text == "unpack") return What::unpack;
     if (text == "open") return What::open;
     if (text == "show") return What::show;
     if (text == "moveTo") return What::move_to;
@@ -48,7 +33,6 @@ std::optional<What> parse_what(std::string_view text) {
 
 std::string_view what_name(What what) {
     switch (what) {
-    case What::unpack: return "unpack";
     case What::open: return "open";
     case What::show: return "show";
     case What::move_to: return "moveTo";
@@ -60,11 +44,7 @@ bool unfinished(Status status) {
     return status == Status::queued || status == Status::running || status == Status::paused || status == Status::failed;
 }
 
-bool takes(What what, bool on, bool upload, Status status, std::optional<bool> archives) {
-    if (upload || !unfinished(status)) return false;
-    // Unpack on only where archives may come: one that surely brings none is left out (decision 5).
-    return !(what == What::unpack && on && archives == false);
-}
+bool takes(bool upload, Status status) { return !upload && unfinished(status); }
 
 End end_of(Status status, bool folder, bool retrying, std::size_t files_done) {
     if (status == Status::done) return End::done;
@@ -101,63 +81,19 @@ std::optional<std::filesystem::path> rebase(const std::filesystem::path& p, cons
     return to / rest;
 }
 
-bool brings_archive(std::string_view name) {
-    if (const auto at = name.find_last_of("/\\"); at != std::string_view::npos) name.remove_prefix(at + 1);
-    const std::string lower = util::to_lower(name);
-    const std::string_view n = lower;
-    for (const std::string_view ext : {".rar", ".zip", ".7z"}) {
-        if (n.size() > ext.size() && n.ends_with(ext)) return true;
-    }
-    const auto dot = n.rfind('.');
-    if (dot == std::string_view::npos || dot == 0) return false;
-    const std::string_view ext = n.substr(dot + 1);
-    // x.r00 to x.z99: the old naming's parts after x.rar, and a split zip's pieces.
-    if (ext.size() == 3 && ext[0] >= 'r' && ext[0] <= 'z' && digits(ext.substr(1))) return true;
-    // x.7z.001, x.zip.001: a byte split.
-    if (ext.size() == 3 && digits(ext)) {
-        const std::string_view before = n.substr(0, dot);
-        return (before.size() > 3 && before.ends_with(".7z")) || (before.size() > 4 && before.ends_with(".zip"));
-    }
-    return false;
-}
-
-bool brings_archives(std::span<const std::string> paths) {
-    return std::ranges::any_of(paths, [](const std::string& p) { return brings_archive(p); });
-}
-
 Plan plan(const Row& row, const Choices& choices, const std::function<bool(const std::filesystem::path&)>& runs_program) {
     Plan p;
     if (row.end == End::other || !choices.any()) return p;
-    // A set still to unpack holds it; a folder that failed doesn't wait for a set missing one of its
-    // failed files (that set waits for the folder's Retry).
-    const auto holds = [&](State s) { return unpack_rows::unfinished(s) && (s != State::parts || row.end == End::done); };
-    if (std::ranges::any_of(row.sets, holds)) {
-        p.wait = true;
-        return p;
-    }
-    std::string_view trouble = unpack_trouble(row.sets);
-    // The result: after a good unpack, what a file row's set unpacked to; else the download itself.
+    // The result: the download itself (nothing of grab's when Skip kept the user's own file).
     if (row.folder) {
         p.result = row.download;
         p.folder = true;
-    } else if (trouble.empty() && std::ranges::contains(row.sets, State::done)) {
-        if (!row.unpacked.empty()) {
-            p.result = row.unpacked;
-            p.folder = row.unpacked_folder;
-        } else {
-            // A good unpack that placed nothing new: its files are where they were unpacked before, and
-            // the archive isn't the result (Move would take the parts, Open the .rar).
-            trouble = "its files were already unpacked there";
-            p.result = row.download;
-        }
     } else if (!row.kept_own) {
         p.result = row.download;
     }
     if (!choices.move_to.empty()) {
         if (row.end == End::folder_failed) {
             p.not_moved = "Not moved: some of its files failed. It moves once Retry brings them in.";
-        } else if (!trouble.empty()) {
-            p.not_moved = std::format("Not moved: {}.", trouble);
         } else if (row.others_inside) {
             p.not_moved = "Not moved: another download still goes into it.";
         } else if (row.folder && row.rule_folder) {
@@ -169,20 +105,19 @@ Plan plan(const Row& row, const Choices& choices, const std::function<bool(const
         }
     }
     if (choices.open) {
-        if (!trouble.empty()) p.not_opened = std::format("Not opened: {}.", trouble);
-        else if (p.result.empty()) p.not_opened = "Not opened: Skip kept your own file there.";
+        if (p.result.empty()) p.not_opened = "Not opened: Skip kept your own file there.";
         else if (!p.folder && runs_program && runs_program(p.result)) p.not_opened = std::string(program_words);
         else p.open = true;
     }
     if (choices.show) {
         p.show = true;
-        p.shown = !trouble.empty() || p.result.empty() ? row.download : p.result;
+        p.shown = p.result.empty() ? row.download : p.result;
     }
     return p;
 }
 
 bool pending(Stage stage) {
-    return stage == Stage::sets || stage == Stage::turn || stage == Stage::moving || stage == Stage::paused;
+    return stage == Stage::ended || stage == Stage::turn || stage == Stage::moving || stage == Stage::paused;
 }
 
 bool busy(Stage stage) { return stage == Stage::turn || stage == Stage::moving; }
@@ -190,7 +125,7 @@ bool busy(Stage stage) { return stage == Stage::turn || stage == Stage::moving; 
 std::string_view state_name(Stage stage) {
     switch (stage) {
     case Stage::none: return {};
-    case Stage::sets: return "unpack";
+    case Stage::ended: return "ended";
     case Stage::turn: return "turn";
     case Stage::moving: return "moving";
     case Stage::paused: return "paused";
@@ -204,7 +139,6 @@ std::string_view state_name(Stage stage) {
 
 json::Value row_json(const View& v) {
     Value after = Value::make_object();
-    after.set("unpack", Value::make_bool(v.unpack));
     after.set("open", Value::make_bool(v.choices.open));
     after.set("show", Value::make_bool(v.choices.show));
     after.set("moveTo", v.choices.move_to.empty() ? Value{} : str(util::path_to_utf8(v.choices.move_to)));
@@ -224,23 +158,20 @@ std::string clash_words(std::string_view name, std::string_view folder) {
     return std::format("{} is already in {}. Resume to choose: replace it, keep both, or skip.", name, folder);
 }
 
-unpack_rows::Notice notice(const unpack_rows::Notice& base, Stage stage, const std::filesystem::path& to, std::string_view why) {
-    const bool unpacked = base.title == "Downloaded and unpacked";
-    if (stage == Stage::moved && base.ok) {
+Notice notice(std::string_view name, Stage stage, const std::filesystem::path& to, std::string_view why) {
+    const std::string text(name);
+    if (stage == Stage::moved) {
         // The folder in the text: a notification's title keeps few characters.
-        const std::string title = unpacked ? std::string("Downloaded, unpacked and moved") : std::format("{} and moved", base.title);
-        return unpack_rows::Notice{.title = title, .text = std::format("{}\nMoved to {}", base.text, util::path_to_utf8(to)), .ok = true};
+        return Notice{.title = "Downloaded and moved", .text = std::format("{}\nMoved to {}", text, util::path_to_utf8(to)), .ok = true};
     }
     // Its Move waits with its question: said now, so the user hears the download ended.
-    if (stage == Stage::paused && base.ok) {
-        const std::string title = unpacked ? std::string("Downloaded and unpacked; not moved yet") : std::string("Downloaded; not moved yet");
-        return unpack_rows::Notice{.title = title, .text = why.empty() ? base.text : std::format("{}\n{}", base.text, why), .ok = true};
+    if (stage == Stage::paused) {
+        return Notice{.title = "Downloaded; not moved yet", .text = why.empty() ? text : std::format("{}\n{}", text, why), .ok = true};
     }
-    // Not moved: said unless the unpack's own failure is the reason, which its words say already.
-    if (stage == Stage::not_moved && base.ok && !why.empty()) {
-        return unpack_rows::Notice{.title = "Downloaded; not moved", .text = std::format("{}\n{}", base.text, why), .ok = false};
+    if (stage == Stage::not_moved && !why.empty()) {
+        return Notice{.title = "Downloaded; not moved", .text = std::format("{}\n{}", text, why), .ok = false};
     }
-    return base;
+    return Notice{.title = "Downloaded", .text = text, .ok = true};
 }
 
 } // namespace grab::after_done

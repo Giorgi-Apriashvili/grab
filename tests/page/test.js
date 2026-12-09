@@ -11,9 +11,8 @@
 // server's Save to and the save-to rules taken from the backend, SAVETO.md chunk 1a; making save-to
 // rules in Browse's menus and Settings → Transfers, chunk 2a; where downloads go by them, shown in the
 // Save to field and sent, chunk 2b; a click on Browse's blank part picking nothing, as in Explorer;
-// unpacking in the window: the rows, their menu, the clash question and Settings → Transfers → After
-// download, AFTER-DOWNLOAD.md chunk 3; the queue's end in the window: the Downloads head's choice, the
-// countdown and Keep the PC awake, chunk 4b), run in headless Edge by run_page_test.ps1.
+// the queue's end in the window: the Downloads head's choice, the countdown and Keep the PC awake,
+// AFTER-DOWNLOAD.md chunk 4b), run in headless Edge by run_page_test.ps1.
 const out = [];
 window.pageTestOut = out; // read by run_page_test.ps1 when test.js never finishes, to name where it stopped
 let failed = 0;
@@ -4073,9 +4072,9 @@ try {
         builtin: { connectTimeout: 30, ioTimeout: 30, retries: 6, maxRetries: 30, proxyConnect: 120 },
         autoRetry: { on: false, times: 3, minutes: 5 } } });
     openSettings(false, 'transfers');
-    check('transfers: After download after Checksums; Names and Disk space after Uploads; Save-to rules after them, before the schedule',
+    check('transfers: Sleep after Checksums; Names and Disk space after Uploads; Save-to rules after them, before the schedule',
       [[...$('#page-transfers').querySelectorAll(':scope > section.setting')].map((s) => s.id), $('#page-transfers').hidden],
-      [['parallel-panel', 'downloads-panel', 'afterdl-panel', 'uploads-panel', 'names-panel', 'space-panel', 'saveto-panel', 'schedule-panel'], false]);
+      [['parallel-panel', 'downloads-panel', 'keep-awake-panel', 'uploads-panel', 'names-panel', 'space-panel', 'saveto-panel', 'schedule-panel'], false]);
     check('transfers: grab\'s look-alikes by default: the box blank, no Default, a:b as a：b; the mapping explained with examples',
       [$('#name-replace').value, $('#name-replace-default').hidden, $('#name-replace-example').textContent,
         ['a:b is saved as a：b', 'what? as what？', 'a symbol such as ␉', 'ends in ． or ␠', 'CON becomes CON_'].map((w) => flat('#names-mapping').includes(w))],
@@ -5085,12 +5084,10 @@ try {
     renderAbout();
 
     // The licences: asked by name, shown as text.
-    check('about: grab\'s licence and the seven notices that ship, each with Show',
+    check('about: grab\'s licence and the three notices that ship, each with Show',
       [...$('#licence-list').children].map((li) => [...li.children].map((x) => (x.tagName === 'BUTTON' ? `${x.dataset.licence}:${x.textContent}:${x.getAttribute('aria-label')}` : x.textContent))),
       [['grab', 'MIT License', 'grab:Show:Show grab\'s licence'], ['libssh2', 'BSD 3-Clause License', 'libssh2:Show:Show libssh2\'s licence'],
-        ['OpenSSL', 'Apache License 2.0', 'openssl:Show:Show OpenSSL\'s licence'], ['UnRAR', 'UnRAR License', 'unrar:Show:Show UnRAR\'s licence'],
-        ['libarchive', 'BSD 2-Clause License', 'libarchive:Show:Show libarchive\'s licence'], ['zlib', 'zlib License', 'zlib:Show:Show zlib\'s licence'],
-        ['liblzma', 'BSD Zero Clause License', 'liblzma:Show:Show liblzma\'s licence'], ['rclone', 'MIT License', 'rclone:Show:Show rclone\'s licence']]);
+        ['OpenSSL', 'Apache License 2.0', 'openssl:Show:Show OpenSSL\'s licence'], ['rclone', 'MIT License', 'rclone:Show:Show rclone\'s licence']]);
     sent.length = 0;
     for (const b of $('#licence-list').querySelectorAll('button')) b.click();
     const licAsked = sentNow();
@@ -5104,7 +5101,7 @@ try {
     $('#modal-ok').click();
     check('about: each Show asks for its licence by name; the text shows in a dialog as written (never as markup), scrolling in its box, with Close',
       [licAsked, wasModal, shownLicence, $('#modal').hidden, document.activeElement.dataset.licence],
-      [['grab', 'libssh2', 'openssl', 'unrar', 'libarchive', 'zlib', 'liblzma', 'rclone'].map((which) => JSON.stringify({ type: 'licence', which })), true,
+      [['grab', 'libssh2', 'openssl', 'rclone'].map((which) => JSON.stringify({ type: 'licence', which })), true,
         [false, 'OpenSSL: Apache License 2.0', '\n   Apache License\n<b onclick="x">bold</b> & "quoted"\n', 0, 'pre-wrap', 'auto', 'Close', true, true, 'modal-ok'],
         true, 'openssl']);
     onLicence({ type: 'licence', which: 'evil', text: 'x' });
@@ -5126,18 +5123,6 @@ try {
     check('about: the licences\' line says what each is for and that the notices ship beside the programs',
       ['MIT License', 'libssh2 and OpenSSL are built into it', 'rclone\'s file-name tables', 'LICENSE and the licenses folder']
         .map((w) => flat('#licences-panel .hint').includes(w)), [true, true, true, true]);
-    check('about: the licences\' line names the unpacking libraries with their versions and formats, in grab.exe',
-      ['UnRAR 7.23 (for rar), libarchive 3.8.11 (for zip and 7z), zlib 1.3.2 and liblzma 5.8.4 are built into grab.exe, to unpack archives',
-        'fixes'].map((w) => flat('#licences-panel .hint').includes(w)), [true, false]);
-    const unpackLicences = ['unrar', 'libarchive', 'zlib', 'liblzma'].map((which) => {
-      onLicence({ type: 'licence', which, text: `${which} text` });
-      const shown = [$('#modal').hidden, $('#modal-title').textContent, $('#modal-body pre').textContent];
-      $('#modal-ok').click();
-      return shown;
-    });
-    check('about: the unpacking libraries\' licences open with their own titles', unpackLicences,
-      [[false, 'UnRAR: UnRAR License', 'unrar text'], [false, 'libarchive: BSD 2-Clause License', 'libarchive text'], [false, 'zlib: zlib License', 'zlib text'],
-        [false, 'liblzma: BSD Zero Clause License', 'liblzma text']]);
 
     // The folders: the settings' from init, the log's as Logging has it; Open folder asks the backend.
     onLogStatus({ type: 'logStatus', status: { ...logStatusWas, folder: 'C:\\Users\\u\\AppData\\Local\\grab\\logs' } });
@@ -5166,9 +5151,6 @@ try {
 
     // Find, by the words people use.
     const found = (text) => findSettings(text).map((s) => s.id);
-    check('Find reaches the licences by the unpacking libraries\' names',
-      [found('unrar')[0], found('rarlab')[0], found('libarchive')[0], found('zlib')[0], found('liblzma')[0], found('xz')[0], found('0bsd')[0]],
-      ['licences-panel', 'licences-panel', 'licences-panel', 'licences-panel', 'licences-panel', 'licences-panel', 'licences-panel']);
     check('chunk 5: Find reaches Language, the last check, What\'s new, Privacy and About\'s parts',
       [found('language')[0], found('english')[0], found('translation')[0], found('last checked')[0], found('what\'s new')[0], found('release notes')[0],
         found('changelog')[0], found('privacy')[0], found('ip address')[0], found('telemetry')[0], found('about')[0], found('author')[0],
@@ -8675,377 +8657,12 @@ try {
     sent.length = 0;
   }
 
-  // ---- after download (AFTER-DOWNLOAD.md chunk 3): unpacking in the window -------------------------
-  // The rows' words, bars, slots, message rows and tooltips for each unpack state, one set and several;
-  // the row menu's entries, as the host allows them, and what they send; the question about files
-  // already there for an unpack; the Show filter, the head's "1 unpacking" and its buttons; Settings →
-  // Transfers → After download and Find a setting.
-  {
-    const queueWas = state.queue;
-    const showWas = dl.show;
-    const set = 'show.s01e01.720p-grp';
-    // A finished file download whose archive set stands as `u` says.
-    const done = (id, u, over = {}) => file(id, { status: 'done', bytes: 4194304, total: 4194304, position: 0, unpackOn: true, ...over,
-      ...(u ? { unpack: { set, ...u } } : {}) });
-    const look = (q) => { const v = dlView(q); return [v.word, v.wordCls, v.frac, v.pct, v.slots.map((x) => x && x[0]), dlMessages(q)]; };
-    const tipOf = (q) => dlView(q).statusTip.split('\n');
-    const msgOf = (q) => msgView(q, { what: 'unpack' });
-    const flat = (sel) => $(sel).textContent.replace(/\s+/g, ' ');
-    const tokenColor = (name) => {
-      const probe = document.createElement('span');
-      probe.style.color = `var(--${name})`;
-      document.body.append(probe);
-      const c = getComputedStyle(probe).color;
-      probe.remove();
-      return c;
-    };
-
-    // Waiting for parts (3.3's table): how many, paused or failed ones in the word, which in the tooltip.
-    const waitingParts = done(301, { state: 'parts', parts: { have: 2, of: 5, paused: 1, coming: ['show.r01', 'show.r02', 'show.r03'] } });
-    check('unpack: waiting for parts: the word counts them and the paused ones; the bar whole; Show and Cancel; no message row',
-      look(waitingParts), ['Waiting for 3 more parts (1 paused)', '', 1, '100%', ['show', 'cancel'], []]);
-    check('unpack: ... the tooltip names the parts still to come and says how many are paused', tipOf(waitingParts).slice(0, 4),
-      ['Waiting for 3 more parts (1 paused)', `${set} unpacks once all its parts are in`, 'Still to come: show.r01, show.r02, show.r03',
-        '1 of them is paused']);
-    const failedPart = done(302, { state: 'parts', parts: { have: 4, of: 5, failed: ['show.r07'], coming: ['show.r07'] } });
-    check('unpack: waiting for a part whose download failed: named in the word and in the tooltip', [look(failedPart)[0], tipOf(failedPart)[2]],
-      ['Waiting for 1 more part (show.r07 failed)', 'Still to come: show.r07 (failed)']);
-    check('unpack: more parts to come than names sent: the rest counted',
-      tipOf(done(303, { state: 'parts', parts: { have: 0, of: 12, coming: ['a.r00', 'a.r01'] } }))[2], 'Still to come: a.r00, a.r01 and 10 more');
-    // An .sfv still to come isn't a part: said apart, and counted among the names still to come.
-    const sfvOnly = done(324, { state: 'parts', parts: { have: 5, of: 5, sfv: 1, coming: ['show.sfv'] } });
-    const sfvAnd = done(325, { state: 'parts', parts: { have: 1, of: 5, sfv: 1, coming: ['show.r01'] } });
-    check('unpack: waiting for its .sfv, alone or with parts: the .sfv not counted as a part',
-      [look(sfvOnly)[0], tipOf(sfvOnly).slice(1, 3), look(sfvAnd)[0], tipOf(sfvAnd)[2]],
-      ['Waiting for its .sfv', [`${set} unpacks once its .sfv is in: it may name more parts`, 'Still to come: show.sfv'],
-        'Waiting for 4 more parts and its .sfv', 'Still to come: show.r01 and 4 more']);
-    const ownDownload = done(304, { state: 'parts', parts: { have: 5, of: 5 } });
-    check('unpack: waiting with no part missing: waiting for its download', [look(ownDownload)[0], tipOf(ownDownload)[1]],
-      ['Waiting for its download', `${set} unpacks once its download is done`]);
-    // Its turn, the .sfv, unpacking, moving into place.
-    const turn = done(305, { state: 'turn', after: 'show.s01e02' });
-    check('unpack: waiting to unpack: after which set in the tooltip; Show and Cancel', [look(turn), tipOf(turn)[1]],
-      [['Waiting to unpack', '', 1, '100%', ['show', 'cancel'], []], `${set} unpacks after show.s01e02`]);
-    const checking = done(306, { state: 'checking', stage: 'sfv', done: 40 * 1048576, total: 100 * 1048576 });
-    check('unpack: checking the .sfv: the word with how far, the bar filling in the running colour, Pause and Cancel',
-      [look(checking), dlView(checking).cls.split(' ')[0], tipOf(checking)[1]],
-      [['Checking .sfv 40%', '', 0.4, '40%', ['pause', 'cancel'], []], 'st-running',
-        `Checking ${set} against its .sfv: ${fmtSize(40 * 1048576)} of ${fmtSize(100 * 1048576)}`]);
-    const unpacking = done(307, { state: 'unpacking', stage: 'unpack', done: 45, total: 100, into: 'E:\\Series\\Show.S01E01' });
-    check('unpack: unpacking 45%, and where it goes in the tooltip', [look(unpacking), tipOf(unpacking)[1]],
-      [['Unpacking 45%', '', 0.45, '45%', ['pause', 'cancel'], []], `Unpacking ${set} into E:\\Series\\Show.S01E01: ${fmtSize(45)} of ${fmtSize(100)}`]);
-    const moving = done(308, { state: 'unpacking', stage: 'move', done: 3, total: 10 });
-    check('unpack: moving the files into place: the bar whole, the files in the tooltip', [look(moving).slice(0, 4), tipOf(moving)[1]],
-      [['Unpacking 100%', '', 1, '100%'], `Moving ${set}’s files into place: 3 of 10`]);
-    // Paused: by the user (the bar as left), by grab's closing, with the question about files already there.
-    const paused = done(309, { state: 'paused', done: 30, total: 100 });
-    check('unpack: paused by the user: the bar as left in the paused colour; Resume starts it over', [look(paused), dlView(paused).cls.split(' ')[0], tipOf(paused)[1]],
-      [['Unpack paused', '', 0.3, '30%', ['resume', 'cancel'], []], 'st-paused', `${set} is paused. Resume unpacks it from the start.`]);
-    const restarted = done(310, { state: 'paused', restart: true });
-    check('unpack: paused when grab closed: no bar; Resume to unpack', [look(restarted), tipOf(restarted)[1]],
-      [['Unpack paused', '', 0, '', ['resume', 'cancel'], []], `${set} was waiting or unpacking when grab closed. Resume to unpack.`]);
-    const question = '2 files from the archive are already there. Resume to choose: replace them, keep both, or skip.';
-    const asking = done(311, { state: 'paused', error: question, ask: { count: 2, set: 'Rel/show.s01e01.rar', files: [
-      { name: 'Sample/<b>s</b>.mkv', size: 10485760, modified: 1700000000, mineSize: 8388608, mineModified: 1600000000 },
-      { name: 'show.nfo', size: 5, modified: null, mineSize: 4, mineModified: null }] } });
-    check('unpack: paused with the question: it in a message row, as a paused download\'s', [look(asking)[5], msgOf(asking)],
-      [['unpack'], { msg: question, cls: 'm-note' }]);
-    // Ended: unpacked, failed, can't, cancelled, left alone.
-    const story = `Unpacked ${set} (5 parts, checked against its .sfv): 1 file, 2.0 GiB, into E:\\Series.`;
-    const unpacked = done(312, { state: 'done', note: story, archives: 'kept', into: 'E:\\Series' }, { unpacked: 'E:\\Series\\show.mkv' });
-    check('unpack: unpacked: the bar whole, Show; what it did in the tooltip; where Open and Show go in the name\'s',
-      [look(unpacked), tipOf(unpacked)[1], dlView(unpacked).nameTip.split('\n').pop()],
-      [['Unpacked', '', 1, '100%', ['show', null], []], story, 'Unpacked: E:\\Series\\show.mkv']);
-    const failed = done(313, { state: 'failed', error: 'Unpack failed: show.r07 is missing.' });
-    check('unpack: failed: the word in the danger colour, the bar empty, Retry (unpack) and Show; why in a message row',
-      [look(failed), msgOf(failed), dlSlots(failed)[0]],
-      [['Unpack failed', 'bad', 0, '', ['unpack', 'show'], ['unpack']], { msg: 'show.r07 is missing.', cls: 'm-error' }, ['unpack', 'Retry', 'Retry unpack']]);
-    const cannot = done(314, { state: 'cannot', error: 'Can\'t unpack: it\'s protected by a password. The archives are kept.' });
-    check('unpack: can\'t: the word in the warning colour, Show only; why as a sentence in a message row', [look(cannot), msgOf(cannot)],
-      [['Can’t unpack', 'warn', 0, '', ['show', null], ['unpack']], { msg: 'It\'s protected by a password. The archives are kept.', cls: 'm-warn' }]);
-    check('unpack: ... a name keeps its case', msgOf(done(315, { state: 'cannot', error: 'Can\'t unpack: grab.exe isn\'t next to grab-gui.exe.' })).msg,
-      'grab.exe isn\'t next to grab-gui.exe.');
-    const cancelled = done(316, { state: 'cancelled', note: 'The unpack was cancelled.' });
-    // Dropped by a part's cancelled download (3.3's table): why, in the word and the tooltip.
-    const dropped = done(326, { state: 'cancelled', note: 'show.r07 was cancelled', dropped: true });
-    check('unpack: dropped by a part\'s cancelled download: Done · not unpacked (why); the tooltip says it',
-      [look(dropped)[0], tipOf(dropped)[1]], ['Done · not unpacked (show.r07 was cancelled)', 'Not unpacked: show.r07 was cancelled.']);
-    check('unpack: waiting its turn with no set ahead: it unpacks next', tipOf(done(327, { state: 'turn' }))[1], `${set} unpacks next`);
-    // The message row's first letter: a sentence's is a capital, a name's stays as it is.
-    check('unpack: the message row capitalises sentences, never names',
-      ['Unpack failed: the.show.r07 is missing.', 'Unpack failed: a-team.part05.rar is missing.', 'Unpack failed: the archive is damaged.',
-        'Can\'t unpack: split zip archives (.z01) aren\'t supported. Unpack it with 7-Zip or WinRAR.', 'Unpack failed: no free name for x.mkv.',
-        'Can\'t unpack: grab\'s unpacker stopped.'].map((e) => msgOf(done(328, { state: 'failed', error: e })).msg),
-      ['the.show.r07 is missing.', 'a-team.part05.rar is missing.', 'The archive is damaged.',
-        'Split zip archives (.z01) aren\'t supported. Unpack it with 7-Zip or WinRAR.', 'No free name for x.mkv.', 'grab\'s unpacker stopped.']);
-    check('unpack: cancelled: Done · not unpacked, the bar whole, Show; why in the tooltip', [look(cancelled), tipOf(cancelled)[1]],
-      [['Done · not unpacked', '', 1, '100%', ['show', null], []], 'The unpack was cancelled.']);
-    const alone = done(317, { state: 'none', note: 'Not unpacked: show.r07 wasn\'t downloaded by grab. Unpack does it on request.' }, { unpackOn: false });
-    check('unpack: left alone: Done as before, why in the tooltip', [look(alone), tipOf(alone)[1]],
-      [['Done', '', 1, '100%', ['show', null], []], 'Not unpacked: show.r07 wasn\'t downloaded by grab. Unpack does it on request.']);
-    const parted = done(318, { state: 'parts', parts: { have: 3, of: 4 },
-      error: 'show.r03 is damaged: it doesn\'t match the release\'s .sfv. Retry downloads it again, then unpacks.' });
-    check('unpack: a damaged part fetched again: its words in a message row under the set\'s other rows', msgOf(parted),
-      { msg: 'show.r03 is damaged: it doesn\'t match the release\'s .sfv. Retry downloads it again, then unpacks.', cls: 'm-warn' });
-
-    // Several sets in one row (a season folder).
-    const season = (u, over = {}) => folder({ id: 320, name: 'Show.S01', status: 'done', bytes: 4000, total: 4000, speed: 0, eta: null, connections: 0,
-      files: { total: 40, queued: 0, running: 0, paused: 0, done: 40, failed: 0, skipped: 0 }, unpackOn: true, ...over,
-      unpack: { set: 'show.s01e03', sets: { done: 2, of: 10, failed: 0, cannot: 0 }, ...u } });
-    check('unpack: several sets: the one worked on and how far the row is',
-      [season({ state: 'unpacking', stage: 'unpack', done: 45, total: 100 }), season({ state: 'checking', stage: 'sfv', done: 4, total: 10 }),
-        season({ state: 'turn' }), season({ state: 'turn', sets: { done: 0, of: 10, failed: 0, cannot: 0 } })].map((q) => look(q)[0]),
-      ['Unpacking 3 of 10 · 45%', 'Checking .sfv 3 of 10 · 40%', 'Waiting to unpack 3 of 10', 'Waiting to unpack']);
-    check('unpack: several sets: all good, some failed, some can\'t, one paused',
-      [unpackWord({ state: 'done', sets: { done: 10, of: 10, failed: 0, cannot: 0 } }), unpackWord({ state: 'failed', sets: { done: 9, of: 10, failed: 1, cannot: 0 } }),
-        unpackWord({ state: 'done', sets: { done: 9, of: 10, failed: 0, cannot: 1 } }), unpackWord({ state: 'paused', sets: { done: 9, of: 10, failed: 0, cannot: 0, paused: 1 } })],
-      ['Unpacked (10 sets)', 'Unpack failed (1 of 10)', 'Unpacked (9 of 10)', 'Unpack paused (1 of 10)']);
-    const someFailed = season({ state: 'failed', set: 'show.s01e04', error: 'Unpack failed: show.s01e04.r07 is missing.', moreFailed: 2,
-      sets: { done: 7, of: 10, failed: 3, cannot: 0 } });
-    check('unpack: several sets, some failed: the first failure and how many more in the message row; the counts in the tooltip',
-      [msgOf(someFailed).msg, tipOf(someFailed).includes('7 of 10 sets unpacked · 3 failed'), tipOf(someFailed).includes('2 more sets failed too')],
-      ['show.s01e04: show.s01e04.r07 is missing. 2 more sets failed too.', true, true]);
-    const oneCant = season({ state: 'done', set: 'show.s01e09', error: 'Can\'t unpack: it\'s protected by a password. The archives are kept.',
-      note: 'Unpacked show.s01e01.\nUnpacked show.s01e02.', sets: { done: 9, of: 10, failed: 0, cannot: 1 } });
-    check('unpack: several sets, one can\'t: Unpacked (9 of 10), the one that can\'t named in a message row, the others\' story in the tooltip',
-      [look(oneCant)[0], look(oneCant)[5], msgOf(oneCant), tipOf(oneCant).slice(1, 4)],
-      ['Unpacked (9 of 10)', ['unpack'], { msg: 'show.s01e09: It\'s protected by a password. The archives are kept.', cls: 'm-warn' },
-        ['Unpacked show.s01e01.', 'Unpacked show.s01e02.', 'Can\'t unpack: it\'s protected by a password. The archives are kept.']]);
-    // A download still going keeps its own status; a failed folder shows its sets' unpack only while it runs or waits paused.
-    const running = file(321, { status: 'running', bytes: 10, total: 100, speed: 5, eta: 10, unpackOn: true,
-      unpack: { set, state: 'parts', parts: { have: 4, of: 5, coming: ['x321.bin'] } } });
-    check('unpack: a download still running keeps its word and slots; the set waiting for it is in the tooltip',
-      [look(running).slice(0, 5), tipOf(running).includes(`${set} unpacks once all its parts are in`)], [['Downloading', '', 0.1, '10%', ['pause', 'cancel']], true]);
-    const failedFolder = (u) => season(u, { status: 'failed', error: '1 file failed: e10.r03: connection lost',
-      files: { total: 40, queued: 0, running: 0, paused: 0, done: 39, failed: 1, skipped: 0 } });
-    const busyFailed = failedFolder({ state: 'unpacking', stage: 'unpack', done: 50, total: 100 });
-    check('unpack: a failed folder whose sets unpack: the unpack shows, the download\'s error stays under it; Cancel cancels the download too',
-      [look(busyFailed), dlSlots(busyFailed)[1][2]], [['Unpacking 3 of 10 · 50%', '', 0.5, '50%', ['pause', 'cancel'], ['error']], 'Cancel the download and its unpack']);
-    check('unpack: ... once they ended: Failed again with Retry, and a failed unpack in a message row of its own',
-      look(failedFolder({ state: 'failed', error: 'Unpack failed: show.s01e03.r02 is missing.', sets: { done: 9, of: 10, failed: 1, cannot: 0 } })),
-      ['Failed', 'bad', 1, '100%', ['retry', 'cancel'], ['error', 'unpack']]);
-
-    // On the rows: the words take the count's place; the colours are the theme's; names are text.
-    const hostile = '<img src=x onerror="window.__unpackXss=1">\u202E.r07';
-    const visible = '<img src=x onerror="window.__unpackXss=1">⟨U+202E⟩.r07'; // a hidden direction mark shown
-    const textual = done(322, { state: 'parts', parts: { have: 3, of: 4, failed: [hostile], coming: [hostile] },
-      error: '<b>bold</b>.r03 is damaged: it doesn\'t match the release\'s .sfv. Retry downloads it again, then unpacks.' });
-    state.queue = [textual, cannot, unpacking];
-    dl.show = 'all';
-    renderQueue();
-    const word = el('d322').querySelector('.dl-word');
-    const message = el('m322:unpack').querySelector('.c-msg');
-    check('unpack: on the row: the words in place of the count; names from the archive as text, never HTML',
-      [word.textContent, word.children.length, message.textContent.startsWith('<b>bold</b>.r03'), message.children.length,
-        el('d322').querySelector('.c-status').classList.contains('wide'), getComputedStyle(el('d322').querySelector('.dl-count')).display,
-        el('d322').querySelector('.c-status').title.includes(`Still to come: ${visible} (failed)`), window.__unpackXss === undefined],
-      [`Waiting for 1 more part (${visible} failed)`, 0, true, 0, true, 'none', true, true]);
-    check('unpack: ... Can\'t in the warning colour, Unpack failed in the danger colour, an unpacking bar in the running colour',
-      [getComputedStyle(el('d314').querySelector('.dl-word')).color === tokenColor('warn'),
-        getComputedStyle(el('d307').querySelector('.dl-bar > i')).backgroundColor === tokenColor('bar'),
-        el('d307').querySelector('.dl-bar > i').style.transform],
-      [true, true, 'scaleX(0.45)']);
-
-    // The row menu (3.8, 3.10): each entry where the host allows it.
-    const menuOf = (...qs) => {
-      state.queue = qs;
-      renderQueue();
-      return downloadsMenu(qs.map((q) => dl.byId.get(q.id))).filter((m) => m.label).map((m) => m.label);
-    };
-    const tail = ['Show in folder', 'Copy path'];
-    check('unpack menu: a finished download left alone or cancelled: Unpack; unpacked with its archives kept: Unpack again, gone: none',
-      [menuOf(alone), menuOf(cancelled), menuOf(unpacked), menuOf(done(319, { state: 'done', archives: 'gone' }))],
-      [['Open', 'Unpack', ...tail], ['Open', 'Unpack', ...tail], ['Open', 'Unpack again', ...tail], ['Open', ...tail]]);
-    check('unpack menu: failed or can\'t: Retry unpack; several sets, one cancelled: Unpack',
-      [menuOf(failed), menuOf(cannot), menuOf(season({ state: 'done', archives: 'kept', sets: { done: 9, of: 10, failed: 0, cannot: 0, cancelled: 1 } }))],
-      [['Open', 'Retry unpack', ...tail], ['Open', 'Retry unpack', ...tail], ['Open folder', 'Unpack', ...tail]]);
-    check('unpack menu: unpacking or waiting its turn: Pause, Cancel, Don\'t unpack; paused: Resume; waiting for parts: Cancel',
-      [menuOf(unpacking), menuOf(turn), menuOf(paused), menuOf(waitingParts)],
-      [['Open', 'Pause', 'Cancel', 'Don’t unpack', ...tail], ['Open', 'Pause', 'Cancel', 'Don’t unpack', ...tail],
-        ['Open', 'Resume', 'Cancel', 'Don’t unpack', ...tail], ['Open', 'Cancel', 'Don’t unpack', ...tail]]);
-    const moves = ['Move up', 'Move down', 'Move to top', 'Move to bottom'];
-    check('unpack menu: a queued download set to unpack: Don\'t unpack; one that isn\'t: no unpack entry',
-      [menuOf(file(340, { unpackOn: true })), menuOf(file(341))],
-      [['Pause', 'Cancel', 'Don’t unpack', 'High', 'Normal', 'Low', ...moves, ...tail], ['Pause', 'Cancel', 'High', 'Normal', 'Low', ...moves, ...tail]]);
-    check('unpack menu: several: each entry counts the ones it acts on', menuOf(alone, cancelled, unpacked, failed, unpacking),
-      ['Pause 1', 'Cancel 1', 'Unpack 2', 'Unpack again 1', 'Retry unpack 1', 'Don’t unpack 1', 'Show in folder', 'Copy 5 paths']);
-    // Sets left alone beside unpacked ones: Unpack (it does those), whether the archives are kept or gone.
-    const leftKept = done(329, { state: 'done', archives: 'kept', left: 1, note: story });
-    const leftGone = done(330, { state: 'done', archives: 'gone', left: 2, note: story });
-    check('unpack menu: unpacked with sets left alone: Unpack, archives kept or gone; the tooltip says how many',
-      [menuOf(leftKept), menuOf(leftGone), tipOf(leftKept).slice(1), tipOf(leftGone)[2]],
-      [['Open', 'Unpack', ...tail], ['Open', 'Unpack', ...tail], [story, '1 set left alone: Unpack does it on request'],
-        '2 sets left alone: Unpack does them on request']);
-    check('unpack menu: dropped by a part\'s cancelled download: no Unpack (that download\'s Retry brings it back); with sets unpacked, Unpack again',
-      [menuOf(dropped), menuOf(season({ state: 'done', archives: 'kept', dropped: true, sets: { done: 9, of: 10, failed: 0, cannot: 0, cancelled: 1 } }))],
-      [['Open', ...tail], ['Open folder', 'Unpack again', ...tail]]);
-    check('unpack menu: several sets, one can\'t: Retry unpack', menuOf(oneCant), ['Open folder', 'Retry unpack', ...tail]);
-    check('unpack menu: several selected, one paused with the question: Resume skips it (its own Resume asks)', menuOf(asking, paused),
-      ['Resume 1', 'Cancel 2', 'Don’t unpack 2', 'Show in folder', 'Copy 2 paths']);
-    const folderTail = ['High', 'Normal', 'Low', ...tail, 'Copy error'];
-    check('unpack menu: a failed folder showing its unpack: each entry says whether it is the unpack\'s or the download\'s',
-      [menuOf(failedFolder({ state: 'paused', done: 30, total: 100 })), menuOf(busyFailed)],
-      [['Resume unpack', 'Resume download', 'Cancel', 'Don’t unpack', ...folderTail], ['Pause unpack', 'Resume download', 'Cancel', 'Don’t unpack', ...folderTail]]);
-    sent.length = 0;
-    const act = (label, ...qs) => {
-      menuOf(...qs);
-      downloadsMenu(qs.map((q) => dl.byId.get(q.id))).find((m) => m.label === label).act();
-    };
-    act('Unpack 2', alone, cancelled, unpacked, failed, unpacking);
-    act('Don’t unpack', unpacking);
-    act('Retry unpack', failed);
-    act('Unpack again', unpacked);
-    act('Pause', unpacking);
-    act('Cancel', unpacking);
-    check('unpack menu: what the entries send: unpack and noUnpack with the rows\' ids; Pause, and Cancel at once (no partial download to delete)',
-      [sent.map((m) => JSON.stringify(m)), $('#modal').hidden],
-      [[JSON.stringify({ type: 'unpack', ids: [317, 316] }), JSON.stringify({ type: 'noUnpack', ids: [307] }), JSON.stringify({ type: 'unpack', ids: [313] }),
-        JSON.stringify({ type: 'unpack', ids: [312] }), JSON.stringify({ type: 'pauseItem', id: 307 }), JSON.stringify({ type: 'cancelItem', id: 307 })], true]);
-
-    // The slots, clicked; Resume on the question opens the existing-file dialog for the unpack.
-    state.queue = [failed, paused, asking];
-    renderQueue();
-    sent.length = 0;
-    const slot = (id, what) => el(`d${id}`).querySelector(`.dl-slot button[data-act="${what}"]`);
-    slot(313, 'unpack').click();
-    slot(309, 'resume').click();
-    check('unpack: Retry (unpack) sends unpack; Resume on a paused unpack resumes it', sent.map((m) => JSON.stringify(m)),
-      [JSON.stringify({ type: 'unpack', ids: [313] }), JSON.stringify({ type: 'resumeItem', id: 309 })]);
-    const answers = [];
-    for (const choice of ['Keep both', 'Skip', 'Replace']) {
-      sent.length = 0;
-      slot(311, 'resume').click();
-      const shown = [$('#modal').hidden, $('#modal-title').textContent, [...$('#modal-body').querySelectorAll('th')].map((t) => t.textContent),
-        [...$('#modal-body').querySelectorAll('td:first-child')].map((t) => t.textContent), $('#modal-body').querySelectorAll('b').length,
-        $('#modal-body').lastElementChild.textContent, [...$('#modal').querySelectorAll('.modal-extra')].map((b) => b.textContent), $('#modal-ok').textContent];
-      if (choice === 'Replace') $('#modal-ok').click();
-      else [...$('#modal').querySelectorAll('.modal-extra')].find((b) => b.textContent === choice).click();
-      answers.push([shown, sent.map((m) => JSON.stringify(m)), $('#modal').hidden]);
-    }
-    const dialog = [false, '2 files from the archive are already there', ['', 'Yours', 'The archive’s'], ['Sample/<b>s</b>.mkv', 'show.nfo'], 0,
-      'Keep both saves the new ones as “name (2)”. Skip keeps yours and unpacks the rest; the archives are kept then.', ['Skip', 'Keep both'], 'Replace'];
-    check('unpack: Resume on the question: the existing-file dialog in the archive\'s words; each answer goes to the unpack', answers,
-      [['both', 'skip', 'replace']].flat().map((c) => [dialog, [JSON.stringify({ type: 'resolveExisting', id: 311, choice: c, unpack: true,
-        set: 'Rel/show.s01e01.rar' })], true]));
-    // One file: named in the title.
-    const askingOne = done(331, { state: 'paused', error: '1 file from the archive is already there. Resume to choose: replace it, keep both, or skip.',
-      ask: { count: 1, set: 'a.zip', files: [{ name: 'a.txt', size: 5, modified: null, mineSize: 4, mineModified: null }] } });
-    state.queue = [askingOne];
-    renderQueue();
-    sent.length = 0;
-    slot(331, 'resume').click();
-    const oneShown = [$('#modal-title').textContent, $('#modal-body').firstElementChild.textContent, $('#modal-body').lastElementChild.textContent];
-    $('#modal-ok').click();
-    check('unpack: the question about one file: named in the title, in the archive\'s words', [oneShown, sent.map((m) => JSON.stringify(m))],
-      [['“a.txt” is already there', 'A different file of that name is already where the archive unpacks:',
-        'Keep both saves the new one as “name (2)”. Skip keeps yours and unpacks the rest; the archives are kept then.'],
-      [JSON.stringify({ type: 'resolveExisting', id: 331, choice: 'replace', unpack: true, set: 'a.zip' })]]);
-
-    // The Show filter: Unfinished has unpacks waiting, running or paused; Failed the failed ones.
-    const matched = (show) => {
-      dl.show = show;
-      return [checking, paused, waitingParts, turn, unpacked, failed, cannot, alone, someFailed].map((q) => dlMatches(q));
-    };
-    check('unpack: Show Unfinished has the unpacks waiting, running or paused; Failed has failed unpacks, a folder with a failed set too',
-      [matched('unfinished'), matched('failed')],
-      [[true, true, true, true, false, false, false, false, false], [false, false, false, false, false, true, false, false, true]]);
-    dl.show = 'all';
-
-    // The head: the host's count of sets being checked or unpacked; the buttons count unpacks.
-    onQueue({ type: 'queue', items: [unpacking, unpacked], unpacking: 1 });
-    const head = () => [$('#dl-summary').textContent, $('#pause-all').textContent, $('#pause-all').disabled, $('#cancel-all').disabled,
-      $('#clear-finished').disabled];
-    const busyHead = head();
-    onQueueDelta({ type: 'queueDelta', items: [], unpacking: 2 });
-    const deltaHead = head();
-    onQueue({ type: 'queue', items: [paused], unpacking: 0 });
-    const pausedHead = [...head(), $('#pause-all').dataset.act];
-    onQueue({ type: 'queue', items: [asking], unpacking: 0 });
-    const askingHead = head();
-    check('unpack: the head says "1 unpacking" (and a delta\'s new count); Pause all, Cancel all; Clear finished for a finished row only',
-      [busyHead, deltaHead[0], pausedHead.slice(1), askingHead.slice(1)],
-      [['1 unpacking', 'Pause all', false, false, false], '2 unpacking', ['Resume all', false, false, true, 'resumeAll'],
-        ['Pause all', true, false, true]]);
-    // Only a paused unpack left: the summary says it beside Resume all (it was empty).
-    // A set split over file rows counts once; a folder's row its paused sets.
-    const film = (id) => done(id, { state: 'paused', set: 'film.2024', done: 5, total: 10 });
-    onQueue({ type: 'queue', items: [paused, film(332), film(334)], unpacking: 0 });
-    const twoHeld = head()[0];
-    onQueue({ type: 'queue', items: [season({ state: 'paused', sets: { done: 7, of: 10, failed: 0, cannot: 0, paused: 2 } })], unpacking: 0 });
-    const inFolder = head()[0];
-    onQueue({ type: 'queue', items: [paused, file(333, { status: 'paused', bytes: 5, total: 10 })], unpacking: 0 });
-    const withDownload = head().slice(0, 2);
-    check('unpack: the head counts paused unpacks (one with a question too), as the rows say "Unpack paused": each set once',
-      [pausedHead[0], askingHead[0], twoHeld, inFolder, withDownload], ['1 unpack paused', '1 unpack paused', '2 unpacks paused',
-        '2 unpacks paused', ['1 paused · 1 unpack paused', 'Resume all']]);
-    check('unpack: sorted by Status, an unpack ranks as its look: unpacking with the running, a failed one with the failed; by Progress, its bar',
-      [dlSortValue(unpacking, 'status') === DL_STATUS_RANK.running, dlSortValue(failed, 'status') === DL_STATUS_RANK.failed,
-        dlSortValue(checking, 'progress'), dlSortValue(failed, 'progress')], [true, true, 0.4, 0]);
-
-    // Settings → Transfers → After download (3.10).
-    onInit({ type: 'init', version: '0.0.0', remotes: state.remotes, remote: state.remote, destinations: {}, theme: state.theme,
-      connection: { connectTimeout: null, ioTimeout: null, retries: null, nameReplace: null,
-        builtin: { connectTimeout: 30, ioTimeout: 30, retries: 6, maxRetries: 30, proxyConnect: 120 },
-        autoRetry: { on: false, times: 3, minutes: 5 } }, unpack: true, afterUnpack: 'recycle' });
-    settings.asked.clear();
-    openSettings(false, 'transfers');
-    const status = () => $('#settings-status').textContent;
-    const quiet = () => { clearTimeout(settings.savedTimer); settings.saved = null; renderStatus(); };
-    quiet();
-    check('after download: the switch and After unpacking as init says, in plain words',
-      [$('#unpack-on').checked, $('#unpack-on').getAttribute('role'), $('#after-unpack-set').value,
-        [...$('#after-unpack-set').options].map((o) => [o.value, o.textContent]), flat('#afterdl-panel .switch').trim(),
-        $('label[for="after-unpack-set"]').textContent, $('#afterdl-panel .section-title').textContent],
-      [true, 'switch', 'recycle', [['keep', 'Keep the archives (default)'], ['recycle', 'Move them to the Recycle Bin'], ['delete', 'Delete them for good']],
-        'Unpack archives (rar, zip, 7z) once all their parts are in', 'After unpacking', 'After download']);
-    check('after download: the hint: what unpacks, that the switch is for downloads added from then on, the .sfv, where the files go, what stays',
-      ['While this is on, archives grab has just downloaded unpack by themselves', 'never ones that were already on this PC',
-        'while it\'s off, nothing unpacks by itself', 'downloads added from then on', 'will unpack has Don\'t unpack in its menu',
-        'a finished one has Unpack', '.sfv is read first', 'into a new folder named after it', 'every file proved whole',
-        'the .nfo, Sample and Subs stay', 'Archives unpack one after another']
-        .map((w) => flat('#afterdl-hint').includes(w)), [true, true, true, true, true, true, true, true, true, true, true]);
-    sent.length = 0;
-    $('#unpack-on').click();
-    const switched = [sent.map((m) => JSON.stringify(m)), status()];
-    onSetting({ type: 'setting', key: 'unpack', value: false, token: conn.token });
-    check('after download: the switch sends setSetting unpack; "✓ Saved" only with the backend\'s answer, which it shows',
-      [switched, status(), $('#unpack-on').checked],
-      [[[JSON.stringify({ type: 'setSetting', key: 'unpack', value: false, token: conn.token })], ''], '✓ Saved', false]);
-    quiet();
-    sent.length = 0;
-    $('#after-unpack-set').value = 'delete';
-    $('#after-unpack-set').dispatchEvent(new Event('change', { bubbles: true }));
-    const chose = sent.map((m) => JSON.stringify(m));
-    onSetting({ type: 'setting', key: 'afterUnpack', value: 'keep', token: conn.token, error: 'C:\\x\\gui.json: Access is denied.' });
-    check('after download: After unpacking sends setSetting afterUnpack; refused, it shows what grab holds, and Not saved',
-      [chose, $('#after-unpack-set').value, status()],
-      [[JSON.stringify({ type: 'setSetting', key: 'afterUnpack', value: 'delete', token: conn.token })], 'keep', 'Not saved: C:\\x\\gui.json: Access is denied.']);
-    quiet();
-    takeUnpackSettings({ afterUnpack: 'shred' });
-    check('after download: a word the page doesn\'t know is Keep', $('#after-unpack-set').value, 'keep');
-    check('after download: Find a setting reaches it by the words people use',
-      ['unpack', 'extract', '7z', 'unzip', 'recycle bin', 'sfv', 'after download'].map((w) => (findSettings(w)[0] || {}).id),
-      ['afterdl-panel', 'afterdl-panel', 'afterdl-panel', 'afterdl-panel', 'afterdl-panel', 'afterdl-panel', 'afterdl-panel']);
-    revealSetting('afterdl-panel');
-    check('after download: a match opens Transfers with the focus on the switch; both controls are in the Tab order',
-      [settings.page, document.activeElement === $('#unpack-on'), $('#unpack-on').tabIndex, $('#after-unpack-set').tabIndex], ['transfers', true, 0, 0]);
-    clearTimeout(settings.foundTimer);
-    $('#afterdl-panel').classList.remove('found');
-    closeSettings();
-
-    state.queue = queueWas;
-    state.unpacking = 0;
-    dl.show = showWas;
-    renderQueue();
-    sent.length = 0;
-  }
-
   // ---- when the queue ends (AFTER-DOWNLOAD.md chunk 4b): the head's control, the countdown, keep-awake --
   // The "Then:" control before Pause all: the choices the host's power allows, the others greyed with
   // its reason; what a choice sends; the armed look; the icon in a narrow head; the keys. The countdown
   // over an open dialog: its words, Cancel's focus, Esc, Tab, Now, the notes as text, gone with the
-  // host's word; init's whenDone. Settings → Transfers → After download → Keep the PC awake. The speed
-  // limits' boxes in a theme's colours at once.
+  // host's word; init's whenDone. Settings → Transfers → Sleep → Keep the PC awake. The speed limits'
+  // boxes in a theme's colours at once.
   {
     const queueWas = state.queue;
     const btn = $('#when-done');
@@ -9172,7 +8789,7 @@ try {
     // The longest summary the head can have (it gives way first, with an ellipsis), shown (no note in its place).
     $('#downloads').classList.remove('noting');
     $('#dl-note').hidden = true;
-    $('#dl-summary').textContent = '12 running · 30 queued · 4 paused · 2 uploading · 1 unpacking · 3 unpacks paused';
+    $('#dl-summary').textContent = '12 running · 30 queued · 4 paused · 2 uploading';
     const widths = [716, 760, 902, 916, 960, 1000, 1250];
     const heads = widths.map((px) => {
       panel.style.width = `${px}px`;
@@ -9234,8 +8851,8 @@ try {
     showModal({ title: 'Already there', html: '<p>keep?</p>', ok: 'Replace', onOk: () => {}, onCancel: () => {} });
     const inDialog = document.activeElement;
     sent.length = 0;
-    const countdown = (over = {}) => ({ action: 'sleep', left: 47, of: 60, endsAt: Date.now() + 47000, downloaded: 12, uploaded: 0, unpacked: 3,
-      failed: 1, notes: ['Play is still streaming.', '1 download waits for your answer.'], ...over });
+    const countdown = (over = {}) => ({ action: 'sleep', left: 47, of: 60, endsAt: Date.now() + 47000, downloaded: 12, uploaded: 0, failed: 1,
+      notes: ['Play is still streaming.', '1 download waits for your answer.'], ...over });
     host('sleep', { countdown: countdown() });
     const ov = $('#when-done-overlay');
     const cancel = $('#wd-cancel');
@@ -9246,7 +8863,7 @@ try {
       Number(getComputedStyle(ov).zIndex) > Number(getComputedStyle($('#modal')).zIndex), ov.tagName, $('.wd-box').getAttribute('role'),
       $('.wd-box').getAttribute('aria-modal')];
     check('when done: the countdown over the open dialog (which stays): what the queue came to, the notes, the time, Sleep now and Cancel; Cancel focused',
-      first, [false, 'The queue is done', '12 downloaded, 3 unpacked, 1 failed.', ['Play is still streaming.', '1 download waits for your answer.'],
+      first, [false, 'The queue is done', '12 downloaded, 1 failed.', ['Play is still streaming.', '1 download waits for your answer.'],
         'The PC goes to sleep in 0:47.', 'Sleep now', 'Cancel', true, true, false, true, true, 'DIV', 'alertdialog', 'true']);
     check('when done: ... in the theme\'s colours', [getComputedStyle($('.wd-box')).backgroundColor === probe('var(--panel)', 'backgroundColor'),
       getComputedStyle($('#wd-notes')).color === probe('var(--warn)'), getComputedStyle($('.wd-box')).color === probe('var(--text)')], [true, true, true]);
@@ -9299,7 +8916,7 @@ try {
     check('when done: with no dialog under the countdown, Ctrl+, and Ctrl+F still don\'t reach the window', swallowedAlone, [false, true]);
     // The other actions' words; nothing counted; names from the host as text.
     const words = ['close', 'hibernate', 'shutdown'].map((a) => {
-      host(a, { countdown: countdown({ action: a, left: 60, downloaded: 0, unpacked: 0, failed: 0, notes: ['<b>x</b>'] }) });
+      host(a, { countdown: countdown({ action: a, left: 60, downloaded: 0, failed: 0, notes: ['<b>x</b>'] }) });
       return [$('#wd-going').textContent, $('#wd-now').textContent, $('#wd-counts').textContent, shown('#wd-counts'),
         $('#wd-notes').children[0].textContent, $('#wd-notes').children[0].children.length];
     });
@@ -9310,7 +8927,7 @@ try {
     host('sleep', { countdown: countdown({ uploaded: 2, notes: [] }) });
     const withUploads = [$('#wd-counts').textContent, shown('#wd-notes')];
     host('none');
-    check('when done: uploads counted; no notes, no list', withUploads, ['12 downloaded, 2 uploaded, 3 unpacked, 1 failed.', false]);
+    check('when done: uploads counted; no notes, no list', withUploads, ['12 downloaded, 2 uploaded, 1 failed.', false]);
     // A page loaded again during a countdown: init's whenDone, the message's object, shows it.
     onInit({ type: 'init', version: '0.0.0', remotes: state.remotes, remote: state.remote, destinations: {}, theme: state.theme,
       connection: { connectTimeout: null, ioTimeout: null, retries: null, nameReplace: null,
@@ -9321,20 +8938,22 @@ try {
     host('none');
     check('when done: init\'s whenDone during a countdown shows it', reloaded, [false, 'The PC hibernates in 0:12.', 'Hibernate', true]);
 
-    // Settings → Transfers → After download → Keep the PC awake (decision 8).
+    // Settings → Transfers → Sleep → Keep the PC awake (decision 8).
     settings.asked.clear();
     openSettings(false, 'transfers');
     const status = () => $('#settings-status').textContent;
     const quiet = () => { clearTimeout(settings.savedTimer); settings.saved = null; renderStatus(); };
     quiet();
     const flat = (sel) => $(sel).textContent.replace(/\s+/g, ' ').trim();
-    check('keep awake: a switch at the end of After download, as init says, in plain words',
-      [$('#keep-awake-on').checked, $('#keep-awake-on').getAttribute('role'), $('#keep-awake-panel').closest('section').id,
-        $('#afterdl-panel').lastElementChild === $('#keep-awake-panel'), flat('#keep-awake-panel .switch'), $('#keep-awake-on').tabIndex],
-      [false, 'switch', 'afterdl-panel', true, 'Keep the PC awake while grab downloads, uploads or unpacks', 0]);
-    check('keep awake: the hint: idle sleep only, the screen, the lid and Start, a RAR unpack',
-      ['Windows doesn\'t put the PC to sleep for being idle', 'The screen can still turn off', 'the lid, the power button and Start → Sleep',
-        'a RAR archive still keeps the PC awake while it unpacks'].map((w) => flat('#keep-awake-hint').includes(w)), [true, true, true, true]);
+    check('keep awake: a switch of its own under Sleep, as init says, in plain words',
+      [$('#keep-awake-on').checked, $('#keep-awake-on').getAttribute('role'), $('#keep-awake-panel').tagName,
+        $('#keep-awake-panel').classList.contains('setting'), flat('#keep-awake-panel .section-title'), flat('#keep-awake-panel .switch'),
+        $('#keep-awake-on').tabIndex],
+      [false, 'switch', 'SECTION', true, 'Sleep', 'Keep the PC awake while grab downloads or uploads', 0]);
+    check('keep awake: the hint: what keeps it awake, idle sleep only, the screen, the lid and Start',
+      ['(a download, an upload, a finished download it moves to its folder)', 'Windows doesn\'t put the PC to sleep for being idle',
+        'The screen can still turn off', 'the lid, the power button and Start → Sleep'].map((w) => flat('#keep-awake-hint').includes(w)),
+      [true, true, true, true]);
     sent.length = 0;
     $('#keep-awake-on').click();
     const asked = [sent.map((m) => JSON.stringify(m)), status()];
@@ -9346,11 +8965,9 @@ try {
     onSetting({ type: 'setting', key: 'keepAwake', value: true, token: conn.token, error: 'C:\\x\\gui.json: Access is denied.' });
     check('keep awake: refused: what grab holds, and Not saved', [$('#keep-awake-on').checked, status()], [true, 'Not saved: C:\\x\\gui.json: Access is denied.']);
     quiet();
-    check('keep awake: Find a setting reaches it by its words, not After download by its hint; After download keeps its own',
-      [['sleep', 'awake', 'standby', 'lid', 'battery', 'hibernate'].map((w) => (findSettings(w)[0] || {}).id), findSettings('lid').length,
-        ['unpack', 'after download'].map((w) => (findSettings(w)[0] || {}).id)],
-      [['keep-awake-panel', 'keep-awake-panel', 'keep-awake-panel', 'keep-awake-panel', 'keep-awake-panel', 'keep-awake-panel'], 1,
-        ['afterdl-panel', 'afterdl-panel']]);
+    check('keep awake: Find a setting reaches it by its words',
+      [['sleep', 'awake', 'standby', 'lid', 'battery', 'hibernate'].map((w) => (findSettings(w)[0] || {}).id), findSettings('lid').length],
+      [['keep-awake-panel', 'keep-awake-panel', 'keep-awake-panel', 'keep-awake-panel', 'keep-awake-panel', 'keep-awake-panel'], 1]);
     // Find's outline (2 px, drawn inside) has room around the switch and the hint.
     const ka = getComputedStyle($('#keep-awake-panel'));
     check('keep awake: room inside it for Find\'s outline', ['paddingTop', 'paddingLeft', 'paddingBottom'].every((k) => parseFloat(ka[k]) >= 4), true);

@@ -350,25 +350,6 @@ TEST_CASE("--verify and --no-verify override the window's setting for one run") 
     CHECK(parse_args(args({"movie.mkv", "--no-verify", "--verify"}))->opts.verify == true); // the last one wins
 }
 
-TEST_CASE("--unpack and --no-unpack override the window's setting for one download run; nothing else takes them (AFTER-DOWNLOAD.md 3.11)") {
-    CHECK_FALSE(parse_args(args({"movie.mkv"}))->opts.unpack.has_value());
-    CHECK(parse_args(args({"movie.mkv", "--unpack"}))->opts.unpack == true);
-    CHECK(parse_args(args({"-f", "Season 1", "E:\\TV", "--no-unpack"}))->opts.unpack == false);
-    CHECK(parse_args(args({"movie.mkv", "--no-unpack", "--unpack"}))->opts.unpack == true); // the last one wins
-    CHECK(parse_args(args({"movie.mkv", "--unpack", "-n"}))->opts.dry_run);
-    CHECK(parse_args(args({"movie.mkv", "--unpack=yes"})).error_or("") == "option --unpack takes no value");
-    CHECK(parse_args(args({"movie.mkv", "--no-unpack=1"})).error_or("") == "option --no-unpack takes no value");
-    // Refused, never ignored.
-    CHECK(parse_args(args({"upload", "a.rar", "/up", "--unpack"})).error_or("") ==
-          "`grab upload` takes no --unpack: only downloads are unpacked");
-    CHECK(parse_args(args({"upload", "a.rar", "/up", "--no-unpack"})).error_or("") ==
-          "`grab upload` takes no --no-unpack: only downloads are unpacked");
-    CHECK(parse_args(args({"server", "list", "--unpack"})).error_or("") == "`grab server` takes no --unpack");
-    CHECK(parse_args(args({"update", "--no-unpack"})).error_or("") == "`grab update` takes no --no-unpack");
-    CHECK(parse_args(args({"config", "--unpack"})).error_or("") == "`grab config` takes no --unpack");
-    CHECK(parse_args(args({"--init", "--unpack"})).error_or("") == "`grab --init` takes no --unpack");
-}
-
 TEST_CASE("--then sleep, hibernate or shutdown: a download run's and grab upload's; nothing else takes it (AFTER-DOWNLOAD.md 3.17)") {
     using queue_end::Action;
     CHECK_FALSE(parse_args(args({"movie.mkv"}))->opts.then.has_value());
@@ -402,27 +383,14 @@ TEST_CASE("--then sleep, hibernate or shutdown: a download run's and grab upload
     CHECK(parse_args(args({"--init", "--then", "sleep"})).error_or("") == "`grab --init` takes no --then");
 }
 
-TEST_CASE("the help names --unpack, --no-unpack and --then, says what is unpacked and gives exit code 7") {
+TEST_CASE("the help names --then and gives the exit codes") {
     const auto help = usage();
-    CHECK(help.contains("      --unpack         unpack the archives a download brings (rar, zip, 7z) once all their\n"
-                        "      --no-unpack      parts are in, or don't. Without either, the setting in grab's window\n"
-                        "                       applies (off at first), and so does what happens to the archives\n"
-                        "                       afterwards (kept at first)\n"));
     CHECK(help.contains("      --then WHAT      sleep, hibernate or shutdown: what the PC does once the downloads (or\n"
-                        "                       uploads) and their unpacking are over, after a 60 s countdown that\n"
-                        "                       Ctrl+C cancels. It waits while grab's window is busy, and goes ahead\n"
-                        "                       after a failure too; never after -n, Ctrl+C or a quit at a question\n"));
-    CHECK(help.contains("or where an unpacked file goes"));
-    CHECK(help.contains("(an unpack skips those files then)"));
-    CHECK(help.contains("each set after the pick that completed it, and only what this\nrun downloaded"));
-    CHECK(help.contains("An archive\nthat needs a password is left as it is."));
-    CHECK(help.contains("When an\narchive's files would land on different files already there, --existing says what to do;\n"
-                        "otherwise grab asks once per set (with no console to ask on, they are skipped)."));
-    // Not redone by the same command: its archives are already there then.
-    CHECK(help.contains("An unpack cut short by Ctrl+C, or one that failed,\nis not redone by the same command (its archives are "
-                        "then already there): use Unpack in\ngrab's window."));
-    CHECK(help.contains("3 target not found /\npick aborted / quit at a question (upload: a LOCAL or REMOTE_DIR not found)"));
-    CHECK(help.contains("6 download or upload failed (also a\nserver that refuses writing), 7 the downloads went well but an unpack failed, 130 stopped\nby Ctrl+C."));
+                        "                       uploads) are over, after a 60 s countdown that Ctrl+C cancels. It\n"
+                        "                       waits while grab's window is busy, and goes ahead after a failure\n"
+                        "                       too; never after -n, Ctrl+C or a quit at a question\n"));
+    CHECK(help.contains("3 target not found /\npick aborted (upload: a LOCAL or REMOTE_DIR not found, or quit at the question)"));
+    CHECK(help.contains("6 download or upload failed (also a\nserver that refuses writing), 130 stopped by Ctrl+C."));
     // Each line fits the 94 columns the help has always kept to.
     std::size_t widest = 0;
     for (const auto& line : util::split(help, '\n')) widest = std::max(widest, line.size());

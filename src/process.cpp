@@ -4,10 +4,8 @@
 #include "util.hpp"
 
 #include <algorithm>
-#include <cstdint>
 #include <format>
 #include <iterator>
-#include <optional>
 #include <utility>
 #include <thread>
 #include <vector>
@@ -229,7 +227,6 @@ struct Child {
     Handle job;
     Handle process;
     Handle thread;
-    Handle port; // the job's completion port, when a memory limit is set: its messages say it was hit
 };
 
 struct StdHandles {
@@ -244,11 +241,10 @@ struct StdHandles {
 
 // `contain_descendants` false: only the child itself is in the job; programs it starts are
 // not, so they outlive it (see RunOptions for run_inherit). The child sees this process's
-// environment with `extra` (environment_block). `memory_limit`: RunOptions::memory_limit.
+// environment with `extra` (environment_block).
 std::expected<void, std::string> launch(std::span<const std::string> argv, const StdHandles& std_h,
                                         bool no_window, Child& child, const Environment& extra,
-                                        bool contain_descendants = true,
-                                        std::optional<std::uint64_t> memory_limit = std::nullopt) {
+                                        bool contain_descendants = true) {
     if (argv.empty()) return util::fail("empty command");
 
     child.job.h = CreateJobObjectW(nullptr, nullptr);
@@ -258,24 +254,8 @@ std::expected<void, std::string> launch(std::span<const std::string> argv, const
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if (!contain_descendants) limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
-    if (memory_limit) {
-        // Each process in the job may commit this much. The job's completion port hears when one
-        // asked for more (JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT), which memory_hit reads after it ends.
-        limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-        limits.ProcessMemoryLimit = static_cast<SIZE_T>(*memory_limit);
-        child.port.h = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
-        if (child.port.h == nullptr) {
-            return util::failf("cannot create a completion port: {}", util::error_message(GetLastError()));
-        }
-        JOBOBJECT_ASSOCIATE_COMPLETION_PORT port{.CompletionKey = child.job.h, .CompletionPort = child.port.h};
-        if (!SetInformationJobObject(child.job.h, JobObjectAssociateCompletionPortInformation, &port, sizeof(port))) {
-            return util::failf("cannot watch the job's memory: {}", util::error_message(GetLastError()));
-        }
-    }
-    if (!SetInformationJobObject(child.job.h, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) &&
-        memory_limit) {
-        return util::failf("cannot limit the job's memory: {}", util::error_message(GetLastError()));
-    }
+    SetInformationJobObject(child.job.h, JobObjectExtendedLimitInformation, &limits,
+                            sizeof(limits));
 
     STARTUPINFOEXW si{};
     si.StartupInfo.cb = sizeof(si);
@@ -343,20 +323,6 @@ int wait_exit(Child& child) {
     return static_cast<int>(code);
 }
 
-// Whether the job's completion port heard that a process of it asked for more memory than its
-// limit allows. After the child ended: Windows queues the message when the allocation fails.
-bool memory_hit(const Child& child) {
-    if (child.port.h == nullptr) return false;
-    bool hit = false;
-    DWORD message = 0;
-    ULONG_PTR key = 0;
-    LPOVERLAPPED data = nullptr;
-    while (GetQueuedCompletionStatus(child.port.h, &message, &key, &data, 0)) {
-        if (message == JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT) hit = true;
-    }
-    return hit;
-}
-
 // Reads a pipe to EOF, handing chunks to `sink`.
 template <class Sink>
 void drain(HANDLE pipe, Sink&& sink) {
@@ -395,9 +361,7 @@ std::expected<CaptureResult, std::string> run_capture(std::span<const std::strin
 
     CtrlGuard guard(!opts.detached);
     Child child;
-    if (auto r = launch(argv, std_h, opts.detached, child, opts.environment, true, opts.memory_limit); !r) {
-        return util::fail(r.error());
-    }
+    if (auto r = launch(argv, std_h, opts.detached, child, opts.environment); !r) return util::fail(r.error());
     out.write.close(); // only the child holds the write ends now
     err.write.close();
     in.read.close();
@@ -428,7 +392,6 @@ std::expected<CaptureResult, std::string> run_capture(std::span<const std::strin
     if (err_reader.joinable()) err_reader.join();
     if (writer.joinable()) writer.join();
     result.exit_code = wait_exit(child); // a stopped job exits with exit_stopped
-    result.memory_limit_hit = memory_hit(child);
     return result;
 }
 

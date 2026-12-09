@@ -84,7 +84,7 @@ std::vector<fs::path> listing(const fs::path& dir) {
 void junction(const fs::path& link, const fs::path& to) {
     const std::vector<std::string> argv{"cmd.exe", "/d", "/c", "mklink", "/J", util::path_to_utf8(link), util::path_to_utf8(to)};
     const auto r = proc::run_capture(
-        argv, proc::RunOptions{.stop = {}, .detached = true, .input = std::nullopt, .on_output = {}, .environment = {}, .memory_limit = std::nullopt});
+        argv, proc::RunOptions{.stop = {}, .detached = true, .input = std::nullopt, .on_output = {}, .environment = {}});
     REQUIRE(r.has_value());
     REQUIRE(r->exit_code == 0);
     REQUIRE(fs::is_directory(link));
@@ -249,6 +249,26 @@ TEST_CASE("move: look sees the disk") {
     CHECK(move_to::look(dir / "dl" / "Film", dir / "DL").here);
     CHECK_FALSE(move_to::look(dir / "dl" / "film.mkv", dir / "missing").folder_there);
     CHECK(move_to::look(dir / "dl" / "gone.mkv", dir / "to").from == On::none);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("move: a junction is a link, and removing a tree never follows one") {
+    const auto dir = scratch("junction");
+    write(dir / "outside" / "keep.txt", "keep");
+    write(dir / "tree" / "a.txt", "a");
+    write(dir / "tree" / "sub" / "ro.txt", "ro");
+    fs::permissions(dir / "tree" / "sub" / "ro.txt", fs::perms::owner_write, fs::perm_options::remove); // read-only
+    junction(dir / "tree" / "sub" / "j", dir / "outside");
+    CHECK(move_to::what_is(dir / "missing") == On::none);
+    CHECK(move_to::what_is(dir / "tree" / "a.txt") == On::file);
+    CHECK(move_to::what_is(dir / "tree") == On::folder);
+    CHECK(move_to::what_is(dir / "tree" / "sub" / "j") == On::link);
+    // A folder holding a junction says so, which is what refuses its copy to another drive.
+    CHECK(move_to::look(dir / "tree", dir / "outside").links);
+    CHECK(move_to::remove_tree(dir / "tree").empty());
+    CHECK_FALSE(fs::exists(dir / "tree"));
+    CHECK(read(dir / "outside" / "keep.txt") == "keep"); // the junction went, not what it pointed at
+    CHECK(move_to::remove_tree(dir / "missing").empty());
     fs::remove_all(dir);
 }
 

@@ -3,7 +3,6 @@
 #include "existing.hpp"
 #include "local_name.hpp"
 #include "space.hpp"
-#include "unpack_common.hpp"
 #include "util.hpp"
 
 #include <algorithm>
@@ -31,21 +30,90 @@
 namespace grab::move_to {
 
 namespace fs = std::filesystem;
-namespace common = unpack::common;
 
 namespace {
 
-On on_of(common::On on) {
-    switch (on) {
-    case common::On::none: return On::none;
-    case common::On::file: return On::file;
-    case common::On::folder: return On::folder;
-    case common::On::link: return On::link;
+std::string shown(const fs::path& p) { return util::path_to_utf8(p); }
+
+// The system's words without their last full stop, to go inside a sentence of grab's.
+std::string inner(std::string words) {
+    while (!words.empty() && (words.back() == '.' || words.back() == ' ')) words.pop_back();
+    return words;
+}
+std::string system_words(unsigned long code) { return inner(util::error_message(code)); }
+std::string system_words(const std::error_code& ec) { return inner(ec.message()); }
+
+} // namespace
+
+On what_is(const fs::path& p) {
+#ifdef _WIN32
+    const DWORD attributes = GetFileAttributesW(p.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD e = GetLastError();
+        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? On::none : On::file;
     }
-    return On::file;
+    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0U) {
+        return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0U ? On::folder : On::file;
+    }
+    // A reparse point: its tag says what kind (a drive's root never is one).
+    WIN32_FIND_DATAW data{};
+    const HANDLE h = FindFirstFileExW(p.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, 0);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD e = GetLastError();
+        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? On::none : On::file;
+    }
+    FindClose(h);
+    // Only a name surrogate (a link, a junction, a mount point) names another place: OneDrive's
+    // placeholders and deduplicated files are reparse points too, but plain files and folders.
+    if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U && IsReparseTagNameSurrogate(data.dwReserved0)) {
+        return On::link;
+    }
+    return (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U ? On::folder : On::file;
+#else
+    std::error_code ec;
+    const auto status = fs::symlink_status(p, ec);
+    if (ec || !fs::exists(status)) return On::none;
+    if (fs::is_symlink(status)) return On::link;
+    return fs::is_directory(status) ? On::folder : On::file;
+#endif
 }
 
-std::string shown(const fs::path& p) { return util::path_to_utf8(p); }
+std::string remove_tree(const fs::path& p) {
+    std::error_code ec;
+    switch (what_is(p)) {
+    case On::none: return {};
+    case On::folder: {
+        std::vector<fs::path> inside;
+        for (fs::directory_iterator it(p, ec), end; !ec && it != end; it.increment(ec)) inside.push_back(it->path());
+        if (ec) return std::format("{}: {}", shown(p), system_words(ec));
+        std::string first;
+        for (const auto& child : inside) {
+            if (auto why = remove_tree(child); !why.empty() && first.empty()) first = std::move(why);
+        }
+        if (!first.empty()) return first;
+        break;
+    }
+    case On::file:
+    case On::link: break;
+    }
+#ifdef _WIN32
+    // Not following anything: RemoveDirectoryW and DeleteFileW act on a link itself.
+    const DWORD attributes = GetFileAttributesW(p.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) != 0U) {
+        SetFileAttributesW(p.c_str(), attributes & ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY));
+    }
+    const bool folder = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0U;
+    if (!(folder ? RemoveDirectoryW(p.c_str()) : DeleteFileW(p.c_str()))) {
+        return std::format("{}: {}", shown(p), system_words(GetLastError()));
+    }
+#else
+    fs::remove(p, ec);
+    if (ec) return std::format("{}: {}", shown(p), system_words(ec));
+#endif
+    return {};
+}
+
+namespace {
 
 // A path as Windows compares it, without a separator at its end.
 fs::path::string_type key_of(const fs::path& p) {
@@ -124,11 +192,11 @@ void measure(const fs::path& dir, Look& l) {
     std::error_code ec;
     for (fs::recursive_directory_iterator it(dir, fs::directory_options::none, ec), end; !ec && it != end; it.increment(ec)) {
         l.deepest = std::max(l.deepest, it->path().lexically_relative(dir).native().size() + 1);
-        const auto on = common::what_is(it->path());
-        if (on == common::On::link) {
+        const auto on = what_is(it->path());
+        if (on == On::link) {
             l.links = true;
             it.disable_recursion_pending();
-        } else if (on == common::On::file) {
+        } else if (on == On::file) {
             std::error_code size_ec;
             const auto size = fs::file_size(it->path(), size_ec);
             if (!size_ec) l.bytes += size;
@@ -194,18 +262,18 @@ Went other_volume() { return Went{.stopped = false, .other_volume = true, .partl
 Went copy_file(const fs::path& src, const fs::path& dst, Copying& c) {
     std::error_code ec;
     const auto size = fs::file_size(src, ec);
-    if (ec) return fail(std::format("{} can't be read: {}", shown(src), common::system_words(ec)));
+    if (ec) return fail(std::format("{} can't be read: {}", shown(src), system_words(ec)));
 #ifdef _WIN32
     BOOL cancel = FALSE;
     if (CopyFileExW(src.c_str(), dst.c_str(), on_copy, &c, &cancel, COPY_FILE_FAIL_IF_EXISTS) == FALSE) {
         const DWORD e = GetLastError();
         if (e == ERROR_REQUEST_ABORTED || c.stop->stop_requested()) return stopped();
-        return fail(std::format("{} couldn't be copied: {}", shown(src), common::system_words(e)));
+        return fail(std::format("{} couldn't be copied: {}", shown(src), system_words(e)));
     }
 #else
     if (c.stop->stop_requested()) return stopped();
     fs::copy_file(src, dst, ec);
-    if (ec) return fail(std::format("{} couldn't be copied: {}", shown(src), common::system_words(ec)));
+    if (ec) return fail(std::format("{} couldn't be copied: {}", shown(src), system_words(ec)));
 #endif
     const auto copied = fs::file_size(dst, ec);
     if (ec || copied != size) return fail(std::format("the copy of {} came out at {} bytes, not {}", shown(src), ec ? 0 : copied, size));
@@ -220,14 +288,14 @@ Went rename(const fs::path& from, const fs::path& to, bool replace) {
     if (MoveFileExW(from.c_str(), to.c_str(), replace ? MOVEFILE_REPLACE_EXISTING : 0) == FALSE) {
         const DWORD e = GetLastError();
         if (e == ERROR_NOT_SAME_DEVICE) return other_volume();
-        return fail(std::format("{} couldn't be moved: {}", shown(from), common::system_words(e)));
+        return fail(std::format("{} couldn't be moved: {}", shown(from), system_words(e)));
     }
 #else
     std::error_code ec;
     if (!replace && fs::exists(fs::symlink_status(to, ec))) return fail(std::format("{} is there already", shown(to)));
     fs::rename(from, to, ec);
     if (ec == std::errc::cross_device_link) return other_volume();
-    if (ec) return fail(std::format("{} couldn't be moved: {}", shown(from), common::system_words(ec)));
+    if (ec) return fail(std::format("{} couldn't be moved: {}", shown(from), system_words(ec)));
 #endif
     return {};
 }
@@ -241,7 +309,7 @@ std::string replaceable(const fs::path& p) {
         SetFileAttributesW(p.c_str(), attributes & ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY));
     }
     const HANDLE h = CreateFileW(p.c_str(), DELETE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return common::system_words(GetLastError());
+    if (h == INVALID_HANDLE_VALUE) return system_words(GetLastError());
     CloseHandle(h);
 #else
     (void)p;
@@ -260,12 +328,12 @@ Tree walk(const fs::path& dir) {
     std::error_code ec;
     for (fs::recursive_directory_iterator it(dir, fs::directory_options::none, ec), end; !ec && it != end; it.increment(ec)) {
         const auto rel = it->path().lexically_relative(dir);
-        const auto on = common::what_is(it->path());
-        if (on == common::On::folder) t.folders.push_back(rel);
+        const auto on = what_is(it->path());
+        if (on == On::folder) t.folders.push_back(rel);
         else t.files.push_back(rel);
-        if (on == common::On::link) it.disable_recursion_pending();
+        if (on == On::link) it.disable_recursion_pending();
     }
-    if (ec) t.why = std::format("{} can't be read: {}", shown(dir), common::system_words(ec));
+    if (ec) t.why = std::format("{} can't be read: {}", shown(dir), system_words(ec));
     return t;
 }
 
@@ -275,7 +343,7 @@ std::size_t remove_emptied(const fs::path& dir, const std::vector<fs::path>& fol
     std::error_code ec;
     for (auto it = folders.rbegin(); it != folders.rend(); ++it) fs::remove(dir / *it, ec);
     fs::remove(dir, ec);
-    if (common::what_is(dir) != common::On::folder) return 0;
+    if (what_is(dir) != On::folder) return 0;
     std::size_t stayed = 0;
     for (const auto& rel : walk(dir).files) stayed += rel.empty() ? 0 : 1;
     return stayed;
@@ -289,22 +357,22 @@ Went merge(const fs::path& src, const fs::path& dst, std::size_t& stayed) {
     const Tree t = walk(src);
     if (!t.why.empty()) return fail(t.why);
     for (const auto& rel : t.folders) {
-        const auto on = common::what_is(dst / rel);
-        if (on != common::On::folder && on != common::On::none) return fail(std::format("{} is a file", shown(dst / rel)));
+        const auto on = what_is(dst / rel);
+        if (on != On::folder && on != On::none) return fail(std::format("{} is a file", shown(dst / rel)));
     }
     for (const auto& rel : t.files) {
         const auto there = dst / rel;
-        const auto on = common::what_is(there);
-        if (on == common::On::folder || on == common::On::link) return fail(std::format("{} is a folder", shown(there)));
-        if (on == common::On::file) {
+        const auto on = what_is(there);
+        if (on == On::folder || on == On::link) return fail(std::format("{} is a folder", shown(there)));
+        if (on == On::file) {
             if (auto why = replaceable(there); !why.empty()) return fail(std::format("{} can't be replaced: {}", shown(there), why));
         }
     }
     for (const auto& rel : t.folders) {
-        if (common::what_is(dst / rel) == common::On::folder) continue;
+        if (what_is(dst / rel) == On::folder) continue;
         std::error_code ec;
         fs::create_directory(dst / rel, ec);
-        if (ec) return fail(std::format("{} couldn't be made: {}", shown(dst / rel), common::system_words(ec)));
+        if (ec) return fail(std::format("{} couldn't be made: {}", shown(dst / rel), system_words(ec)));
     }
     std::size_t moved = 0;
     for (const auto& rel : t.files) {
@@ -338,7 +406,7 @@ Moved done(const fs::path& to, const fs::path& from, std::size_t stayed, const s
 
 Look look(const fs::path& from, const fs::path& folder) {
     Look l;
-    l.from = on_of(common::what_is(from));
+    l.from = what_is(from);
     std::error_code ec;
     l.folder_there = fs::is_directory(folder, ec);
     // By what Windows opens there, not only by the text (Look's words).
@@ -358,7 +426,7 @@ Look look(const fs::path& from, const fs::path& folder) {
     }
     l.long_paths = util::long_paths();
     if (l.folder_there) {
-        l.at_name = on_of(common::what_is(folder / from.filename()));
+        l.at_name = what_is(folder / from.filename());
         l.alias = !l.here && l.at_name != On::none && same_place(folder / from.filename(), from);
         l.free = space::free_bytes(folder);
 #ifdef _WIN32
@@ -457,7 +525,7 @@ bool is_temp(const fs::path& temp, const fs::path& folder) {
 Moved run(const fs::path& from, const Plan& plan, const std::function<void(Progress)>& progress, const std::stop_token& stop) {
     if (plan.step != Step::move) return failed(plan.why.empty() ? std::string("Not moved.") : plan.why);
     if (stop.stop_requested()) return Moved{.end = End::stopped, .to = {}, .why = {}, .partly = false, .left = {}};
-    const bool folder = common::what_is(from) == common::On::folder;
+    const bool folder = what_is(from) == On::folder;
     if (plan.way == Way::rename && !copy_always()) {
         std::size_t stayed = 0;
         const Went went = folder && plan.replace ? merge(from, plan.to, stayed) : rename(from, plan.to, plan.replace);
@@ -495,14 +563,14 @@ Moved run(const fs::path& from, const Plan& plan, const std::function<void(Progr
         std::error_code ec;
         fs::create_directory(plan.temp, ec);
         if (!tree.why.empty()) went = fail(tree.why);
-        else if (ec) went = fail(std::format("{} couldn't be made: {}", shown(plan.temp), common::system_words(ec)));
+        else if (ec) went = fail(std::format("{} couldn't be made: {}", shown(plan.temp), system_words(ec)));
         for (std::size_t k = 0; went.ok() && k < tree.folders.size(); ++k) {
             fs::create_directory(plan.temp / tree.folders[k], ec);
-            if (ec) went = fail(std::format("{} couldn't be made: {}", shown(plan.temp / tree.folders[k]), common::system_words(ec)));
+            if (ec) went = fail(std::format("{} couldn't be made: {}", shown(plan.temp / tree.folders[k]), system_words(ec)));
         }
         for (std::size_t k = 0; went.ok() && k < tree.files.size(); ++k) {
             const auto& rel = tree.files[k];
-            if (common::what_is(from / rel) == common::On::link) {
+            if (what_is(from / rel) == On::link) {
                 went = fail(std::format("{} is a link, which grab doesn't copy to another drive", shown(from / rel)));
                 break;
             }
@@ -523,7 +591,7 @@ Moved run(const fs::path& from, const Plan& plan, const std::function<void(Progr
     }
     if (!went.ok()) {
         fs::path left;
-        if (auto why = common::remove_tree(plan.temp); !why.empty()) {
+        if (auto why = remove_tree(plan.temp); !why.empty()) {
             left = plan.temp;
             if (!went.stopped) went.why += std::format("; its temp copy couldn't be removed: {}", why);
         }
@@ -536,7 +604,7 @@ Moved run(const fs::path& from, const Plan& plan, const std::function<void(Progr
     if (same_place(from, plan.to)) return done(plan.to, from, 0, {});
     std::string why;
     for (const auto& f : copied) {
-        if (auto w = common::remove_tree(f); !w.empty() && why.empty()) why = std::move(w);
+        if (auto w = remove_tree(f); !w.empty() && why.empty()) why = std::move(w);
     }
     return done(plan.to, from, folder ? remove_emptied(from, tree.folders) : 0, why);
 }
