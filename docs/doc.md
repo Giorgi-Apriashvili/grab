@@ -1683,10 +1683,12 @@ The `grab` command has the same as `--then` (see [Usage](#usage)).
   - **Close grab** quits grab, a real quit, not a hide in the tray.
   - **Sleep** and **Hibernate** put the PC to sleep or hibernate it, with wake timers left working;
     grab is there when it wakes, with Do nothing.
-  - **Shut down** asks Windows for a planned power-off that never force-closes an app: one with
-    unsaved work holds it at Windows' "closing apps" screen until someone answers it, and only an app
-    that has stopped answering is ended. With unsaved text in an editor, the PC stays on at that
-    screen until you come.
+  - **Shut down** asks Windows for a planned power-off, as `shutdown /s` does without `/f`, and never
+    force-closes an app. Programs with nothing to keep close as in any shutdown; one with unsaved
+    work holds it at Windows' "closing apps" screen until someone answers it. With unsaved text in
+    an editor, the PC stays on at that screen until you come; if you choose Cancel there, the
+    programs that had already closed stay closed (Windows 11's Notepad closes, and keeps its unsaved
+    tabs for next time).
   - Before acting grab saves its downloads and settings. Closed to the tray when the countdown
     started, it acts and then leaves as it would have (after Sleep or Hibernate, once the PC wakes).
   - If Windows refuses, the window says why ("Windows didn't let grab put the PC to sleep: …"),
