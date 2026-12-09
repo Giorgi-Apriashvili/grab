@@ -13,7 +13,7 @@
 // Save to field and sent, chunk 2b; a click on Browse's blank part picking nothing, as in Explorer;
 // the queue's end in the window: the Downloads head's choice, the countdown and Keep the PC awake,
 // AFTER-DOWNLOAD.md chunk 4b; When done per download: the rows' submenu, the Move on the row and its
-// question, chunk 7b), run in headless Edge by run_page_test.ps1.
+// question, chunk 7b; the message strips' ×), run in headless Edge by run_page_test.ps1.
 const out = [];
 window.pageTestOut = out; // read by run_page_test.ps1 when test.js never finishes, to name where it stopped
 let failed = 0;
@@ -9477,6 +9477,212 @@ try {
     dl.show = showWas;
     state.queue = queueWas;
     renderQueue();
+    sent.length = 0;
+  }
+
+  // ---- the message strips' × (the user, 2026-12-09: "there's no x button to close the error") ----
+  // The banner over Browse, Settings' banner, the update banner (but while an update runs) and the
+  // import notice: a real button after the message (Tab reaches it there; Enter and Space press it,
+  // nothing of the page's stops them on it), named and tipped "Close", the size of the other small
+  // icon buttons; it hides the strip until its next message (the same one said again too), and the
+  // keys, when they were on it, go on from Browse's list or Settings' category. The message is text.
+  {
+    const xOf = (sel) => $(sel).querySelector('button.strip-x');
+    const textIn = (sel) => { const t = $(sel).querySelector('.banner-text'); return t ? t.textContent : null; };
+    const looks = (sel) => {
+      const x = xOf(sel);
+      if (!x) return null;
+      const text = $(sel).querySelector('.banner-text, .text');
+      const r = x.getBoundingClientRect();
+      return { type: x.type, name: x.getAttribute('aria-label'), tip: x.title, words: x.textContent, glyph: !!x.querySelector('svg path'),
+        tab: x.tabIndex, disabled: x.disabled, last: [...$(sel).querySelectorAll('button')].pop() === x,
+        afterText: !!text && !!(text.compareDocumentPosition(x) & Node.DOCUMENT_POSITION_FOLLOWING), size: [Math.round(r.width), Math.round(r.height)] };
+    };
+    const want = { type: 'button', name: 'Close', tip: 'Close', words: '', glyph: true, tab: 0, disabled: false, last: true, afterText: true, size: [26, 26] };
+    // Enter and Space on the focused ×: nothing of the page's takes them (the browser presses it).
+    const keysPass = (x) => !x ? null : ['Enter', ' '].map((k) => {
+      const ev = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true });
+      x.focus();
+      x.dispatchEvent(ev);
+      return !ev.defaultPrevented && document.activeElement === x;
+    });
+    // The × pressed with the keys (on it, so they move on) or the pointer (a click elsewhere had them).
+    // None there: nothing pressed (its checks fail, the run goes on).
+    const xClick = (sel) => { const x = xOf(sel); if (x) x.click(); };
+    const byKeys = (sel) => { const x = xOf(sel); if (!x) return null; x.focus(); x.click(); return document.activeElement; };
+    // A pointer press on the cross (its path too) is cancelled, so the browser doesn't hand it the keys:
+    // a real press would, and the cross would then pass them to the list. Not cancelled: no element.
+    const pressKept = (sel) => {
+      const x = xOf(sel);
+      if (!x) return false;
+      return [x.querySelector('svg path'), x].every((el) => {
+        const ev = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
+        el.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      });
+    };
+    const byPointer = (sel, had = '#query') => {
+      $(had).focus();
+      const kept = pressKept(sel);
+      xClick(sel);
+      const at = document.activeElement;
+      $(had).blur();
+      return kept ? at : null;
+    };
+    if (settings.open) closeSettings();
+    sent.length = 0;
+
+    // The banner over Browse: a search's error, a refused Download, the host's "error".
+    const said = 'Main can’t be reached: connection refused';
+    showBanner(said);
+    const bBox = $('#banner').getBoundingClientRect();
+    const bText = $('#banner .banner-text') ? $('#banner .banner-text').getBoundingClientRect() : { height: -99 };
+    const bShown = [$('#banner').hidden, looks('#banner'), textIn('#banner'), Math.abs(bBox.height - bText.height - 18) < 1];
+    const bKeys = keysPass(xOf('#banner'));
+    const bFocus = byKeys('#banner') === $('#results');
+    const bClosed = $('#banner').hidden;
+    showBanner(said);
+    const bSame = $('#banner').hidden;
+    const bPointer = byPointer('#banner') === $('#query');
+    const bClosed2 = $('#banner').hidden;
+    showBanner('Couldn’t save gui.json: access denied'); // the host's "error"
+    const bNew = [$('#banner').hidden, textIn('#banner')];
+    showBanner('<img src=x> & “x”');
+    const bText2 = [$('#banner img'), textIn('#banner')];
+    check('strips: the banner\'s × (a Close button after the message, keys and pointer); it hides it until the next message, the same one too',
+      [bShown, bKeys, bFocus, bClosed, bSame, bPointer, bClosed2, bNew, bText2],
+      [[false, want, said, true], [true, true], true, true, false, true, true, [false, 'Couldn’t save gui.json: access denied'], [null, '<img src=x> & “x”']]);
+    // Refused at the queue's end with the banner already saying it: not said twice; after its ×, said again.
+    showBanner('Windows didn\'t let grab put the PC to sleep: no.');
+    xClick('#banner');
+    const refusedAgain = [$('#banner').hidden];
+    $('#downloads').hidden = true; // no panel: the banner says it
+    whenDoneRefused('Windows didn\'t let grab put the PC to sleep: no.');
+    refusedAgain.push($('#banner').hidden, textIn('#banner'));
+    $('#downloads').hidden = false;
+    showBanner('');
+    check('strips: a refusal the banner said, closed, is said again', refusedAgain, [true, false, 'Windows didn\'t let grab put the PC to sleep: no.']);
+
+    // Settings' banner: a server change the backend refused, with no field of the form to show it under.
+    openSettings();
+    showSettingsPage('servers');
+    const refused = 'grab.conf couldn’t be written: access denied';
+    onServerError({ type: 'serverError', message: refused });
+    const sShown = [$('#settings-banner').hidden, looks('#settings-banner'), textIn('#settings-banner')];
+    const sKeys = keysPass(xOf('#settings-banner'));
+    const sFocus = byKeys('#settings-banner') === $('#tab-servers');
+    const sClosed = $('#settings-banner').hidden;
+    onServerError({ type: 'serverError', message: refused });
+    const sSame = $('#settings-banner').hidden;
+    const sPointer = byPointer('#settings-banner', '#find-setting') === $('#find-setting');
+    const sClosed2 = $('#settings-banner').hidden;
+    showSettingsBanner('<b>x</b>');
+    const sText = [$('#settings-banner b'), textIn('#settings-banner'), $('#settings-banner').hidden];
+    showSettingsBanner('');
+    closeSettings();
+    check('strips: Settings\' banner\'s × (keys go on from the category); the same refusal again shows it',
+      [sShown, sKeys, sFocus, sClosed, sSame, sPointer, sClosed2, sText],
+      [[false, want, refused], [true, true], true, true, false, true, true, [null, '<b>x</b>', false]]);
+
+    // The update banner: × in each of its states but while an update runs; Later stays. The × hides
+    // it until the backend's next word ('update', also sent on every page load), not until a queue
+    // change draws it again; on a failure it is the old Close (the backend forgets it).
+    const ub = $('#update-banner');
+    const laterWas = state.updateLater;
+    const updateWas = state.update;
+    state.updateLater = '';
+    // The host's 'update' message (as a page without onUpdate took it: its checks fail, the run goes on).
+    const word = (over) => {
+      const m = { type: 'update', version: '0.31.0', page: 'https://github.com/x/grab/releases/tag/v0.31.0', phase: '', error: '',
+        completing: false, note: '', ...over };
+      if (typeof onUpdate === 'function') onUpdate(m); else { state.update = m; renderUpdate(); }
+    };
+    const acts = () => [...ub.querySelectorAll('[data-act]')].map((b) => b.dataset.act);
+    word({ state: 'available' });
+    const uAvail = [ub.hidden, looks('#update-banner'), acts()];
+    const uKeys = keysPass(xOf('#update-banner'));
+    const uFocus = byKeys('#update-banner') === $('#results');
+    const uClosed = [ub.hidden, state.update.state];
+    renderUpdate(); // a queue change draws it again
+    const uRedrawn = ub.hidden;
+    word({ state: 'available' });
+    const uSame = ub.hidden;
+    word({ state: 'running', phase: 'downloading' });
+    const uRunning = [ub.hidden, xOf('#update-banner'), ub.textContent];
+    word({ state: 'installed' });
+    const uInstalled = [ub.hidden, looks('#update-banner'), acts()];
+    const uPointer = byPointer('#update-banner') === $('#query');
+    renderUpdate();
+    const uInstalledClosed = ub.hidden;
+    // Beside running downloads every queue change draws it again: the cross, with the keys on it, stays
+    // the same button (Restart grab too), so the keys and a press half done aren't lost.
+    const queueWas = state.queue;
+    state.queue = [file(901, { status: 'running', bytes: 1, total: 9 })];
+    word({ state: 'installed' });
+    const xHeld = xOf('#update-banner');
+    if (xHeld) xHeld.focus();
+    renderUpdate();
+    onQueueDelta({ type: 'queueDelta', items: [{ ...state.queue[0], bytes: 2 }] });
+    renderUpdate();
+    const uKept = [!!xHeld && xOf('#update-banner') === xHeld, !!xHeld && document.activeElement === xHeld,
+      ub.textContent.includes('running downloads continue')];
+    if (xHeld) xHeld.blur();
+    state.queue = queueWas;
+    renderQueue();
+    word({ state: 'installed' });
+    const uInstalledBack = ub.hidden;
+    word({ state: 'failed', error: '<b>SHA256SUMS.txt</b> didn’t match' });
+    const uFailed = [ub.hidden, looks('#update-banner'), acts(), ub.textContent.includes('Close'), ub.querySelector('.text b'),
+      ub.querySelector('.text').textContent];
+    sent.length = 0;
+    byKeys('#update-banner');
+    const uDismissed = [ub.hidden, state.update.state, sent.map((m) => m.type)];
+    word({ state: 'available' });
+    ub.querySelector('[data-act="later"]').focus();
+    ub.querySelector('[data-act="later"]').click();
+    const uLater = [ub.hidden, document.activeElement === $('#results')];
+    word({ state: 'available', version: '0.32.0' });
+    const uNewer = ub.hidden;
+    onUpdateChecked({ type: 'updateChecked', ok: true, available: true, text: 'grab 0.32.0 is available' });
+    const uChecked = ub.hidden;
+    xClick('#update-banner');
+    onUpdateChecked({ type: 'updateChecked', ok: true, available: true, text: 'grab 0.32.0 is available' });
+    const uCheckedAfterX = ub.hidden;
+    check('strips: the update banner\'s × after its buttons (not while it runs); hidden until the next word on the update',
+      [uAvail, uKeys, uFocus, uClosed, uRedrawn, uSame, uRunning, uInstalled, uPointer, uInstalledClosed, uInstalledBack],
+      [[false, want, ['notes', 'update', 'later', 'close']], [true, true], true, [true, 'available'], true, false,
+        [false, null, 'Updating to 0.31.0: downloading…'], [false, want, ['restart', 'close']], true, true, false]);
+    check('strips: ... while installed, queue changes keep the button the keys are on', uKept, [true, true, true]);
+    check('strips: ... a failure\'s × is its Close (sent once, the text escaped); Later stays; Check now finding one shows it again',
+      [uFailed, uDismissed, uLater, uNewer, uChecked, uCheckedAfterX],
+      [[false, want, ['update', 'close'], false, null, 'Update failed: <b>SHA256SUMS.txt</b> didn’t match'],
+        [true, '', ['updateDismiss']], [true, true], false, false, false]);
+    state.update = updateWas;
+    state.updateLater = laterWas;
+    state.updateClosed = false;
+    renderUpdate();
+    $('#update-result').className = 'muted';
+    $('#update-result').textContent = '';
+
+    // The import notice: Settings and the × (the old OK).
+    const ib = $('#import-banner');
+    const notice = 'Moved 2 servers from rclone.conf into grab.conf.\nrclone.conf is left as it was.';
+    showImportBanner(notice);
+    const iShown = [ib.hidden, looks('#import-banner'), [...ib.querySelectorAll('[data-act]')].map((b) => b.dataset.act), ib.querySelector('.text').textContent];
+    const iKeys = keysPass(xOf('#import-banner'));
+    const iFocus = byKeys('#import-banner') === $('#results');
+    const iClosed = ib.hidden;
+    showImportBanner(notice);
+    const iSame = ib.hidden;
+    const iPointer = byPointer('#import-banner') === $('#query');
+    const iClosed2 = ib.hidden;
+    showImportBanner('<img src=x>');
+    const iText = [ib.querySelector('img'), ib.querySelector('.text').textContent];
+    showImportBanner('');
+    check('strips: the import notice\'s × (its OK); the notice said again shows it',
+      [iShown, iKeys, iFocus, iClosed, iSame, iPointer, iClosed2, iText],
+      [[false, want, ['settings', 'close'], notice], [true, true], true, true, false, true, true, [null, '<img src=x>']]);
+    $('#results').blur();
     sent.length = 0;
   }
 

@@ -964,13 +964,13 @@ them.
   it asks a second time a few seconds later; a check that still fails shows no banner, is said in
   red on Settings → Updates ("The check on <date> failed: …") until a later one gets an answer,
   and is tried again an hour later. A newer release shows a banner:
-  `grab 0.7.0 is available · What's new · Update · Later`.
+  `grab 0.7.0 is available · What's new · Update · Later · ×`.
   - Update runs `grab update` (the same SHA-256 check) and the banner follows it:
     downloading, verifying, installing. While GitHub fails a request, the banner says what it
     answered and which try comes next.
   - An installed copy: `grab update` closes the window, the installer runs, and the window opens
     again, the new version or, when the update failed, the old one with `Update failed: <why> ·
-    Try again · Close`. That banner comes back each time the window opens until you close it. A
+    Try again · ×`. That banner comes back each time the window opens until you close it. A
     portable copy: the programs are swapped, then "Restart grab" opens the new version.
   - Downloads running at that moment continue by themselves in the new version; paused ones
     stay paused.
@@ -981,9 +981,13 @@ them.
     removed the next time grab starts (see [Changing files on the server](#changing-files-on-the-server)).
     Starting grab again meanwhile waits for that and then opens the window.
   - Later hides the banner for that release until grab starts again; a newer one the daily check
-    finds meanwhile shows, and so does one Check now finds. Settings → Updates has the daily
-    check's switch, Check now, when grab last checked and what it found, and What's new (see
-    [Settings](#settings)).
+    finds meanwhile shows, and so does one Check now finds. Its × hides it until grab says
+    something new about the update (or the window opens again); while an update runs it has
+    none. Settings → Updates has the daily check's switch, Check now, when grab last checked and
+    what it found, and What's new (see [Settings](#settings)).
+- **Messages:** an error or notice in the red banner over Browse or Settings, and the notice
+  after an import of servers, end with a × (Tab reaches it after the message; Enter or Space
+  press it). It hides the banner until the next message, the same one said again too.
 - **Settings** (the gear, or Ctrl+,): the servers and the window's settings, in categories:
   Servers, Connection, Transfers, Interface, Language, Updates, Logging and About, with a Find
   box. All of it is in [Settings](#settings).

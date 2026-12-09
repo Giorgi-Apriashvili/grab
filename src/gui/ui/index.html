@@ -114,7 +114,9 @@
     </div>
   </div>
 
-  <div id="banner" class="banner" hidden></div>
+  <!-- An error or notice (showBanner) with its ×, which hides it until the next one (app.js closeStrip). -->
+  <div id="banner" class="banner" hidden><span class="banner-text"></span><button type="button" class="strip-x" title="Close" aria-label="Close"><svg
+    viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button></div>
   <div id="filter-strip" class="filter-strip" role="status" hidden></div>
 
   <main class="results-wrap">
@@ -177,7 +179,8 @@
     <button id="settings-cancel" type="button" class="subtle" hidden>Cancel</button>
     <span class="spacer"></span>
   </div>
-  <div id="settings-banner" class="banner" hidden></div>
+  <div id="settings-banner" class="banner" hidden><span class="banner-text"></span><button type="button" class="strip-x" title="Close" aria-label="Close"><svg
+    viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button></div>
 
   <!-- SETTINGS.md 3.1: the categories on the left (a vertical tab list, with Find a setting above it
        and Open grab.conf at its foot), one category's page on the right; each scrolls on its own.

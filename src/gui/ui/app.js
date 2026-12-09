@@ -78,6 +78,7 @@ const state = {
   update: { state: '' }, // the backend's update banner: state, version, page, phase, error, completing, note
   lists: [],             // the last search's sources per server: age, live, refreshing, error, notes
   updateLater: '',       // "Later": the version it was pressed for, hidden until grab starts again
+  updateClosed: false,   // its ×: hidden until the backend's next word on the update
   // Browse mode: the folder shown, and what it holds. `server` '' is All servers' own top (the
   // servers themselves); `top` a server's top; `under` a search below the folder, while its
   // results show; `typed` the server of an address typed in the path bar, until its answer.
@@ -324,11 +325,34 @@ function exactOn() { return $('#exact').getAttribute('aria-pressed') === 'true';
 
 // ---- banner and search -------------------------------------------------------------------
 
+// A message strip's × (the banners over Browse and Settings, the update and import notices): a
+// button after the message, so Tab reaches it there and Enter or Space press it. It hides the strip
+// until its next message: a new one, or the same one said again, shows it again. The update banner
+// while it runs has none: it ends by itself, and with grab closing and opening again.
+const STRIP_X = '<button type="button" class="strip-x" data-act="close" title="Close" aria-label="Close"><svg viewBox="0 0 16 16" ' +
+  'width="12" height="12" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>';
+
+// Closes a strip by its × (`hide` hides it): the keys, on the × then, go on from Settings' category
+// or from Browse's list, never the page's body.
+function closeStrip(strip, hide) {
+  const held = strip.contains(document.activeElement);
+  hide();
+  if (held) (settings.open ? $(`#tab-${settings.page}`) : $('#results')).focus({ preventScroll: true });
+}
+// A pointer press on a × leaves the keys where they were (the search box, the address bar), as Exact
+// and the search box's ✕ do: only a × the keyboard was on hands them to the list or the category.
+for (const id of ['#banner', '#settings-banner', '#update-banner', '#import-banner']) {
+  $(id).addEventListener('mousedown', (ev) => { if (ev.target.closest('.strip-x')) ev.preventDefault(); });
+}
+
 function showBanner(text) {
   const b = $('#banner');
   b.hidden = !text;
-  b.textContent = bidiVisible(text || '');
+  b.querySelector('.banner-text').textContent = bidiVisible(text || '');
 }
+$('#banner').addEventListener('click', (ev) => {
+  if (ev.target.closest('.strip-x')) closeStrip(ev.currentTarget, () => showBanner(''));
+});
 
 function setSearching(on) {
   state.searching = on;
@@ -7995,8 +8019,7 @@ function onWhenDone(msg) {
 // Why a choice was refused, or Windows refused the act: beside the summary, unless the banner says it
 // already (the host's "error" for Windows' refusal comes first).
 function whenDoneRefused(text) {
-  const banner = $('#banner');
-  if (!banner.hidden && banner.textContent === bidiVisible(text)) return;
+  if (!$('#banner').hidden && $('#banner .banner-text').textContent === bidiVisible(text)) return;
   // An empty list hides the panel; a narrow head has no room for the note: the banner says it.
   if ($('#downloads').hidden || $('#downloads').classList.contains('narrow-head')) showBanner(text);
   else dlNote(text, 8000);
@@ -8852,35 +8875,55 @@ const UPDATE_PHASE = {
   done: 'finishing…',
 };
 
+// The update banner's markup as last written: a redraw that says the same (each queue change while
+// 'installed') keeps its buttons, so the keys on the × or Restart grab and a press half done survive.
+let updateHtml = '';
+
 function renderUpdate() {
   const u = state.update;
   const b = $('#update-banner');
   // "Later" hides the release it was pressed for: a newer one the daily check finds while the
-  // window stays open shows again.
-  const show = !!u.state && !(u.state === 'available' && !!state.updateLater && state.updateLater === u.version);
+  // window stays open shows again. The × hides any notice until the backend's next word.
+  const show = !!u.state && !state.updateClosed && !(u.state === 'available' && !!state.updateLater && state.updateLater === u.version);
   b.hidden = !show;
   b.classList.toggle('failed', u.state === 'failed');
-  if (!show) return;
+  if (!show) {
+    updateHtml = '';
+    return;
+  }
   const v = `<b>${esc(u.version)}</b>`;
+  let html = '';
   if (u.state === 'available') {
-    b.innerHTML = `<span class="text">${u.completing ? `This folder lacks programs grab ${v} comes with` : `grab ${v} is available`}</span>` +
+    html = `<span class="text">${u.completing ? `This folder lacks programs grab ${v} comes with` : `grab ${v} is available`}</span>` +
       (u.page ? '<button type="button" class="link" data-act="notes">What\'s new</button>' : '') +
       `<button type="button" class="primary" data-act="update">${u.completing ? 'Add them' : 'Update'}</button>` +
-      '<button type="button" class="subtle" data-act="later">Later</button>';
+      '<button type="button" class="subtle" data-act="later">Later</button>' + STRIP_X;
   } else if (u.state === 'running') {
     // A try GitHub failed says so ("GitHub answered 504 ...; trying again in 3 s (try 2 of 6)").
     const step = u.note ? esc(u.note) : UPDATE_PHASE[u.phase] || 'starting…';
-    b.innerHTML = `<span class="text"><span class="spinner"></span>Updating to ${v}: ${step}</span>`;
+    html = `<span class="text"><span class="spinner"></span>Updating to ${v}: ${step}</span>`;
   } else if (u.state === 'installed') {
     const active = state.queue.some((q) => q.status === 'running' || q.status === 'queued');
-    b.innerHTML = `<span class="text">grab ${v} is installed. Restart grab to use it` +
+    html = `<span class="text">grab ${v} is installed. Restart grab to use it` +
       `${active ? '; running downloads continue after the restart' : ''}.</span>` +
-      '<button type="button" class="primary" data-act="restart">Restart grab</button>';
+      '<button type="button" class="primary" data-act="restart">Restart grab</button>' + STRIP_X;
   } else if (u.state === 'failed') {
-    b.innerHTML = `<span class="text">Update failed: ${esc(u.error)}</span>` +
-      '<button type="button" data-act="update">Try again</button>' +
-      '<button type="button" class="subtle" data-act="dismiss">Close</button>';
+    // Its × is the old Close: the backend forgets the failure, so a reloaded page doesn't show it.
+    html = `<span class="text">Update failed: ${esc(u.error)}</span>` +
+      '<button type="button" data-act="update">Try again</button>' + STRIP_X;
   }
+  if (html !== updateHtml) {
+    b.innerHTML = html;
+    updateHtml = html;
+  }
+}
+
+// The backend's word on the update (also on every page load): shown again after a ×.
+function onUpdate(msg) {
+  state.update = msg;
+  state.updateClosed = false;
+  updateHtml = ''; // drawn afresh: a Restart grab pressed and refused is pressable again
+  renderUpdate();
 }
 
 $('#update-banner').addEventListener('click', (ev) => {
@@ -8890,8 +8933,11 @@ $('#update-banner').addEventListener('click', (ev) => {
   if (act === 'update') send({ type: 'updateStart' });
   else if (act === 'notes') send({ type: 'openReleasePage' });
   else if (act === 'restart') { el.disabled = true; send({ type: 'updateRestart' }); }
-  else if (act === 'later') { state.updateLater = state.update.version || ''; renderUpdate(); }
-  else if (act === 'dismiss') { state.update = { state: '' }; renderUpdate(); send({ type: 'updateDismiss' }); }
+  else if (act === 'later') closeStrip(ev.currentTarget, () => { state.updateLater = state.update.version || ''; renderUpdate(); });
+  else if (act === 'close' && state.update.state === 'failed') {
+    closeStrip(ev.currentTarget, () => { state.update = { state: '' }; renderUpdate(); });
+    send({ type: 'updateDismiss' });
+  } else if (act === 'close') closeStrip(ev.currentTarget, () => { state.updateClosed = true; renderUpdate(); });
 });
 
 // ---- the one-time notice after grab moved servers from rclone.conf into grab.conf -----------
@@ -8900,17 +8946,20 @@ function showImportBanner(text) {
   const b = $('#import-banner');
   b.hidden = !text;
   if (!text) return;
-  b.innerHTML = '<span class="text"></span>' +
-    '<button type="button" data-act="settings">Settings</button>' +
-    '<button type="button" class="subtle" data-act="ok">OK</button>';
+  // Its × is the old OK: the notice comes once.
+  b.innerHTML = '<span class="text"></span><button type="button" data-act="settings">Settings</button>' + STRIP_X;
   b.querySelector('.text').textContent = bidiVisible(text);
 }
 
 $('#import-banner').addEventListener('click', (ev) => {
   const el = ev.target.closest('[data-act]');
   if (!el) return;
-  showImportBanner('');
-  if (el.dataset.act === 'settings') openSettings(false, 'servers');
+  if (el.dataset.act === 'settings') {
+    showImportBanner('');
+    openSettings(false, 'servers');
+  } else {
+    closeStrip(ev.currentTarget, () => showImportBanner(''));
+  }
 });
 
 // Settings → Updates and Transfers' Checksums: the backend answers with "updateCheck" and "verify",
@@ -9096,7 +9145,7 @@ function onUpdateChecked(msg) {
   const r = $('#update-result');
   r.className = msg.ok ? (msg.available ? 'good' : 'muted') : 'bad';
   r.textContent = bidiVisible(msg.text);
-  if (msg.available) { state.updateLater = ''; renderUpdate(); }
+  if (msg.available) { state.updateLater = ''; state.updateClosed = false; renderUpdate(); }
 }
 
 // ---- settings: updates' last check, What's new (SETTINGS.md 3.8, chunk 5) ----------------------
@@ -10228,8 +10277,11 @@ const SEARCHED_TEXT = {
 function showSettingsBanner(text) {
   const b = $('#settings-banner');
   b.hidden = !text;
-  b.textContent = bidiVisible(text || '');
+  b.querySelector('.banner-text').textContent = bidiVisible(text || '');
 }
+$('#settings-banner').addEventListener('click', (ev) => {
+  if (ev.target.closest('.strip-x')) closeStrip(ev.currentTarget, () => showSettingsBanner(''));
+});
 
 function setStatus(text) {
   settings.status = text;
@@ -11080,7 +11132,7 @@ if (webview) {
       case 'speed': onSpeed(msg); break;
       case 'openAsk': onOpenAsk(msg); break;
       case 'downloadsNote': dlNote(msg.text); break;
-      case 'update': state.update = msg; renderUpdate(); break;
+      case 'update': onUpdate(msg); break;
       case 'updateChecked': onUpdateChecked(msg); break;
       case 'limit': onLimit(msg); break;
       case 'whenDone': onWhenDone(msg); break;

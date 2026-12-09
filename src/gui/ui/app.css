@@ -241,15 +241,19 @@ button.primary.danger:hover:not(:disabled) { background: color-mix(in srgb, var(
 .check { display: flex; align-items: center; gap: 5px; color: var(--muted); cursor: pointer; }
 
 .banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
   margin: 0 14px 8px;
   padding: 8px 12px;
   border: 1px solid var(--danger);
   border-radius: 6px;
   color: var(--danger);
   background: color-mix(in srgb, var(--danger) 8%, transparent);
-  user-select: text;
-  white-space: pre-wrap;
 }
+.banner-text { flex: 1; min-width: 0; user-select: text; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Its × on the first line, without making a one-line banner taller. */
+.banner .strip-x { margin: -4px -4px -4px 0; }
 
 /* results ------------------------------------------------------------------------------- */
 /* No minimum of its own: the split with Downloads keeps it 4 rows tall, unless a small window with
@@ -1128,6 +1132,22 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
 .update-banner.failed .text { color: var(--danger); white-space: normal; user-select: text; }
 .import-banner { align-items: flex-start; }
 .import-banner .text { white-space: pre-wrap; overflow: visible; user-select: text; max-height: 40vh; overflow-y: auto; }
+/* A strip's × (app.js STRIP_X: the banners, the update and import notices): as the other small
+   icon buttons, unshaded until the pointer is on it; the shade a tint of the text, so it shows on
+   every strip's own colour in either theme. */
+button.strip-x {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+button.strip-x:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 10%, transparent); color: var(--text); }
 
 /* settings ------------------------------------------------------------------------------ */
 .in-settings .remote, .in-settings #remote-info { visibility: hidden; } /* search-only controls */

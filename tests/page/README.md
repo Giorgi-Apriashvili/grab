@@ -43,7 +43,8 @@ When done per download (the rows' When done submenu for one row and several: its
 some or none, one setAfter per change, Move to… through the folder picker, Don't move, its keys and
 pointer; the row's tooltip line; a Move's words, bar, buttons and message rows on a finished download;
 the head's counts, the filter and sort; the move's question in the existing-file dialog; afterSet),
-and timing budgets for 10,000 and 177,191 files. It stubs what the host would send and records what the page sends back.
+the message strips' × (the banners over Browse and Settings, the update banner, the import notice:
+the button, keys and pointer (a press keeps the keys where they were), where the keys go on, shown again by the next message, the update banner's buttons kept across queue changes), and timing budgets for 10,000 and 177,191 files. It stubs what the host would send and records what the page sends back.
 
 `run_page_test.ps1` copies the page into a scratch folder with `test.js` loaded after `app.js`
 (and the Content-Security-Policy meta removed: its `script-src 'self'` does not cover a `file://`
