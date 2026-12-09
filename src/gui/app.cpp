@@ -2,6 +2,7 @@
 
 #include "about.hpp"
 #include "activity.hpp"
+#include "after_done.hpp"
 #include "browse.hpp"
 #include "config.hpp"
 #include "conn_budget.hpp"
@@ -18,6 +19,7 @@
 #include "listing.hpp"
 #include "local_name.hpp"
 #include "log.hpp"
+#include "move_to.hpp"
 #include "notices.hpp"
 #include "open_file.hpp"
 #include "pins.hpp"
@@ -44,6 +46,7 @@
 #include "ssh.hpp"
 #include "ssh_pool.hpp"
 #include "ssh_read.hpp"
+#include "unpack_common.hpp"
 #include "unpack_rows.hpp"
 #include "unpack_write.hpp"
 #include "update.hpp"
@@ -74,6 +77,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <span>
 #include <string>
@@ -407,8 +411,15 @@ App::App(Host host, std::filesystem::path config_path, std::filesystem::path sta
         }
         for (const int id : waiting) find_sets(id, false, true);
     }
-    // One unpack at a time, beside the downloads (AFTER-DOWNLOAD.md 3.4).
+    {
+        // Restored When done whose sets are over: a Move comes back paused, or goes to its turn after an
+        // update's restart (section 9).
+        std::lock_guard lock(mutex_);
+        after_ready();
+    }
+    // One unpack at a time, beside the downloads (AFTER-DOWNLOAD.md 3.4), and one Move.
     unpacker_ = std::jthread([this](const std::stop_token& stop) { run_unpacks(stop); });
+    mover_ = std::jthread([this](const std::stop_token& stop) { run_moves(stop); });
     saver_ = std::jthread([this](const std::stop_token& stop) { run_saves(stop); });
     // Up to max_parallel downloads at once; parallel_ decides how many actually run.
     for (int i = 0; i < max_parallel; ++i) {
@@ -437,6 +448,9 @@ void App::close() {
     // update's restart; the saver's last save has what it came to (unpacker_ ends before saver_).
     unpacker_.request_stop();
     unpack_wake_.notify_all();
+    // The mover alike (section 9): a copy running stops, its temp goes, and it is saved waiting.
+    mover_.request_stop();
+    move_wake_.notify_all();
     // First what outlives the program: running downloads are saved as unfinished (marked to go
     // on by themselves when an update restarts grab-gui), however the threads end below.
     save_state();
@@ -1011,6 +1025,8 @@ TrayStatus App::tray_status() const {
         // shows between a download's end and its unpack.
         // A failure to be tried again by itself (3.20): grab doesn't leave the tray meanwhile.
         if (i->status == Status::failed && auto_retry_.waiting(i->id)) ++s.retrying;
+        // When done's Move waiting for its turn or moving (a row carried by another's counts once).
+        if (after_done::busy(i->after_run.stage) && i->after_run.with == 0) ++s.moving;
         if (i->status == Status::running || i->ending) ++s.running;
         else if (i->status == Status::queued) ++s.queued;
         else if (i->status == Status::paused) ++s.paused;
@@ -1171,6 +1187,9 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
         // unpack is the user's stop: the queue's end it leads to doesn't count down (3.12).
         if (type == "noUnpack") stopped_by_user_ = true;
         unpack_items(*msg, type == "unpack");
+    } else if (type == "setAfter") {
+        // A row's When done, or several rows' at once (AFTER-DOWNLOAD.md 9: decision 5): {ids, what, value}.
+        set_after(*msg);
     } else if (type == "whenDone") {
         // The queue's end (AFTER-DOWNLOAD.md 3.14): {action}, answered with "whenDone".
         if (const auto a = queue_end::parse(msg->string_of("action").value_or(""))) choose_when_done(*a);
@@ -3579,6 +3598,7 @@ void App::pause_items(int id) {
         for (auto& item : items_) {
             if (id != 0 && item->id != id) continue;
             stop_sets(*item, StopReason::pause);
+            stop_after(*item, StopReason::pause);
             if (item->status == Status::queued) {
                 item->status = Status::paused;
             } else if (item->status == Status::running && item->stop_reason == StopReason::none) {
@@ -3681,6 +3701,31 @@ void App::resolve_existing(int id, const Value& msg) {
     const bool always = bool_of(msg, "always");
     const auto down_choice = existing::parse(said);
     bool saved_setting = false;
+    if (bool_of(msg, "move")) {
+        // When done's Move found its name taken in the target (section 9): the answer is for that Move
+        // only, and it goes to its turn with it.
+        if (!down_choice || *down_choice == existing::Choice::ask) return;
+        {
+            std::lock_guard lock(mutex_);
+            for (auto& item : items_) {
+                if (item->id != id) continue;
+                AfterRun& r = after_owner(*item).after_run;
+                if (r.stage != after_done::Stage::paused || r.ask.empty()) continue;
+                r.existing = *down_choice;
+                r.ask.clear();
+                r.error.clear();
+                r.restart = false;
+                r.back = false;
+                r.stage = after_done::Stage::turn;
+                r.turn = next_move_turn_++;
+            }
+        }
+        move_wake_.notify_all();
+        request_save();
+        dirty_ = true;
+        flush();
+        return;
+    }
     if (bool_of(msg, "unpack")) {
         // An unpack's question: the answer goes for that set's clashes only, and it runs again with it.
         if (!down_choice) return;
@@ -3828,10 +3873,13 @@ queue_row::Row App::row_of(const Item& item) {
 
 void App::resume_items(int id) {
     bool unpacks = false;
+    bool moves = false;
     {
         std::lock_guard lock(mutex_);
         for (auto& item : items_) {
             if (id == 0 || item->id == id) {
+                // When done's Move paused (section 9), and what of it waited since a restart.
+                if (!is_up(*item) && resume_after(*item)) moves = true;
                 for (const auto& set : item->sets) {
                     if (set->view.state != unpack_rows::State::paused || !set->ask.empty()) continue;
                     set->view.state = unpack_rows::State::turn;
@@ -3852,6 +3900,7 @@ void App::resume_items(int id) {
         review_sets();
     }
     if (unpacks) unpack_wake_.notify_all();
+    if (moves) move_wake_.notify_all();
     wake_.notify_all();
     request_save();
     dirty_ = true;
@@ -3873,6 +3922,7 @@ void App::cancel_items(int id) {
         for (auto& item : items_) {
             if (id != 0 && item->id != id) continue;
             stop_sets(*item, StopReason::cancel);
+            stop_after(*item, StopReason::cancel);
             if (item->status == Status::queued || item->status == Status::paused || item->status == Status::failed) {
                 item->status = Status::cancelled;
                 item->speed = 0;
@@ -4538,6 +4588,8 @@ void App::show_file(int id, int gen, std::size_t index) {
             const auto both = item->names->local.find(index); // a download's Keep-both name
             target = queue_row::local_file(row_of(*item), item->names->path[index],
                                            both == item->names->local.end() ? std::filesystem::path() : both->second);
+            // A folder When done moved (section 9): the same file in its new place.
+            if (!item->moved.empty() && !is_up(*item)) target = item->moved / target.lexically_relative(item_dir(*item));
         }
     }
     if (!target.empty()) show_in_explorer(target);
@@ -4558,7 +4610,7 @@ void App::open_finished(int id, int gen, std::optional<std::size_t> index, bool 
         if (index) {
             // A file of a folder download, of the generation the page shows.
             if (item.mode == Mode::folder && item.gen == gen && item.names) {
-                done = queue_view::finished_file(item_dir(item), *item.names, item.tree.files, *index);
+                done = queue_view::finished_file(folder_now(item), *item.names, item.tree.files, *index);
             }
         } else if (item.mode == Mode::file && item.status == Status::done) {
             done = item.finished;
@@ -4618,7 +4670,7 @@ void App::open_dir(int id) {
         for (const auto& item : items_) {
             if (item->id == id && item->mode == Mode::folder && item->status == Status::done &&
                 queue_row::allows(item->direction, queue_row::Act::open_folder)) {
-                dir = item_dir(*item);
+                dir = folder_now(*item); // where When done's Move put it, if it did
             }
         }
     }
@@ -4832,7 +4884,9 @@ void App::clear_finished() {
     {
         std::lock_guard lock(mutex_);
         std::erase_if(items_, [](const auto& i) {
-            const bool unpacking = std::ranges::any_of(i->sets, [](const auto& s) { return unpack_rows::unfinished(s->view.state); });
+            // Kept while a set or its When done (section 9) still has work to do.
+            const bool unpacking = std::ranges::any_of(i->sets, [](const auto& s) { return unpack_rows::unfinished(s->view.state); }) ||
+                                   after_done::pending(i->after_run.stage);
             return (i->status == Status::done || i->status == Status::failed || i->status == Status::cancelled) && !unpacking;
         });
         // The sets keep only rows still in the list; a set none has goes.
@@ -4854,7 +4908,11 @@ void App::open_item_folder(int id) {
     {
         std::lock_guard lock(mutex_);
         for (const auto& item : items_) {
-            if (item->id == id) target = item->unpacked.empty() ? item_target(*item) : item->unpacked;
+            if (item->id != id) continue;
+            // Where When done's Move put it (section 9), else where it landed or unpacked to.
+            if (item->mode == Mode::folder && !is_up(*item)) target = folder_now(*item);
+            else if (!item->unpacked.empty()) target = item->unpacked;
+            else target = item->moved.empty() ? item_target(*item) : item->moved;
         }
     }
     if (!target.empty()) show_in_explorer(target);
@@ -4941,6 +4999,8 @@ void App::worker_loop(std::stop_token stop) {
             item->connection_failed = false;
             item->reached = false;
             item->check = verify::Mark::none;
+            item->after_run = AfterRun{}; // what its When done did at its last end (a folder retried)
+            item->moved.clear();          // and where its Move put it: it downloads to its own place again
             // A folder is listed first (once), then checked again on every run before its files.
             if (item->mode == Mode::folder) item->phase = item->tree.listed ? Phase::checking : Phase::listing;
         }
@@ -5733,7 +5793,8 @@ json::Value App::queue_item(const Item& i, int position) const {
     v.set("path", str(i.path));
     v.set("name", str(i.name));
     v.set("dest", str(util::path_to_utf8(i.dest)));
-    v.set("local", str(util::path_to_utf8(item_target(i)))); // where it lands; an upload's source
+    // Where it lands, or where When done's Move put it (section 9); an upload's source.
+    v.set("local", str(util::path_to_utf8(i.moved.empty() || is_up(i) ? item_target(i) : i.moved)));
     if (!i.rule.empty() && !is_up(i)) v.set("rule", str(i.rule)); // the save-to rule that chose `dest`
     if (is_up(i)) {
         // An upload (UPLOADS.md 5.10): "↑ name → Server:/into".
@@ -5805,6 +5866,10 @@ json::Value App::queue_item(const Item& i, int position) const {
         if (Value u = unpack_json(i); u.kind == Value::Kind::object) v.set("unpack", std::move(u));
         // A file row whose set unpacked: where Open and Show go now (3.8).
         if (!i.unpacked.empty()) v.set("unpacked", str(util::path_to_utf8(i.unpacked)));
+        // When done (section 9): the row's choices and how they stand, and whether it brings archives
+        // (the submenu's Unpack; unknown, left out, before a folder is listed).
+        v.set("after", after_json(i));
+        if (const auto archives = archives_of(i)) v.set("archives", Value::make_bool(*archives));
     }
     return v;
 }
@@ -5909,8 +5974,9 @@ std::shared_ptr<App::Item> App::restored_download(const SavedDownload& saved) {
         item->names = std::make_shared<const queue_view::Names>(queue_view::names_of(item->tree.files, item->mapping));
         item->gen = next_gen_++;
     }
-    if (item->mode == Mode::file && item->status == Status::done) {
-        // Open opens it as before the restart, when it is still there.
+    if (item->mode == Mode::file && item->status == Status::done && item->servers) {
+        // Open opens it as before the restart, when it is still there and grab's own (not the user's file
+        // a Skip kept, nor one beside a Keep-both copy: When done never moves or opens those).
         std::error_code ec;
         const auto target = item_target(*item);
         if (const auto size = std::filesystem::file_size(target, ec); !ec) {
@@ -5945,6 +6011,22 @@ std::shared_ptr<App::Item> App::restored_download(const SavedDownload& saved) {
             set->view.restart = back.restart;
             if (back.state == unpack_rows::State::turn) set->turn = next_turn_++;
         }
+    }
+    // When done (section 9): the choices; what was still to run when grab closed waits for its sets, and
+    // then runs nothing by itself (its Move comes back "Move paused") until Resume, unless an update's
+    // restart lets it go on (after_ready).
+    item->after = after_done::Choices{.open = saved.open, .show = saved.show, .move_to = util::path_from_utf8(saved.move_to)};
+    if (!saved.after.empty() && item->status == Status::done) {
+        item->after_run.stage = after_done::Stage::sets;
+        item->after_run.end = after_done::End::done;
+        item->after_run.result = util::path_from_utf8(saved.after_result);
+        item->after_run.existing = existing::parse(saved.after_existing).value_or(existing::Choice::ask);
+        item->after_run.back = true;
+        item->after_run.resume = saved.after_resume;
+    }
+    // A copy grab was killed in left its temp in the target: only that name, and only if it is one.
+    if (const auto temp = util::path_from_utf8(saved.move_temp); !saved.move_temp.empty() && move_to::is_temp(temp, item->after.move_to)) {
+        if (const auto why = unpack::common::remove_tree(temp); !why.empty()) log::write("when done", {item->name, "leftover", saved.move_temp, why});
     }
     return item;
 }
@@ -6132,10 +6214,11 @@ void App::save_queue() const {
         const auto locked = std::chrono::steady_clock::now();
         std::size_t pos = 0; // the place among both
         for (const auto& i : items_) {
-            // A done download is kept for its sets that wait, unpack, are paused or failed (3.9).
+            // A done download is kept for its sets that wait, unpack, are paused or failed (3.9), and for
+            // its When done still to run (section 9).
             const bool sets = std::ranges::any_of(i->sets, [](const auto& u) {
                 return unpack_rows::unfinished(u->view.state) || u->view.state == unpack_rows::State::failed;
-            });
+            }) || after_done::pending(i->after_run.stage);
             if ((i->status == Status::done && !sets) || i->status == Status::cancelled) continue;
             if (is_up(*i)) {
                 SavedUpload u{.pos = pos++,
@@ -6187,6 +6270,17 @@ void App::save_queue() const {
                     .archives = u->view.state == unpack_rows::State::done ? u->view.archives : std::string(),
                     .asked = u->asked,
                     .resume = resume_after_restart_ && u->resume && unpack_rows::busy(u->view.state)});
+            }
+            // When done: the choices, and once the download ended what of it is still to run.
+            d.open = i->after.open;
+            d.show = i->after.show;
+            d.move_to = util::path_to_utf8(i->after.move_to);
+            if (const AfterRun& r = i->after_run; after_done::pending(r.stage)) {
+                d.after = r.stage == after_done::Stage::paused ? "paused" : "waiting";
+                if (r.existing != existing::Choice::ask) d.after_existing = std::string(existing::name(r.existing));
+                if (r.stage != after_done::Stage::sets) d.after_result = util::path_to_utf8(r.result);
+                d.after_resume = resume_after_restart_ && r.resume;
+                d.move_temp = util::path_to_utf8(r.temp);
             }
             files.push_back(copy_files(i->tree.files, i->names));
             unfinished.push_back(std::move(d));
@@ -6478,8 +6572,12 @@ void App::mark_for_restart(bool on) {
             item->resume_mark = on && (item->status == Status::running || item->status == Status::queued);
         }
         // The sets waiting for their turn or unpacking go on by themselves too (their rows' own
-        // marks are as before: a failed folder row still comes back paused).
+        // marks are as before: a failed folder row still comes back paused), and so do When done's Moves.
         for (const auto& u : unpack_sets_) u->resume = on && unpack_rows::busy(u->view.state);
+        for (auto& item : items_) {
+            const auto stage = item->after_run.stage;
+            item->after_run.resume = on && (after_done::busy(stage) || stage == after_done::Stage::sets);
+        }
     }
     resume_after_restart_ = on;
     save_queue();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "after_done.hpp"
 #include "auto_retry.hpp"
 #include "browse.hpp"
 #include "cli.hpp"
@@ -49,11 +50,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -99,7 +102,8 @@ public:
         // Any thread: the unpack a download's "Downloaded" waited for ended (AFTER-DOWNLOAD.md 3.8):
         // the notification instead (unpack_rows::notice: "Downloaded and unpacked", or "Downloaded;
         // not unpacked" and why). An empty title: the last unpack waiting or running ended, with
-        // nothing to tell (the tray's leaving goes by it, as by a download's end).
+        // nothing to tell (the tray's leaving goes by it, as by a download's end). When done's Move
+        // (section 9) tells its end the same way: "Downloaded and moved to E:\Series", or an empty title.
         std::function<void(const std::string& title, const std::string& text, bool ok)> on_unpacked;
         // UI thread: the queue ended by itself and its countdown reached 0, or its Now was chosen
         // (AFTER-DOWNLOAD.md 3.13): Close grab, Sleep, Hibernate or Shut down. The queue and gui.json
@@ -337,6 +341,46 @@ private:
         std::string folder = {};
     };
 
+    // A download's "When done" once it ended (AFTER-DOWNLOAD.md section 9; app_after.cpp), under mutex_:
+    // where it stands, what its plan (after_done::plan) said once its sets were over, and its Move.
+    struct AfterRun {
+        after_done::Stage stage = after_done::Stage::none;
+        after_done::End end = after_done::End::other;
+        // The plan: what the Move moves (queue.json "afterResult" while it waits), whether that is a
+        // folder, and whether Open and Show run after it (they run on where it ended up).
+        std::filesystem::path result;
+        bool folder = false;
+        bool open = false;
+        bool show = false;
+        std::filesystem::path shown;
+        std::uint64_t turn = 0; // its Move's place in the mover's queue
+        // Moving: bytes copied of all (a copy to another drive; a rename has none).
+        std::uint64_t done = 0;
+        std::uint64_t total = 0;
+        std::filesystem::path to; // moved: where the result is now
+        std::string error;        // not moved: why; paused with the question: its words
+        std::string note;         // what Open said when it didn't open ("Not opened: it's a program. ..."), and a Move's note
+        std::string not_opened;   // what Open said, for grab.log's line once it ends (on where the result is then)
+        bool restart = false;     // paused by grab closing: "Move paused", Resume to move
+        // Came back from a restart: nothing of it runs by itself (a Move comes back paused) until Resume,
+        // unless an update's restart (`resume`, queue.json "afterResume") let it go on.
+        bool back = false;
+        bool resume = false;
+        bool notice = false; // its "Downloaded" notification waits for the Move, which says where it went
+        // The answer to the Move's question about a name taken in the target, and the question's file.
+        existing::Choice existing = existing::Choice::ask;
+        std::vector<Asked> ask;
+        std::string ask_mine; // what is at its name in the target: "file" or "folder"
+        // While moving: why it is being stopped, the stop, and a copy's temp (queue.json "moveTemp"; also
+        // one a stopped copy couldn't remove, until it is removed).
+        StopReason stop_reason = StopReason::none;
+        std::stop_source stop;
+        std::filesystem::path temp;
+        // Another row's Move carries this row's result (the file rows of one set): that row's id, whose
+        // state this row shows and whose Pause, Resume and Cancel this row's act on.
+        int with = 0;
+    };
+
     // An archive set downloads bring (AFTER-DOWNLOAD.md 3.3, 3.8; app_unpack.cpp): where it is, the
     // rows that bring it, its state as they show it. Shared by those rows (Item::sets) and the
     // window's list of sets (unpack_sets_), all under mutex_.
@@ -505,6 +549,18 @@ private:
         // the archive's files went into), and what Open opens when it isn't a file (Item::finished is
         // the one file then).
         std::filesystem::path unpacked;
+        // "When done" (AFTER-DOWNLOAD.md section 9): the row's choices beside unpack_wanted (queue.json
+        // "open", "show", "moveTo"), set while its download is unfinished, and how they stand once it ended.
+        after_done::Choices after;
+        AfterRun after_run;
+        // Where its Move put the result: a folder row's folder (its Open and its files' Show go there), a
+        // file row's file when nothing was unpacked (Show selects it; Item::finished and unpacked follow
+        // the move themselves).
+        std::filesystem::path moved;
+        // Whether it brings archives (after_done::brings_archives), for the folder's names of generation
+        // `archives_gen`: worked out again when a folder's names change.
+        mutable std::optional<bool> archives;
+        mutable int archives_gen = -1;
     };
 
     void post(const json::Value& message) const;
@@ -966,10 +1022,13 @@ private:
     // The unpacker thread: one set at a time, the oldest ready first (3.4).
     void run_unpacks(const std::stop_token& stop);
     void run_unpack(const std::shared_ptr<UnpackSet>& set, const std::stop_token& stop);
-    // Caller holds mutex_: `set`'s rows whose notification waited and whose sets are all over now.
+    // Caller holds mutex_: `set`'s rows whose notification waited and whose sets are all over now, and the
+    // notifications When done decided meanwhile (after_said_: a Move that won't run says why, `said`).
     struct NoticeDue {
         std::string name;
         std::vector<unpack_rows::SetView> sets;
+        int id = 0; // the row
+        std::optional<unpack_rows::Notice> said;
     };
     std::vector<NoticeDue> notices_due();
     void send_notices(const std::vector<NoticeDue>& due) const;
@@ -985,6 +1044,65 @@ private:
     std::shared_ptr<UnpackSet> set_at(const std::filesystem::path& root, const std::string& first, bool folder_row);
     // Caller holds mutex_: `set` is one of row `item`'s.
     static void attach(Item& item, const std::shared_ptr<UnpackSet>& set);
+    // Caller holds mutex_: Don't unpack on row `item` (the menu's, or When done's Unpack turned off): its
+    // sets aren't unpacked, one unpacking stops (3.10).
+    static void decline_sets(Item& item);
+
+    // ---- When done (app_after.cpp; AFTER-DOWNLOAD.md section 9, chunk 7a) ----
+    // "setAfter" {ids, what: unpack | open | show | moveTo, value}: the one change (true or false; for
+    // moveTo a folder, or null for none) on every listed row that takes it: unfinished downloads
+    // (after_done::takes), Unpack on only those that may bring archives. Answered "afterSet"
+    // {what, value, applied: [ids], left: [ids], error?}.
+    void set_after(const json::Value& msg);
+    // Caller holds mutex_: row `item`'s download just ended (unpack_after): its when-done waits for its
+    // sets (Stage::sets) when it has a choice and ended done, or failed as a folder with some files in
+    // and no try waiting for it (after_done::end_of).
+    void after_ended(Item& item);
+    // The row's status as after_done's rules take it.
+    [[nodiscard]] static after_done::Status after_status(Status status);
+    // Caller holds mutex_: the rows whose when-done waited for their sets, those whose sets are over
+    // now planned (after_done::plan): a Move to its turn (the mover), else Open and Show at once (on the
+    // UI thread). Rows back from a restart run nothing by themselves (a Move waits paused).
+    void after_ready();
+    // The row as after_done::plan sees it. Caller holds mutex_.
+    [[nodiscard]] after_done::Row after_row(const Item& item, std::span<const unpack_rows::State> sets) const;
+    // Whether another download not over yet writes in row `item`'s place or into one of `places` (its
+    // download, what it unpacked to), or another row's set still to unpack is in there. Caller holds mutex_.
+    [[nodiscard]] bool written_into(const Item& item, std::initializer_list<std::filesystem::path> places) const;
+    // Caller holds mutex_: the "Downloaded" notification row `item` kept for its Move (AfterRun::notice),
+    // now with what the Move came to (after_done::notice); nullopt when it kept none.
+    std::optional<unpack_rows::Notice> after_notice(Item& item, after_done::Stage stage, const std::filesystem::path& to,
+                                                    const std::string& why);
+    // Caller holds mutex_: Open and Show of `item`'s plan on `result` and `shown`, on the UI thread.
+    void after_acts(const Item& item, const std::filesystem::path& result, const std::filesystem::path& shown);
+    // The mover: one Move at a time, the oldest first (3.4's rule for unpacks).
+    void run_moves(const std::stop_token& stop);
+    void run_move(const std::shared_ptr<Item>& item, const std::stop_token& stop);
+    // UI thread: When done's Open and Show (Explorer for a folder). Debug builds: GRAB_TEST_OPEN_LOG=<file>
+    // gets a line "open\t<path>" or "show\t<path>" instead, so no check ever opens a player or Explorer.
+    void after_open(const std::string& row, const std::filesystem::path& path, bool folder);
+    void after_show(const std::string& row, const std::filesystem::path& path);
+    // The row whose when-done `item` shows and acts on: the row whose Move carries its result
+    // (AfterRun::with), else itself. Caller holds mutex_.
+    [[nodiscard]] Item& after_owner(Item& item);
+    // That row's when-done, as `item` shows it. Caller holds mutex_.
+    [[nodiscard]] const AfterRun& after_of(const Item& item) const;
+    // Caller holds mutex_: Pause (a Move waiting goes paused, one moving stops and comes back paused) and
+    // Cancel (nothing more of it runs; one moving stops) of a row's when-done.
+    void stop_after(Item& item, StopReason reason);
+    // Caller holds mutex_: Resume: a Move paused (not with the question) goes to its turn, and a row back
+    // from a restart runs the rest of it. Whether a Move was queued.
+    bool resume_after(Item& item);
+    // Caller holds mutex_: a Move of `from` to `to` happened: the rows whose result, unpacked file or
+    // folder was there point at the new place (Item::finished, unpacked, moved).
+    void rebase_moved(const std::filesystem::path& from, const std::filesystem::path& to);
+    // Caller holds mutex_: the row's "after" for the page (after_done::row_json, with its question's `ask`).
+    [[nodiscard]] json::Value after_json(const Item& item) const;
+    // Whether the row brings archives: a file row by its name, a folder row by its listed files;
+    // unknown before the folder is listed. Caller holds mutex_.
+    [[nodiscard]] static std::optional<bool> archives_of(const Item& item);
+    // A folder row's folder now: where a Move put it, else item_dir.
+    [[nodiscard]] static std::filesystem::path folder_now(const Item& item);
 
     // ---- uploads (app_upload.cpp; UPLOADS.md 5.10) ----
     // "Upload files here…" / "Upload folder here…" in Browse: the file dialog (UI thread), then the
@@ -1452,9 +1570,15 @@ private:
     std::uint64_t next_turn_ = 1;
     std::condition_variable_any unpack_wake_;
     std::atomic<unpack::Fate> after_unpack_{unpack::Fate::keep}; // GuiState::after_unpack, for the unpacker
+    // When done's Moves (app_after.cpp): the next turn's number, and the notifications of rows whose Move
+    // won't run, which notices_due hands on (both under mutex_); the mover runs one at a time.
+    std::uint64_t next_move_turn_ = 1;
+    std::vector<NoticeDue> after_said_;
+    std::condition_variable_any move_wake_;
 
-    std::jthread saver_; // ends after workers_ and unpacker_: the saves they asked for are made, the last at its stop
+    std::jthread saver_; // ends after workers_, unpacker_ and mover_: the saves they asked for are made, the last at its stop
     std::jthread unpacker_; // ends before saver_: what its last set came to is in the saver's last save
+    std::jthread mover_;    // ends before saver_ too: a Move stopped by closing is saved waiting (it comes back paused)
     std::vector<std::jthread> workers_; // last member: stopped and joined first
 };
 

@@ -99,6 +99,8 @@ add_executable(grab_tests
     test_ssh_keys.cpp
     test_unpack_set.cpp
     test_unpack_rows.cpp
+    test_after_done.cpp
+    test_move_to.cpp
     test_sfv.cpp
     test_queue_end.cpp
     test_power.cpp)

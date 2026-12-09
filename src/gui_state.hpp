@@ -168,8 +168,8 @@ struct GuiState {
 // What the tray icon follows: the downloads and uploads running, queued and paused, the bytes done
 // of the known sizes of those running and queued, the archive sets waiting for their turn to unpack
 // or unpacking (AFTER-DOWNLOAD.md 3.12), the failed transfers waiting to be tried again by themselves
-// (Auto retry), and a change to a server's files from Browse still going, by its words ("Copying
-// holiday"; empty: none).
+// (Auto retry), the downloads whose "Move to" waits for its turn or moves (section 9), and a change to
+// a server's files from Browse still going, by its words ("Copying holiday"; empty: none).
 struct TrayStatus {
     int running = 0;
     int queued = 0;
@@ -178,16 +178,18 @@ struct TrayStatus {
     std::uint64_t total = 0;
     int unpacking = 0;
     int retrying = 0;
+    int moving = 0;
     std::string change;
 };
 // The tray icon's tooltip: "grab", "grab: 2 downloading, 1 paused, 43%", "grab: copying holiday",
 // "grab: 2 downloading, 43%; copying holiday", "grab: 1 unpacking", "grab: 2 downloading, 43%, 1
-// unpacking", "grab: 1 waiting to try again".
+// unpacking", "grab: 1 waiting to try again", "grab: 1 moving".
 [[nodiscard]] std::string tray_tip(const TrayStatus& s);
 // Whether grab-gui keeps working with its window closed (hidden in the tray, leaving by itself once
 // this turns false): downloads or uploads running or queued, an archive set waiting for its turn to
 // unpack or unpacking, a failed transfer waiting to be tried again by itself (3.20: leaving would lose
-// its try), or a change still going. The window's queue end goes by the same (App::busy, 3.12).
+// its try), a download's Move waiting for its turn or moving, or a change still going. The window's
+// queue end goes by the same (App::busy, 3.12).
 [[nodiscard]] bool keeps_running(const TrayStatus& s);
 // The tray's Quit asks this first while something keeps grab-gui running (empty: nothing does).
 [[nodiscard]] std::string quit_question(const TrayStatus& s);
@@ -308,6 +310,26 @@ struct SavedDownload {
         bool operator==(const UnpackSet&) const = default;
     };
     std::vector<UnpackSet> unpack_sets = {};
+    // "When done" (AFTER-DOWNLOAD.md section 9), each written only when set, since 0.31. An older grab
+    // ignores them: the row only downloads (and unpacks) there.
+    //   open, show, moveTo  the row's choices (after_done::Choices): open the result, show it in
+    //                       Explorer, move it to that folder
+    //   after               its when-done once the download ended: "waiting" (for its unpack, for its
+    //                       turn, or moving) or "paused"
+    //   afterExisting       the answer to its move's question about a name taken in the target
+    //   afterResult         what its Move moves, once planned (a file row's unpacked file is known only
+    //                       until a restart)
+    //   afterResume         it goes on by itself after an update's restart
+    //   moveTemp            a copy's temp in the target while it ran (move_to::is_temp): removed at the
+    //                       next start
+    bool open = false;
+    bool show = false;
+    std::string move_to = {};
+    std::string after = {};
+    std::string after_existing = {};
+    std::string after_result = {};
+    bool after_resume = false;
+    std::string move_temp = {};
     bool operator==(const SavedDownload&) const = default;
 };
 

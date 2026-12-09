@@ -5,6 +5,7 @@
 
 #include "app.hpp"
 
+#include "after_done.hpp"
 #include "cli.hpp"
 #include "existing.hpp"
 #include "folder.hpp"
@@ -140,7 +141,7 @@ std::optional<App::Gathered> App::gather(int id) {
         if (item.mode == Mode::folder) {
             // The folder's tree, by its files' local names: what the child finds on disk.
             g.folder_row = true;
-            g.root = item_dir(item);
+            g.root = folder_now(item); // where When done's Move put it, if it did (section 9)
             const Row whole = download_row(item);
             for (std::size_t k = 0; k < item.tree.files.size(); ++k) {
                 const folder::File& f = item.tree.files[k];
@@ -242,11 +243,24 @@ bool App::unpack_after(const std::shared_ptr<Item>& item) {
         if (!look) review_sets();
     }
     if (look) find_sets(item->id, false, false);
-    std::lock_guard lock(mutex_);
-    item->ending = false;
-    if (item->status != Status::done) return false;
-    const bool waits = std::ranges::any_of(item->sets, [](const auto& s) { return unpack_rows::busy(s->view.state); });
-    item->notice_waits = waits;
+    std::vector<NoticeDue> due;
+    bool waits = false;
+    {
+        std::lock_guard lock(mutex_);
+        item->ending = false;
+        // Its when-done (section 9): after its sets' unpack, or now when there is none to wait for
+        // (notices_due runs it).
+        after_ended(*item);
+        due = notices_due();
+        if (item->status == Status::done) {
+            waits = std::ranges::any_of(item->sets, [](const auto& s) { return unpack_rows::busy(s->view.state); });
+            item->notice_waits = waits;
+            // A Move queued keeps the "Downloaded" notification for its own end, which says where it went;
+            // one that won't run said it already ("Downloaded; not moved").
+            waits = waits || item->after_run.notice || std::ranges::any_of(due, [&](const NoticeDue& d) { return d.id == item->id; });
+        }
+    }
+    send_notices(due);
     return waits;
 }
 
@@ -447,6 +461,8 @@ void App::review_sets() {
         queued = queued || set->view.state == State::turn;
     }
     if (queued) unpack_wake_.notify_all();
+    // A set that ended here (dropped, left alone) lets its rows' When done go on (section 9).
+    after_ready();
     dirty_ = true;
 }
 
@@ -823,12 +839,18 @@ void App::run_unpack(const std::shared_ptr<UnpackSet>& set, const std::stop_toke
 }
 
 std::vector<App::NoticeDue> App::notices_due() {
-    std::vector<NoticeDue> due;
+    // The when-done of rows whose sets just ended runs first (section 9): a Move queued now keeps the
+    // row's notification for its own end.
+    after_ready();
+    std::vector<NoticeDue> due = std::exchange(after_said_, {});
+    // A Move that waits for its row's sets goes once they end (run_moves).
+    move_wake_.notify_all();
     for (const auto& item : items_) {
         if (!item->notice_waits) continue;
         if (std::ranges::any_of(item->sets, [](const auto& s) { return unpack_rows::busy(s->view.state); })) continue;
+        if (item->after_run.notice && after_done::pending(item->after_run.stage)) continue;
         item->notice_waits = false;
-        NoticeDue d{.name = item->name, .sets = {}};
+        NoticeDue d{.name = item->name, .sets = {}, .id = item->id, .said = std::nullopt};
         for (const auto& s : item->sets) d.sets.push_back(s->view);
         due.push_back(std::move(d));
     }
@@ -838,7 +860,7 @@ std::vector<App::NoticeDue> App::notices_due() {
 void App::send_notices(const std::vector<NoticeDue>& due) const {
     if (!host_.on_unpacked) return;
     for (const auto& d : due) {
-        const auto n = unpack_rows::notice(d.name, d.sets);
+        const auto n = d.said ? *d.said : unpack_rows::notice(d.name, d.sets);
         host_.on_unpacked(n.title, n.text, n.ok);
     }
 }
@@ -851,6 +873,7 @@ void App::unpack_items(const Value& msg, bool on) {
         }
     }
     std::vector<int> look; // done downloads to unpack now (Unpack, Unpack again, Retry unpack)
+    std::vector<std::string> notes; // rows left alone, and why
     std::vector<NoticeDue> due;
     {
         std::lock_guard lock(mutex_);
@@ -858,35 +881,53 @@ void App::unpack_items(const Value& msg, bool on) {
             const auto it = std::ranges::find(items_, id, [](const auto& i) { return i->id; });
             if (it == items_.end() || is_up(**it)) continue;
             Item& item = **it;
+            // A finished row whose When done moves it now (section 9): the unpack after the Move, never
+            // beside it. One whose own download file was moved is unpacked where it is now, not from here.
+            const bool ended = item.status == Status::done || (item.mode == Mode::folder && item.status == Status::failed);
+            if (on && ended) {
+                if (after_done::busy(after_of(item).stage)) {
+                    notes.push_back(std::format("{}: unpack it after its move.", item.name));
+                    continue;
+                }
+                if (item.mode == Mode::file && !item.moved.empty()) {
+                    notes.push_back(std::format("{} was moved to {}: unpack it from there.", item.name,
+                                                util::path_to_utf8(item.moved.parent_path())));
+                    continue;
+                }
+            }
             item.unpack_wanted = on;
             if (!on) {
-                // Don't unpack: its sets aren't unpacked, one unpacking stops (3.10).
-                for (const auto& set : item.sets) {
-                    if (set->view.state == State::running) {
-                        if (set->stop_reason == StopReason::none) {
-                            set->stop_reason = StopReason::cancel;
-                            set->stop.request_stop();
-                        }
-                    } else if (unpack_rows::unfinished(set->view.state)) {
-                        set->view.state = State::skipped;
-                        set->view.note = "Not unpacked: Don't unpack was chosen. Unpack does it on request.";
-                        set->ask.clear();
-                        set->ask_count = 0;
-                    }
-                }
+                decline_sets(item);
                 continue;
             }
             // A download still going unpacks when it ends; a finished one now.
-            const bool ended = item.status == Status::done || (item.mode == Mode::folder && item.status == Status::failed);
             if (ended) look.push_back(id);
         }
         due = notices_due();
     }
     send_notices(due);
+    if (!notes.empty()) post_downloads_note(util::join(notes, " "));
     for (const int id : look) find_sets(id, true, false);
     request_save();
     dirty_ = true;
     flush();
+}
+
+void App::decline_sets(Item& item) {
+    // Don't unpack: its sets aren't unpacked, one unpacking stops (3.10).
+    for (const auto& set : item.sets) {
+        if (set->view.state == State::running) {
+            if (set->stop_reason == StopReason::none) {
+                set->stop_reason = StopReason::cancel;
+                set->stop.request_stop();
+            }
+        } else if (unpack_rows::unfinished(set->view.state)) {
+            set->view.state = State::skipped;
+            set->view.note = "Not unpacked: Don't unpack was chosen. Unpack does it on request.";
+            set->ask.clear();
+            set->ask_count = 0;
+        }
+    }
 }
 
 std::vector<unpack_rows::SetView> App::unpack_views(const Item& item) const {

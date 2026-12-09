@@ -119,6 +119,8 @@ add_library(grab_core STATIC
     src/unpack_child.cpp
     src/unpack_child_main.cpp
     src/unpack_rows.cpp
+    src/after_done.cpp
+    src/move_to.cpp
     src/trash.cpp
     src/part_file.cpp
     src/sfv.cpp
@@ -277,6 +279,7 @@ if(WIN32 AND GRAB_BUILD_GUI)
         src/gui/app_upload.cpp
         src/gui/app_files.cpp
         src/gui/app_unpack.cpp
+        src/gui/app_after.cpp
         src/gui/tray.cpp
         src/gui/webview.cpp
         src/gui/play_server.cpp

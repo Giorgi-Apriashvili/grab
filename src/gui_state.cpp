@@ -322,8 +322,26 @@ std::string transfers_words(const TrayStatus& s) {
                            : std::format("{} failed downloads wait to be tried again", s.retrying);
 }
 
-// "an archive is unpacking", "3 archives are unpacking" (waiting for their turn among them).
-std::string unpacking_words(int n) { return n == 1 ? "an archive is unpacking" : std::format("{} archives are unpacking", n); }
+// What goes on after the downloads: "an archive is unpacking", "3 archives are unpacking" (waiting for
+// their turn among them), "a download is moving", "2 downloads are moving" (AFTER-DOWNLOAD.md 9), or
+// both joined: "an archive is unpacking and a download is moving".
+std::string after_words(const TrayStatus& s) {
+    std::string out;
+    if (s.unpacking > 0) out = s.unpacking == 1 ? "an archive is unpacking" : std::format("{} archives are unpacking", s.unpacking);
+    if (s.moving > 0) {
+        out += std::format("{}{}", out.empty() ? "" : " and ",
+                           s.moving == 1 ? std::string("a download is moving") : std::format("{} downloads are moving", s.moving));
+    }
+    return out;
+}
+
+// Unpacking or moving after the downloads.
+bool after_active(const TrayStatus& s) { return s.unpacking + s.moving > 0; }
+
+std::string capitalized(std::string words) {
+    if (!words.empty() && words[0] >= 'a' && words[0] <= 'z') words[0] = static_cast<char>(words[0] - 'a' + 'A');
+    return words;
+}
 
 } // namespace
 
@@ -334,6 +352,7 @@ std::string tray_tip(const TrayStatus& s) {
     if (s.paused > 0) transfers += std::format("{} {} paused", active > 0 ? "," : "", s.paused);
     if (!transfers.empty() && s.total > 0) transfers += std::format(", {}%", s.bytes * 100 / s.total);
     if (s.unpacking > 0) transfers += std::format("{} {} unpacking", transfers.empty() ? "" : ",", s.unpacking);
+    if (s.moving > 0) transfers += std::format("{} {} moving", transfers.empty() ? "" : ",", s.moving);
     if (s.retrying > 0) transfers += std::format("{} {} waiting to try again", transfers.empty() ? "" : ",", s.retrying);
     if (transfers.empty() && s.change.empty()) return "grab";
     if (s.change.empty()) return "grab:" + transfers;
@@ -341,27 +360,34 @@ std::string tray_tip(const TrayStatus& s) {
     return std::format("grab:{}; {}", transfers, mid_sentence(s.change));
 }
 
-bool keeps_running(const TrayStatus& s) { return transfers_active(s) || s.unpacking > 0 || !s.change.empty(); }
+bool keeps_running(const TrayStatus& s) { return transfers_active(s) || after_active(s) || !s.change.empty(); }
 
 std::string quit_question(const TrayStatus& s) {
     // Only failed transfers waiting for their next try (3.20): quitting drops the try (they come back
     // paused at the next start).
-    if (s.retrying > 0 && s.running + s.queued == 0 && s.unpacking == 0 && s.change.empty()) {
+    if (s.retrying > 0 && s.running + s.queued == 0 && !after_active(s) && s.change.empty()) {
         return s.retrying == 1 ? "A failed download waits to be tried again by itself.\n\nQuit anyway?"
                                : std::format("{} failed downloads wait to be tried again by themselves.\n\nQuit anyway?", s.retrying);
     }
     // An archive unpacking (AFTER-DOWNLOAD.md 3.8): stopped, its work folder removed, it comes back
-    // paused at the next start.
-    if (s.unpacking > 0 && !transfers_active(s) && s.change.empty()) {
-        return s.unpacking == 1 ? "An archive is still unpacking.\n\nStop it and quit?"
-                                : std::format("{} archives are still unpacking.\n\nStop them and quit?", s.unpacking);
+    // paused at the next start. A download moving (section 9) the same: its temp copy removed.
+    if (after_active(s) && !transfers_active(s) && s.change.empty()) {
+        if (s.moving == 0) {
+            return s.unpacking == 1 ? "An archive is still unpacking.\n\nStop it and quit?"
+                                    : std::format("{} archives are still unpacking.\n\nStop them and quit?", s.unpacking);
+        }
+        if (s.unpacking == 0) {
+            return s.moving == 1 ? "A download is still moving.\n\nStop it and quit?"
+                                 : std::format("{} downloads are still moving.\n\nStop them and quit?", s.moving);
+        }
+        return std::format("{}.\n\nStop them and quit?", capitalized(after_words(s)));
     }
-    if (s.unpacking > 0) {
+    if (after_active(s)) {
         const std::string others = transfers_active(s) && !s.change.empty()
                                        ? std::format("{}, {} is still going, and", transfers_words(s), mid_sentence(s.change))
                                    : transfers_active(s) ? std::format("{}, and", transfers_words(s))
                                                          : std::format("{} is still going, and", s.change);
-        return std::format("{} {}.\n\nStop them and quit?", others, unpacking_words(s.unpacking));
+        return std::format("{} {}.\n\nStop them and quit?", others, after_words(s));
     }
     if (transfers_active(s) && !s.change.empty()) {
         return std::format("{}, and {} is still going.\n\nStop them and quit?", transfers_words(s), mid_sentence(s.change));
@@ -382,7 +408,7 @@ TrayNotice tray_notice(const TrayStatus& s) {
     // Failed transfers waiting for their next try, none running or queued: said with what else goes on.
     if (s.retrying > 0 && s.running + s.queued == 0) {
         std::string also;
-        if (s.unpacking > 0) also += ", " + unpacking_words(s.unpacking);
+        if (after_active(s)) also += ", " + after_words(s);
         if (!s.change.empty()) also += std::format(", {} is still going", mid_sentence(s.change));
         return TrayNotice{.title = "grab waits to try again",
                           .text = std::format("{} tried again in the background{}, and grab closes when it is done. {}",
@@ -390,12 +416,10 @@ TrayNotice tray_notice(const TrayStatus& s) {
                                                               : std::format("{} failed downloads are", s.retrying),
                                               also, again)};
     }
-    if (s.unpacking > 0 && !transfers_active(s)) {
-        return TrayNotice{.title = "grab is still unpacking",
+    if (after_active(s) && !transfers_active(s)) {
+        return TrayNotice{.title = s.unpacking > 0 ? "grab is still unpacking" : "grab is still moving",
                           .text = std::format("{} in the background, and grab closes when it is done. {}",
-                                              s.unpacking == 1 ? std::string("An archive is unpacking")
-                                                               : std::format("{} archives are unpacking", s.unpacking),
-                                              again)};
+                                              capitalized(after_words(s)), again)};
     }
     if (!s.change.empty()) {
         return TrayNotice{.title = "grab is still working",
@@ -610,6 +634,17 @@ std::vector<SavedDownload> queue_from(const json::Value* doc) {
                                                                  .resume = flag_of(u, "resume")});
             }
         }
+        // When done (since 0.31): a choice or a state this grab knows, else none.
+        d.open = flag_of(v, "open");
+        d.show = flag_of(v, "show");
+        d.move_to = v.string_of("moveTo").value_or("");
+        if (auto after = v.string_of("after"); after == "waiting" || after == "paused") d.after = *after;
+        if (auto answer = v.string_of("afterExisting"); answer == "replace" || answer == "both" || answer == "skip") {
+            d.after_existing = *answer;
+        }
+        d.after_result = v.string_of("afterResult").value_or("");
+        d.after_resume = flag_of(v, "afterResume");
+        d.move_temp = v.string_of("moveTemp").value_or("");
         if (const auto* t = v.find("total"); t != nullptr && t->kind == json::Value::Kind::number && t->number > 0) {
             d.total = static_cast<std::uint64_t>(t->number);
         }
@@ -852,6 +887,14 @@ std::string queue_to_json(const std::vector<SavedDownload>& items) {
             }
             v.set("unpackSets", std::move(sets));
         }
+        if (d.open) v.set("open", Value::make_bool(true));
+        if (d.show) v.set("show", Value::make_bool(true));
+        if (!d.move_to.empty()) v.set("moveTo", Value::make_string(d.move_to));
+        if (!d.after.empty()) v.set("after", Value::make_string(d.after));
+        if (!d.after_existing.empty()) v.set("afterExisting", Value::make_string(d.after_existing));
+        if (!d.after_result.empty()) v.set("afterResult", Value::make_string(d.after_result));
+        if (d.after_resume) v.set("afterResume", Value::make_bool(true));
+        if (!d.move_temp.empty()) v.set("moveTemp", Value::make_string(d.move_temp));
         list.push(std::move(v));
     }
     // A folder's files are written straight as text, after its other keys: a 177,000-file folder
