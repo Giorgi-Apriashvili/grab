@@ -1,8 +1,9 @@
 // The one file that may name the calls which put the PC to sleep, hibernate it or shut it down
 // (AFTER-DOWNLOAD.md 3.18): GetPwrCapabilities, SetSuspendState and the rest of powrprof, and
-// ExitWindowsEx. grab.exe and grab-gui.exe compile it; grab_core and grab_tests never do, and the
-// `power-guard` test (cmake/power_guard.cmake) fails when any other file under src/ or tests/ names
-// one of them. The real calls are compiled into release builds only: a debug build can't act at all.
+// InitiateShutdownW. grab.exe and grab-gui.exe compile it; grab_core and grab_tests never do, and
+// the `power-guard` test (cmake/power_guard.cmake) fails when any other file under src/ or tests/
+// names one of them. The real calls are compiled into release builds only: a debug build can't act
+// at all.
 
 #include "power_act.hpp"
 
@@ -199,11 +200,22 @@ Acted act(queue_end::Action a) {
     }
     log::write("power", {what, "now"});
     if (a == queue_end::Action::shutdown) {
-        // Every program gets its say: one with unsaved work holds the shutdown until someone answers,
-        // only one that stopped answering is ended (EWX_FORCEIFHUNG); never a forced one.
-        if (!ExitWindowsEx(EWX_POWEROFF | EWX_FORCEIFHUNG,
-                           SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_OTHER | SHTDN_REASON_FLAG_PLANNED)) {
-            std::string why = util::error_message(GetLastError());
+        // Every program gets its say: one with unsaved work holds the shutdown at Windows' "closing
+        // apps" page until someone answers. This is shutdown.exe /s without /f: InitiateShutdownW
+        // with no SHUTDOWN_FORCE_* flag shuts this session down interactively.
+        // ExitWindowsEx(EWX_POWEROFF | EWX_FORCEIFHUNG), used before, let no program veto on
+        // Windows 11 26H2: the user's check (box-afterdl.ps1 step g, 2026-12-09) found a window
+        // refusing WM_QUERYENDSESSION closed with no page and no veto in the event log, twice.
+        // Others signed in make it fail (ERROR_SHUTDOWN_USERS_LOGGED_ON) instead of ending their
+        // sessions.
+        if (const DWORD error =
+                InitiateShutdownW(nullptr, nullptr, 0, SHUTDOWN_POWEROFF,
+                                  SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_OTHER |
+                                      SHTDN_REASON_FLAG_PLANNED);
+            error != ERROR_SUCCESS) {
+            std::string why = error == ERROR_SHUTDOWN_USERS_LOGGED_ON
+                                  ? std::string("someone else is signed in to this PC")
+                                  : util::error_message(error);
             log::write("power", {what, "refused", why});
             return Acted{.done = false, .seam = false, .refused = std::move(why)};
         }
