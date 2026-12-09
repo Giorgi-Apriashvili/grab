@@ -166,11 +166,12 @@ button.dest-tag:hover:not(:disabled) { background: color-mix(in srgb, var(--acce
   .action.busy .dest.tagged input { width: 130px; }
 }
 /* The selection's Undo line (SELECTION.md 3.6) beside the count's tag and Clear: in a narrow window
-   Save to gives way while it shows (8 s), as for an activity, so "3 unselected · Undo" is read whole. */
+   Save to gives way while it shows (8 s), as for an activity, so "3 unselected · Undo" is read whole;
+   the same while " · 2 more hidden" shows (`hiding`, 3.9), so Download stays inside the footer. */
 @media (max-width: 900px) {
-  .action.saying .dest input { width: 150px; }
-  .action.saying .dest.tagged input { width: 130px; }
-  .action.saying .dest .label { display: none; }
+  .action.saying .dest input, .action.hiding .dest input { width: 150px; }
+  .action.saying .dest.tagged input, .action.hiding .dest.tagged input { width: 130px; }
+  .action.saying .dest .label, .action.hiding .dest .label { display: none; }
 }
 /* the results' summary: cut short in a narrow window rather than wrapping the bar. The list's note
    gives way first, so the count (the ticking state's tag) stays whole: the note's column may shrink
@@ -180,7 +181,7 @@ button.dest-tag:hover:not(:disabled) { background: color-mix(in srgb, var(--acce
 #summary {
   display: grid;
   grid-auto-flow: column;
-  grid-template-columns: minmax(0, max-content) max-content;
+  grid-template-columns: minmax(0, max-content) max-content max-content;
   align-items: center;
   flex: 0 1 auto;
   min-width: 70px;
@@ -188,8 +189,23 @@ button.dest-tag:hover:not(:disabled) { background: color-mix(in srgb, var(--acce
   white-space: nowrap;
 }
 #summary.has-count { min-width: min-content; }
-#summary-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
-#sel-count { flex: none; }
+#summary-note { grid-column: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+#sel-count { grid-column: 2; flex: none; }
+/* " · 2 more hidden" (SELECTION.md 3.9): after the count, whole like it, except while the selection's
+   Undo line shows (8 s), or below 900 px when nothing else is left to give way: then it may be cut
+   short, so the line is read whole and Download stays inside. Below 900 px the list's note (cut to
+   nothing there anyway) steps aside while either shows. */
+#sel-hidden { grid-column: 3; white-space: pre; }
+.action.saying #summary { grid-template-columns: minmax(0, max-content) max-content minmax(0, max-content); }
+.action.saying #sel-hidden { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 900px) {
+  .action.saying #summary-note, .action.hiding #summary-note { display: none; }
+  .action.hiding #summary { grid-template-columns: minmax(0, max-content) max-content minmax(0, max-content); }
+  /* Without the Undo line, the list's source ("listed from the server 2 min ago") gives way before the
+     hidden picks' words. */
+  .action.hiding:not(.saying) #summary { flex-shrink: 0.001; }
+  .action.hiding #sel-hidden { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+}
 /* The ticking state's second cue (SELECTION.md 3.7): the count as an accent tag. */
 #sel-count.ticking {
   padding: 0 7px;
@@ -371,6 +387,9 @@ button.primary.danger:hover:not(:disabled) { background: color-mix(in srgb, var(
 #spacer { width: 1px; }
 #rows { position: absolute; top: 0; left: 0; right: 0; will-change: transform; }
 #rows .row { cursor: default; border-bottom: 1px solid transparent; }
+/* The cursor row out of view, drawn in its own place (app.js drawRows: its top), so the grid's
+   aria-activedescendant always names a row that is there. */
+#rows .row.away { position: absolute; left: 0; right: 0; }
 #rows .row:hover { background: var(--hover); }
 #rows .row.sel { background: var(--sel); }
 #rows .row.cursor { box-shadow: inset 2px 0 0 var(--accent); }

@@ -81,11 +81,12 @@ const state = {
   updateClosed: false,   // its ×: hidden until the backend's next word on the update
   // Browse mode: the folder shown, and what it holds. `server` '' is All servers' own top (the
   // servers themselves); `top` a server's top; `under` a search below the folder, while its
-  // results show; `typed` the server of an address typed in the path bar, until its answer.
+  // results show; `typed` the server of an address typed in the path bar, until its answer;
+  // `wordsFrom` the folder's place before the search box's words filtered it (placeNow).
   browse: {
     id: 0, server: '', path: '', top: true, crumbs: [], items: [], severalRoots: false,
     source: '', age: 0, unreached: false, refreshing: false, listError: '', error: '', loading: false,
-    under: null, pendingSelect: null, pendingUnpicked: false, keepSelection: false, typed: null,
+    under: null, pendingSelect: null, pendingUnpicked: false, pendingPicks: null, keepSelection: false, typed: null, wordsFrom: null,
     uploadable: false, // the backend's word: the folder shown takes uploads (not the made-up top of several roots)
   },
   // The path bar as a field (the address bar): `typed` the text typed (the suggestions follow
@@ -501,6 +502,15 @@ function renderRows() {
   renderSummary();
 }
 
+// An attribute set only when it changes (drawRows runs on every scroll frame).
+function setAttr(el, name, value) {
+  if (value === null) {
+    if (el.hasAttribute(name)) el.removeAttribute(name);
+  } else if (el.getAttribute(name) !== value) {
+    el.setAttribute(name, value);
+  }
+}
+
 function drawRows() {
   const list = $('#results');
   const n = state.hits.length;
@@ -512,12 +522,24 @@ function drawRows() {
   $('#dir-head').textContent = under ? (under.all ? 'Server · Folder' : 'Folder') : state.browse.server ? 'Contents' : 'Login';
   // The first cue of the ticking state (SELECTION.md 3.7): every box outlined.
   list.classList.toggle('ticking', state.picks.ticking);
+  // The grid as a screen reader has it (3.13): what it shows, how many rows, whether several can be
+  // selected (one server at a time at All servers' top), and the cursor row (kept drawn below).
+  const servers = serversTop();
+  setAttr(list, 'aria-label', under ? 'Search results' : servers ? 'Servers' : 'Files');
+  setAttr(list, 'aria-rowcount', String(n));
+  setAttr(list, 'aria-multiselectable', String(!servers));
+  setAttr(list, 'aria-activedescendant', state.hits[state.cursor] ? `res-r${state.cursor}` : null);
   const now = Date.now() / 1000;
   // The cursor row while nothing is picked: the keyboard's place only, framed without the bar.
   const unpicked = !state.cursorPicks && !state.picks.keys.size ? ' unpicked' : '';
   // The row a right-click while ticking opened its own menu for: outlined while it shows (3.8).
   const target = state.picks.menu;
-  for (let i = first; i < last; ++i) {
+  // The rows in view, and the cursor row wherever it is (in its own place, out of view), so
+  // aria-activedescendant always names a row that is there.
+  const drawn = [];
+  for (let i = first; i < last; ++i) drawn.push(i);
+  if (state.cursor >= 0 && state.cursor < n && (state.cursor < first || state.cursor >= last)) drawn.push(state.cursor);
+  for (const i of drawn) {
     const h = state.hits[i];
     const sel = isPicked(i);
     let third;
@@ -544,20 +566,32 @@ function drawRows() {
     // The tick strip (SELECTION.md 3.5): the row's left part around its box; the box itself takes
     // no pointer, the row's press decides.
     const menuTarget = target !== null && rowKey(h) === target ? ' menu-target' : '';
-    html += `<div class="row${sel ? ' sel' : ''}${i === state.cursor ? ` cursor${unpicked}` : ''}${h.dir ? ' folder' : ''}${cut ? ' cut' : ''}${menuTarget}" data-i="${i}">` +
-      `<span class="tick"><input type="checkbox" tabindex="-1"${sel ? ' checked' : ''}${h.server ? ' disabled' : ''}></span>` +
-      `<span class="name" title="${esc(h.path || h.name)}">${itemIcon(h.name, h.dir)}${esc(h.name)}</span>` +
-      `<span class="size">${fmtSize(h.size)}</span>` +
-      `<span class="modified"${dateTitle}>${esc(date)}</span>` +
-      `<span class="dir">${third}</span></div>`;
+    // The cursor row out of view sits in its own place, apart from the rows in view (placed below:
+    // the page's CSP takes no style attribute).
+    const away = i < first || i >= last ? ' away' : '';
+    // A grid row (3.13): aria-selected follows the ticks (a fresh list's first row, the pick with no
+    // tick, is not selected); the box is hidden from screen readers, which hear aria-selected. A
+    // server row has no box: nothing ticks it (3.10).
+    html += `<div class="row${sel ? ' sel' : ''}${i === state.cursor ? ` cursor${unpicked}` : ''}${h.dir ? ' folder' : ''}${cut ? ' cut' : ''}${menuTarget}${away}" data-i="${i}"` +
+      ` id="res-r${i}" role="row" aria-rowindex="${i + 1}" aria-selected="${sel}">` +
+      `<span class="tick" role="gridcell">${h.server ? '' : `<input type="checkbox" tabindex="-1" aria-hidden="true"${sel ? ' checked' : ''}>`}</span>` +
+      `<span class="name" role="gridcell" title="${esc(h.path || h.name)}">${itemIcon(h.name, h.dir)}${esc(h.name)}</span>` +
+      `<span class="size" role="gridcell">${fmtSize(h.size)}</span>` +
+      `<span class="modified" role="gridcell"${dateTitle}>${esc(date)}</span>` +
+      `<span class="dir" role="gridcell">${third}</span></div>`;
   }
   const rows = $('#rows');
   rows.style.transform = `translateY(${first * ROW}px)`;
   rows.innerHTML = html;
+  const away = rows.querySelector('.row.away');
+  if (away) away.style.top = `${(state.cursor - first) * ROW}px`;
 }
 
+// The empty list's words; while they show, the grid is described by them (3.13), so a screen reader
+// hears "This folder is empty." with the list's name.
 function renderEmpty() {
   const empty = $('#empty');
+  setAttr($('#results'), 'aria-describedby', state.hits.length ? null : 'empty');
   if (state.hits.length) { empty.hidden = true; return; }
   empty.hidden = false;
   const b = state.browse;
@@ -608,6 +642,21 @@ function newPicks() {
   return { keys: new Set(), anchor: null, base: new Set(), ticking: false, dropped: null, menu: null, v: 0 };
 }
 
+// Whether the list is All servers' top: its rows are servers, picked one at a time, never ticked
+// (3.10).
+function serversTop() {
+  // By the rows on screen (a list is all server rows or none): a server being opened keeps them until
+  // its answer comes.
+  return state.hits.length ? !!state.hits[0].server : !state.browse.under && !state.browse.server;
+}
+
+// Every row of the list, the ones the search box's words or the filters hide too: the folder's items,
+// or the search's results. A pick whose row is here stays picked while it is hidden (3.9); one whose
+// row has gone (a refresh, a delete) goes with it.
+function listRows() {
+  return state.browse.under ? state.results : state.browse.items;
+}
+
 // Whether Esc unselects (section 2): while ticking, or with two or more picked. One row picked by a
 // click is left alone, as in Explorer, so Esc goes on to close search results or leave Settings.
 function escUnselects() {
@@ -622,14 +671,15 @@ function isPicked(i) {
   return keys.size > 0 && !!state.hits[i] && keys.has(rowKey(state.hits[i]));
 }
 
-// The picked rows' indexes in the list's order and their bytes, kept per change of the picks or of
-// the list, never per scroll frame (search results can hold 10,000 rows).
-const pickCache = { v: -1, hits: null, n: -1, idx: [], bytes: 0, unknown: false };
+// The picked rows' indexes in the list's order and their bytes, and how many picks the words or the
+// filters hide (`hidden`), kept per change of the picks or of the list, never per scroll frame
+// (search results can hold 10,000 rows).
+const pickCache = { v: -1, hits: null, n: -1, idx: [], bytes: 0, unknown: false, hidden: 0 };
 function pickedRows() {
   const c = pickCache;
   const p = state.picks;
   if (c.v === p.v && c.hits === state.hits && c.n === state.hits.length) return c;
-  Object.assign(c, { v: p.v, hits: state.hits, n: state.hits.length, idx: [], bytes: 0, unknown: false });
+  Object.assign(c, { v: p.v, hits: state.hits, n: state.hits.length, idx: [], bytes: 0, unknown: false, hidden: 0 });
   if (p.keys.size) {
     state.hits.forEach((h, i) => {
       if (!p.keys.has(rowKey(h))) return;
@@ -637,6 +687,14 @@ function pickedRows() {
       c.bytes += h.size || 0;
       if (h.size == null) c.unknown = true; // folders have no size: at least this much
     });
+  }
+  // The picks not shown that are still in the list (a renamed row's new key waits for the list).
+  if (p.keys.size > c.idx.length) {
+    const shown = new Set(c.idx.map((i) => rowKey(state.hits[i])));
+    for (const h of listRows()) {
+      const k = rowKey(h);
+      if (p.keys.has(k) && !shown.has(k)) c.hidden += 1;
+    }
   }
   return c;
 }
@@ -668,13 +726,57 @@ function anchorIndex() {
 // forgotten (3.2).
 function picksSet(keys, { ticking = state.picks.ticking, anchor = state.picks.anchor, base = keys, drop = false, why = '' } = {}) {
   const p = state.picks;
+  const was = p.ticking;
   if (drop) pickDrop(why);
   p.keys = keys;
-  p.ticking = ticking && keys.size > 0; // the last tick ends it
+  p.ticking = ticking && keys.size > 0; // the last tick ends it (a hidden pick still counts)
   p.anchor = anchor;
   p.base = base;
   p.v += 1;
+  if (!was && p.ticking) picksSaid.entered = true;
   if (drop) sayDrop();
+  sayPicksSoon();
+}
+
+// The list's live region (3.13), for screen readers: 400 ms after the last change of the picks, what
+// they are now ("3 selected"), after the words for entering the ticking state when it began, or for
+// what a drop took ("3 unselected. Ctrl+Z brings them back."). Only when something changed: the
+// counts last said (`n`, `hidden`) differ, the ticking state began or a drop was made. A row picked
+// alone by a click (an arrow, type-ahead) says nothing: its own aria-selected says it. A new list says
+// nothing.
+const SAY_PICKS_AFTER = 400;
+const picksSaid = { timer: 0, entered: false, drop: '', n: 0, hidden: 0 };
+function sayPicksSoon() {
+  clearTimeout(picksSaid.timer);
+  picksSaid.timer = setTimeout(sayPicks, SAY_PICKS_AFTER);
+}
+
+function sayPicks() {
+  clearTimeout(picksSaid.timer);
+  picksSaid.timer = 0;
+  const c = pickedRows();
+  const n = c.idx.length;
+  const p = state.picks;
+  const lone = !p.ticking && p.keys.size <= 1 && !c.hidden; // Explorer's one pick, or none
+  const same = n === picksSaid.n && c.hidden === picksSaid.hidden;
+  const parts = [];
+  if (picksSaid.entered && p.ticking) parts.push('Selecting several: a click or Ctrl+Space adds or removes a row. Esc unselects all.');
+  if (picksSaid.drop) parts.push(picksSaid.drop);
+  if (!parts.length && (same || (lone && n))) {
+    Object.assign(picksSaid, { n, hidden: c.hidden });
+    return;
+  }
+  if (n || c.hidden || !picksSaid.drop) parts.push(`${n || c.hidden ? fmtNum(n) : 'Nothing'} selected${c.hidden ? `, ${fmtNum(c.hidden)} more hidden` : ''}.`);
+  Object.assign(picksSaid, { entered: false, drop: '', n, hidden: c.hidden });
+  $('#sel-said').textContent = parts.join(' ');
+}
+
+// Nothing to say: a new list, a place come back to, or a change put back (a double-click's first
+// press). The picks as they are now are what was last said.
+function picksQuiet() {
+  clearTimeout(picksSaid.timer);
+  const c = pickedRows();
+  Object.assign(picksSaid, { timer: 0, entered: false, drop: '', n: c.idx.length, hidden: c.hidden });
 }
 
 // What a drop took, before the step that takes it: the picks, the anchor and its base, the cursor
@@ -701,8 +803,11 @@ function sayDrop() {
       if (pickUndo()) renderRows();
     },
   };
-  opsSay(all ? `All ${fmtNum(now.size)} selected` : `${fmtNum(gone)} unselected`, false,
-    all ? `Ctrl+Z brings back the ${fmtNum(d.keys.size)} you had` : 'Ctrl+Z brings them back', act);
+  // "All": the rows shown, which Select all goes by (picks the words or filters hide stay apart).
+  const text = all ? `All ${fmtNum(pickedRows().idx.length)} selected` : `${fmtNum(gone)} unselected`;
+  const title = all ? `Ctrl+Z brings back the ${fmtNum(d.keys.size)} you had` : 'Ctrl+Z brings them back';
+  opsSay(text, false, title, act);
+  picksSaid.drop = `${text}. ${title}.`;
 }
 
 // The footer's Undo line of a drop, while it shows: gone once its picks can't come back (a new
@@ -735,8 +840,9 @@ function pickUndo() {
   const p = state.picks;
   const d = p.dropped;
   if (!d) return false;
-  const shown = new Set(state.hits.map(rowKey));
-  const inList = (set) => new Set([...set].filter((k) => shown.has(k)));
+  // The rows still in the list: those the words or filters hide come back hidden (3.6).
+  const there = new Set(listRows().map(rowKey));
+  const inList = (set) => new Set([...set].filter((k) => there.has(k)));
   const keys = inList(d.keys);
   dropLineGone();
   if (!keys.size) {
@@ -746,7 +852,7 @@ function pickUndo() {
   const c = d.cursorKey === null ? -1 : state.hits.findIndex((h) => rowKey(h) === d.cursorKey);
   const swap = p.keys.size >= 2;
   if (!swap) p.dropped = null;
-  const anchor = d.anchor !== null && shown.has(d.anchor) ? d.anchor : keyOf(c >= 0 ? c : state.cursor);
+  const anchor = anchorKept(d.anchor, d.ticking, there, c >= 0 ? c : state.cursor);
   picksSet(keys, { ticking: d.ticking, anchor, base: inList(d.base), drop: swap, why: 'undo' });
   if (c >= 0) state.cursor = c;
   state.cursorPicks = true;
@@ -793,7 +899,7 @@ function pickToggle(i, { tick = false } = {}) {
 // anchor in the list (the press is then a press without Shift).
 function pickRange(i, { tick = false, add = false } = {}) {
   const a = anchorIndex();
-  if (a < 0) return false;
+  if (a < 0 || serversTop()) return false; // servers: one at a time (3.10)
   const p = state.picks;
   const over = tick || p.ticking;
   const on = p.ticking ? p.keys.has(p.anchor) : true;
@@ -826,13 +932,15 @@ function pickTick(i) {
   pickToggle(i, { tick: true });
 }
 
-// Every row but server rows, as Select all and its strip: the ticking state. Over two or more rows
-// picked by hand it buries them, so it counts as a drop (3.6).
+// Every row shown but server rows, as Select all and its strip: the ticking state. Picks the words or
+// the filters hide stay picked (3.9). Over two or more rows picked by hand it buries them, so it
+// counts as a drop (3.6).
 function pickAll() {
   const p = state.picks;
-  const keys = new Set();
-  for (const h of state.hits) if (!h.server) keys.add(rowKey(h));
-  if (!keys.size) return; // All servers' top: servers can't be selected
+  const shown = state.hits.filter((h) => !h.server);
+  if (!shown.length) return; // All servers' top: servers can't be selected
+  const keys = new Set(p.keys);
+  for (const h of shown) keys.add(rowKey(h));
   picksSet(keys, { ticking: true, drop: p.keys.size >= 2 && keys.size > p.keys.size, why: 'all' });
   state.cursorPicks = true;
 }
@@ -849,6 +957,7 @@ function pickRestore(s) {
   Object.assign(state.picks, { keys: s.keys, anchor: s.anchor, base: s.base, ticking: s.ticking, dropped: s.dropped });
   state.picks.v += 1;
   state.cursorPicks = s.cursorPicks;
+  picksQuiet(); // nothing changed in the end: the first press's words go unsaid
 }
 
 function picksNow() {
@@ -861,20 +970,52 @@ function picksNow() {
 function picksNew() {
   state.picks = { ...newPicks(), anchor: keyOf(state.cursor), v: state.picks.v + 1 };
   dropLineGone();
+  picksQuiet();
+}
+
+// The anchor to keep on a list as it is now: its row while it shows; while ticking, also while the
+// words or the filters only hide it, so a Shift press is a press without Shift until it shows again
+// (a range from the cursor row would take its unticked state); else the cursor's row.
+function anchorKept(anchor, ticking, there, cursor = state.cursor) {
+  if (anchor !== null && (state.hits.some((h) => rowKey(h) === anchor) || (ticking && there.has(anchor)))) return anchor;
+  return keyOf(cursor);
 }
 
 // The same list again (sorted, filtered, listed again, a search's update): the picks stay on their
-// rows by key, and a pick whose row the list no longer shows goes (as does the ticking state with
-// the last of them). The anchor stays on its row, else it goes to the cursor's.
+// rows by key, those the search box's words or the filters hide too (3.9: they show again when the
+// words or filters go); a pick whose row has gone from the list (a refresh, a delete) goes, as does
+// the ticking state with the last of them. The anchor as anchorKept says.
 function picksFollowList() {
   const p = state.picks;
-  const shown = new Set(state.hits.map(rowKey));
+  const there = new Set(listRows().map(rowKey));
   const keys = new Set();
-  for (const k of p.keys) if (shown.has(k)) keys.add(k);
-  picksSet(keys, { anchor: p.anchor !== null && shown.has(p.anchor) ? p.anchor : keyOf(state.cursor) });
+  for (const k of p.keys) if (there.has(k)) keys.add(k);
+  picksSet(keys, { anchor: anchorKept(p.anchor, p.ticking && keys.size > 0, there) });
 }
 
-// A row renamed on the server where search results show it: its pick follows it to its new path.
+// A place's picks as navNote keeps them for Back and Forward (and a search's folder for Esc): the
+// keys, the ticking state and the anchor; `all` instead of the keys when every row of a long list
+// (over NOTE_KEYS_MAX rows) was picked, so 50 places of 10,000 rows don't keep 500,000 keys. A shorter
+// list keeps its keys, so a row added on the server meanwhile doesn't come back picked.
+const NOTE_KEYS_MAX = 1000;
+function picksNote() {
+  const p = state.picks;
+  const rows = listRows().filter((h) => !h.server);
+  const all = rows.length > NOTE_KEYS_MAX && p.keys.size >= rows.length && rows.every((h) => p.keys.has(rowKey(h)));
+  return { keys: all ? null : p.keys, all, ticking: p.ticking, anchor: p.anchor };
+}
+
+// The picks a place had (picksNote), on its list as it is now: the rows still there, hidden ones
+// too; nothing to undo.
+function picksBack(note) {
+  const rows = listRows();
+  const there = new Set(rows.map(rowKey));
+  const keys = note.all ? new Set(rows.filter((h) => !h.server).map(rowKey)) : new Set([...note.keys].filter((k) => there.has(k)));
+  picksSet(keys, { ticking: note.ticking, anchor: anchorKept(note.anchor, note.ticking && keys.size > 0, there) });
+}
+
+// A row renamed on the server, in search results or the open folder: its pick follows it to its new
+// path (L18; in a folder the new key waits for the folder to come again).
 function picksRenamed(server, from, to) {
   const p = state.picks;
   const at = (path) => path === from || path.startsWith(from.endsWith('/') ? from : `${from}/`);
@@ -899,14 +1040,22 @@ function renderSummary() {
   const n = c.idx.length;
   const ticking = state.picks.ticking;
   const note = state.resultNote || '';
-  const count = n ? `${n} selected${c.bytes ? ` (${fmtSize(c.bytes)}${c.unknown ? '+' : ''})` : ''}` : '';
+  // With every pick hidden the count still shows ("0 selected"), so the hidden ones and the ticking
+  // state's tag are read beside it.
+  const count = n || c.hidden ? `${n} selected${c.bytes ? ` (${fmtSize(c.bytes)}${c.unknown ? '+' : ''})` : ''}` : '';
   $('#summary-note').textContent = bidiVisible(note + (note && count ? ' · ' : ''));
   // The second cue of the ticking state (3.7): the count as an accent tag.
   const tag = $('#sel-count');
   tag.textContent = count;
   $('#summary').classList.toggle('has-count', !!count); // the tag stays whole (app.css)
-  tag.classList.toggle('ticking', ticking && n > 0);
-  tag.title = ticking && n > 0 ? 'Selecting: a click on a row adds or removes it. Esc unselects all.' : '';
+  tag.classList.toggle('ticking', ticking && !!count);
+  tag.title = ticking && count ? 'Selecting: a click on a row adds or removes it. Esc unselects all.' : '';
+  // The picks the search box's words or the filters hide (3.9): Download and the menus leave them
+  // out; Clear, Esc and a blank click take them too.
+  const hidden = $('#sel-hidden');
+  hidden.hidden = !c.hidden;
+  hidden.textContent = c.hidden ? ` · ${fmtNum(c.hidden)} more hidden` : '';
+  hidden.closest('footer').classList.toggle('hiding', !!c.hidden); // a narrow footer makes room (app.css)
   // Clear (3.7) while anything is selected: what Esc does, which leaves one row picked by a click.
   $('#sel-clear-box').hidden = !state.picks.keys.size;
   $('#sel-clear').title = escUnselects() ? 'Unselect all (Esc)' : 'Unselect';
@@ -916,11 +1065,16 @@ function renderSummary() {
   const btn = $('#download');
   btn.disabled = many === 0 || !state.remote;
   btn.textContent = many > 1 ? `Download ${many}` : 'Download';
+  // Select all goes by the rows shown (3.9); greyed at All servers' top, whose servers can't be
+  // selected (3.10).
   const all = $('#select-all');
-  all.checked = state.hits.length > 0 && n === state.hits.length;
-  all.indeterminate = n > 0 && n < state.hits.length;
+  const servers = serversTop();
+  all.disabled = servers;
+  all.checked = !servers && state.hits.length > 0 && n === state.hits.length;
+  all.indeterminate = !servers && n > 0 && n < state.hits.length;
   // "(Esc)" only where Esc unselects: one row picked by a click (a one-row list) is left alone.
-  $('#select-all-strip').title = all.checked ? (escUnselects() ? 'Unselect all (Esc)' : 'Unselect all') : 'Select all (Ctrl+A)';
+  $('#select-all-strip').title = servers ? 'Servers can’t be selected'
+    : all.checked ? (escUnselects() ? 'Unselect all (Esc)' : 'Unselect all') : 'Select all (Ctrl+A)';
 }
 
 // The keys' moves and picks: `extend` a Shift range from the anchor (`add`: Ctrl+Shift adds it in
@@ -1300,10 +1454,12 @@ function closeViewer() {
   $('#viewer').hidden = true;
   $('#viewer-body').replaceChildren();
   dropViewerBlob();
-  // The list's cursor goes to the last one viewed, as in Explorer.
+  // The list's cursor goes to the last one viewed, as in Explorer; it becomes the pick only with one
+  // pick or none (L17). While ticking, or with two or more picked, the picks stay (L8; 3.15 item 11).
   const last = viewer.list[viewer.index];
-  const i = last ? state.hits.indexOf(last) : -1;
-  if (i >= 0) setCursor(i);
+  const key = last ? rowKey(last) : null;
+  const i = key === null ? -1 : state.hits.findIndex((h) => rowKey(h) === key);
+  if (i >= 0) setCursor(i, { keep: escUnselects() });
   $('#results').focus();
 }
 
@@ -1797,7 +1953,11 @@ function filteredItems() {
 // Shows the folder in the results table. `keep`: the picks and cursor stay on the same items (a
 // filter change, a refreshed list); `select`: the item with that path (or server) gets the cursor,
 // picked alone unless `unpicked` (a place left with nothing picked, come back to by Back or Forward).
-function showFolder({ keep = false, select = null, unpicked = false } = {}) {
+// `picks`: a place come back to (Back, Forward, Esc out of search results) gets its picks back
+// (picksNote), `select` then only placing the cursor. A row named in the same list (`keep`: the folder
+// again after New folder or Rename) is picked alone only with one pick or none; while ticking, or
+// with two or more picked, it only gets the cursor (3.9; 3.15 item 14).
+function showFolder({ keep = false, select = null, unpicked = false, picks = null } = {}) {
   const cursorKey = keep && state.hits[state.cursor] ? rowKey(state.hits[state.cursor]) : null;
   const shown = keep && select === null && cursorShown();
   state.hits = sortRows(filteredItems());
@@ -1813,7 +1973,9 @@ function showFolder({ keep = false, select = null, unpicked = false } = {}) {
   }
   state.cursor = cursor >= 0 ? cursor : (state.hits.length ? 0 : -1);
   if (keep) picksFollowList(); else picksNew();
-  if (selected >= 0) picksSet(new Set(unpicked ? [] : [keyOf(selected)]), { ticking: false, anchor: keyOf(selected) });
+  if (picks) picksBack(picks);
+  else if (selected >= 0 && !(keep && escUnselects())) picksSet(new Set(unpicked ? [] : [keyOf(selected)]), { ticking: false, anchor: keyOf(selected) });
+  if (!keep) picksQuiet(); // a new list, or a place come back to with its picks: nothing said
   const folders = state.hits.filter((h) => h.dir).length;
   const files = state.hits.length - folders;
   const count = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
@@ -1839,9 +2001,9 @@ function freshly(live = false) {
 
 // Opens a folder: `server` '' is All servers' own top; `top` a server's top. The answer comes
 // as "browseResult"; the old rows stay until then.
-// `history`: a move Back or Forward (not a new place), with the `scroll` the place had, and
-// `unpicked` when it was left with nothing picked.
-function browseTo(server, path, top, { select = null, unpicked = false, live = false, keep = false, history = false, scroll = null } = {}) {
+// `history`: a move Back or Forward (not a new place), with the `scroll` the place had, `unpicked`
+// when it was left with nothing picked, and its `picks` (picksNote).
+function browseTo(server, path, top, { select = null, unpicked = false, live = false, keep = false, history = false, scroll = null, picks = null } = {}) {
   const b = state.browse;
   // Another place: the words in the search box were for the last one, as in Explorer.
   const elsewhere = server !== b.server || (top || !server ? !b.top : b.top || path !== b.path);
@@ -1855,6 +2017,7 @@ function browseTo(server, path, top, { select = null, unpicked = false, live = f
   }
   b.under = null;
   b.typed = null;
+  b.wordsFrom = null;
   b.pendingScroll = scroll;
   state.addr.error = '';
   state.addr.unpin = null;
@@ -1864,7 +2027,7 @@ function browseTo(server, path, top, { select = null, unpicked = false, live = f
     b.items = state.remotes.map((r, i) => ({ name: r.name, path: '', dir: true, server: r.name, remote: r.name,
       info: r.error ? 'misconfigured' : `${r.user}@${r.host}`, ord: i }));
     remember();
-    showFolder({ select, unpicked });
+    showFolder({ select, unpicked, picks });
     navShown();
     renderBrowseBar();
     return;
@@ -1872,7 +2035,8 @@ function browseTo(server, path, top, { select = null, unpicked = false, live = f
   b.id += 1;
   const sameFolder = b.server === server && b.path === path && b.top === top;
   if (b.server !== server || top) b.crumbs = []; // the bar shows the new place's path when it opens
-  Object.assign(b, { server, path, top, loading: true, error: '', pendingSelect: select, pendingUnpicked: unpicked, keepSelection: keep || (live && sameFolder) });
+  Object.assign(b, { server, path, top, loading: true, error: '', pendingSelect: select, pendingUnpicked: unpicked, pendingPicks: picks,
+    keepSelection: keep || (live && sameFolder) });
   renderBrowseBar();
   renderEmpty();
   send({ type: 'browse', id: b.id, remote: server, path, top, live, ...freshly(live) });
@@ -1930,6 +2094,7 @@ function onBrowseResult(msg) {
     b.server = msg.remote;
     b.pendingSelect = msg.select || null;
     b.pendingUnpicked = false;
+    b.pendingPicks = null;
     b.pendingScroll = null;
     b.keepSelection = false;
     if (state.addr.editing) endEdit(document.activeElement === $('#address'));
@@ -1946,13 +2111,14 @@ function onBrowseResult(msg) {
   // Read-only or not, once a session per server: the menus grey what it refuses.
   if (!msg.error) askAccount(msg.remote);
   if (!b.under) {
-    showFolder({ keep: msg.update || b.keepSelection, select: b.pendingSelect, unpicked: b.pendingUnpicked });
+    showFolder({ keep: msg.update || b.keepSelection, select: b.pendingSelect, unpicked: b.pendingUnpicked, picks: b.pendingPicks });
     if (!msg.error && wasLoading) remember();
     navShown();
     if (state.pendingSearch && wasLoading) runPendingSearch(!msg.error);
   }
   b.pendingSelect = null;
   b.pendingUnpicked = false;
+  b.pendingPicks = null;
   b.keepSelection = false;
   renderBrowseBar();
 }
@@ -1965,16 +2131,34 @@ function samePlace(a, b) {
   return !!a && !!b && a.remote === b.remote && a.server === b.server && a.top === b.top && (a.top || a.path === b.path);
 }
 
-// Notes the cursor row, whether it was picked (nothing picked after a press on the blank part),
-// and the scroll of the place on screen, to come back to them. Not while a search's results below
-// it show, nor when its rows were just cleared (a server switch).
+// The place on screen as it is now: the cursor row, whether it was picked (nothing picked after a
+// press on the blank part), the scroll, and the picks with the ticking state (3.9). Null when its rows
+// were just cleared (a server switch, which has dropped the picks too); with every row hidden by the
+// words or the filters it is noted all the same, for its hidden picks.
+function placeNow() {
+  if (!state.hits.length && !state.picks.keys.size) return null;
+  const h = state.hits[state.cursor];
+  return { cursorKey: h ? (h.server || h.path) : null, unpicked: !pickIndexes().length, scroll: $('#results').scrollTop, picks: picksNote() };
+}
+
+// The folder's place for a search started from the words typed in the search box: its cursor row
+// and scroll as they were before the first word filtered it (`wordsFrom`, noted by the box's input),
+// with the picks as they are now.
+function placeBeforeWords() {
+  const from = state.browse.wordsFrom;
+  const now = placeNow();
+  if (!from || !now) return now || from;
+  return { ...now, cursorKey: from.cursorKey, scroll: from.scroll, unpicked: from.unpicked && now.unpicked };
+}
+
+// Notes the place on screen (placeNow), to come back to it. While a search's results below it show,
+// the folder as it was when the search began: the results are no place of their own.
 function navNote() {
   const c = state.nav.cur;
-  if (!c || !c.shown || state.browse.under || !state.hits.length) return;
-  const h = state.hits[state.cursor];
-  c.cursorKey = h ? (h.server || h.path) : null;
-  c.unpicked = !pickIndexes().length;
-  c.scroll = $('#results').scrollTop;
+  if (!c || !c.shown) return;
+  const u = state.browse.under;
+  const now = u ? u.before : placeNow();
+  if (now) Object.assign(c, now);
 }
 
 // A new place opens (not by Back or Forward): the one before goes on the back list, and Forward
@@ -2034,7 +2218,9 @@ function navGo(dir) {
   if (n.cur) to.push(n.cur);
   n.cur = { ...place, shown: false };
   if (place.remote !== state.remote) pickRemote(place.remote, false);
-  browseTo(place.server, place.path, place.top, { select: place.cursorKey, unpicked: !!place.unpicked, history: true, scroll: place.scroll });
+  // The place's picks come back with it, ticking state and all (3.9; 3.15 item 8).
+  browseTo(place.server, place.path, place.top, { select: place.cursorKey, unpicked: !!place.unpicked, history: true, scroll: place.scroll,
+    picks: place.picks || null });
 }
 
 // A place's name for the buttons' hints: the folder, the server at its top, "All servers"; with
@@ -2086,7 +2272,12 @@ function searchBelow(query) {
   const all = !b.server;
   const whole = all || (b.top && b.severalRoots);
   showBanner('');
-  b.under = { query, path: b.path, all, whole, name: browseHere() };
+  // `before`: the folder as the search found it (its picks, cursor and scroll), for Esc, ✕ and Back
+  // out of the results, and for Back's history (navNote); a search again over results keeps it. The
+  // words typed for it filtered the folder at once, moving its cursor and scroll: those come from
+  // before the first word (`wordsFrom`), the picks as they are now.
+  const before = b.under ? b.under.before : placeBeforeWords();
+  b.under = { query, path: b.path, all, whole, name: browseHere(), before };
   state.addr.error = ''; // a failed address is behind us
   state.addr.unpin = null;
   recordRecent(query);
@@ -2108,16 +2299,27 @@ function searchBelow(query) {
   send(msg);
 }
 
-// Back from search results to the folder.
+// Back from search results to the folder (Esc, ✕, Back): the folder's picks, cursor and scroll as the
+// search found them (L6, L13; 3.15 item 9); the results' own picks go with them.
 function closeBelow() {
   const b = state.browse;
   if (!b.under) return;
+  const before = b.under.before;
   stopSearch();
   b.under = null;
+  b.wordsFrom = null;
   state.lists = [];
   renderListStatus();
   $('#query').value = '';
-  showFolder();
+  if (before) {
+    showFolder({ select: before.cursorKey, unpicked: before.unpicked, picks: before.picks });
+    const list = $('#results');
+    list.scrollTop = before.scroll;
+    if (state.cursor >= 0) keepInView(state.cursor);
+    renderRows();
+  } else {
+    showFolder();
+  }
   renderBrowseBar();
 }
 
@@ -3893,7 +4095,15 @@ function refreshFolder() {
 $('#browse-refresh').addEventListener('click', refreshFolder);
 $('#query').addEventListener('input', () => {
   showRecent(false);
-  if (!state.browse.under) showFolder({ keep: true });
+  const b = state.browse;
+  if (!b.under) {
+    // The folder's cursor and scroll before the first word filtered it, for a search the words then
+    // start (searchBelow): Esc, ✕ and Back out of its results put them back.
+    const words = !!$('#query').value.trim();
+    if (!words) b.wordsFrom = null;
+    else if (!b.wordsFrom) b.wordsFrom = placeNow();
+    showFolder({ keep: true });
+  }
   renderSearchBox();
 });
 // Esc anywhere in the search box: a search running stops, then the results close, then the
@@ -3915,6 +4125,7 @@ function clearSearch() {
     closeBelow();
   } else if ($('#query').value) {
     $('#query').value = '';
+    state.browse.wordsFrom = null;
     showFolder({ keep: true });
     renderSearchBox();
   }
@@ -5365,11 +5576,22 @@ function renameRow(h) {
     select: dot > 0 ? dot : h.name.length, // a file's name without its extension, as Explorer picks it
     message: (name) => ({ type: 'filesRename', server, path: h.path, name }),
     after: (msg) => {
-      afterChange(server, [], [[h.path, msg.path]]);
+      // The row's own path and name, before they change with it (search results rename their rows).
+      const from = h.path;
+      const was = h.name;
+      afterChange(server, [], [[from, msg.path]]);
       const b = state.browse;
-      if (!b.under && b.server === server) b.pendingSelect = msg.path; // picked once the folder comes again
-      if (ops.clip && ops.clip.server === server && ops.clip.items.some((i) => i.path === h.path)) clearClip();
-      opsSay(`Renamed ${h.name} to ${baseName(msg.path)}`);
+      if (!b.under && b.server === server) {
+        // The row under its new name at once, a ticked one keeping its tick (L18); it gets the cursor
+        // once the folder comes again, picked alone only with one pick or none (showFolder).
+        const it = b.items.find((x) => x.path === from);
+        if (it) Object.assign(it, { path: msg.path, name: baseName(msg.path) });
+        picksRenamed(server, from, msg.path);
+        showFolder({ keep: true });
+        b.pendingSelect = msg.path;
+      }
+      if (ops.clip && ops.clip.server === server && ops.clip.items.some((i) => i.path === from)) clearClip();
+      opsSay(`Renamed ${was} to ${baseName(msg.path)}`);
     },
   });
 }
@@ -11879,6 +12101,7 @@ function pickRemote(name, enter = true) {
   showBanner('');
   renderRemoteInfo();
   $('#query').value = '';
+  state.browse.wordsFrom = null;
   if (enter) enterBrowse();
   renderRows();
   send({ type: 'prefs', remote: state.remote });
@@ -11938,12 +12161,15 @@ function rowPress(ev, i, strip) {
     return;
   }
   const tick = strip && !h.server; // a server row can't be ticked: its strip is the row's
+  // Servers are picked one at a time (3.10; 3.15 item 15): Ctrl and Shift there are a plain click.
+  const ctrl = ev.ctrlKey && !h.server;
+  const shift = ev.shiftKey && !h.server;
   // Every press draws the rows anew, so the browser's own dblclick event never reaches a row; the
   // second press's click count says it instead.
   // Only a pair of presses on the same row of the same list, both off the strip, is a double-click:
   // one that starts on the strip, on another row or on a list since replaced is two presses.
   const before = pressBefore;
-  if (ev.detail === 2 && !tick && !ev.shiftKey && !ev.ctrlKey && before && before.i === i && !before.strip
+  if (ev.detail === 2 && !tick && !shift && !ctrl && before && before.i === i && !before.strip
     && before.hits === state.hits && before.key === keyOf(i)) {
     pressBefore = null;
     if (before.picks.ticking || before.count >= 2) {
@@ -11956,10 +12182,11 @@ function rowPress(ev, i, strip) {
     else if (!openFile(h)) download([h]);
     return;
   }
-  pressBefore = { i, key: keyOf(i), strip: tick, hits: state.hits, picks: picksNow(), count: pickCount() };
-  if (!(ev.shiftKey && pickRange(i, { tick, add: ev.ctrlKey }))) {
+  // `count` takes the picks the words or the filters hide too: a double-click never drops two or more.
+  pressBefore = { i, key: keyOf(i), strip: tick, hits: state.hits, picks: picksNow(), count: Math.max(pickCount(), state.picks.keys.size) };
+  if (!(shift && pickRange(i, { tick, add: ctrl }))) {
     if (tick || state.picks.ticking) pickToggle(i, { tick });
-    else if (ev.ctrlKey) pickToggle(i);
+    else if (ctrl) pickToggle(i);
     else pickOnly(i);
   }
   keepInView(i);
@@ -12014,6 +12241,7 @@ $('#select-all-strip').addEventListener('mousedown', (ev) => {
   if (ev.button !== 0) return;
   ev.preventDefault();
   $('#results').focus();
+  if ($('#select-all').disabled) return; // All servers' top: servers can't be selected (3.10)
   if ($('#select-all').checked) pickClear('all');
   else pickAll();
   renderRows();
@@ -12203,6 +12431,9 @@ $('#results').addEventListener('keydown', (ev) => {
       showMenu(r.left + 40, r.top + 8, folderMenu(), true);
       return;
     }
+    // The menu opens under the cursor row, scrolled into view first (it is drawn even out of view).
+    keepInView(state.cursor);
+    drawRows();
     const row = document.querySelector(`#rows .row[data-i="${state.cursor}"]`);
     if (!row) return;
     const r = row.getBoundingClientRect();

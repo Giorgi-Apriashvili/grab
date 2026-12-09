@@ -45,13 +45,16 @@ pointer; the row's tooltip line; a Move's words, bar, buttons and message rows o
 the head's counts, the filter and sort; the move's question in the existing-file dialog; afterSet),
 the message strips' × (the banners over Browse and Settings, the update banner, the import notice:
 the button, keys and pointer (a press keeps the keys where they were), where the keys go on, shown again by the next message, the update banner's buttons kept across queue changes),
-Browse's selection (SELECTION.md 3.16: the behaviour table's rows in `selection-cases.json`, presses
-and keys, each set up, pressed at its named point or keyed with synthetic events, in a folder and
-again in search results, and read back: the picks, the ticking state, the rows and boxes drawn
-picked, the two cues, the footer's count, Download's word, what a drop keeps for Undo and the
-footer's "3 unselected · Undo" line, the messages that open, download or stop a search, the viewer,
-the open menu and the right-click target's outline, a cut held, the results closed, and that every
-press was on the list, its header or the footer button it names and every key in the list or a menu;
+Browse's selection (SELECTION.md 3.16: the behaviour table's rows in `selection-cases.json`, presses,
+keys and the list's changes (words typed, a filter, a sort, the folder or results again, a search,
+Back and Forward, the viewer, New folder, Rename), each set up, pressed at its named point or keyed
+with synthetic events, in a folder and again in search results, and read back: the picks, the
+ticking state, the rows and boxes drawn picked and their aria-selected, the two cues, the footer's
+count and its " · 2 more hidden", Download's word, what a drop keeps for Undo and the footer's
+"3 unselected · Undo" line, the messages that open, download or stop a search, the viewer, the open
+menu and the right-click target's outline, a cut held, the results closed, Select all's box (greyed
+at All servers' top), and that every press was on the list, its header or the button it names and
+every key in the list or a menu, dialog or viewer it opened;
 then the tick strip's size and place, the cues' looks, the footer's tag and Clear kept whole when the
 footer is narrow, Select all's strip and its tooltip, the 8 px under the last row, Clear's titles,
 the Undo line's words, time and place over a server change's progress, Undo after a refresh and
@@ -59,7 +62,13 @@ after another folder opened, a second Ctrl+Z, the Folder link's look while ticki
 target's menu, where Esc goes, Clear and Undo pressed by keys, a press on Undo putting the focus
 back in the list, a double-click on Clear or Undo being one press, Select all's tooltip naming Esc
 only where Esc unselects, a renamed row coming back with Undo, the footer's tag, Clear and Undo line
-in a narrow footer, and timings on 10,000 rows), and
+in a narrow footer, the list as a grid (its role, name, rows, cells, the cursor row named and drawn
+even far out of view, an empty folder's words as its description), the live region's words after a
+tick, a drop, an Undo and a filter and the region left alone when nothing changed (an arrow, the
+folder again, a word that hides no pick, Back), the footer with picks hidden, Select all greyed at
+All servers' top, Back's scroll and its flag for every row of a long list picked (a shorter list's
+keys), Esc out of search results giving the folder's scroll and picks back, also for a search started
+from the words typed, and timings on 10,000 rows), and
 timing budgets for 10,000 and 177,191 files. It stubs what the host would send and records what the
 page sends back.
 
@@ -70,12 +79,16 @@ page), with the save-to rules' case table `tests/saveto-cases.json` before `test
 `test_saveto.cpp` reads the same table), and Browse's selection table `selection-cases.json` the
 same way (`selection-cases.js`, `window.SELECTION_CASES`), opens it in a headless Microsoft Edge
 with a profile of its own on a free DevTools port, and waits for the results. Then it replays every
-row of the selection table with real input (`Input.dispatchMouseEvent`: Chromium's own hit
-testing, focus and click counts; `Input.dispatchKeyEvent` for the keys, to the focused element)
-through test.js's `selTest` (set a row up, work out each step when its turn comes, read the
-result), checks the hover ring and a key after Select all's strip the same way, and counts those
-lines with test.js's. It closes that Edge and prints the failures, the `INFO` lines and one
-summary line. Nothing is built.
+row of the selection table that has a press or a key with real input (`Input.dispatchMouseEvent`:
+Chromium's own hit testing, focus and click counts; `Input.dispatchKeyEvent` for the keys, to the
+focused element; a change of the list is the page's own call) through test.js's `selTest` (set a
+row up, work out each step when its turn comes, read the result), checks the hover ring and a key
+after Select all's strip the same way, reads Browse's list from the accessibility tree Edge builds
+(`Accessibility.getPartialAXTree`, `Accessibility.queryAXTree`: the grid, its selected rows, the
+live region's words, an empty folder's description), checks the footer at 744 px with picks hidden
+(`Emulation.setDeviceMetricsOverride`: Download and its count inside), and counts those lines with
+test.js's. It
+closes that Edge and prints the failures, the `INFO` lines and one summary line. Nothing is built.
 
 ## Run
 

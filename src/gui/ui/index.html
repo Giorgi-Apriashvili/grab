@@ -128,17 +128,24 @@
       <button type="button" class="sort modified" data-sort="modified" title="Sort by date modified">Modified</button>
       <span class="dir" id="dir-head">Contents</span>
     </div>
-    <div id="results" class="results" tabindex="0" aria-label="Search results">
-      <div id="spacer"></div>
-      <div id="rows"></div>
+    <!-- Browse's list as a grid (SELECTION.md 3.13): its header stays outside it (Select all and the
+         sort buttons keep their own names and Tab stops); the focus stays on the grid, whose
+         aria-activedescendant names the cursor row (app.js drawRows). -->
+    <div id="results" class="results" tabindex="0" role="grid" aria-label="Files" aria-multiselectable="true">
+      <div id="spacer" role="presentation"></div>
+      <div id="rows" role="rowgroup"></div>
       <div id="empty" class="empty"></div>
     </div>
     <div id="type-hint" class="type-hint" role="status" hidden></div>
+    <!-- What the picks are, said to a screen reader after a change (app.js sayPicks). -->
+    <div id="sel-said" class="sr-only" role="status" aria-live="polite"></div>
   </main>
 
   <footer class="bar action">
-    <!-- The list's note ("2 folders, 38 files") and what is selected: an accent tag while ticking. -->
-    <span id="summary" class="muted"><span id="summary-note"></span><span id="sel-count"></span></span>
+    <!-- The list's note ("2 folders, 38 files") and what is selected: an accent tag while ticking;
+         then the picks the search box's words or the filters hide (SELECTION.md 3.9). -->
+    <span id="summary" class="muted"><span id="summary-note"></span><span id="sel-count"></span><span id="sel-hidden"
+      title="Selected rows that the search words or the filters hide. Download takes only the rows shown." hidden></span></span>
     <!-- Unselect all (SELECTION.md 3.7): beside the count while anything is selected, apart from the
          summary so it never gives way in a narrow window. -->
     <span id="sel-clear-box" class="sel-clear" hidden><span class="sel-sep" aria-hidden="true">·</span><button id="sel-clear" type="button" class="link">Clear</button></span>

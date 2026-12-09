@@ -127,12 +127,15 @@ function Send-KeyPress($k) {
 }
 
 # One row of the selection table set up by selTest, then each of its steps worked out when its turn
-# comes (a footer button shows only after the step before it) and sent: a press or a key.
+# comes (a footer button shows only after the step before it) and sent: a press or a key; a change
+# of the list (words typed, a folder come from the server) is the page's own call.
 function Invoke-SelCase([string]$id) {
     $steps = [int](Invoke-PageOrThrow "selTest.setup('$id')")
     for ($k = 0; $k -lt $steps; $k++) {
         $s = Invoke-PageOrThrow "JSON.stringify(selTest.step('$id', $k))" | ConvertFrom-Json
-        if ($s.vk) { Send-KeyPress $s } else { Send-Press $s }
+        if ($s.change) { [void](Invoke-PageOrThrow "selTest.change('$id', $k)") }
+        elseif ($s.vk) { Send-KeyPress $s }
+        else { Send-Press $s }
     }
 }
 
@@ -192,8 +195,78 @@ function Invoke-RealPass {
     } catch {
         $lines.Add("FAIL selection real input: the hover look and the keys: $_")
     }
+    try {
+        foreach ($line in Invoke-AxCheck) { $lines.Add($line) }
+    } catch {
+        $lines.Add("FAIL selection accessibility tree: $_")
+    }
+    # The footer at 744 px (a 760 DIP window) with picks hidden: below 900 px Save to and the list's
+    # note give way, so Download and its count stay inside (the live check found them pushed out).
+    try {
+        [void](Invoke-Cdp 'Emulation.setDeviceMetricsOverride' @{ width = 744; height = 700; deviceScaleFactor = 1; mobile = $false })
+        try {
+            $got = Invoke-PageOrThrow 'selTest.narrowFooter()'
+        } finally {
+            [void](Invoke-Cdp 'Emulation.clearDeviceMetricsOverride' @{})
+        }
+        $want = "[true,true,`"Download 2`",`" $([char]0xB7) 2 more hidden`",true]" # the dot: this file stays ASCII
+        $lines.Add($(if ($got -eq $want) { 'PASS selection footer at 744 px: picks hidden, Download and its count inside, the hidden picks'' words whole' }
+            else { "FAIL selection footer at 744 px: picks hidden, Download and its count inside, the hidden picks words whole: got $got, want $want" }))
+    } catch {
+        $lines.Add("FAIL selection footer at 744 px: $_")
+    }
     $lines.Add("INFO selection real input: $($ids.Count) rows and 2 more with Input.dispatchMouseEvent and Input.dispatchKeyEvent, the list $room px tall")
     return $lines
+}
+
+# Browse's list in the accessibility tree Edge builds (SELECTION.md 3.13), read over DevTools as a
+# screen reader gets it: a grid named "Files", multiselectable, the cursor row its active
+# descendant, the ticked rows "selected" (a fresh list's first row not); the live region a polite
+# status saying the picks; an empty folder's words the grid's description. PASS/FAIL lines.
+function Invoke-AxCheck {
+    $out = [Collections.Generic.List[string]]::new()
+    $object = { param($id) (Invoke-Cdp 'Runtime.evaluate' @{ expression = "document.getElementById('$id')" }).result.objectId }
+    $node = { param($id) (Invoke-Cdp 'Accessibility.getPartialAXTree' @{ objectId = (& $object $id); fetchRelatives = $false }).nodes[0] }
+    $prop = { param($n, $name) ($n.properties | Where-Object { $_.name -eq $name } | Select-Object -First 1).value }
+    $report = {
+        param($name, $got, $want)
+        $g = $got | ConvertTo-Json -Compress -Depth 5
+        $w = $want | ConvertTo-Json -Compress -Depth 5
+        $out.Add($(if ($g -eq $w) { "PASS selection accessibility tree: $name" } else { "FAIL selection accessibility tree: ${name}: got $g, want $w" }))
+    }
+    [void](Invoke-Cdp 'Accessibility.enable' @{})
+    try {
+        # Rows 1, 3 and 5 ticked, the cursor on 5.
+        [void](Invoke-PageOrThrow "selTest.setup('M1')")
+        $grid = & $node 'results'
+        $active = & $prop $grid 'activedescendant'
+        $rows = @((Invoke-Cdp 'Accessibility.queryAXTree' @{ objectId = (& $object 'results'); role = 'row' }).nodes)
+        $selected = @($rows | ForEach-Object { [bool](& $prop $_ 'selected').value })
+        & $report 'the list is a grid named Files, multiselectable, the cursor row its active descendant; its rows selected as ticked' `
+            @($grid.role.value, $grid.name.value, [bool](& $prop $grid 'multiselectable').value, @($active.relatedNodes)[0].idref, $selected) `
+            @('grid', 'Files', $true, 'res-r5', @($false, $true, $false, $true, $false, $true, $false, $false, $false, $false))
+        # A fresh list: its first row is the pick with no tick, not selected.
+        [void](Invoke-PageOrThrow "selTest.setup('M7')")
+        $rows = @((Invoke-Cdp 'Accessibility.queryAXTree' @{ objectId = (& $object 'results'); role = 'row' }).nodes)
+        & $report 'a fresh list''s first row (the pick with no tick) is not selected' @([bool](& $prop $rows[0] 'selected').value) @($false)
+        # The live region after a tick: a polite status with the words.
+        [void](Invoke-PageOrThrow "selTest.setup('M10')")
+        Send-Press (Invoke-PageOrThrow "JSON.stringify(selTest.step('M10', 0))" | ConvertFrom-Json)
+        $words = Invoke-PageOrThrow 'selTest.say()'
+        $status = & $node 'sel-said'
+        $text = @((Invoke-Cdp 'Accessibility.queryAXTree' @{ objectId = (& $object 'sel-said'); role = 'StaticText' }).nodes | ForEach-Object { $_.name.value }) -join ''
+        & $report 'the live region is a polite status; after a tick it says how ticking works and the count' `
+            @($status.role.value, (& $prop $status 'live').value, $text) `
+            @('status', 'polite', 'Selecting several: a click or Ctrl+Space adds or removes a row. Esc unselects all. 1 selected.')
+        if ($words -ne $text) { $out.Add("FAIL selection accessibility tree: the live region's words in the tree: got $text, the page has $words") }
+        # An empty folder: its words describe the grid.
+        [void](Invoke-PageOrThrow 'selTest.empty()')
+        $grid = & $node 'results'
+        & $report 'an empty folder''s words are the grid''s description' @($grid.description.value) @('This folder is empty.')
+    } finally {
+        [void](Invoke-Cdp 'Accessibility.disable' @{})
+    }
+    return $out
 }
 
 $ui = [IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..', '..', 'src', 'gui', 'ui'))

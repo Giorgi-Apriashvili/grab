@@ -8692,6 +8692,8 @@ try {
     state.nav = { back: [], fwd: [], cur: null }; // a folder opened here goes into a history of its own
     const pathsWas = { ...state.browsePaths };
     const lastWas = lastDownload;
+    const recentWas = state.recent; // a search here is recorded among the recent ones
+    const accountsWas = new Map(ops.accounts);
     const L = $('#results');
     const dir = '/tmp/grab-sel-t';
     const row = (i) => document.querySelector(`#rows .row[data-i="${i}"]`);
@@ -8709,17 +8711,26 @@ try {
         modified: 1764500000 + i * 3600, remote: 'Main', ord: i }));
     };
     // A case's named point (selection-cases.json's "about"), from the elements' rectangles.
+    // The buttons a press can name, outside the list: the footer's Clear, its Undo line's Undo and
+    // Download, the toolbar's Back, Forward and Up.
+    const BUTTONS = { clear: '#sel-clear', undo: '#ops-act', download: '#download', back: '#browse-back', fwd: '#browse-fwd', up: '#browse-up' };
+    // A row's box, or for a server row (no box) its strip.
+    const boxOf = (el) => el.querySelector('.tick input') || el.querySelector('.tick');
     const pointOf = (a) => {
       if (a.at === 'header-strip') {
         const s = rect($('#select-all-strip'));
         return [s.left + 5, s.top + s.height / 2];
       }
-      // The footer's Clear and its Undo line's Undo.
-      if (a.at === 'clear') return mid(rect($('#sel-clear')));
-      if (a.at === 'undo') return mid(rect($('#ops-act')));
+      if (BUTTONS[a.at]) return mid(rect($(BUTTONS[a.at])));
+      // The open menu's entry with that label.
+      if (a.at === 'menu') {
+        const entry = [...$('#menu').querySelectorAll('button')].find((x) => x.querySelector('.text') && x.querySelector('.text').textContent === a.label);
+        if (!entry) throw new Error(`no menu entry "${a.label}"`);
+        return mid(rect(entry));
+      }
       const n = state.hits.length;
       const last = () => rect(row(n - 1));
-      if (a.at === 'under-last+4') return [mid(rect(row(n - 1).querySelector('.tick input')))[0], last().bottom + 4];
+      if (a.at === 'under-last+4') return [mid(rect(boxOf(row(n - 1))))[0], last().bottom + 4];
       if (a.at === 'blank+40') return [last().left + 120, last().bottom + 40];
       if (a.at === 'scrollbar') {
         const r = rect(L);
@@ -8727,7 +8738,7 @@ try {
       }
       const el = row(a.row);
       const r = rect(el);
-      const box = rect(el.querySelector('.tick input'));
+      const box = rect(boxOf(el));
       const [bx, by] = mid(box);
       const cy = r.top + r.height / 2;
       const points = {
@@ -8759,7 +8770,7 @@ try {
     // Space or Enter's CR, none with Ctrl), with Ctrl or Shift held, `count` times. A capital letter
     // with Ctrl is Ctrl with Caps Lock on.
     const KEY_CODES = { ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39, Home: 36, End: 35, PageUp: 33, PageDown: 34,
-      Escape: 27, Enter: 13, Insert: 45, F10: 121, ' ': 32 };
+      Escape: 27, Enter: 13, Insert: 45, F2: 113, F10: 121, ' ': 32 };
     const keyStepOf = (a) => {
       const k = a.key;
       const letter = /^[a-z]$/i.test(k);
@@ -8791,9 +8802,101 @@ try {
     };
     const caseOf = (id) => SEL.cases.find((c) => c.id === id);
     // Whether each of the case's steps landed (so a "nothing changes" row can't pass by missing):
-    // a press on the list, its header or the footer button it names, a key in the list or a menu it
-    // opened. Set as each step is worked out (stepOf), read by the verdict.
+    // a press on the list, its header or the button it names, a key in the list or a menu, dialog or
+    // viewer it opened. Set as each step is worked out (stepOf), read by the verdict.
     let landed = [];
+    // The folders a change step opens (selection-cases.json's "about"): the fixture's folder, its
+    // parent (/tmp, holding it) and any other (two files).
+    const itemsAt = (path) => (path === dir ? listOf('folder') : [
+      ...(path === '/tmp' ? [{ name: 'grab-sel-t', path: dir, dir: true }] : []),
+      { name: 'x.bin', path: `${path}/x.bin`, size: 1 }, { name: 'y.bin', path: `${path}/y.bin`, size: 2 }]);
+    const crumbsAt = (path) => path.split('/').filter(Boolean).map((name, k, all) => ({ name, path: `/${all.slice(0, k + 1).join('/')}` }));
+    // The folder asked for comes (or the one shown again, `update`: after a change on the server).
+    const answer = (items = itemsAt(b.path), update = false) => onBrowseResult({ type: 'browseResult', id: b.id, remote: 'Main', path: b.path,
+      top: false, crumbs: crumbsAt(b.path), uploadable: true, update, items: items.map((it) => ({ ...it })) });
+    const lastSent = (type) => sent.filter((m) => m.type === type).pop();
+    // A change step: the page's own calls, as the window's code makes them (both passes run them here).
+    const doChange = (a) => {
+      const query = $('#query');
+      const without = new Set(a.without || []);
+      switch (a.change) {
+        case 'words':
+          query.value = a.text;
+          query.dispatchEvent(new Event('input', { bubbles: true }));
+          break;
+        case 'filter':
+          state.filters = { kinds: new Set(a.kinds), min: null, max: null, minText: '', maxText: '' };
+          refilter();
+          break;
+        case 'sort':
+          clickSort(a.key);
+          break;
+        case 'relist':
+          if (b.under) {
+            onSearchResult({ type: 'searchResult', id: state.searchId, update: true, hits: listOf('results').filter((h, i) => !without.has(i)), lists: [], elapsedMs: 5 });
+          } else {
+            answer(listOf('folder').filter((h, i) => !without.has(i)), true);
+          }
+          break;
+        case 'search':
+          query.value = 'x';
+          searchBelow('x');
+          onSearchResult({ type: 'searchResult', id: state.searchId, hits: listOf('results'), lists: [], elapsedMs: 5 });
+          break;
+        case 'enter':
+          // Enter in the search box: the words typed (a words step, which filtered the folder) searched.
+          startSearch();
+          onSearchResult({ type: 'searchResult', id: state.searchId, hits: listOf('results'), lists: [], elapsedMs: 5 });
+          break;
+        case 'answer':
+          // The folder asked for (`add`: with a row added on the server meanwhile).
+          answer(a.add ? [...itemsAt(b.path), { name: a.add, path: `${b.path}/${a.add}`, size: 1 }] : itemsAt(b.path));
+          break;
+        case 'open':
+          // A server opened from All servers' top, its answer not come yet.
+          browseTo(a.server, '', true);
+          break;
+        case 'server':
+          // Another server picked in the server picker.
+          pickRemote(a.name);
+          break;
+        case 'go':
+          browseTo('Main', a.path, false);
+          answer();
+          break;
+        case 'view':
+          openViewer(state.hits[a.row]);
+          break;
+        case 'newFolder':
+          newFolder();
+          break;
+        case 'name': {
+          const box = $('#fo-name');
+          box.value = a.text;
+          box.dispatchEvent(new Event('input', { bubbles: true }));
+          break;
+        }
+        case 'made': {
+          // The folder made, then the folder again from the server with it (folders first, A to Z).
+          const mk = lastSent('filesMkdir');
+          onFilesDone({ type: 'filesDone', token: mk.token, op: 'mkdir', ok: true, path: `${mk.dir}/${mk.name}` });
+          const rows = listOf('folder');
+          rows.splice(2, 0, { name: mk.name, path: `${mk.dir}/${mk.name}`, dir: true });
+          answer(rows, true);
+          break;
+        }
+        case 'renamed': {
+          // The row renamed; a folder comes again from the server (search results rename it themselves).
+          const rn = lastSent('filesRename');
+          const to = `${parentOf(rn.path)}/${rn.name}`;
+          onFilesDone({ type: 'filesDone', token: rn.token, op: 'rename', ok: true, path: to });
+          if (!b.under) answer(listOf('folder').map((h) => (h.path === rn.path ? { ...h, path: to, name: rn.name } : h)), true);
+          break;
+        }
+        default:
+          throw new Error(`no change "${a.change}"`);
+      }
+    };
     // How often the list lost the focus since the case was set up: a press on Clear, Undo or the
     // header's strip must leave it there throughout ("kept"; real input only moves the focus).
     let blurs = 0;
@@ -8802,19 +8905,24 @@ try {
     // it): a press's point and buttons, or a key.
     const stepOf = (c, k) => {
       const a = actsOf(c)[k];
+      if (a.change !== undefined) {
+        landed[k] = true;
+        return { change: a.change };
+      }
       if (a.key !== undefined) {
         const el = document.activeElement;
-        landed[k] = !!el && !!el.closest('#results, #menu');
+        landed[k] = !!el && !!el.closest('#results, #menu, #modal, #viewer');
         return keyStepOf(a);
       }
       const p = pressOf(a);
       const el = document.elementFromPoint(p.x, p.y);
-      landed[k] = !!el && !!el.closest({ clear: '#sel-clear', undo: '#ops-act' }[a.at] || '#results, .results-head');
+      landed[k] = !!el && !!el.closest(BUTTONS[a.at] || (a.at === 'menu' ? '#menu' : '#results, .results-head'));
       return p;
     };
     const runStep = (c, k) => {
       const s = stepOf(c, k);
-      if (s.vk) sendKey(s);
+      if (s.change) doChange(actsOf(c)[k]);
+      else if (s.vk) sendKey(s);
       else press(s);
     };
     // The case's list and picks, as its "before" says; returns how many steps it has.
@@ -8831,10 +8939,15 @@ try {
       state.sort = { key: '', dir: 'asc', then: null };
       state.filters = { kinds: new Set(), min: null, max: null, minText: '', maxText: '' };
       takeSaveTo({ servers: {} });
+      // Main may be changed (New folder, Rename): its account known, so nothing is asked.
+      ops.accounts.set('Main', { readOnly: false });
       $('#query').value = '';
       L.scrollTop = 0;
       const folder = { inited: true, server: 'Main', path: dir, top: false, loading: false, error: '', uploadable: true, severalRoots: false,
-        typed: null, crumbs: [{ name: 'tmp', path: '/tmp' }, { name: 'grab-sel-t', path: dir }], pendingSelect: null };
+        typed: null, crumbs: crumbsAt(dir), pendingSelect: null, pendingPicks: null, keepSelection: false };
+      // The place on screen in Back's history, with nothing behind or ahead of it.
+      state.nav = { back: [], fwd: [], cur: { remote: 'Main', server: kind === 'allServers' ? '' : 'Main', path: kind === 'allServers' ? '' : dir,
+        top: kind === 'allServers', cursorKey: null, scroll: null, shown: true } };
       if (kind === 'results') {
         Object.assign(b, folder, { items: listOf('folder'), under: { query: 'x', path: dir, all: false, whole: false, name: 'grab-sel-t' } });
         state.searchId += 1;
@@ -8869,6 +8982,7 @@ try {
       setSearching(!!be.searching);
       endTypeAhead();
       renderRows();
+      picksQuiet(); // the case's own steps are what the live region says
       // Keys go to the list, as after a click on it; a press on a footer button must leave it there.
       const acts = actsOf(c);
       if (acts.some((a) => a.key !== undefined || a.at === 'clear' || a.at === 'undo')) L.focus();
@@ -8906,9 +9020,14 @@ try {
       const got = {
         picks: pickIndexes(), ticking: state.picks.ticking,
         rows: sel.filter((r) => r.classList.contains('sel')).map((r) => Number(r.dataset.i)),
-        boxes: sel.filter((r) => r.querySelector('.tick input').checked).map((r) => Number(r.dataset.i)),
+        boxes: sel.filter((r) => { const x = r.querySelector('.tick input'); return !!x && x.checked; }).map((r) => Number(r.dataset.i)),
+        // The grid's rows as a screen reader has them (3.13): aria-selected follows the ticks.
+        aria: sel.filter((r) => r.getAttribute('aria-selected') === 'true').map((r) => Number(r.dataset.i)),
         cue: L.classList.contains('ticking'), tag: $('#sel-count').classList.contains('ticking'),
         count: $('#sel-count').textContent.split(' ')[0], download: $('#download').textContent,
+        hidden: $('#sel-hidden').hidden ? '' : $('#sel-hidden').textContent,
+        // Every key kept is a row shown picked or a hidden pick: none of a row gone from the list.
+        keys: state.picks.keys.size,
         undo: dropped ? state.hits.flatMap((h, i) => (dropped.keys.has(rowKey(h)) ? [i] : [])) : null,
         line: lineNow(),
         sent: opened.map((m) => m.type), viewer: viewer.open ? state.hits.indexOf(viewer.list[viewer.index]) : null,
@@ -8917,8 +9036,10 @@ try {
         landed: landed.length === actsOf(c).length && landed.every(Boolean),
       };
       const want = {
-        picks: a.picks, ticking: a.ticking, rows: drawn, boxes: drawn, cue: a.ticking, tag: a.ticking,
-        count: drawn.length ? String(drawn.length) : '', download: n > 1 ? `Download ${n}` : 'Download',
+        picks: a.picks, ticking: a.ticking, rows: drawn, boxes: drawn.filter((i) => !state.hits[i].server), aria: drawn, cue: a.ticking, tag: a.ticking,
+        count: drawn.length || a.hidden ? String(drawn.length) : '', download: n > 1 ? `Download ${n}` : 'Download',
+        hidden: a.hidden ? ` · ${a.hidden} more hidden` : '',
+        keys: drawn.length + (a.hidden || 0),
         undo: a.undo || null,
         line: a.line ?? (!a.undo ? '' : gone ? `${gone} unselected · Undo` : `All ${a.picks.length} selected · Undo`),
         sent: a.sent || [], viewer: a.viewer ?? null,
@@ -8950,12 +9071,19 @@ try {
         got.queued = opened.filter((m) => m.type === 'enqueue').flatMap((m) => m.groups.flatMap((g) => g.items.map((it) => it.name)));
         want.queued = a.queued;
       }
+      // Select all's box: all, some, none, or greyed (All servers' top).
+      if (a.selectAll) {
+        const box = $('#select-all');
+        got.selectAll = box.disabled ? 'greyed' : box.checked ? 'all' : box.indeterminate ? 'some' : 'none';
+        want.selectAll = a.selectAll;
+      }
       return { got, want };
     };
     const nameOf = (c, how) => `selection${how ? ` ${how}` : ''}: ${c.id}${c.note ? ` (${c.note})` : ''}`;
     // For run_page_test.ps1's real-input pass, once this file is done (SELECTION.md 3.16).
     window.selTest = {
-      ids: () => SEL.cases.map((c) => c.id),
+      // The rows with input in them (a press or a key): a row of changes only is this file's alone.
+      ids: () => SEL.cases.filter((c) => actsOf(c).some((a) => a.change === undefined)).map((c) => c.id),
       // The page as the pass needs it: Browse with the room the list's rows and 48 px under them need.
       prepare() {
         const done = $('#test-out');
@@ -8970,7 +9098,50 @@ try {
       // press { x, y, button, mods, count, first } or a key { key, code, vk, text, mods, count }.
       setup: (id) => setup(id),
       step: (id, k) => stepOf(caseOf(id), k),
+      // A change step, run by the page when its turn comes.
+      change(id, k) {
+        doChange(actsOf(caseOf(id))[k]);
+        return true;
+      },
       point: (a) => pointOf(a),
+      // The live region's words now (what 400 ms later would say), for the accessibility tree.
+      say() {
+        sayPicks();
+        return $('#sel-said').textContent;
+      },
+      // The footer with picks hidden (L15: Select all over the words, its line gone), a long Save to
+      // and the list's source shown, as run_page_test.ps1 sees it in a window 744 px wide (a media
+      // query the page can't narrow itself): whether Download stays inside the footer and its count
+      // and the hidden picks' words show, whole (the list's source gives way first).
+      narrowFooter() {
+        setup('L15');
+        state.destinations = { Main: 'C:\\Users\\someone\\AppData\\Local\\Temp\\scratch\\a-long-folder\\downloads\\save-here' };
+        doChange(actsOf(caseOf('L15'))[0]);
+        pickAll();
+        ops.result = null;
+        renderOps();
+        renderRows();
+        state.resultNote = '0 folders, 8 files';
+        renderSummary();
+        $('#browse-status').textContent = 'listed from the server 2 min ago';
+        const f = rect($('footer.action'));
+        const dl = rect($('#download'));
+        const words = $('#sel-hidden');
+        const got = [dl.right <= f.right + 0.5, document.documentElement.scrollWidth <= innerWidth, $('#download').textContent, $('#sel-hidden').textContent,
+          words.scrollWidth <= words.clientWidth];
+        $('#query').value = '';
+        state.resultNote = '';
+        setup('M7');
+        renderBrowseBar();
+        return JSON.stringify(got);
+      },
+      // An empty folder on screen (its words describe the grid).
+      empty() {
+        setup('M7');
+        b.items = [];
+        showFolder();
+        return $('#empty').textContent;
+      },
       verdict(id, how) {
         const c = caseOf(id);
         const { got, want } = result(c);
@@ -8985,7 +9156,9 @@ try {
       cursor: () => state.cursor,
     };
 
-    check('selection: the case table is loaded, with the rows this chunk builds', [SEL.rows.length, SEL.cases.length > 30], [10, true]);
+    check('selection: the case table is loaded, with the rows the chunks build (1c: the L rows of the list\'s changes, M43, M45)',
+      [SEL.rows.length, SEL.cases.length > 30, SEL.cases.filter((c) => /^L\d+$/.test(c.id)).length, ['M43', 'M45'].every((id) => caseOf(id))],
+      [10, true, 18, true]);
     for (const c of SEL.cases) {
       for (const kind of c.lists || (c.list === 'folder' ? ['folder', 'results'] : [c.list])) {
         let got;
@@ -9346,6 +9519,228 @@ try {
     setPicks([]);
     ops.result = null;
     renderOps();
+
+    // Chunk 1c beside the table's rows: the grid's ARIA (3.13), the live region's words, the footer's
+    // "more hidden", Select all greyed at All servers' top, Back's scroll and its "all" flag, Esc out
+    // of search results with the scroll.
+    {
+      // The grid: its role, name, the rows' count and selection, the cursor row named; the header
+      // outside it; the rows' cells; the box hidden (aria-selected says it).
+      run('M1');
+      const cellRoles = [...row(2).children].map((x) => x.getAttribute('role'));
+      check('selection: Browse\'s list is a grid (role, name "Files", multiselectable, its rows counted), #rows its rowgroup, #spacer presentation, the header outside it',
+        [L.getAttribute('role'), L.getAttribute('aria-label'), L.getAttribute('aria-multiselectable'), L.getAttribute('aria-rowcount'),
+          $('#rows').getAttribute('role'), $('#spacer').getAttribute('role'), !!L.querySelector('.results-head, #select-all')],
+        ['grid', 'Files', 'true', '10', 'rowgroup', 'presentation', false]);
+      check('selection: ... each row a row (its id, aria-rowindex from 1, aria-selected by the ticks), its five cells gridcells, the box aria-hidden; the cursor row named by aria-activedescendant',
+        [row(2).id, row(2).getAttribute('role'), row(2).getAttribute('aria-rowindex'), row(7).getAttribute('aria-selected'), row(2).getAttribute('aria-selected'),
+          cellRoles, row(2).querySelector('.tick input').getAttribute('aria-hidden'), L.getAttribute('aria-activedescendant'), state.cursor],
+        ['res-r2', 'row', '3', 'true', 'false', ['gridcell', 'gridcell', 'gridcell', 'gridcell', 'gridcell'], 'true', 'res-r7', 7]);
+      // A fresh list: its first row is the pick with no tick, so not "selected".
+      setup('M7');
+      const fresh = [pickIndexes(), row(0).getAttribute('aria-selected')];
+      setup('M29');
+      const inResults = L.getAttribute('aria-label');
+      setup('M38');
+      check('selection: a fresh list\'s first row (the pick with no tick) is not aria-selected; search results are named "Search results"; All servers\' top "Servers", one at a time (not multiselectable), its rows without a box',
+        [fresh, inResults, L.getAttribute('aria-label'), L.getAttribute('aria-multiselectable'), row(1).querySelector('.tick').children.length, row(1).querySelector('input')],
+        [[[0], 'false'], 'Search results', 'Servers', 'false', 0, null]);
+      // An empty folder: its words describe the grid; with rows, nothing does.
+      const emptyWords = selTest.empty();
+      const describedEmpty = [L.getAttribute('aria-describedby'), emptyWords, L.getAttribute('aria-rowcount'), L.getAttribute('aria-activedescendant')];
+      setup('M1');
+      check('selection: an empty folder\'s words describe the grid (no rows, no cursor row named); a list with rows has no description',
+        [describedEmpty, L.getAttribute('aria-describedby')], [['empty', 'This folder is empty.', '0', null], null]);
+      // The cursor row is drawn where it is even when the list is scrolled far from it.
+      Object.assign(b, { items: Array.from({ length: 300 }, (_, i) => ({ name: `r${String(i).padStart(3, '0')}.bin`, path: `${dir}/r${i}.bin`, size: i + 1, remote: 'Main', ord: i })) });
+      showFolder();
+      setPicks([5], true);
+      state.cursor = 5;
+      renderRows();
+      L.scrollTop = 250 * ROW;
+      scrollFrame();
+      const away = document.getElementById('res-r5');
+      const awayNow = [!!away, away && Math.round(rect(away).top - rect(L).top - L.clientTop + L.scrollTop), away && away.getAttribute('aria-selected'),
+        L.getAttribute('aria-activedescendant'), document.querySelectorAll('#rows .row.away').length];
+      // Shift+F10 then opens the row's menu on screen, the row scrolled into view.
+      L.focus();
+      keyIn('F10', ['shift']);
+      const menuBox = rect($('#menu'));
+      const menuShown = [!$('#menu').hidden, menuBox.top >= 0 && menuBox.bottom <= innerHeight, cursorShown()];
+      closeMenu();
+      check('selection: the cursor row scrolled far out of view is still drawn in its own place, so aria-activedescendant names a row that is there; Shift+F10 then opens its menu on screen, the row scrolled into view',
+        [awayNow, menuShown], [[true, 5 * ROW, 'true', 'res-r5', 1], [true, true, true]]);
+      L.scrollTop = 0;
+
+      // The live region: 400 ms after a change, what the picks are; entering the ticking state says
+      // how it works; a drop what went; an Undo the picks back; a filter the hidden ones; a new list
+      // nothing.
+      const region = $('#sel-said');
+      const said = () => {
+        sayPicks();
+        return region.textContent;
+      };
+      setup('M10');
+      region.textContent = '';
+      runStep(caseOf('M10'), 0);
+      const before = region.textContent;
+      await new Promise((r) => setTimeout(r, SAY_PICKS_AFTER + 100));
+      const tickSaid = region.textContent;
+      run('M35');
+      const clearSaid = said();
+      keyIn('z', ['ctrl']);
+      const undoSaid = said();
+      run('L2');
+      const hiddenSaid = said();
+      run('M1');
+      region.textContent = 'as it was';
+      doChange({ change: 'go', path: `${dir}/alpha` });
+      await new Promise((r) => setTimeout(r, SAY_PICKS_AFTER + 100));
+      check('selection: the live region (a polite status, read only by screen readers) says after 400 ms: entering ticking and the count; a drop; an Undo; hidden picks; a new list nothing',
+        [region.getAttribute('role'), region.getAttribute('aria-live'), region.classList.contains('sr-only'), before, tickSaid, clearSaid, undoSaid, hiddenSaid, region.textContent],
+        ['status', 'polite', true, '', 'Selecting several: a click or Ctrl+Space adds or removes a row. Esc unselects all. 1 selected.',
+          '3 unselected. Ctrl+Z brings them back.', 'Selecting several: a click or Ctrl+Space adds or removes a row. Esc unselects all. 3 selected.',
+          '1 selected, 2 more hidden.', 'as it was']);
+      // Only after changes: an arrow in Explorer's state (its row's aria-selected says it), the folder
+      // listed again with nothing changed, a word typed that hides no pick, Back to a place with its
+      // picks: the region is left as it was. Every pick hidden reads as the footer: "0 selected".
+      const quiet = async (id, act) => {
+        run(id);
+        await new Promise((r) => setTimeout(r, SAY_PICKS_AFTER + 100));
+        region.textContent = 'as it was';
+        act();
+        await new Promise((r) => setTimeout(r, SAY_PICKS_AFTER + 100));
+        return region.textContent;
+      };
+      const quietArrow = await quiet('M8', () => { L.focus(); keyIn('ArrowDown'); keyIn('ArrowDown'); });
+      const arrowPick = pickedNow();
+      const quietRelist = await quiet('M1', () => doChange({ change: 'relist' }));
+      const quietWord = await quiet('M1', () => doChange({ change: 'words', text: 'b' })); // beta and the .bin files: every pick shown
+      const wordPicks = [pickedNow().length, pickedRows().hidden];
+      $('#query').value = '';
+      const quietBack = await quiet('M1', () => { doChange({ change: 'go', path: `${dir}/alpha` }); navGo(-1); answer(); });
+      const backPicks = pickedNow();
+      run('L2');
+      doChange({ change: 'words', text: 'zzz' });
+      const allHiddenSaid = said();
+      $('#query').value = '';
+      check('selection: the live region is left alone when nothing about the picks changed: arrows in Explorer\'s state, the folder listed again, a word that hides no pick, Back; every pick hidden says "0 selected"',
+        [quietArrow, arrowPick, quietRelist, quietWord, wordPicks, quietBack, backPicks, allHiddenSaid],
+        ['as it was', [8], 'as it was', 'as it was', [4, 0], 'as it was', [1, 3, 5, 7], '0 selected, 3 more hidden.']);
+
+      // The footer with hidden picks: " · 2 more hidden" with its title after the count; every pick
+      // hidden: "0 selected", still the ticking tag, Clear, Download greyed.
+      run('L2');
+      const shownAfter = () => {
+        const words = $('#sel-hidden');
+        return getComputedStyle(words).display !== 'none' && rect(words).left >= rect($('#sel-count')).right - 0.5 && rect(words).width > 0;
+      };
+      const hiddenFooter = [$('#sel-count').textContent.startsWith('1 selected'), $('#sel-hidden').textContent, shownAfter(), $('#sel-hidden').title,
+        $('#sel-clear-box').hidden];
+      doChange({ change: 'words', text: 'zzz' });
+      const allHidden = [$('#sel-count').textContent, $('#sel-count').classList.contains('ticking'), $('#sel-hidden').textContent, shownAfter(),
+        $('#sel-clear-box').hidden, $('#download').disabled, pickIndexes()];
+      check('selection: picks the words hide: " · 2 more hidden" shown after the count, with its title; all hidden: "0 selected" still the ticking tag, Clear shown, Download greyed',
+        [hiddenFooter, allHidden],
+        [[true, ' · 2 more hidden', true, 'Selected rows that the search words or the filters hide. Download takes only the rows shown.', false],
+          ['0 selected', true, ' · 3 more hidden', true, false, true, []]]);
+      $('#query').value = '';
+
+      // A narrow footer with picks hidden and the Undo line ("All 2 selected · Undo" after Select all
+      // over the words): the line keeps its words and the tag stays whole, the hidden picks' words
+      // giving way meanwhile; once the line goes they are whole again.
+      run('L15');
+      state.resultNote = '3 folders, 31 files, listed from the server';
+      renderSummary();
+      $('#browse-status').textContent = 'listed from the server 5 minutes ago';
+      footer.style.width = '960px';
+      const whole = (el) => el.scrollWidth <= el.clientWidth;
+      const tagRect = rect($('#sel-count'));
+      // Cut short, the hidden picks' words end in "…" inside their own box, never running under Clear.
+      const hiddenWords = $('#sel-hidden');
+      const clipped = whole(hiddenWords) || (getComputedStyle(hiddenWords).overflowX === 'hidden' && getComputedStyle(hiddenWords).textOverflow === 'ellipsis');
+      const withLine = [lineNow(), whole($('#ops-text')), $('#sel-count').scrollWidth <= Math.ceil(tagRect.width), tagRect.right <= rect($('#summary')).right + 0.5,
+        rect($('#download')).right <= rect(footer).right + 0.5, whole(hiddenWords), clipped, rect(hiddenWords).right <= rect($('#sel-clear')).left + 0.5];
+      ops.result = null;
+      renderOps();
+      const afterLine = [footer.classList.contains('saying'), whole($('#sel-hidden')), rect($('#sel-hidden')).right <= rect($('#summary')).right + 0.5];
+      footer.style.width = '';
+      state.resultNote = noteWas;
+      renderBrowseBar();
+      renderSummary();
+      check('selection: a narrow footer with picks hidden and the Undo line: the line keeps its words, the tag whole, Download inside, " · 2 more hidden" cut short with "…" before Clear; once the line goes it is whole',
+        [withLine, afterLine], [['All 2 selected · Undo', true, true, true, true, false, true, true], [false, true, true]]);
+
+      // Select all at All servers' top: greyed, its strip saying why, a press there doing nothing.
+      run('M43d');
+      check('selection: at All servers\' top Select all is greyed, its strip titled "Servers can’t be selected"; in a folder it is back',
+        [$('#select-all').disabled, $('#select-all-strip').title, (setup('M7'), $('#select-all').disabled)],
+        [true, 'Servers can’t be selected', false]);
+
+      // Back gives the place's scroll as well as its picks; every row picked is kept as a flag, not
+      // the keys; Esc out of search results gives the folder's scroll back.
+      const long = Array.from({ length: 200 }, (_, i) => ({ name: `s${String(i).padStart(3, '0')}.bin`, path: `${dir}/s${i}.bin`, size: i + 1 }));
+      setup('M1');
+      answer(long, true);
+      setPicks([130, 140], true);
+      state.cursor = 130;
+      L.scrollTop = 4000;
+      renderRows();
+      doChange({ change: 'go', path: `${dir}/alpha` });
+      navGo(-1);
+      answer(long);
+      const backScroll = [L.scrollTop, pickedNow(), state.picks.ticking, state.cursor];
+      // Over NOTE_KEYS_MAX rows: the flag. A shorter list keeps its keys (L9a: a row added meanwhile
+      // doesn't come back picked).
+      const longer = Array.from({ length: NOTE_KEYS_MAX + 200 }, (_, i) => ({ name: `t${String(i).padStart(4, '0')}.bin`, path: `${dir}/t${i}.bin`, size: i + 1 }));
+      setup('M1');
+      answer(longer, true);
+      pickAll();
+      renderRows();
+      doChange({ change: 'go', path: `${dir}/alpha` });
+      const note = state.nav.back[state.nav.back.length - 1].picks;
+      navGo(-1);
+      answer(longer);
+      const backAll = [note.all, note.keys, pickedNow().length, state.picks.ticking];
+      setup('M1');
+      answer(long, true);
+      pickAll();
+      renderRows();
+      doChange({ change: 'go', path: `${dir}/alpha` });
+      const shortNote = state.nav.back[state.nav.back.length - 1].picks;
+      const shortAll = [shortNote.all, shortNote.keys && shortNote.keys.size];
+      setup('M1');
+      answer(long, true);
+      setPicks([130, 140], true);
+      state.cursor = 130;
+      L.scrollTop = 4000;
+      renderRows();
+      doChange({ change: 'search' });
+      L.scrollTop = 0;
+      L.focus();
+      keyIn('Escape');
+      const escScroll = [L.scrollTop, pickedNow(), state.picks.ticking, state.cursor, !b.under];
+      check('selection: Back gives the place\'s scroll with its picks; every row of a long list picked is kept as a flag (no keys) and comes back all, of a shorter one as its keys; Esc out of search results gives the folder\'s scroll and picks',
+        [backScroll, backAll, shortAll, escScroll], [[4000, [130, 140], true, 130], [true, null, NOTE_KEYS_MAX + 200, true], [false, 200], [4000, [130, 140], true, 130, true]]);
+      // A search started from the words typed (which filtered the folder at once, moving its cursor
+      // and scroll): Esc and Back out of its results give the folder's cursor and scroll from before
+      // the first word, with its picks.
+      const typedSearch = (out) => {
+        setup('M1');
+        answer(long, true);
+        setPicks([130, 140], true);
+        state.cursor = 130;
+        L.scrollTop = 4000;
+        renderRows();
+        doChange({ change: 'words', text: 's01' });
+        doChange({ change: 'enter' });
+        L.focus();
+        if (out === 'back') navGo(-1); else keyIn('Escape');
+        return [L.scrollTop, pickedNow(), state.picks.ticking, state.cursor, !b.under];
+      };
+      check('selection: a search from the words typed: Esc and Back out of its results give the folder\'s scroll and cursor from before the words, and its picks',
+        [typedSearch('esc'), typedSearch('back')], [[4000, [130, 140], true, 130, true], [4000, [130, 140], true, 130, true]]);
+    }
 
     // Timings on 10,000 rows (3.16): Select all and unselect all by the header's strip, a click
     // while all are ticked (one frame at most), and a scroll frame with all ticked against one with
