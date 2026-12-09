@@ -62,6 +62,16 @@ connections, building and releasing) is in the full documentation,
   (downloads/tv on Main → E:\Series): right-click it in the window's Browse, or add it in
   Settings. The server's folders below it follow under it, the Save to field shows where each
   download goes, and the `grab` command goes by the rules when it is given no `DEST`.
+- **Unpacking after download.** Switch it on in Settings, and the rar, zip and 7z archives a
+  download brings unpack once every part is in, checked against the release's .sfv first: a scene
+  release's RAR set lands as its .mkv beside the archives, which are kept, or moved to the Recycle
+  Bin or deleted, as you choose. Only archives grab has just downloaded, all or nothing, and
+  `grab --unpack` does the same.
+- **Sleep or shut down when the queue ends.** Choose Then: Sleep (or Hibernate, Shut down, Close
+  grab) in the Downloads head or the tray, for once: when nothing is left to do, a 60-second
+  countdown you can cancel, then the PC sleeps. Paused rows and questions don't keep it on, an app
+  with unsaved work is never force-closed, and while grab works Windows doesn't put the PC to sleep
+  for being idle. On the command line: `--then sleep`.
 - **Settings in categories.** The window's Settings lists Servers, Connection, Transfers,
   Interface, Language, Updates, Logging and About, with a Find box: timeouts and tries for every
   server, dates and sizes your way, and more. **Logging to a file** is one of them, off by

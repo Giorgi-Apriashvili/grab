@@ -15,6 +15,8 @@ This is grab's full documentation; [README.md](../README.md) is the short introd
   - [Quick access](#quick-access)
   - [Save-to rules](#save-to-rules)
   - [Changing files on the server](#changing-files-on-the-server)
+  - [After download](#after-download)
+  - [When the queue ends](#when-the-queue-ends)
   - [Settings](#settings)
 - [Configure](#configure)
   - [Servers](#servers)
@@ -507,6 +509,14 @@ them.
   folder and Properties, from the right-click menu or with Explorer's keys (F2, Del,
   Ctrl+X / C / V, Ctrl+Shift+N, Alt+Enter). All of it is in
   [Changing files on the server](#changing-files-on-the-server).
+- **Unpacking after download** (Settings → Transfers → After download; off by default): the rar,
+  zip and 7z archives a download brings unpack once every part is in, checked against the
+  release's .sfv first, and the archives are kept, moved to the Recycle Bin or deleted afterwards,
+  as you choose. All of it is in [After download](#after-download).
+- **When the queue ends:** **Then:** in the Downloads head (or the tray icon's menu) closes grab, or
+  puts the PC to sleep, hibernates it or shuts it down once nothing is left to do, after a
+  60-second countdown you can cancel; once, then back to Do nothing. All of it is in
+  [When the queue ends](#when-the-queue-ends).
 - **Right-click menus:**
   - **On a row:** Open (folders), Pin to Quick access or Unpin from Quick access (one folder),
     Download, Download to… (pick a folder for this download only; Save to and the save-to rules
@@ -525,7 +535,9 @@ them.
   - **On a pin** in Quick access: Open, Rename…, Move up, Move down, Copy path, Unpin from Quick
     access and Unpin all on *server*… (see [Quick access](#quick-access)).
   - **On a download:** Open (a finished file download: the file in its app) or Open folder (a
-    finished folder download: its folder in Explorer), Pause, Resume or Retry, Cancel, Priority,
+    finished folder download: its folder in Explorer), Pause, Resume or Retry, Cancel, its
+    archives' Unpack, Unpack again, Retry unpack or Don't unpack (see
+    [After download](#after-download)), Priority,
     Set all files to High / Normal / Low (a listed folder: its unfinished files' own priority),
     Move up, Move down, Move to top and Move to bottom (waiting downloads, in the queue order),
     Show in folder, Copy path (where it lands on this PC) and Copy error (failed ones). A file
@@ -557,7 +569,10 @@ them.
     folder adds its files done of all ("84/5965"). A ✓ marks a download verified against the
     server's checksums, a ⚠ one that couldn't be. Hovering the status says the rest in words:
     files done, skipped and failed, the speed, the time left, the connections, notes such as
-    "already there, nothing fetched" and the verify summary.
+    "already there, nothing fetched" and the verify summary. On a finished download whose
+    archives unpack, the unpack takes the status ("Unpacking 45%", "Unpacked"; see
+    [After download](#after-download)); a long one is cut with … in a narrow column, and the
+    tooltip has it whole.
   - A file of a folder has its own status, or its folder's, greyed: Paused while the folder is
     paused, Stopped when the folder failed, Cancelled with the folder. A big file that has its At
     once place but waits for the folder's small files, which use the folder's connections while
@@ -656,8 +671,9 @@ them.
     columns their default widths.
   - The sort and the widths are kept in gui.json (`"downloads": {"sort": ..., "widths": ...}`).
   - **Show** (All, Unfinished, Failed, Downloads, Uploads) in the Downloads bar picks what the
-    table lists, for this window: Unfinished leaves out what is done, skipped or cancelled, Failed
-    shows failed downloads and failed files with their folders, Downloads and Uploads one
+    table lists, for this window: Unfinished leaves out what is done, skipped or cancelled (but for
+    a download whose archives still wait, unpack or are paused), Failed shows failed downloads and
+    failed files with their folders (and downloads whose unpack failed), Downloads and Uploads one
     direction. A row that no longer belongs dims and goes
     within a second, never while the pointer is over the table. **Go to running** scrolls to the
     next file downloading now (again: the one after it), opening a folded folder that runs.
@@ -980,11 +996,14 @@ them.
 - **The window's page** is grab's own and nothing else: it only shows https://grab.ui/index.html,
   only that page's messages reach grab, and nothing dragged in from outside opens in it (files and
   folders dropped on Browse are uploads, see [Uploading](#uploading)).
-- **Tray:** closing the window while downloads or uploads run, or a change on a server (a copy,
-  move or delete from Browse), keeps them going in the notification area, and grab exits by
-  itself when they finish. When the window is idle, closing it quits. A notification reports
-  each finished or failed download while the window isn't in front. Clicking it, or the tray
-  icon, brings the window back.
+- **Tray:** closing the window while downloads or uploads run, archives unpack, a failed
+  transfer waits to be tried again by itself, or a change on a server goes on (a copy, move or
+  delete from Browse), keeps them going in the notification area, and grab exits by itself when
+  they finish (with a queue-end choice set, after its countdown; see
+  [When the queue ends](#when-the-queue-ends)). When the window is idle, closing it quits. A
+  notification reports each finished or failed download while the window isn't in front.
+  Clicking it, or the tray icon, brings the window back. The tray icon's menu has Show grab, When
+  the queue ends and Quit; Quit asks first while something still runs.
 - It needs the Microsoft Edge WebView2 Runtime, which ships with Windows 11 and current
   Windows 10. Without it, grab-gui offers the download link.
 - It never prompts for a passphrase, since it has no console: grab's client takes a key file's
@@ -1441,6 +1460,245 @@ choose so.
   of the server, undoing a change (there is no Ctrl+Z), changing permissions or owners, making
   links, and changes from the command line (no `grab rm` or `grab mv`).
 
+### After download
+
+grab can unpack the archives a download brings, once every part is in: a scene release's RAR set
+with its .sfv, a zip, a 7z. It is off until you switch it on, so an update never starts changing
+or removing files by itself, and it touches only archives grab has just downloaded. The `grab`
+command unpacks the same way (see `--unpack` under [Usage](#usage)).
+
+- **Switching it on:** Settings → Transfers → After download, **Unpack archives (rar, zip, 7z)
+  once all their parts are in** (off by default; gui.json `"unpack"`). It applies to downloads
+  added from then on. A download that will unpack has **Don't unpack** in its menu, for that
+  download alone, until its sets have unpacked; a finished one that wasn't unpacked has
+  **Unpack**, which does it on request.
+- **What is unpacked:** rar (RAR4 and RAR5, as one file, as `name.part1.rar` and on, or as
+  `name.rar` with `name.r00` and on, `.s00` after `.r99`), zip (one file) and 7z (one file, or
+  `name.7z.001` and on), each set on its own: the sets in a release's Subs\ unpack into Subs\.
+  - **Only archives grab downloaded:** a set unpacks by itself when at least one of its parts was
+    fetched by a download in the list and every part came with a download in the list, fetched
+    now or found already there and the same as the server's. Archives that were already on this
+    PC, a download that ended "already there, nothing fetched", and a set with a part you put
+    there yourself (or one Skip kept) are left alone, the row's tooltip saying why ("Not unpacked:
+    show.r07 wasn't downloaded by grab. Unpack does it on request.").
+  - **Never:** split zips (`.z01`, `.zip.001`: "Split zip archives (.z01) aren't supported.
+    Unpack it with 7-Zip or WinRAR."), tar, gz and other kinds, comics (`.cbr`, `.cbz`) and other
+    extensions, archives found inside what was unpacked, uploads, Play and previews.
+- **When:** after a download's last byte is in and Verify, when it is on, has passed.
+  - A folder download's sets unpack when the folder ends, also when some of its other files
+    failed; a set missing a file that failed waits for that file's Retry.
+  - A set picked as several file downloads (part01 to part21) unpacks when the last of them
+    ends. Until then each of its rows says "Waiting for 3 more parts", with "(1 paused)" or
+    "(show.r07 failed)" when one of them is, or "Waiting for its .sfv" while a download still
+    brings the release's .sfv, which may name more parts. A part's download cancelled leaves the
+    set "Done · not unpacked (show.r07 was cancelled)", and that download's Retry brings it back.
+  - Sets unpack one at a time, in the order their downloads ended ("Waiting to unpack"), and take
+    no At once place and no connection to the server.
+- **The .sfv first:** when the set's folder holds an .sfv that names its parts, every part is
+  checked against it before anything is read ("Checking .sfv 40%"). A part that differs stops the
+  unpack:
+  - one grab downloaded is deleted: "show.r03 is damaged: it doesn't match the release's .sfv.
+    Retry downloads it again, then unpacks.";
+  - with Verify on, one proved the same as the server's copy stays: "... and it is the same as the
+    server's file: the release is damaged on the server.";
+  - one grab didn't download stays too ("grab didn't download it, so it is kept").
+- **Where the files go:** beside the archive when it came inside a downloaded folder (a release
+  folder is the archive's own folder already) or when it holds a single file or a single folder.
+  A lone archive of several things (photos.zip picked as a file, holding 120 photos) unpacks into a
+  new folder named after it, `photos`, or `photos (2)` when a file has that name. Archives at the
+  top of a save-to rule's own folder downloaded whole count as lone ones, since that folder is
+  shared.
+- **Names** follow the rules for server names (look-alikes for the characters Windows can't use,
+  or the character set in Names Windows can't use; device names get `_`; see Download, under
+  [GUI](#gui)).
+  - An archive that names a file outside its folder (`../x`, `C:\x`, `\\host\x`) is refused whole:
+    "Not unpacked: the archive names a file outside its folder (../x). Nothing was written."
+  - In a RAR, `:` (and in RAR5 `\`) inside a name comes out as `_`: UnRAR changes it before grab
+    sees the name, as UnRAR.exe does.
+  - Links inside an archive are skipped and counted (the archives are then kept); a 7z's Windows
+    links (7-Zip's `-snl`) come out as plain files, since its reader doesn't say they were links.
+  - A zip's names written without its UTF-8 mark are read in the PC's DOS code page, as 7-Zip and
+    Explorer read them (`München`, not `Mnchen`).
+  - Files keep their times from the archive; folders' times and attributes aren't kept, and
+    nothing gets a mark of the web.
+- **All or nothing:** a set's files are written into a work folder of grab's beside where they go
+  (`show.grabunpack`) and moved into place only when every one of them is complete and checked;
+  then the work folder goes. A failed, cancelled or interrupted unpack leaves nothing behind and
+  replaces nothing ("Nothing was changed."); a work folder a crash left is removed by the set's next
+  unpack.
+- **Files already there:** one of the same size, with a time within 2 seconds of the archive's, is
+  left as it is ("1 file was already there, so the archives were kept."). Ones that differ pause the
+  set with the question, "2 files from the archive are already there. Resume to choose: replace
+  them, keep both, or skip."; Resume shows the archive's files beside yours, with **Replace**, **Keep
+  both** ("name (2).ext") or **Skip** (yours stay and the rest unpacks; the archives are kept then).
+  Replace happens only in the last step, so a failed unpack leaves your old file whole.
+- **Room and limits,** all checked from the archive's headers before anything is written: the
+  drive's free space ("Not enough space on E: to unpack: needs 4.2 GiB, 1.1 GiB free."); a set that
+  would unpack to over 1000 times its parts' size, and to more than 1 GiB, is refused ("Not
+  unpacked: 1.0 MiB would unpack to 4.2 TiB."), and so is one of more than 100,000 entries.
+- **Passwords aren't asked for:** a set that needs one reads "Can't unpack: it's
+  protected by a password. The archives are kept."
+- **The archives afterwards:** Settings → Transfers → After download, **After unpacking**: **Keep
+  the archives** (the default), **Move them to the Recycle Bin** or **Delete them for good** (no
+  undo; the server still has its copy). gui.json keeps `"afterUnpack"` (`"recycle"` or `"delete"`;
+  absent: keep).
+  - Only after a good unpack: every part read, every file complete and its checksums right, at least
+    one file out, and nothing skipped (no file already there, no clash skipped, no link). Anything
+    in doubt keeps the archives, and the row says why.
+  - Only files a download in the list brought: a part you put there yourself keeps every archive
+    ("The archives were kept: show.r07 wasn't downloaded by grab."). The .sfv goes with them only
+    when it names nothing but this set's parts. The .nfo, Sample\, Subs\ and every other file stay.
+  - **No end marker:** a RAR set whose parts don't end with RAR's end-of-archive marker (archives
+    from RAR before 2.9, `rar -en`, some packers) and without an .sfv that passes is unpacked, but
+    grab can't tell it is whole, so its archives are always kept: "Unpacked, but show.rar has no end
+    marker, so grab can't tell the set is whole. The archives were kept." A part that says more
+    follow while none does is a failure ("a part is missing after ...").
+  - **The Recycle Bin** of a drive that has none (a network share, a substituted drive), that is
+    too small for them, or that is set to delete files at once keeps the archives where they are,
+    never deleted for good instead: "The archives were kept: E: has no Recycle Bin."
+  - A later download of the same server folder fetches archives that went again, since they are no
+    longer on disk.
+- **The row while it unpacks:** on a finished download the unpack takes the Status column, the bar
+  and the two buttons; the status's tooltip has the whole words, and an unpack that failed or can't
+  gets a line under the row.
+  - Waiting: "Waiting for 3 more parts", "Waiting to unpack", with Show and Cancel.
+  - Working: "Checking .sfv 40%", "Unpacking 45%", with **Pause** and **Cancel**.
+  - Paused: "Unpack paused", with **Resume** (which unpacks it from the start) and Cancel.
+  - Ended: "Unpacked", "Unpack failed" (with **Retry**, which is Retry unpack, and Show), "Can't
+    unpack" (a password, a split zip, more memory than grab allows), or "Done · not unpacked" after
+    a Cancel.
+  - A folder with several sets counts them: "Unpacking 3 of 10 · 45%", "Unpacked (10 sets)",
+    "Unpacked (9 of 10)", "Unpack failed (1 of 10)", "Unpack paused (1 of 10)", "Waiting to unpack 4
+    of 10"; the tooltip says how many unpacked, failed, can't, are paused or were cancelled. A folder
+    that failed shows its sets' unpack while one of them unpacks, waits or is paused; its menu then
+    says Pause unpack, Resume unpack and Retry download, and its Cancel cancels the download too.
+  - Cancel on a finished download stops only the unpack: nothing of it stays, the archives stay,
+    and the row reads "Done · not unpacked". Pause stops it the same way, to start again from the
+    beginning on Resume.
+  - After a good unpack the row's Open and Show go to what was unpacked (the file when the set held
+    one, otherwise its folder), and the name's tooltip adds "Unpacked: E:\TV\Show\Show.mkv".
+- **The row's menu:** **Don't unpack** (a download that will unpack, or a set waiting, unpacking or
+  paused), **Unpack** (a finished download with a set not unpacked: left alone, cancelled, or the
+  switch off when it was added), **Unpack again** (every set unpacked and the archives still there)
+  and **Retry unpack** (a set failed, or can't be unpacked: when its cause is gone). Unpack and
+  Unpack again also do archives grab didn't download; still, only files a download brought are ever
+  removed.
+- **In the rest of the window:** the Downloads head adds "1 unpacking" (sets being checked or
+  unpacked now) and "2 unpacks paused"; Pause all, Resume all and Cancel all include unpacks
+  (Resume all leaves the ones waiting for your answer); Show → Unfinished includes unpacks waiting,
+  running or paused, and Failed the unpacks that failed (Can't unpack isn't counted as failed);
+  sorting by Status and Progress goes by the unpack where it shows; Clear finished keeps a download
+  whose sets still wait, are paused or unpack.
+- **The "Downloaded" notification waits for the unpack:** "Downloaded and unpacked", or
+  "Downloaded; not unpacked" and why.
+- **Closing grab:** closed to the tray, grab stays until its unpacks end (the tray tip says "1
+  unpacking"); Quit asks first ("An archive is still unpacking. Stop it and quit?"). An unpack that
+  grab's closing cut short, or one waiting its turn, comes back paused ("Unpack paused"; its
+  tooltip: "was waiting or unpacking when grab closed. Resume to unpack."): nothing unpacks by
+  itself after a restart, but after an update's restart it goes on, as downloads do.
+- **How it runs:** each set is unpacked by `grab.exe` as a child of the window (`grab.exe unpack
+  --for-window`, beside grab-gui.exe), with at most 2 GB of memory, so a damaged or hostile archive
+  can't take the window down, and the window itself holds none of the archive readers. RAR goes
+  through RARLAB's UnRAR, which checks every checksum; zip and 7z through libarchive (see
+  [Third-party software](#third-party-software)). A child that says nothing for 5 minutes is
+  stopped ("Unpack failed: it stopped answering"). grab.log has an `unpack` line for each start and
+  end (see [Logging](#logging)).
+- **Keep the PC awake while grab downloads, uploads or unpacks** (Settings → Transfers → After
+  download; on by default, gui.json `"keepAwake": false` when off): while grab has something to do
+  by itself (a download or upload queued or running, an archive to unpack, a failed transfer
+  waiting to be tried again, a change on a server, an update), Windows doesn't put the PC to sleep
+  for being idle, so a download isn't cut in the middle.
+  - The screen can still turn off, and the lid, the power button and Start → Sleep work as always.
+  - `powercfg /requests`, in an administrator prompt, lists grab's program under SYSTEM with "grab
+    is downloading" (also while it uploads or unpacks); grab.log has `power` lines, `keep awake`
+    with `on` or `off`.
+  - The `grab` command follows the same switch while its picks transfer and unpack, but not while
+    it waits for your answer.
+  - While it is off, a RAR archive still keeps the PC awake while it unpacks: UnRAR asks Windows
+    for that itself.
+
+### When the queue ends
+
+grab can close itself, or put the PC to sleep, hibernate it or shut it down, once the queue has
+nothing left to do: a choice for one evening, made in the Downloads head or the tray icon's menu.
+The `grab` command has the same as `--then` (see [Usage](#usage)).
+
+- **Choosing:** **Then: Do nothing ▾** in the Downloads head, just before Pause all, opens **Do
+  nothing**, **Close grab**, **Sleep**, **Hibernate** and **Shut down** (Enter, Space, ↓ or ↑ open
+  it from the keyboard). While one is set, the control is green with the action in bold ("Then:
+  Sleep"), and its tooltip says "When the queue ends (once): Sleep. Paused rows and failures don't
+  hold it."; below 900 pixels it is a power icon, green while set. The Downloads panel hides while
+  the list is empty: the tray icon's menu has the same choices under **When the queue ends**, the
+  one set checked, and the tray tip ends in "then sleep" while one is set ("grab: 2 downloading,
+  43%; then sleep").
+- **Only what this PC can do:** Sleep needs a sleep state, Hibernate a hibernate state with
+  hibernation on, and all three the account's right to shut the PC down. The window's menu shows the
+  others greyed, with the reason as their tooltip ("This PC uses Modern Standby; grab can't put it
+  to sleep.", "Hibernation is off on this PC.", "Windows doesn't let this account shut down or sleep
+  the PC."); the tray menu leaves them out. **Shut down** is greyed while someone else is signed in
+  to this PC ("Someone else is signed in to this PC, so grab won't shut it down."), since it would
+  end their session; Sleep and Hibernate stay, as their session comes back on waking. Who is signed
+  in is looked at again as either menu opens and as the countdown would start. A choice the PC
+  can't take is refused beside the Downloads head's summary for 8 seconds (or in the banner).
+- **Once:** after grab acts, after Cancel, and at every start, the choice is back to Do nothing.
+  Nothing about it is saved.
+- **What ends the queue:** nothing left for grab to do by itself: no download or upload queued or
+  running, no archive waiting to unpack or unpacking, no failed transfer waiting to be tried again
+  by itself (see "Try failed transfers again by themselves" under [Settings](#settings)), no change
+  on a server going on, no update being installed.
+  - Paused rows, rows waiting for your answer (a file already there, an unpack's files already
+    there) and failures don't hold it: a question at 3 am doesn't keep the PC on, and you find that
+    row paused in the morning.
+  - Play doesn't hold it either (a stream can sit paused for hours); the countdown says "Play is
+    still streaming." so whoever is there can Cancel.
+  - Another grab holds it: while a `grab` command or `grab upload` on this PC transfers or unpacks,
+    the window waits for it, and the command's `--then` waits for the window the same way.
+- **Only an end by itself:** the countdown starts only when at least one row ended by itself since
+  the choice was made (done, failed, an unpack ended), and the last row to stop wasn't stopped by
+  you. Pause all, Cancel all, Clear finished, Pause or Cancel on the last row, Don't unpack, Stop
+  (trying again), and a folder's files paused or skipped never start it: someone is at the PC then.
+  The choice stays set for the next end. A choice made while nothing runs waits for a real end. A
+  run with failures still acts: the countdown says how many failed.
+- **The countdown,** 60 seconds, shows over everything in the window, an open dialog too, and
+  brings the window out of the tray or up from the taskbar without taking the focus (its taskbar
+  button flashes):
+  - "The queue is done", what it came to ("12 downloaded, 2 uploaded, 3 unpacked, 1 failed."), the
+    notes ("1 download waits for your answer.", "Play is still streaming.") and "The PC goes to sleep
+    in 0:47." ("grab closes in", "The PC hibernates in", "The PC shuts down in");
+  - **Sleep now** (Close now, Hibernate now, Shut down now) and **Cancel**, which has the focus; Esc
+    is Cancel. Nobody answering, it goes ahead at 0;
+  - the tray tip says "grab: going to sleep in 45 s", and the tray menu has Cancel sleep and Sleep
+    now first; when the window isn't in front, a notification says "grab: the PC goes to sleep in 60
+    s".
+- **What stops or drops it:**
+  - the queue busy again (a download added, a Resume, a Retry, another grab busy) stops the
+    countdown and keeps the choice: the next end counts down again;
+  - the PC sleeping meanwhile (someone put it to sleep, or it slept by itself), or grab's once-a-
+    second step coming more than 10 seconds after the one before (the clock set forward or back),
+    drops the choice, with or without a countdown, back to Do nothing: it never acts late, when the
+    PC wakes;
+  - Windows ending the session (someone signing out, a restart someone started, an installer)
+    drops it too, and grab saves and quits as always.
+- **The actions:**
+  - **Close grab** quits grab, a real quit, not a hide in the tray.
+  - **Sleep** and **Hibernate** put the PC to sleep or hibernate it, with wake timers left working;
+    grab is there when it wakes, with Do nothing.
+  - **Shut down** asks Windows for a planned power-off that never force-closes an app: one with
+    unsaved work holds it at Windows' "closing apps" screen until someone answers it, and only an app
+    that has stopped answering is ended. With unsaved text in an editor, the PC stays on at that
+    screen until you come.
+  - Before acting grab saves its downloads and settings. Closed to the tray when the countdown
+    started, it acts and then leaves as it would have (after Sleep or Hibernate, once the PC wakes).
+  - If Windows refuses, the window says why ("Windows didn't let grab put the PC to sleep: …"),
+    and so does a notification when the window isn't in front.
+  - There is no Log off or Restart, and no power action after a single download: pause the others
+    and choose one.
+- **`GRAB_NO_POWER=1`** in grab's environment: neither the window nor the command ever sleeps,
+  hibernates or shuts down the PC, whatever was chosen; the countdown still runs, and grab.log's
+  `power` line says `not done: GRAB_NO_POWER is set`. Close grab still closes. Debug builds never act either.
+- grab.log has `queue` lines (the choice, the countdown, a stop or a drop and why, the act) and
+  `power` lines (the act, waking up, a refusal) (see [Logging](#logging)).
+
 ### Settings
 
 Settings (the gear, or Ctrl+,) takes Browse's place above Downloads, which stays as it is (the
@@ -1459,8 +1717,8 @@ the window is open (Servers at first).
   moment once grab has written the change; a change it couldn't write says "Not saved:" and why,
   in red. For a grab.conf key (Connection's times and tries, the replacement character, Logging)
   the old value comes back; the window's own settings (Appearance, Checksums, Files at once,
-  Uploads, the speed schedule, the update check, folders listed from the server, the date and size
-  formats, trying again by itself) keep the new value until grab closes. **Default**, beside a number you set, goes back to grab's
+  After download, Uploads, the speed schedule, the update check, folders listed from the server,
+  the date and size formats, trying again by itself) keep the new value until grab closes. **Default**, beside a number you set, goes back to grab's
   own (for a grab.conf key, its line is removed). Only the server form has a Save and Cancel.
 - **Find a setting**, the box above the list (Ctrl+F in Settings), lists up to 10 settings as you
   type: those whose name or category match first, then those whose hint or other words for them
@@ -1577,6 +1835,13 @@ server's own value (Servers, Edit), then these, then grab's own.
   the `grab` command follows too; gui.json keeps it as `"parallel"`.
 - **Checksums:** Verify downloads and uploads against the server's checksum (see Verify downloads,
   under [GUI](#gui)).
+- **After download:** **Unpack archives (rar, zip, 7z) once all their parts are in** (off by
+  default), **After unpacking**: Keep the archives (the default), Move them to the Recycle Bin or
+  Delete them for good, and **Keep the PC awake while grab downloads, uploads or unpacks** (on by
+  default). All of it is in [After download](#after-download); Find a setting finds them as "Unpack
+  archives after download" and "Keep the PC awake" ("extract", "recycle", "sleep"...). What happens
+  when the queue ends isn't a setting: it is chosen each time (see
+  [When the queue ends](#when-the-queue-ends)).
 - **Uploads:** When a file is already on the server: Ask, Replace, Replace if different, Replace if
   newer, Skip or Keep both (see [Uploading](#uploading)).
 - **Names Windows can't use** says what grab does with them: look-alikes (a:b is saved as a：b and
@@ -1705,8 +1970,9 @@ window and the `grab` command both write the log; what it holds, and never holds
 - **Version info:** grab (x64), Windows ("Windows 11 Enterprise 24H2 (26100.2314)"), the WebView2
   Runtime, and the libssh2 and OpenSSL grab is built with. **Copy version info** puts them on the
   clipboard as one line, for a bug report, with nothing about your servers or files.
-- **Licences:** grab's MIT License, and libssh2's, OpenSSL's and rclone's notices, each shown with
-  **Show**. They also ship beside the programs: LICENSE and the licenses folder.
+- **Licences:** grab's MIT License, and libssh2's, OpenSSL's, UnRAR's, libarchive's, zlib's,
+  liblzma's and rclone's notices, each shown with **Show**. They also ship beside the programs:
+  LICENSE and the licenses folder.
 - **Folders:** the settings folder (**Open folder** shows grab.conf in Explorer) and the log folder
   (where Logging writes, or would).
 
@@ -2490,6 +2756,10 @@ them hides one of these.
 #### Environment
 
 - `GRAB_CONFIG`: grab.conf's path, as `--config`.
+- `GRAB_NO_POWER=1` (any value but empty or `0`): grab then never sleeps, hibernates or shuts down
+  the PC, whatever was chosen, in the window (Then:, the tray) or with `--then`; the countdown
+  still runs, the command says `grab: sleep not done: GRAB_NO_POWER is set`, and grab.log's `power`
+  line `not done: GRAB_NO_POWER is set`. Close grab still closes. For scripts and tests; see [When the queue ends](#when-the-queue-ends).
 - `RCLONE_CONFIG`: the standard rclone.conf that `--init` and the import read, nothing else.
 - `RCLONE_SFTP_*` variables that ask for a proxy (`RCLONE_SFTP_SOCKS_PROXY`,
   `RCLONE_SFTP_HTTP_PROXY`) or another setting grab can't follow (see
@@ -2531,11 +2801,13 @@ grab config [-c PATH]
                        applies (off at first), and so does what happens to the archives
                        afterwards (kept at first)
       --existing WHAT  a different file already where a download goes (another size, or
-                       older than the server's): replace it, both (keep yours and save the
-                       new one as "name (2).ext") or skip it. Without it grab asks first, or
-                       stops when there is no console to ask on. grab upload: a file already
-                       on the server: ask, replace, different, newer, skip or both (see
-                       Uploading); without it the window's setting (Ask at first)
+                       older than the server's), or where an unpacked file goes: replace
+                       it, both (keep yours and save the new one as "name (2).ext") or skip
+                       it. Without it grab asks first, or stops when there is no console to
+                       ask on (an unpack skips those files then). grab upload: a file
+                       already on the server: ask, replace, different (replace it if it
+                       differs), newer (if yours is newer), skip or both (see Uploading);
+                       without it the window's setting (Ask at first)
       --bind ADDRESS   connect from this local address, over the server's bind; a blank one
                        (--bind=) connects from any address this time
       --contimeout TIME
@@ -2679,6 +2951,73 @@ grab config [-c PATH]
   - Measured on a Storage Box: one 898 MiB file took 1:09 in byte ranges (`rclone cat`
     streams, before grab had its own client) and 1:50 with a plain `rclone copyto` (grab 0.19),
     minutes apart.
+- `--unpack` (or the window's switch, Settings → Transfers → After download) unpacks the archive
+  sets the picks bring once all their parts are in, by the window's rules (see
+  [After download](#after-download)); `--no-unpack` leaves them packed for one run. A run that
+  unpacks says so first: `grab: archives are unpacked once all their parts are in`, with `(the
+  window's setting; --no-unpack skips it)` when the switch decided. What happens to the archives
+  afterwards is the window's After unpacking (kept at first).
+  - Each set unpacks right after the pick that completed it (a set picked as several files, after
+    the last of them), a folder pick's whole sets once it ended (also when other files of it
+    failed), each set once.
+  - Only what this run downloaded: a set whose archives were all there already (`grab: note: show
+    not unpacked: its archives were already there`), or with a part no pick of this run brought
+    (`grab: note: show not unpacked: show.r01 wasn't downloaded by this run`), is left alone.
+  - Each set goes through the window's own child, `grab.exe unpack --for-window`. The live line
+    says `Checking show (21 parts) against its .sfv 40%`, `Unpacking show (21 parts) 45%` and
+    `Unpacking show (21 parts): moving 3 of 10 files into place`, and the end is the window's own
+    words: `Unpacked show (21 parts, checked against its .sfv): 1 file, 2.0 GiB, into E:\TV\Show.
+    The 21 archives and the .sfv went to the Recycle Bin.`
+  - A failure is `grab: error: unpacking show failed: ...`, and once the downloads went well the
+    exit code is `7`. One that can't be done (a password, a split zip) is a note, `grab: note: can't
+    unpack show: it's protected by a password. The archives are kept.`, not a failure.
+  - A part the .sfv finds damaged, which this run fetched and `--verify` didn't prove to be the
+    server's, is deleted: `... is damaged: it doesn't match the release's .sfv, so it was deleted;
+    the same command again downloads it again` (exit code `7`). One that `--verify` proved, or that
+    this run didn't fetch, stays.
+  - Files of an archive already there and different: `--existing replace`, `both` or `skip`
+    answers them in advance. Without it grab asks once per set, listing up to 10 (`grab: 2 files
+    from the archive show are already there and differ:`, each with its size and date, yours and
+    the archive's), then `[r]eplace, [k]eep both, [s]kip, [q]uit`; with no console to ask on they
+    are skipped (`grab: they are skipped; to say what to do without being asked, add --existing
+    replace, both or skip`), and the archives kept. A capital letter at a download's question
+    doesn't answer these; only `--existing` does. `q` stops the run (exit code `3`): the picks after
+    it don't start.
+  - Ctrl+C during an unpack stops it with nothing of it left (`stopped while unpacking show`), and
+    the run with exit code `130`. An unpack cut short by Ctrl+C, or one that failed, is not redone by
+    the same command (its archives are then already there): use Unpack in grab's window.
+  - `-n` ends with `grab: then unpacks archives (on)` when unpacking is on.
+- While its picks transfer and unpack, a run keeps the PC from sleeping for being idle when the
+  window's Keep the PC awake is on (the default), and lets grab's window know it is busy, so the
+  window's queue end waits for it; neither while it waits for your answer.
+- `--then sleep`, `hibernate` or `shutdown` puts the PC to sleep, hibernates it or shuts it down
+  once the run's downloads (or `grab upload`'s uploads) and their unpacking are over, after a
+  60-second countdown: `grab: going to sleep in 60 s; Ctrl+C cancels` (`going to hibernate`,
+  `shutting down`), its seconds counting down in place, then `going to sleep now`. Ctrl+C cancels
+  it (`cancelled: the PC stays on`); nobody answering, it goes ahead. The run's exit code stays the
+  command's.
+  - It acts only after a run that got to its transfers, failures included: never after `-n`,
+    Ctrl+C or a quit at a question, a usage or configuration error, nothing found, a pick list
+    left with `q`, or a run stopped before fetching (not enough space, files already there with no
+    console to ask on). Someone is probably at the PC then.
+  - While grab's window, or another `grab`, is busy, it waits (`grab: waiting for grab's window to
+    finish`) and counts down once that one is done; busy again during the countdown: `stopped:
+    another grab is busy again`, and the whole countdown again later.
+  - The PC sleeping during the run or the countdown, or the clock moving by more than 10 seconds,
+    drops it: `grab: the PC slept during the run, or its clock moved: grab won't put it to sleep
+    now` (during the countdown: `the PC slept meanwhile, or its clock moved: ...`).
+  - A choice this PC can't do is refused before anything connects (exit code `1`), such as
+    `grab: error: --then hibernate: this PC can't hibernate (hibernation is off)`; `--then
+    shutdown` while someone else is signed in to this PC is refused the same way, and dropped if
+    someone signs in before it acts. Shut down never force-closes an app: one with unsaved work
+    holds it at Windows' "closing apps" screen (see [When the queue ends](#when-the-queue-ends)).
+  - Nothing of the run is held during the countdown: it no longer keeps the PC awake or holds
+    back grab's window, and its jump host logins have ended.
+  - With `GRAB_NO_POWER=1` it never acts: `grab: sleep not done: GRAB_NO_POWER is set`. When
+    Windows refuses: `grab: error: Windows didn't let grab put the PC to sleep: <why>.`
+  - `-n` says what would follow: `grab: then: sleep`. `--then` is for downloads and `grab upload`:
+    `grab server`, `config`, `update` and `--init` refuse it, and it takes no `close` or `none`
+    (`--then takes sleep, hibernate or shutdown; got 'close'`): Close grab is the window's.
 - `--type`, `--min-size` and `--max-size` narrow the matching files before the pick list (and
   `--first` / `--all`): `grab "limits" --type video --min-size 50M`. The kinds are the window's
   (by extension: `.mkv` is video, `.r00` an archive). A file whose size isn't known doesn't
@@ -2719,9 +3058,13 @@ grab config [-c PATH]
   marked `cli` (see [Logging](#logging)).
 
 Exit codes: `0` ok, `1` usage (also an option value grab can't use, `--` followed by a flag of
-grab 0.20's, and `--rclone`), `2` config (also a bind left in an old key), `3` target not found
-or pick aborted, `4` remote lookup failed (search or file list), `5` `grab update` failed, `6` a
-download failed, `130` stopped by Ctrl+C. `grab upload`'s are under [Uploading](#uploading).
+grab 0.20's, `--rclone`, and a `--then` this PC can't do), `2` config (also a bind left in an old
+key), `3` target not found, pick aborted or a quit at a question (a download's or an unpack's),
+`4` remote lookup failed (search or file list), `5` `grab update` failed, `6` a download failed,
+`7` the downloads went well but an unpack failed, `130` stopped by Ctrl+C. When several apply,
+`130` comes first, then a download's own code, then `3` for a quit at an unpack's question, then
+`7`; "Can't unpack" (a password, a split zip) is no failure. `grab upload`'s are under
+[Uploading](#uploading).
 
 ## Uploading
 
@@ -2894,6 +3237,12 @@ grab upload LOCAL... [-r SERVER] REMOTE_DIR [options]
   `--bind`, `--contimeout` and `--timeout` work as for downloads, and so do the server's
   connection budget and `limits.json`. A run and the window never upload a big file to the same
   place at once: the second says "Main:/srv/x is being uploaded already, by another grab".
+- `--then sleep|hibernate|shutdown` works as for downloads (see [Usage](#usage)): after the last
+  item, a 60-second countdown that Ctrl+C cancels; never after `-n`, Ctrl+C or `q` at the
+  question. While it uploads, the run keeps the PC from sleeping for being idle (the window's Keep
+  the PC awake) and lets grab's window know it is busy, but not while it waits for your answer.
+  Only downloads are unpacked: `--unpack` is refused ("`grab upload` takes no --unpack: only
+  downloads are unpacked").
 
 ```powershell
 grab upload E:\Photos\holiday -r Main /srv/photos     # a folder: Main:/srv/photos/holiday
@@ -3123,15 +3472,20 @@ write it, into the same file.
   ended, with the error, Verify's result and "to be tried again
   by itself" where there is one: in the window done, failed, paused, cancelled or skipped; from
   the command done, failed, stopped, skipped or quit (an upload: done, skipped, stopped or
-  failed), with the seconds); servers added (with how they log in: password, ssh-agent, key file,
+  failed), with the seconds); unpacks (`unpack` lines: the start with the set, where it goes and
+  its parts, and how it ended: done, failed, cannot, clash, cancelled or stopped, with grab's
+  words); the queue's end (`queue` lines: the choice, the countdown and how long, a stop, Cancel,
+  a drop and why, the act and when it was chosen; for the command the run's exit code with its
+  `--then`) and what grab asked of Windows (`power` lines: keep awake on and off, an act, waking up,
+  why one wasn't done); servers added (with how they log in: password, ssh-agent, key file,
   key in grab's store), edited, removed, trusted and tested; and update checks with what they
   found. The window adds servers made default, its changes to files on servers (rename, move,
   copy, delete, new folder) and their results, file list refreshes, and the changes to
   grab.conf's `[grab]` made in Settings.
 - **Never written:** passwords, passphrases, proxy passwords and keys, or anything from grab's
   password store; nothing can turn that on. Searches aren't logged at all, nor are the window's own
-  settings (Appearance, Checksums, Files at once, the update check, folders and formats, trying
-  again by itself). The log does name your servers, user names, addresses, folders and files,
+  settings (Appearance, Checksums, Files at once, After download, the update check, folders and
+  formats, trying again by itself). The log does name your servers, user names, addresses, folders and files,
   which is why it is off until you turn it on.
 - **A name can't fake a line:** a server's names can hold line breaks, so a backslash is written
   `\\`, a tab, line feed and carriage return `\t`, `\n` and `\r`, other control characters and
@@ -3225,12 +3579,29 @@ src/ssh_walk.*  a server's folder tree over SFTP: several folders in flight per 
 src/ssh_find.*  searches and lists with the server's GNU find over a command; the find check
 src/ssh_hash.*  the server's MD5 for verification: md5sum over a command, batched; the hash check
 src/unpack.*    reading archives for unpacking: rar through UnRAR, zip and 7z through libarchive
+src/unpack_set.* the archive sets among a folder's files, by their names: parts in order, missing ones, their .sfv
+src/sfv.*       the .sfv files of scene releases: read, and each part's CRC32 checked
+src/part_file.* one part of a set, read shared with other programs (the readers and the .sfv check)
+src/unpack_write.* unpacking one set: names, safety, clashes, room, the work folder, the move into place, the archives' fate
+src/unpack_common.* what both sides of the unpacking child share (names, the work folder), without the readers
+src/trash.*     the archives after a good unpack: to the Recycle Bin, or deleted for good
+src/unpack_child.* `grab.exe unpack --for-window`: its request and lines, run by the window and the command; src/unpack_child_main.cpp its own side
+src/unpack_rows.* unpacking per download: which sets a download brings, when one is ready, what the rows and notification say
+src/gui/app_unpack.cpp the window's unpacking: each download's sets, and the unpacker, one child at a time
+src/cli_unpack.* the command's --unpack: which sets a pick completed, the clash question, exit code 7
+src/queue_end.* when the queue ends: the choice, once, the natural end, the countdown, the gap rule, their words
+src/power.*     what this PC can do, the choices offered, how an act goes (GRAB_NO_POWER), Local\grab-busy, keep-awake
+src/power_act.cpp the act and the two questions to Windows, in grab.exe and grab-gui.exe only
+src/cli_then.*  the command's --then: busy and keep-awake, the countdown, Ctrl+C
+cmake/power_guard.cmake the power-guard tests: no other source names a call that could act on the PC
+cmake/gui_without_readers.cmake the test that grab-gui.exe holds none of the archive readers
 cmake/vcpkg*    vcpkg; its ports pin OpenSSL 3.5 LTS, libarchive and UnRAR (cmake/vcpkg-ports)
 src/gui/        grab-gui: WebView2 host, tray, settings backend, ui/ (HTML, CSS, JS)
 installer/      Inno Setup script           tools/         make_icon.py (src/gui/grab.ico)
 tests/          doctest unit tests (doctest and the tests' rclone fetched by CMake)
 tests/page/     the window's page logic in a headless Edge (run_page_test.ps1, test.js)
 tests/data/unpack/ the archives the unpack tests read (its README.md says how each was made)
+tests/rar4_writer.hpp stored RAR4 sets written by the tests themselves, in both namings
 ```
 
 ## Releasing
@@ -3282,8 +3653,9 @@ installer when Inno Setup 6 is installed (`winget install JRSoftware.InnoSetup`)
   ([licenses/libarchive.txt](../licenses/libarchive.txt)), with **[zlib](https://zlib.net)** 1.3.2,
   Zlib ([licenses/zlib.txt](../licenses/zlib.txt)), and **[liblzma](https://tukaani.org/xz/)**
   5.8.4 of XZ Utils, 0BSD ([licenses/liblzma.txt](../licenses/liblzma.txt)): built into grab.exe,
-  statically, to read the zip and 7z archives it unpacks. grab-gui.exe holds none of the unpacking
-  libraries.
+  statically, to read the zip and 7z archives it unpacks. grab-gui.exe holds none of the archive
+  readers (it has grab.exe unpack for it, see [After download](#after-download)); only zlib's
+  CRC-32 comes into it too, with the code that reads a release's .sfv.
   - **Pins:** libarchive comes from vcpkg through grab's copy of its port,
     `cmake/vcpkg-ports/libarchive` (vcpkg's own is 3.8.9), checked by SHA-512 and built with zlib
     and liblzma only, its own code unchanged. zlib and liblzma come at the vcpkg baseline's
