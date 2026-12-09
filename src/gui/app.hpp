@@ -708,7 +708,7 @@ private:
     // The folder picker. Its answer ("folderPicked") carries `purpose` back: "dest" for Save to,
     // "downloadTo" for the menu's Download to..., "saveToRule" for a save-to rule made or changed
     // in Browse's menus or Settings' list, "saveToTarget" for Settings' Add (titled by the rule's
-    // server `folder`, saveto::picker_title).
+    // server `folder`, saveto::picker_title), "moveTo" for a download's When done Move to...
     void pick_folder(std::wstring current, std::string purpose, std::string_view folder = {});
     void pick_file(std::wstring current);
     // Windows' file dialog (UI thread): files, or folders, one or several (`multi`), starting in

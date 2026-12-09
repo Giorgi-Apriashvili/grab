@@ -39,6 +39,10 @@ with nothing picked; Enter and Space by the picks; Back bringing nothing picked 
 the other buttons, the scroll bar and the header leaving the selection alone), the queue's end (the
 Downloads head's "Then:" choice and its menu, greyed choices with the host's reason, the icon in a
 narrow head, the countdown over an open dialog with its keys, init's countdown, Keep the PC awake),
+When done per download (the rows' When done submenu for one row and several: its checks for all,
+some or none, one setAfter per change, Move to… through the folder picker, Don't move, its keys and
+pointer; the row's tooltip line; a Move's words, bar, buttons and message rows on a finished download;
+the head's counts, the filter and sort; the move's question in the existing-file dialog; afterSet),
 and timing budgets for 10,000 and 177,191 files. It stubs what the host would send and records what the page sends back.
 
 `run_page_test.ps1` copies the page into a scratch folder with `test.js` loaded after `app.js`

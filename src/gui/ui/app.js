@@ -4,8 +4,9 @@
 //                 pauseItem, resumeItem, retryItem, pauseAll, resumeAll, cancelAll,
 //                 setParallel, setLimit, setSchedule, setVerify, moveItem, setPriority, clearFinished, openFolder, copyText,
 //                 watchFiles, unwatchFiles, fileAction, setFilePriority, showFile, openFile, openDir, setExpanded,
-//                 resolveExisting, play, previewCancel, uploadPick, uploadDrop, uploadCheckCancel, uploadStart,
-//                 setUploadExisting, setTheme,
+//                 resolveExisting (a When done Move's: {move: true}), play, previewCancel, uploadPick, uploadDrop,
+//                 uploadCheckCancel, uploadStart, setUploadExisting, setTheme,
+//                 When done per download: setAfter {ids, what, value} (AFTER-DOWNLOAD.md section 9),
 //                 Browse's changes on servers: filesAccount, filesRename, filesMkdir, filesLook, filesPaste,
 //                 filesSize, filesDelete, filesProps, filesHash, filesCancel,
 //                 Quick access: pinsAdd, pinsRemove, pinsRename, pinsMove, pinsClear,
@@ -18,6 +19,7 @@
 //   from backend: init, searchResult, searchError, browseResult, suggestions, activity, folderPicked, queue, queueDelta,
 //                 files, fileDelta, speed, openAsk, downloadsNote, error, update, spaceShort, existing,
 //                 updateChecked, limit, played, uploadCheck, uploadExisting, theme, pageRestored (from the window itself),
+//                 afterSet (the answer to setAfter),
 //                 filesAccount, filesDone, filesProgress, pins, saveTo,
 //                 Settings' answers to its changes: verify, updateCheck, parallel, schedule, setting (and theme, uploadExisting),
 //                 locale (Windows' date patterns again, after a change in Region settings),
@@ -3616,22 +3618,60 @@ $('#exact').addEventListener('click', () => {
 let menuItems = null;  // the open menu's entries
 let menuReturn = null; // where the focus goes back to
 let menuClosed = null; // called once when the open menu closes or another takes its place (a menu button's aria-expanded)
+// The open submenu (#submenu, beside an entry with `sub`: a download's When done): its entry's place
+// in menuItems and its own entries; null while none is open. The pointer resting on such an entry
+// opens it after SUB_OPEN_MS, and on another entry closes it after SUB_CLOSE_MS, so a pointer on its
+// way into it, across a neighbour, doesn't close it (`subTimer` for `subWant`, -1: closing).
+let subMenu = null;
+let subTimer = 0;
+let subWant = -1;
+const SUB_OPEN_MS = 200;
+const SUB_CLOSE_MS = 300;
 
-// items: { label, act, key, disabled, checked, why, note } entries, '-' for a separator, { heading }.
-// `checked` true or false makes an entry one of a group (a check mark on the current one). A
-// greyed entry's `why` is its tooltip, `note` a few words of it beside its label. `byKeys`: opened
-// by the menu key or Shift+F10, so the first entry starts shaded for Enter; opened by the mouse,
-// nothing is shaded until the pointer is on an entry.
-function showMenu(x, y, entries, byKeys = false) {
-  menuGone();
-  // Separators only between entries: none first, last or twice in a row (a finished download has
-  // no actions before "Show in folder", say).
+// Separators only between entries: none first, last or twice in a row (a finished download has no
+// actions before "Show in folder", say).
+function menuEntries(entries) {
   const items = [];
   for (const it of entries) {
     if (it === '-' && (!items.length || items[items.length - 1] === '-')) continue;
     items.push(it);
   }
   while (items[items.length - 1] === '-') items.pop();
+  return items;
+}
+
+// One entry's element (see showMenu), `i` its place among the menu's entries; `headingId` for the
+// menu's first heading.
+function menuEntryHtml(it, i, headingId = '') {
+  if (it === '-') return '<hr>';
+  if (it.heading) return `<div class="heading"${headingId ? ` id="${headingId}"` : ''}>${esc(it.heading)}</div>`;
+  const radio = it.checked !== undefined;
+  const box = it.check !== undefined;
+  const role = box ? 'menuitemcheckbox' : radio ? 'menuitemradio' : 'menuitem';
+  const state = box ? (it.check === 'mixed' ? 'mixed' : String(it.check === true)) : radio ? String(it.checked) : '';
+  const mark = box ? (it.check === 'mixed' ? '–' : it.check === true ? '✓' : '') : it.checked ? '✓' : '';
+  const tip = it.disabled ? it.why : it.tip;
+  return `<button type="button" role="${role}" data-i="${i}"${state ? ` aria-checked="${state}"` : ''}` +
+    `${it.sub ? ' aria-haspopup="menu" aria-expanded="false"' : ''}${it.disabled ? ' disabled' : ''}` +
+    `${tip ? ` title="${esc(tip)}"` : ''}${it.disabled && it.why ? ` aria-description="${esc(it.why)}"` : ''}>` +
+    `<span class="check">${mark}</span><span class="text">${esc(it.label)}</span>` +
+    `${it.disabled && it.note ? `<span class="note">${esc(it.note)}</span>` : ''}` +
+    `${it.key ? `<span class="key">${esc(it.key)}</span>` : ''}` +
+    `${it.sub ? '<span class="sub-arrow" aria-hidden="true">›</span>' : ''}</button>`;
+}
+
+// items: { label, act, key, disabled, checked, check, why, note, tip, sub } entries, '-' for a
+// separator, { heading }. `checked` true or false makes an entry one of a group (a check mark on the
+// current one); `check` true, false or 'mixed' a checkbox of its own (✓, a dash when it is on for some
+// of the rows it acts on, or nothing). A greyed entry's `why` is its tooltip, `note` a few words of it
+// beside its label; `tip` an entry's tooltip otherwise. `sub`: the entries of a submenu, which opens
+// beside it (a click, the pointer resting on it, → or Enter) and closes with ←, Esc or the pointer
+// on another entry. `byKeys`: opened by the menu key or Shift+F10, so the first entry starts shaded
+// for Enter; opened by the mouse, nothing is shaded until the pointer is on an entry.
+function showMenu(x, y, entries, byKeys = false) {
+  menuGone();
+  closeSub();
+  const items = menuEntries(entries);
   const menu = $('#menu');
   menuItems = items;
   menuReturn = document.activeElement;
@@ -3640,17 +3680,7 @@ function showMenu(x, y, entries, byKeys = false) {
   const heading = items.findIndex((it) => it && it.heading);
   if (heading >= 0) menu.setAttribute('aria-describedby', 'menu-heading');
   else menu.removeAttribute('aria-describedby');
-  menu.innerHTML = items.map((it, i) => {
-    if (it === '-') return '<hr>';
-    if (it.heading) return `<div class="heading"${i === heading ? ' id="menu-heading"' : ''}>${esc(it.heading)}</div>`;
-    const radio = it.checked !== undefined;
-    return `<button type="button" role="${radio ? 'menuitemradio' : 'menuitem'}" data-i="${i}"` +
-      `${radio ? ` aria-checked="${it.checked}"` : ''}${it.disabled ? ' disabled' : ''}` +
-      `${it.disabled && it.why ? ` title="${esc(it.why)}" aria-description="${esc(it.why)}"` : ''}>` +
-      `<span class="check">${it.checked ? '✓' : ''}</span><span class="text">${esc(it.label)}</span>` +
-      `${it.disabled && it.note ? `<span class="note">${esc(it.note)}</span>` : ''}` +
-      `${it.key ? `<span class="key">${esc(it.key)}</span>` : ''}</button>`;
-  }).join('');
+  menu.innerHTML = items.map((it, i) => menuEntryHtml(it, i, i === heading ? 'menu-heading' : '')).join('');
   menu.hidden = false;
   // Inside the window: to the left of the pointer near the right edge, above it near the bottom.
   const r = menu.getBoundingClientRect();
@@ -3663,9 +3693,81 @@ function showMenu(x, y, entries, byKeys = false) {
   (first || menu).focus();
 }
 
+// Opens the submenu of the entry at `i` beside it (once: again, it stays); `byKeys` shades its first
+// entry, else nothing in it is shaded until the pointer is there.
+function openSub(i, byKeys = false) {
+  clearTimeout(subTimer);
+  subTimer = 0;
+  subWant = i;
+  const it = menuItems && menuItems[i];
+  const b = $('#menu').querySelector(`button[data-i="${i}"]`);
+  if (!it || !it.sub || !b || b.disabled) return;
+  const sub = $('#submenu');
+  if (!subMenu || subMenu.parent !== i) {
+    closeSub();
+    subWant = i;
+    const items = menuEntries(it.sub);
+    subMenu = { parent: i, items };
+    sub.innerHTML = items.map((e, k) => menuEntryHtml(e, k)).join('');
+    sub.setAttribute('aria-label', it.label);
+    sub.hidden = false;
+    b.setAttribute('aria-expanded', 'true');
+    b.classList.add('open');
+    // Beside its entry, inside the window: right of the menu, or left of it near the right edge; never
+    // over its menu (its entry and the pointer that opened it): where neither side has room, on the
+    // wider side, narrower, an entry's long folder cut in the middle to fit.
+    const m = $('#menu').getBoundingClientRect();
+    const e = b.getBoundingClientRect();
+    const right = m.right - 2;
+    const roomRight = innerWidth - 4 - right;
+    const roomLeft = m.left + 2 - 4;
+    sub.style.maxWidth = '';
+    let w = sub.getBoundingClientRect().width;
+    if (w > roomRight && w > roomLeft) sub.style.maxWidth = `${Math.max(roomRight, roomLeft)}px`;
+    fitSubLabels(sub, items);
+    const r = sub.getBoundingClientRect();
+    w = r.width;
+    const toRight = w <= roomRight || (w > roomLeft && roomRight >= roomLeft);
+    sub.style.left = `${toRight ? right : Math.max(4, m.left + 2 - w)}px`;
+    sub.style.top = `${Math.max(4, Math.min(e.top - 5, innerHeight - r.height - 4))}px`;
+  }
+  const first = byKeys ? sub.querySelector('button:not(:disabled)') : null;
+  if (first) first.focus();
+}
+
+// An entry with `fit(n)` (a folder cut in the middle at n characters) shorter until its label fits,
+// rather than its end cut off.
+function fitSubLabels(sub, items) {
+  items.forEach((it, k) => {
+    if (!it || typeof it.fit !== 'function') return;
+    const t = sub.querySelector(`button[data-i="${k}"] .text`);
+    for (let n = MOVE_LABEL_MAX; t && t.scrollWidth > t.clientWidth && n > 8; n -= 2) t.textContent = it.fit(n);
+  });
+}
+
+// Closes the submenu; `back` puts the focus on its entry (← and Esc), as it does when the focus was in it.
+function closeSub(back = false) {
+  clearTimeout(subTimer);
+  subTimer = 0;
+  subWant = -1;
+  if (!subMenu) return;
+  const sub = $('#submenu');
+  const had = sub.contains(document.activeElement);
+  const b = $('#menu').querySelector(`button[data-i="${subMenu.parent}"]`);
+  subMenu = null;
+  sub.hidden = true;
+  sub.innerHTML = '';
+  sub.removeAttribute('aria-label');
+  if (!b) return;
+  b.setAttribute('aria-expanded', 'false');
+  b.classList.remove('open');
+  if (back || had) b.focus();
+}
+
 function closeMenu(restoreFocus = false) {
   const menu = $('#menu');
   if (menu.hidden) return;
+  closeSub();
   menu.hidden = true;
   menu.innerHTML = '';
   menuItems = null;
@@ -3680,24 +3782,44 @@ function menuGone() {
   if (f) f();
 }
 
+// The keys of a menu or its submenu: ↓ ↑ Home End move the shaded entry (round past the greyed ones).
+// Where the focus goes, or -1.
+function menuArrow(ev, buttons) {
+  const at = buttons.indexOf(document.activeElement);
+  const n = buttons.length;
+  if (!n) return -1;
+  if (ev.key === 'ArrowDown') return (at + 1) % n;
+  if (ev.key === 'ArrowUp') return at < 0 ? n - 1 : (at + n - 1) % n; // nothing shaded yet: the last
+  if (ev.key === 'Home') return 0;
+  if (ev.key === 'End') return n - 1;
+  return -1;
+}
+
 $('#menu').addEventListener('click', (ev) => {
   const b = ev.target.closest('button[data-i]');
   if (!b || b.disabled) return;
-  const it = menuItems[Number(b.dataset.i)];
+  const i = Number(b.dataset.i);
+  const it = menuItems[i];
+  // A submenu's entry opens it at once; by Enter or Space (a click without a pointer) on its first entry.
+  if (it.sub) {
+    openSub(i, ev.detail === 0);
+    return;
+  }
   closeMenu(true);
   it.act();
 });
 $('#menu').addEventListener('keydown', (ev) => {
   const buttons = [...$('#menu').querySelectorAll('button:not(:disabled)')];
   const at = buttons.indexOf(document.activeElement);
-  const n = buttons.length;
-  let to = -1;
-  if (ev.key === 'ArrowDown') to = (at + 1) % n;
-  else if (ev.key === 'ArrowUp') to = at < 0 ? n - 1 : (at + n - 1) % n; // nothing shaded yet: the last
-  else if (ev.key === 'Home') to = 0;
-  else if (ev.key === 'End') to = n - 1;
+  const shaded = at >= 0 ? menuItems[Number(buttons[at].dataset.i)] : null;
+  const to = menuArrow(ev, buttons);
   if (to >= 0) {
+    closeSub();
     buttons[to].focus();
+  } else if (shaded && shaded.sub && ev.key === 'ArrowRight') {
+    openSub(Number(buttons[at].dataset.i), true);
+  } else if (subMenu && (ev.key === 'Escape' || ev.key === 'ArrowLeft')) {
+    closeSub(true); // the submenu first, as in Windows' menus
   } else if (ev.key === 'Escape' || ev.key === 'Tab' || (ev.key === 'F10' && ev.shiftKey) || ev.key === 'ContextMenu') {
     closeMenu(true);
   } else if (at >= 0 || (ev.key !== 'Enter' && ev.key !== ' ')) {
@@ -3707,16 +3829,76 @@ $('#menu').addEventListener('keydown', (ev) => {
   ev.stopPropagation(); // not also the window's keys (Escape closes Settings, say)
 });
 // The shaded entry follows the pointer: the one under it, none over a greyed entry, a line or
-// outside the menu. The keys go on from there, as in Windows' menus.
+// outside the menu. The keys go on from there, as in Windows' menus. Resting on an entry with a
+// submenu opens it; on another entry, the open one closes a moment later.
 $('#menu').addEventListener('pointermove', (ev) => {
   const b = ev.target instanceof Element ? ev.target.closest('#menu button') : null;
   const to = b && !b.disabled ? b : $('#menu');
   if (document.activeElement !== to) to.focus();
+  const i = to === $('#menu') ? -1 : Number(to.dataset.i);
+  const want = i >= 0 && menuItems && menuItems[i] && menuItems[i].sub ? i : -1;
+  if (subMenu && subMenu.parent === want) {
+    clearTimeout(subTimer);
+    subTimer = 0;
+    subWant = want;
+    return;
+  }
+  if (want < 0 && !subMenu) {
+    clearTimeout(subTimer);
+    subTimer = 0;
+    subWant = -1;
+    return;
+  }
+  if (subTimer && subWant === want) return; // on its way
+  clearTimeout(subTimer);
+  subWant = want;
+  subTimer = setTimeout(() => {
+    subTimer = 0;
+    if (want >= 0) openSub(want); else closeSub();
+  }, want >= 0 ? SUB_OPEN_MS : SUB_CLOSE_MS);
 });
 $('#menu').addEventListener('pointerleave', () => {
-  if (!$('#menu').hidden && document.activeElement !== $('#menu')) $('#menu').focus();
+  if (!$('#menu').hidden && document.activeElement !== $('#menu') && !$('#submenu').contains(document.activeElement)) $('#menu').focus();
 });
-document.addEventListener('mousedown', (ev) => { if (!ev.target.closest('#menu')) closeMenu(); }, true);
+$('#submenu').addEventListener('click', (ev) => {
+  const b = ev.target.closest('button[data-i]');
+  if (!b || b.disabled || !subMenu) return;
+  const it = subMenu.items[Number(b.dataset.i)];
+  closeMenu(true);
+  it.act();
+});
+$('#submenu').addEventListener('keydown', (ev) => {
+  const buttons = [...$('#submenu').querySelectorAll('button:not(:disabled)')];
+  const at = buttons.indexOf(document.activeElement);
+  const to = menuArrow(ev, buttons);
+  if (to >= 0) {
+    buttons[to].focus();
+  } else if (ev.key === 'Escape' || ev.key === 'ArrowLeft') {
+    closeSub(true);
+  } else if (ev.key === 'Tab' || (ev.key === 'F10' && ev.shiftKey) || ev.key === 'ContextMenu') {
+    closeMenu(true);
+  } else if (at >= 0 || (ev.key !== 'Enter' && ev.key !== ' ')) {
+    return;
+  }
+  ev.preventDefault();
+  ev.stopPropagation();
+});
+// The pointer in the submenu keeps it open; its entries shade as the menu's do.
+$('#submenu').addEventListener('pointermove', (ev) => {
+  if (subMenu) {
+    clearTimeout(subTimer);
+    subTimer = 0;
+    subWant = subMenu.parent;
+  }
+  const b = ev.target instanceof Element ? ev.target.closest('#submenu button') : null;
+  const to = b && !b.disabled ? b : $('#submenu');
+  if (document.activeElement !== to) to.focus();
+});
+$('#submenu').addEventListener('pointerleave', () => {
+  const sub = $('#submenu');
+  if (!sub.hidden && sub.contains(document.activeElement) && document.activeElement !== sub) sub.focus();
+});
+document.addEventListener('mousedown', (ev) => { if (!ev.target.closest('#menu, #submenu')) closeMenu(); }, true);
 document.addEventListener('wheel', () => closeMenu(), { passive: true });
 window.addEventListener('blur', () => closeMenu());
 window.addEventListener('resize', () => closeMenu());
@@ -3733,6 +3915,12 @@ function onFolderPicked(msg) {
   if (msg.purpose === 'downloadTo') {
     if (downloadToPicks) download(downloadToPicks, msg.path);
     downloadToPicks = null;
+    return;
+  }
+  // When done's Move to… (AFTER-DOWNLOAD.md section 9): the folder for every row it was chosen for.
+  if (msg.purpose === 'moveTo') {
+    if (moveToIds) send({ type: 'setAfter', ids: moveToIds, what: 'moveTo', value: msg.path });
+    moveToIds = null;
     return;
   }
   // A save-to rule's folder (SAVETO.md 3.5): from a folder's menu or Settings' list, or into the Add
@@ -5300,10 +5488,12 @@ function onExisting(msg) {
   });
 }
 
-// Resume; a download waiting with that question asks it first, an upload its own (upLateDialog).
+// Resume; a download waiting with that question asks it first, an upload its own (upLateDialog), and
+// a When done Move paused with the question about the name taken in its folder asks that.
 function resumeItem(q) {
   if (q.ask && isUp(q)) upLateDialog(q);
   else if (q.ask) existingDialog(q.ask, (choice) => send({ type: 'resolveExisting', id: q.id, choice }));
+  else if (moveAsks(q)) moveExistingDialog(q);
   else send({ type: 'resumeItem', id: q.id });
 }
 
@@ -5498,14 +5688,17 @@ function fileOf(st, i) {
 const fileSize = (st, i) => (st.status[i] === FS.done ? st.bytes[i] || st.size[i] : st.size[i]);
 
 // The filter (decision 2): what a download or a file must be to show. Unfinished is what still
-// comes (queued, running, paused, failed); Failed the failed ones, and folders with failed files;
+// comes (queued, running, paused, failed), and a When done Move waiting, moving or paused; Failed the
+// failed ones, folders with failed files and downloads Not moved (AFTER-DOWNLOAD.md section 9);
 // Downloads and Uploads one direction (UPLOADS.md 5.10), every file of its folders.
 function dlMatches(q) {
   if (dl.show === 'all') return true;
   if (dl.show === 'downloads') return !isUp(q);
   if (dl.show === 'uploads') return isUp(q);
-  if (dl.show === 'failed') return q.status === 'failed' || !!(q.files && q.files.failed > 0);
-  return UNFINISHED.includes(q.status);
+  if (dl.show === 'failed') {
+    return q.status === 'failed' || !!(q.files && q.files.failed > 0) || notMovedShown(q);
+  }
+  return UNFINISHED.includes(q.status) || moveCancels(q);
 }
 function fileMatches(st, i) {
   if (dl.show === 'all' || dl.show === 'downloads' || dl.show === 'uploads') return true;
@@ -5712,6 +5905,9 @@ function dlMessages(q) {
   // Why it waits paused: the question about different files already there, or the free space.
   if (q.status === 'paused' && q.waiting) out.push('note');
   if (q.unreadable) out.push('unreadable');
+  // When done: why it wasn't moved, the move's question, a folder partly moved; what Open said.
+  if (moveMessage(q)) out.push('after');
+  if (afterNote(q)) out.push('afterNote');
   return out;
 }
 
@@ -5944,10 +6140,235 @@ function retryText(r) {
   return `Failed · trying again in ${r.minutes} min (${r.next} of ${r.of})`;
 }
 
+// ---- When done per download (AFTER-DOWNLOAD.md section 9, chunk 7b) ----------------------------
+// The host's `after` on a download's row: {open, show, moveTo (a folder, or null), state?, done?, total?,
+// to?, error?, note?, restart?, ask?}. `state` once the download ended: 'ended' (about to be planned),
+// 'turn' (its Move waits for its turn: one moves at a time), 'moving', 'paused' (by Pause; by grab
+// closing, `restart`; with the question, `ask` and its words in `error`; partly moved, why in `error`),
+// 'moved' (`to`: where it is now), 'notMoved' (why in `error`), 'done' (it ran without a Move) or
+// 'cancelled'; `note`: what Open said ("Not opened: it's a program. Open it from the row."). The page
+// shows only what the host says: a change goes as one setAfter for the rows it applies to, and the
+// rows show it once the host's queue message has it. Folder names reach the page as text only.
+const MOVE_BUSY = ['turn', 'moving'];                    // waiting for its turn or moving: Pause stops it
+const MOVE_OPEN = ['ended', 'turn', 'moving', 'paused']; // still to come: Cancel stops it, Clear finished keeps the row
+// The row by its Move's state, as a download of that status: its bar's colour (MOVE_AS, app.css .st-*)
+// and its rank in the Status sort (MOVE_RANK).
+const MOVE_AS = { ended: 'done', turn: 'done', moving: 'running', paused: 'paused', moved: 'done', notMoved: 'done', cancelled: 'done' };
+const MOVE_RANK = { ended: 'queued', turn: 'queued', moving: 'running', paused: 'paused', moved: 'done', notMoved: 'failed',
+  cancelled: 'done' };
+const MOVE_LABEL_MAX = 32; // a folder in the submenu's "Move to E:\Series", cut in the middle beyond (and more to fit)
+
+const afterOf = (q) => (!isUp(q) && q.after && typeof q.after === 'object' ? q.after : null);
+const moveToOf = (a) => (a && typeof a.moveTo === 'string' && a.moveTo ? a.moveTo : '');
+// Whether When done can be chosen for the row: a download still to finish (the host's after_done::takes).
+const takesAfter = (q) => !isUp(q) && UNFINISHED.includes(q.status);
+
+// A path's folder: "E:\Series" of "E:\Series\film.mkv", "E:\" of "E:\film.mkv".
+function folderOfPath(p) {
+  const s = String(p).replace(/[\\/]+$/, '');
+  const cut = Math.max(s.lastIndexOf('\\'), s.lastIndexOf('/'));
+  if (cut < 0) return s;
+  const head = s.slice(0, cut);
+  return /^[A-Za-z]:$/.test(head) ? `${head}\\` : head;
+}
+
+// The status tooltip's line of what the row does when done, in the order it runs: "When done: move to
+// E:\Series, open, show in Explorer"; '' for nothing.
+function whenDoneLine(q) {
+  const a = afterOf(q);
+  if (!a) return '';
+  const what = [];
+  if (moveToOf(a)) what.push(`move to ${moveToOf(a)}`);
+  if (a.open === true) what.push('open');
+  if (a.show === true) what.push('show in Explorer');
+  return what.length ? `When done: ${what.join(', ')}` : '';
+}
+
+// Whether the Move takes the row's status word, bar and slots: on a finished download whose Move waits,
+// runs, is paused or is over. Its `after`, or null.
+function moveShown(q) {
+  const a = afterOf(q);
+  if (!a || q.status !== 'done' || !moveToOf(a)) return null;
+  return ['ended', 'turn', 'moving', 'paused', 'moved', 'notMoved', 'cancelled'].includes(a.state) ? a : null;
+}
+
+// The status word: "Waiting to move", "Moving 45%", "Move paused", "Moved to E:\Series", "Not moved",
+// "Done · not moved".
+function moveWord(a) {
+  switch (a.state) {
+    case 'ended':
+    case 'turn': return 'Waiting to move';
+    case 'moving': return a.total > 0 ? `Moving ${fmtPct(a.done || 0, a.total)}` : 'Moving';
+    case 'paused': return 'Move paused';
+    case 'moved': return `Moved to ${a.to ? folderOfPath(a.to) : moveToOf(a)}`;
+    case 'notMoved': return 'Not moved';
+    case 'cancelled': return 'Done · not moved';
+    default: return '';
+  }
+}
+
+// The status tooltip's first lines while the Move shows, in place of the word.
+function moveTip(a) {
+  const to = moveToOf(a);
+  switch (a.state) {
+    case 'ended':
+    case 'turn': return [`Waiting to move to ${to}: one download moves at a time`];
+    case 'moving': return [`Moving to ${to}${a.total > 0 ? `: ${fmtSize(a.done || 0)} of ${fmtSize(a.total)}` : ''}`];
+    case 'paused':
+      if (a.error) return [`Move to ${to} paused`, a.error];
+      return [`Move to ${to} paused`, a.restart ? 'It was waiting or moving when grab closed. Resume moves it.' : 'Resume moves it.'];
+    case 'moved': return [`Moved to ${a.to || to}`];
+    case 'notMoved': return [a.error || `Not moved to ${to}`];
+    case 'cancelled': return ['The move was cancelled: it stays where it is.'];
+    default: return [];
+  }
+}
+
+// The bar and percent while the Move shows: filling while it copies, as left when paused midway, else
+// whole (the download's, all in). A plain Pause throws a copy away (Resume starts it again), so only a
+// folder partly moved (paused with why, no question) keeps its bar as left.
+function moveBar(a) {
+  if (a.state === 'moving') return a.total > 0 ? progressOf(a.done || 0, a.total, false) : { frac: 0, pct: '' };
+  if (a.state === 'paused' && a.error && !a.ask && a.total > 0 && a.done > 0) return progressOf(a.done, a.total, false);
+  return { frac: 1, pct: '100%' };
+}
+
+// The two slots while the Move shows: Pause and Cancel while it waits or moves, Resume (the question
+// first, when it asks) and Cancel while paused, else Show (where it is now).
+function moveSlots(a) {
+  const cancel = ['cancel', 'Cancel', 'Cancel the move: it stays where it is'];
+  switch (a.state) {
+    case 'ended': return [null, cancel]; // a moment: its Move is about to wait for its turn
+    case 'turn':
+    case 'moving': return [['pause', 'Pause', 'Pause the move'], cancel];
+    case 'paused': return [['resume', 'Resume', a.ask ? 'Choose what happens to the one already there' : 'Move it'], cancel];
+    default: return [['show', 'Show', 'Show in folder'], null];
+  }
+}
+
+// The message row under a download whose When done needs words: why it wasn't moved, the move's
+// question, a folder partly moved. { msg, cls } or null.
+function moveMessage(q) {
+  const a = afterOf(q);
+  if (!a || !a.error) return null;
+  if (notMovedShown(q)) return { msg: a.error, cls: 'm-warn' };
+  if (a.state === 'paused' && q.status === 'done') return { msg: a.error, cls: a.ask ? 'm-note' : 'm-warn' };
+  return null;
+}
+// Whether the row's "Not moved" still holds: on a finished download, or on one still to finish (a
+// failed folder: "It moves once Retry brings them in") only while it still has a folder; after Don't
+// move it promises nothing.
+function notMovedShown(q) {
+  const a = afterOf(q);
+  return !!a && a.state === 'notMoved' && (q.status === 'done' || !!moveToOf(a));
+}
+// What Open said, or a Move's note ("Moved, but 2 other files stayed in …"): a message row of its own.
+const afterNote = (q) => { const a = afterOf(q); return a && typeof a.note === 'string' ? a.note : ''; };
+
+// The rows' head and buttons count these: a Move waiting for its turn or moving, one paused (Resume
+// all resumes those without a question), one Cancel stops, and one with its question.
+const moveBusy = (q) => { const a = moveShown(q); return !!a && MOVE_BUSY.includes(a.state); };
+const movePaused = (q) => { const a = moveShown(q); return !!a && a.state === 'paused'; };
+const moveCancels = (q) => { const a = moveShown(q); return !!a && MOVE_OPEN.includes(a.state); };
+const moveAsks = (q) => movePaused(q) && !!moveShown(q).ask;
+
+// The rows' "When done" submenu (decisions 1, 3 and 5): for the selected downloads that can take it,
+// "When done (4 of 6)" when some are left out (uploads, finished rows). Open and Show in Explorer are
+// checked when on for all of them, a dash when for some: a checked one turns off for all, a dash or an
+// empty one on for all. Move to… asks for one folder (grab's folder picker) and sets it on all; once
+// set it reads "Move to E:\Series" (or "Move to (2 folders)"), checked or a dash, and Don't move clears
+// it. One setAfter per change; the rows show it once the host has it. null: none of them takes it.
+let moveToIds = null; // the rows Move to… picks a folder for (onFolderPicked)
+function whenDoneEntry(qs) {
+  const rows = qs.filter(takesAfter);
+  if (!rows.length) return null;
+  const ids = rows.map((q) => q.id);
+  const set = (what, value) => send({ type: 'setAfter', ids, what, value });
+  const tri = (n) => (n === rows.length ? true : n > 0 ? 'mixed' : false);
+  const on = (k) => tri(rows.filter((q) => afterOf(q) && afterOf(q)[k] === true).length);
+  const open = on('open');
+  const show = on('show');
+  const folders = [...new Set(rows.map((q) => moveToOf(afterOf(q))).filter(Boolean))];
+  const moving = rows.filter((q) => moveToOf(afterOf(q))).length;
+  const sub = [
+    { label: 'Open', check: open, tip: 'Open it in its app once it’s downloaded (a folder in Explorer). A program is never run by itself.',
+      act: () => set('open', open !== true) },
+    { label: folders.length === 1 ? `Move to ${cutMiddle(folders[0], MOVE_LABEL_MAX)}` : folders.length > 1 ? `Move to (${folders.length} folders)` : 'Move to…',
+      fit: folders.length === 1 ? (n) => `Move to ${cutMiddle(folders[0], n)}` : undefined, check: tri(moving), tip: folders.length ? `${folders.join('\n')}\nChoose another folder` : 'Move it to a folder once it’s downloaded',
+      act: () => pickMoveTo(ids, folders.length === 1 ? folders[0] : '', rows[0]) },
+  ];
+  if (moving) sub.push({ label: 'Don’t move', act: () => set('moveTo', null) });
+  sub.push({ label: 'Show in Explorer', check: show, tip: 'Show it in Explorer once it’s downloaded', act: () => set('show', show !== true) });
+  const left = qs.length - rows.length;
+  return { label: left ? `When done (${rows.length} of ${qs.length})` : 'When done', sub,
+    tip: left ? `For the ${rows.length} still to finish: uploads and finished rows are left out` : '' };
+}
+
+// Move to…: the folder picker, starting at the rows' folder when they share one, else where the first
+// of them downloads to; its answer sets it on all of them (onFolderPicked).
+function pickMoveTo(ids, folder, q) {
+  moveToIds = ids;
+  send({ type: 'pickFolder', current: folder || (q && q.dest) || saveToNow(), purpose: 'moveTo' });
+}
+
+// The host's answer to setAfter: the rows show what it holds (in its queue message after it); a
+// refusal, or rows it left out because they finished meanwhile, is said in the Downloads head.
+function onAfterSet(msg) {
+  const left = Array.isArray(msg.left) ? msg.left.length : 0;
+  if (msg.error) dlNote(`When done wasn’t changed: ${msg.error}`);
+  else if (left) dlNote(`When done wasn’t set on ${left === 1 ? '1 download: it has' : `${left} downloads: they have`} finished.`);
+}
+
+// When done's Move found a file or folder of that name in its folder: Replace (a folder's merges: files
+// of the same name are replaced, nothing else in it is touched), Keep both (the new one as "name (2)")
+// or Skip (it stays where it is), answered with resolveExisting {move: true}. A file never replaces a
+// folder, nor a folder a file: Replace is greyed then. `ask` as the host sends it: {count: 1, files:
+// [{name, size, modified, mineSize, mineModified, kind, mineKind, folder}]}.
+function moveExistingDialog(q) {
+  const a = afterOf(q);
+  const f = a && a.ask && Array.isArray(a.ask.files) ? a.ask.files[0] : null;
+  if (!f) return;
+  const when = (sec) => (fmtDate(sec) ? ` · ${esc(fmtDate(sec))}` : '');
+  const kind = f.kind === 'folder' ? 'folder' : 'file';
+  const mine = f.mineKind === 'folder' ? 'folder' : 'file';
+  const where = f.folder || moveToOf(a);
+  const answer = (choice) => send({ type: 'resolveExisting', id: q.id, choice, move: true });
+  const rest = 'Keep both moves it in as “name (2)”. Skip leaves it where it is.';
+  let html;
+  if (kind !== mine) {
+    html = `<p>A ${mine} of that name is already in ${esc(where)}, where this download moves, and this download is a ${kind}.</p>` +
+      `<p class="muted">A ${kind} can’t replace a ${mine}. ${rest}</p>`;
+  } else if (kind === 'folder') {
+    html = `<p>A folder of that name is already in ${esc(where)}, where this download moves.</p>` +
+      `<p class="muted">Replace moves its files into that folder: files of the same name there are replaced, and nothing else ` +
+      `in it is touched. ${rest}</p>`;
+  } else {
+    html = `<p>A file of that name is already in ${esc(where)}, where this download moves:</p>` +
+      `<table class="existing"><tr><th></th><th>Already there</th><th>This download</th></tr><tr><td>${esc(f.name)}</td>` +
+      `<td>${esc(fmtSize(f.mineSize))}${when(f.mineModified)}</td><td>${esc(fmtSize(f.size))}${when(f.modified)}</td></tr></table>` +
+      `<p class="muted">Replace puts this one in its place. ${rest}</p>`;
+  }
+  showModal({
+    title: `“${f.name}” is already there`,
+    html,
+    ok: 'Replace',
+    danger: true,
+    onOk: () => answer('replace'),
+    extra: [{ label: 'Skip', act: () => answer('skip') }, { label: 'Keep both', act: () => answer('both') }],
+  });
+  if (kind !== mine) {
+    const ok = $('#modal-ok');
+    ok.disabled = true;
+    ok.title = `A ${kind} can’t replace a ${mine}`;
+  }
+}
+
 // The two action slots (5.4): [act, label, tooltip] or null, which keeps its place. A finished
 // upload's Show opens Browse where it went. A failed one waiting to be tried again by itself:
-// Retry now and Stop (Cancel stays in its menu and on Delete).
+// Retry now and Stop (Cancel stays in its menu and on Delete). A Move that shows: its own.
 function dlSlots(q) {
+  const a = moveShown(q);
+  if (a) return moveSlots(a);
   const up = isUp(q);
   const cancel = ['cancel', 'Cancel', up ? 'Cancel the upload' : 'Cancel the download'];
   if (q.status === 'failed' && q.retry) {
@@ -5998,7 +6419,7 @@ function dlView(q) {
   if (dl.step >= 3 && UNFINISHED.includes(st)) tip.push(`Priority: ${prioLabel(q.priority)}`); // its column is hidden
   const full = st === 'done' || phase === 'verifying';
   const mark = q.check === 'ok' ? '✓' : q.check === 'warn' ? '⚠︎' : '';
-  return {
+  const v = {
     // Dimmed while it waits to leave under the filter.
     cls: `st-${up && st === 'running' ? 'uploading' : st}${up ? ' up' : ''}${dlMatches(q) ? '' : ' leave'}`,
     grip: true,
@@ -6025,7 +6446,27 @@ function dlView(q) {
     prio: UNFINISHED.includes(st) ? q.priority : '',
     prioTip: 'Bandwidth priority: how running downloads share the speed',
     slots: dlSlots(q),
+    statusCls: '',
   };
+  // When done (AFTER-DOWNLOAD.md section 9): the Move's word, bar and slots on a finished download, the
+  // download's own lines after its own; on any download the line of what it does when done.
+  const line = whenDoneLine(q);
+  const a = moveShown(q);
+  if (a) {
+    v.word = moveWord(a);
+    v.wordCls = a.state === 'notMoved' ? 'warn' : '';
+    v.statusCls = 'wide'; // the words take the count's place
+    v.count = '';
+    v.statusTip = [...moveTip(a), ...tip.slice(1), line].filter(Boolean).join('\n');
+    v.cls = `st-${MOVE_AS[a.state] || 'done'}${dlMatches(q) ? '' : ' leave'}`;
+    Object.assign(v, moveBar(a));
+  } else if (line) {
+    v.statusTip = [...tip, line].join('\n');
+  }
+  // Moved: the folder it is in now (Open, Show and the name's tooltip go there: the host's `local`).
+  const after = afterOf(q);
+  if (after && after.state === 'moved' && after.to) v.dest = `→ ${folderOfPath(after.to)}`;
+  return v;
 }
 
 // A file's status follows its folder's (5.3): queued under a paused folder it is Paused (it read
@@ -6115,6 +6556,8 @@ function msgView(q, r) {
     case 'retry': return { msg: retryText(q.retry), cls: 'm-note' };
     case 'note': return { msg: q.waiting, cls: 'm-note' };
     case 'unreadable': return { msg: q.unreadable, cls: 'm-warn' };
+    case 'after': return moveMessage(q) || { msg: '', cls: 'm-note' };
+    case 'afterNote': return { msg: afterNote(q), cls: 'm-note' };
     default: { // the list of a folder's files on its way
       const st = dl.stores.get(q.id);
       const total = st ? st.total : q.files ? q.files.total : 0;
@@ -6208,9 +6651,10 @@ function paintDlRow(el, r, i) {
   put(el, 'text', view.text, (t) => { c.text.textContent = bidiVisible(t); });
   put(el, 'dest', view.dest, (t) => { c.dest.textContent = bidiVisible(t); });
   put(el, 'nameTip', view.nameTip, (t) => { c.name.title = bidiVisible(t); });
-  put(el, 'word', view.word, (t) => { c.word.textContent = t; });
+  put(el, 'word', view.word, (t) => { c.word.textContent = bidiVisible(t); }); // a Move's word can hold a folder's name
   put(el, 'wordCls', view.wordCls, (v) => { c.word.className = `dl-word ${v}`; });
   put(el, 'statusTip', view.statusTip, (t) => { c.status.title = bidiVisible(t); });
+  put(el, 'statusCls', view.statusCls || '', (v) => { c.status.className = v ? `c-status ${v}` : 'c-status'; });
   put(el, 'count', view.count, (t) => { c.count.textContent = t; });
   put(el, 'mark', view.mark, (t) => { c.mark.textContent = t; });
   put(el, 'markCls', view.markCls, (v) => { c.mark.className = `dl-mark ${v}`; });
@@ -6368,8 +6812,12 @@ const dlFetching = (q) => q.status === 'running' && !PHASE_WORD[q.phase];
 function dlSortValue(q, key) {
   switch (key) {
     case 'name': return asciiLower(q.name);
-    case 'status': return DL_STATUS_RANK[q.status] ?? Object.keys(DL_STATUS_RANK).length;
+    case 'status': {
+      const a = moveShown(q); // a Move sorts as a download of its look: moving with the running ones
+      return DL_STATUS_RANK[a ? MOVE_RANK[a.state] : q.status] ?? Object.keys(DL_STATUS_RANK).length;
+    }
     case 'progress':
+      if (moveShown(q)) return moveBar(moveShown(q)).frac;
       if (q.status === 'done' || (q.status === 'running' && q.phase === 'verifying')) return 1;
       return q.total > 0 ? Math.min(1, q.bytes / q.total) : null;
     case 'size': return q.total > 0 ? q.total : null;
@@ -6885,7 +7333,8 @@ function confirmDelete(ask, started, title, what, ok, go, gone = 'their partly d
 }
 
 function cancelDownloads(qs, ask) {
-  const list = qs.filter((q) => UNFINISHED.includes(q.status));
+  // And a When done Move waiting, moving or paused on a finished download: it stops, the download stays.
+  const list = qs.filter((q) => UNFINISHED.includes(q.status) || moveCancels(q));
   if (!list.length) return;
   const one = list.length === 1;
   const ups = list.filter(isUp).length;
@@ -6939,29 +7388,41 @@ function deleteSelection() {
   if (rows.length) cancelDownloads(rows.map((r) => dl.byId.get(r.id)).filter(Boolean), true);
 }
 
-// Downloads: pause, resume or retry, cancel, priority, the moves (one waiting download), show it,
-// copy its path or its error. With several selected, each entry acts on the ones it applies to.
+// Downloads: pause, resume or retry, cancel, When done, priority, the moves (one waiting download),
+// show it, copy its path or its error. With several selected, each entry acts on the ones it applies
+// to. Pause, Resume and Cancel act on a When done Move too, where it shows (AFTER-DOWNLOAD.md section 9).
 function downloadsMenu(qs) {
   const n = qs.length;
   const one = n === 1 ? qs[0] : null;
   const counted = (label, list) => (n > 1 ? `${label} ${list.length}` : label);
   const items = [];
-  const pausing = qs.filter((q) => q.status === 'queued' || q.status === 'running');
+  const pausing = qs.filter((q) => q.status === 'queued' || q.status === 'running' || moveBusy(q));
   // Several: those without the question about files already there (its own Resume asks it).
-  const resuming = one ? qs.filter((q) => q.status === 'paused') : qs.filter((q) => q.status === 'paused' && !q.ask);
+  const asks = (q) => !!q.ask || moveAsks(q);
+  const resuming = qs.filter((q) => (q.status === 'paused' || movePaused(q)) && (one || !asks(q)));
   const retrying = qs.filter((q) => q.status === 'failed' || q.status === 'cancelled');
   const cancelling = qs.filter((q) => UNFINISHED.includes(q.status));
+  const stopping = qs.filter((q) => UNFINISHED.includes(q.status) || moveCancels(q));
+  // One finished download's Move: its entries say what they act on.
+  const move = !!one && !!moveShown(one);
   // One finished download opens (chunk H): a file in its app, a folder in Explorer.
   if (one && dlOpenKind({ kind: 'dl', id: one.id })) {
     items.push({ label: one.mode === 'folder' ? 'Open folder' : 'Open', key: 'Ctrl+Enter', act: () => dlOpen({ kind: 'dl', id: one.id }) }, '-');
   }
-  if (pausing.length) items.push({ label: counted('Pause', pausing), act: () => pausing.forEach((q) => send({ type: 'pauseItem', id: q.id })) });
-  if (resuming.length) items.push({ label: counted('Resume', resuming), act: () => resuming.forEach(resumeItem) });
+  if (pausing.length) {
+    items.push({ label: move ? 'Pause move' : counted('Pause', pausing), act: () => pausing.forEach((q) => send({ type: 'pauseItem', id: q.id })) });
+  }
+  if (resuming.length) items.push({ label: move ? 'Resume move' : counted('Resume', resuming), act: () => resuming.forEach(resumeItem) });
   if (retrying.length) {
     items.push({ label: one ? (one.status === 'failed' && one.bytes > 0 ? 'Resume' : 'Retry') : `Retry ${retrying.length}`,
       act: () => retrying.forEach((q) => send({ type: 'retryItem', id: q.id })) });
   }
-  if (cancelling.length) items.push({ label: counted('Cancel', cancelling), key: 'Delete', act: () => cancelDownloads(cancelling, n > 1) });
+  if (stopping.length) {
+    items.push({ label: move ? 'Cancel move' : counted('Cancel', stopping), key: 'Delete', act: () => cancelDownloads(stopping, n > 1) });
+  }
+  // When done (AFTER-DOWNLOAD.md section 9): Open, Move to…, Show in Explorer, for those still to finish.
+  const whenDone = whenDoneEntry(qs);
+  if (whenDone) items.push('-', whenDone);
   if (cancelling.length) {
     items.push('-', { heading: 'Priority' });
     for (const [p, label] of PRIORITIES) {
@@ -7449,23 +7910,32 @@ function renderQueue() {
   const running = count('running');
   const queued = count('queued');
   const paused = count('paused');
+  // When done's Moves (AFTER-DOWNLOAD.md section 9): waiting for their turn or moving, as the tray
+  // counts them; paused (Resume all resumes those without a question).
+  const moving = state.queue.filter(moveBusy).length;
+  const movesPaused = state.queue.filter(movePaused).length;
+  const moveHeld = state.queue.filter((q) => movePaused(q) && !moveAsks(q)).length;
   // The title stays "Downloads"; running uploads have their own count (UPLOADS.md decision 2).
   const parts = [];
   if (running - uploading) parts.push(`${running - uploading} running`);
   if (queued) parts.push(`${queued} queued`);
   if (paused) parts.push(`${paused} paused`);
   if (uploading) parts.push(`${uploading} uploading`);
+  if (moving) parts.push(`${moving} moving`);
+  if (movesPaused) parts.push(`${movesPaused} ${movesPaused === 1 ? 'move' : 'moves'} paused`);
   const summary = parts.join(' · ');
   if ($('#dl-summary').textContent !== summary) $('#dl-summary').textContent = summary; // announced when it changes
   $('#downloads .title').title = summary; // a narrow panel shows it only here
-  // Pause all while anything runs or waits; otherwise Resume all for paused ones.
+  // Pause all while anything runs or waits (a Move too); otherwise Resume all for paused ones.
   const pauseAll = $('#pause-all');
-  const resuming = running + queued === 0 && paused > 0;
+  const active = running + queued + moving;
+  const resuming = active === 0 && paused + moveHeld > 0;
   pauseAll.textContent = resuming ? 'Resume all' : 'Pause all';
   pauseAll.dataset.act = resuming ? 'resumeAll' : 'pauseAll';
-  pauseAll.disabled = running + queued + paused === 0;
-  $('#cancel-all').disabled = running + queued + paused + count('failed') === 0;
-  $('#clear-finished').disabled = !state.queue.some((q) => ['done', 'failed', 'cancelled'].includes(q.status));
+  pauseAll.disabled = active + paused + moveHeld === 0;
+  $('#cancel-all').disabled = running + queued + paused + count('failed') + state.queue.filter(moveCancels).length === 0;
+  // A finished row whose Move waits, moves or is paused stays: Clear finished leaves it.
+  $('#clear-finished').disabled = !state.queue.some((q) => ['done', 'failed', 'cancelled'].includes(q.status) && !moveCancels(q));
   $('#dl-go').disabled = running === 0;
   renderParallel();
   renderTotalSpeed();
@@ -7615,7 +8085,8 @@ function renderWhenDoneCountdown() {
   $('#wd-now').textContent = WHEN_DONE_NOW[c.action];
   if (!overlay.hidden) return;
   // A menu open under it goes; the focus comes back where it was (in an open dialog, say).
-  wd.back = $('#menu').contains(document.activeElement) ? menuReturn : document.activeElement;
+  const a = document.activeElement;
+  wd.back = a instanceof Element && a.closest('#menu, #submenu') ? menuReturn : a;
   closeMenu();
   overlay.hidden = false;
   $('#wd-cancel').focus({ preventScroll: true });
@@ -8284,7 +8755,8 @@ function cancelAll() {
     title: ups ? 'Cancel all downloads and uploads?' : 'Cancel all downloads?',
     html: `<p>Every running, queued and paused ${ups ? 'download and upload' : 'download'} stops, and their partly ` +
       `downloaded files are deleted${ups ? ' (what uploads sent but didn’t finish is removed from the server)' : ''}. ` +
-      `Finished ${ups ? 'ones' : 'downloads'} are kept.</p>`,
+      `Finished ${ups ? 'ones' : 'downloads'} are kept.` +
+      `${state.queue.some(moveCancels) ? ' Moves still to come stop too: those downloads stay where they are.' : ''}</p>`,
     ok: 'Cancel all',
     danger: true,
     cancel: ups ? 'Keep going' : 'Keep downloading',
@@ -10428,6 +10900,7 @@ function showModal({ title, html, ok, cancel = 'Cancel', danger = false, onOk, o
   const okBtn = $('#modal-ok');
   okBtn.textContent = ok;
   okBtn.disabled = false; // the upload dialog's waits for its checks (onUploadCheck)
+  okBtn.removeAttribute('title'); // a greyed Replace's reason (moveExistingDialog)
   okBtn.classList.toggle('danger', danger);
   // More choices, between Cancel and OK: each closes the dialog and acts.
   document.querySelectorAll('#modal .modal-extra').forEach((b) => b.remove());
@@ -10611,6 +11084,7 @@ if (webview) {
       case 'updateChecked': onUpdateChecked(msg); break;
       case 'limit': onLimit(msg); break;
       case 'whenDone': onWhenDone(msg); break;
+      case 'afterSet': onAfterSet(msg); break;
       case 'error':
         if (state.flash) state.flash.until = 0; // "Starting …" is over
         showBanner(msg.message);

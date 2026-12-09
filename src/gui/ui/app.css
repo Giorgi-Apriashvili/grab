@@ -1048,6 +1048,8 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
 .dl-word.muted { color: var(--muted); }
 .dl-word.bad { color: var(--danger); }
 .dl-count { flex: none; width: 74px; overflow: hidden; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+/* A When done Move's words take the count's place too ("Moved to E:\Series"). */
+.c-status.wide .dl-count { display: none; }
 .dl-mark { flex: none; width: 16px; text-align: center; }
 .dl-mark.ok { color: var(--ok); }
 .dl-mark.warn { color: var(--warn); }
@@ -1429,6 +1431,12 @@ html.dl-dragging, html.dl-dragging * { cursor: grabbing !important; }
   outline: none;
 }
 .menu button:focus { background: var(--hover); } /* one shaded entry: the focus follows the pointer (app.js) */
+/* Not the pointer itself: an entry that appears under a resting pointer, or one the keys left, is plain. */
+.menu button:hover:not(:disabled):not(:focus):not(.open) { background: none; }
+/* An entry whose submenu is open stays shaded beside it; the submenu sits over its menu. */
+.menu button.open { background: var(--hover); }
+.menu .sub-arrow { flex: none; margin-left: 12px; color: var(--muted); }
+.menu.submenu { z-index: 41; }
 .menu .check { flex: none; width: 16px; text-align: center; color: var(--accent); }
 .menu .text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .menu .key { flex: none; margin-left: 16px; color: var(--muted); font-size: 12px; }

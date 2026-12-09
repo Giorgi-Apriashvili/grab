@@ -2619,6 +2619,8 @@ void App::pick_folder(std::wstring current, std::string purpose, std::string_vie
     // download only ("thisTime", SAVETO.md 3.6), as Download to… is.
     std::wstring title = purpose == "downloadTo" || purpose == "thisTime" ? L"Download to" : L"Save downloads to";
     if (purpose == "saveToRule" || purpose == "saveToTarget") title = util::to_wide(saveto::picker_title(folder));
+    // When done's Move to... for the rows it was chosen for (AFTER-DOWNLOAD.md section 9).
+    if (purpose == "moveTo") title = L"When done, move to";
     const auto picked = pick_paths(title, true, false, start);
     if (picked.empty()) return;
     Value v = Value::make_object();

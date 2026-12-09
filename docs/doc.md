@@ -15,6 +15,7 @@ This is grab's full documentation; [README.md](../README.md) is the short introd
   - [Quick access](#quick-access)
   - [Save-to rules](#save-to-rules)
   - [Changing files on the server](#changing-files-on-the-server)
+  - [When done](#when-done)
   - [When the queue ends](#when-the-queue-ends)
   - [Settings](#settings)
 - [Configure](#configure)
@@ -529,10 +530,12 @@ them.
   - **On a pin** in Quick access: Open, Rename…, Move up, Move down, Copy path, Unpin from Quick
     access and Unpin all on *server*… (see [Quick access](#quick-access)).
   - **On a download:** Open (a finished file download: the file in its app) or Open folder (a
-    finished folder download: its folder in Explorer), Pause, Resume or Retry, Cancel, Priority,
+    finished folder download: its folder in Explorer), Pause, Resume or Retry, Cancel, When done ▸
+    (Open, Move to…, Show in Explorer; downloads still to finish, see [When done](#when-done)), Priority,
     Set all files to High / Normal / Low (a listed folder: its unfinished files' own priority),
     Move up, Move down, Move to top and Move to bottom (waiting downloads, in the queue order),
-    Show in folder, Copy path (where it lands on this PC) and Copy error (failed ones). A file
+    Show in folder, Copy path (where it lands on this PC) and Copy error (failed ones); on a
+    finished download whose move waits, runs or is paused: Pause move, Resume move, Cancel move. A file
     inside a folder download has Open (once it is done), Pause, Resume, Retry (failed ones), Skip,
     Priority (unfinished ones), Show in folder, Copy path (where it lands, under the name grab
     saved it as) and Copy error. With several selected, each entry acts on those it applies to,
@@ -601,6 +604,8 @@ them.
   - **What needs you** gets a line of its own under the download: a failure's error, the question
     about files already there, the free-space pause, folders the server wouldn't list. Its tooltip
     holds the whole text, and Copy error is in the download's menu.
+  - **When done** in the menu of a download still to finish opens it, moves it to a folder or shows
+    it in Explorer once it is done; see [When done](#when-done).
   - Click a row to select it, Ctrl+click to add one, Shift+click for a range: downloads, or files
     of one folder. The right-click menu and Delete act on the selection: Delete cancels downloads
     or skips files. The rows are one Tab stop: a row's buttons and priority don't keep the
@@ -662,7 +667,8 @@ them.
   - **Show** (All, Unfinished, Failed, Downloads, Uploads) in the Downloads bar picks what the
     table lists, for this window: Unfinished leaves out what is done, skipped or cancelled, Failed
     shows failed downloads and failed files with their folders, Downloads and Uploads one
-    direction. A row that no longer belongs dims and goes
+    direction. A finished download whose move is still to come counts as unfinished, and one that
+    wasn't moved shows under Failed (see [When done](#when-done)). A row that no longer belongs dims and goes
     within a second, never while the pointer is over the table. **Go to running** scrolls to the
     next file downloading now (again: the one after it), opening a folded folder that runs.
   - In a narrow window ETA hides first, then Speed, then Priority (still in the menu and the
@@ -1447,6 +1453,69 @@ choose so.
 - **Not supported:** copies and moves between servers (not yet), moves onto another file system
   of the server, undoing a change (there is no Ctrl+Z), changing permissions or owners, making
   links, and changes from the command line (no `grab rm` or `grab mv`).
+
+### When done
+
+Each download can do something of its own once it is done: open, move to a folder, or show itself in
+Explorer. It is chosen in the download's right-click menu while it is still to finish; each
+download keeps its own choice (there is no default for new downloads, and the grab command has no
+When done).
+
+- **Choosing:** right-click a download that is queued, running, paused or failed and point at **When
+  done ▸**: **Open**, **Move to…** and **Show in Explorer**, each checked while it is on. Uploads and
+  finished downloads don't have it (a finished one has Open and Show in folder already). From the
+  keyboard: Shift+F10 or the menu key, ↓ to When done, → or Enter to open it, ↓ and ↑ to an item,
+  Enter or Space to choose it, ← or Esc to go back.
+- **Several at once:** with several rows selected, When done acts on those that can take it, and
+  says how many when some are left out ("When done (4 of 6)"). An item is checked when it is on for
+  all of them and shows a dash when it is on for some; choosing a checked one turns it off for all of
+  them, a dash or an empty one turns it on for all.
+- **Move to…** opens the folder picker ("When done, move to") and sets that folder for all of them.
+  Once set, the item reads "Move to E:\Series" ("Move to (2 folders)" when they differ); choosing it
+  again picks another folder, and **Don't move** clears it. grab doesn't create the folder: one that
+  isn't there when the download is done leaves it where it is ("Not moved: E:\Series isn't there.").
+- **The row's tooltip** (over its Status) says what it will do: "When done: move to E:\Series, open,
+  show in Explorer".
+- **The order, once the download is done:** Verify (while it is on, see [Settings](#settings)), then
+  Move, then Open and Show, on where the download ended up. A download that fails or is cancelled
+  does none of them. A folder that fails because of some of its files opens and shows what it has
+  (once no retry by itself waits for it), but moves only once Retry brings the rest in; after Don't
+  move it no longer says it will.
+- **What moves:** the download itself: the file, or a folder download's folder. A save-to rule's own
+  folder, which other downloads share, never moves, and one that another download still writes into
+  stays ("Not moved: another download still goes into it.").
+  - On the same drive the move is a rename, at once.
+  - To another drive it is a copy: the row says "Moving 45%", and the original is removed only once
+    the copy is complete and its size checked. The copy needs its size plus 64 MiB free there;
+    without it, "Not moved: …", and everything stays where it was. One move runs at a time; the
+    others say "Waiting to move".
+  - Afterwards the row says "Moved to E:\Series", the folder under its name is the new one, and its
+    Open, Show in folder and Copy path go to the new place.
+- **A file or folder of that name already there:** the move waits, "Move paused", with the words under
+  the row ("film.mkv is already in E:\Series. Resume to choose: replace it, keep both, or skip.").
+  Resume asks: **Replace** puts it in place of the one there (a folder's files go into that folder,
+  replacing files of the same name and leaving everything else in it); **Keep both** moves it in as
+  "name (2)"; **Skip** leaves it where it is. A file never replaces a folder, nor a folder a file:
+  Replace is greyed then. The question doesn't hold the queue's end, as a download's doesn't.
+- **Not moved:** a folder that isn't there, a full drive, Skip, or a copy that failed leave the
+  download where it was: the row says "Not moved", with why under it, and Open and Show still run
+  there. The Failed filter shows it.
+- **Pause, Resume and Cancel** act on a move as on a download: the row's buttons, its menu (Pause
+  move, Resume move, Cancel move), and Pause all, Resume all and Cancel all (its question says moves
+  stop too). Pause stops a copy and removes what it had copied, so the bar shows the whole
+  download again; Resume moves it from the start. Cancel stops it for good: the download stays
+  where it was, "Done · not moved", and nothing more runs. Clear finished leaves a row whose move
+  waits, runs or is paused.
+- **grab closing:** a move still waiting or running comes back "Move paused" at the next start, and
+  Resume moves it; after an update's restart it goes on by itself.
+- **Programs never run by themselves:** Open on a program, a script or an installer (as under "A
+  program asks first" above) doesn't happen: "Not opened: it's a program. Open it from the row.",
+  under the row. A folder opens in Explorer.
+- The "Downloaded" notification says where it went ("Downloaded and moved", "Moved to E:\Series"),
+  or why it wasn't moved. While a download is being moved, the queue isn't over (see [When the queue
+  ends](#when-the-queue-ends)) and the PC is kept awake.
+- grab.log has `when done` lines: the move (from, to, done or why not), open and show (see
+  [Logging](#logging)).
 
 ### When the queue ends
 
@@ -3271,8 +3340,9 @@ write it, into the same file.
   an act, waking up, why one wasn't done); servers added (with how they log in: password, ssh-agent,
   key file, key in grab's store), edited, removed, trusted and tested; and update checks with what
   they found. The window adds servers made default, its changes to files on servers (rename, move,
-  copy, delete, new folder) and their results, file list refreshes, and the changes to grab.conf's
-  `[grab]` made in Settings.
+  copy, delete, new folder) and their results, a download's When done (`when done` lines: its move,
+  from where to where and how it ended, and its open and show), file list refreshes, and the
+  changes to grab.conf's `[grab]` made in Settings.
 - **Never written:** passwords, passphrases, proxy passwords and keys, or anything from grab's
   password store; nothing can turn that on. Searches aren't logged at all, nor are the window's own
   settings (Appearance, Checksums, Files at once, Sleep, the update check, folders and formats,
