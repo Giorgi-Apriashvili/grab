@@ -415,7 +415,7 @@ private:
                read_only_as == sftp::Code::permission_denied ? "Permission denied" : "Failure");
     }
     // Where a path leads through links (a few levels; a loop stays on the link).
-    std::string resolve(std::string path) const {
+    [[nodiscard]] std::string resolve(std::string path) const {
         for (int i = 0; i < 8 && st().links.contains(path); ++i) {
             const std::string& to = st().links.at(path);
             const std::string folder = parent_of(path);
@@ -696,7 +696,8 @@ private:
             if (on_read) on_read(h.path, len);
             if (!h.readable) return status(id, 2, "No such file"); // read(2) of a file opened for writing: EBADF
             if (off >= content.size()) return status(id, 1, "EOF");
-            std::size_t n = std::min<std::uint64_t>({len, max_data, content.size() - off});
+            const auto n = static_cast<std::size_t>(
+                std::min<std::uint64_t>({len, max_data, content.size() - off}));
             std::string b;
             str(b, std::string_view(content).substr(off, n));
             return reply(103, id, b);
