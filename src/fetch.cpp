@@ -489,6 +489,11 @@ int Connections::budget(const std::string& server) {
     return pool(server).budget();
 }
 
+int Connections::in_use(const std::string& server) {
+    std::scoped_lock lock(mutex_);
+    return pool(server).total_active();
+}
+
 int Connections::new_id() { return --next_id_; }
 
 Listing::Listing(Connections& connections, std::string server, std::stop_token stop, int at_most)

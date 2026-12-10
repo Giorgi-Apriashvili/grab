@@ -4,9 +4,11 @@
 #include "fake_pool.hpp"
 #include "fake_sftp.hpp"
 #include "fetch.hpp"
+#include "log.hpp"
 #include "play_stream.hpp"
 #include "sftp.hpp"
 #include "ssh_pool.hpp"
+#include "util.hpp"
 
 #include <winsock2.h> // IWYU pragma: keep (the socket API)
 
@@ -16,8 +18,11 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <expected>
+#include <filesystem>
 #include <format>
 #include <map>
 #include <memory>
@@ -26,6 +31,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -215,6 +221,51 @@ Seek seek(const Url& u, const std::string& content, std::uint64_t at, std::uint6
     out.right = body != std::string::npos && in.size() - body >= n && in.substr(body, n) == content.substr(at, n);
     return out;
 }
+
+// A folder of the test's own in the runner's scratch TEMP (test_main.cpp, run_shards.ps1), removed
+// afterwards.
+struct Scratch {
+    std::filesystem::path path;
+    explicit Scratch(std::string_view name) : path(std::filesystem::temp_directory_path() / "grab-tests-play" / name) {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::create_directories(path);
+    }
+    ~Scratch() {
+        try {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        } catch (...) { // only std::bad_alloc, which a destructor must not throw
+            std::fputs("grab_tests: a temp folder was left behind\n", stderr);
+        }
+    }
+    Scratch(const Scratch&) = delete;
+    Scratch& operator=(const Scratch&) = delete;
+};
+
+// grab's log on while it lives (log.hpp), into a file in `dir`.
+struct LogOn {
+    std::filesystem::path file;
+    std::filesystem::path conf;
+    explicit LogOn(const std::filesystem::path& dir) : file(dir / "grab.log"), conf(dir / "grab.conf") {
+        log::configure(log::Settings{.on = true, .file = file, .keep = 1}, conf);
+    }
+    ~LogOn() { log::configure(log::Settings{}, conf); }
+    LogOn(const LogOn&) = delete;
+    LogOn& operator=(const LogOn&) = delete;
+    // Its Play lines ("<time>\tgui 4812\tplay\t...").
+    [[nodiscard]] std::vector<std::string> play_lines() const {
+        std::vector<std::string> out;
+        const std::string all = util::read_file(file).value_or("");
+        for (std::size_t at = 0; at < all.size();) {
+            const auto nl = all.find('\n', at);
+            std::string line = all.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+            if (line.contains("\tplay\t")) out.push_back(std::move(line));
+            at = nl == std::string::npos ? all.size() : nl + 1;
+        }
+        return out;
+    }
+};
 
 } // namespace
 
@@ -479,6 +530,8 @@ TEST_CASE("play: the local server refuses a wrong token, a wrong Host, other met
     play::Server::Options o;
     o.head_within = 400ms;
     o.max_clients = 3;
+    o.capped_lines_every = 1s;
+    const Scratch dir("refuses");
     Played t(3 * mib, o);
     const auto address = t.start(t.file());
     REQUIRE(address);
@@ -511,7 +564,10 @@ TEST_CASE("play: the local server refuses a wrong token, a wrong Host, other met
         CHECK(std::chrono::steady_clock::now() - t0 < 5s);
     }
     {
-        // Three requests taking their time hold every place: a fourth is closed at once.
+        // Three requests taking their time hold every place: a fourth is closed at once, which
+        // grab.log says; a fifth right after it too, in a line of its own once capped_lines_every
+        // has passed, though no later request is closed.
+        const LogOn log(dir.path);
         Socket a(u->port);
         Socket b(u->port);
         Socket c(u->port);
@@ -520,6 +576,14 @@ TEST_CASE("play: the local server refuses a wrong token, a wrong Host, other met
         const auto t0 = std::chrono::steady_clock::now();
         CHECK(d.rest().empty());
         CHECK(std::chrono::steady_clock::now() - t0 < 300ms);
+        CHECK(within(2s, [&] { return !log.play_lines().empty(); }));
+        Socket e(u ? u->port : 0);
+        CHECK(e.rest().empty());
+        CHECK(within(4s, [&] { return log.play_lines().size() >= 2; }));
+        const auto lines = log.play_lines();
+        REQUIRE(lines.size() == 2);
+        CHECK(lines[0].ends_with("\tplay\t\t\t\tturned away 1 request: 3 open already, the most at once"));
+        CHECK(lines[1].ends_with("\tplay\t\t\t\tturned away 1 request: 3 open already, the most at once"));
     }
     std::this_thread::sleep_for(300ms); // their requests end as they close
     CHECK(ask(*u, "Range: bytes=0-9\r\n").body == t.content.substr(0, 10)); // the places came back
@@ -1203,6 +1267,8 @@ TEST_CASE("play: an idle stream gives its connections back to a download that ho
 TEST_CASE("play: kept idle connections get keepalives; one whose link failed is dropped, and the next request logs in again") {
     play::Server::Options o;
     o.keepalive = 200ms;
+    const Scratch dir("keepalive");
+    const LogOn log(dir.path);
     Played t(40 * mib, o, 4);
     // The stream's 2 connections both log in during its warm part: no READ is answered before
     // (on a busy machine one connection read it all before the others' threads ran, so they never
@@ -1221,11 +1287,18 @@ TEST_CASE("play: kept idle connections get keepalives; one whose link failed is 
     CHECK(t.server.value().stats().seats == 2); // the seats stay
     CHECK(ask(*u, "Range: bytes=30000000-30999999\r\n").body == t.content.substr(30000000, 1000000));
     CHECK(t.fake.logins.load() > logins);
+    // One line in grab.log for the pause, not one for each connection.
+    const auto lines = log.play_lines();
+    INFO(util::join(lines, "\n"));
+    REQUIRE(lines.size() == 1);
+    CHECK(lines[0].contains("\tplay\tMain\ta.mp4\t\ta connection kept through a pause was gone (its keepalive failed)\t"));
 }
 
 TEST_CASE("play: kept connections the server closed during a pause are replaced, and the request after it is served") {
     play::Server::Options o;
     o.rested_after = 300ms;
+    const Scratch dir("rested");
+    const LogOn log(dir.path);
     Played t(40 * mib, o, 4);
     // The stream's 4 connections all 4 log in during its warm part: no READ is answered before
     // (on a busy machine one connection read it all before the others' threads ran, so they never
@@ -1243,6 +1316,21 @@ TEST_CASE("play: kept connections the server closed during a pause are replaced,
     // Four breaks in a row, none of them counting: each connection is replaced.
     CHECK(ask(*u, "Range: bytes=30000000-30999999\r\n").body == t.content.substr(30000000, 1000000));
     CHECK(t.fake.logins.load() > logins);
+    // One line in grab.log for the pause, not one for each connection (a lane may be writing it).
+    // A connection that never had a reply before the pause isn't counted as kept through it: its
+    // break is a line of its own ("lost a connection").
+    auto pause_lines = [&] {
+        std::vector<std::string> out;
+        for (auto& line : log.play_lines()) {
+            if (line.contains(" MiB\ta connection kept through a pause was gone: ")) out.push_back(std::move(line));
+        }
+        return out;
+    };
+    CHECK(within(2s, [&] { return !pause_lines().empty(); }));
+    const auto lines = pause_lines();
+    INFO(util::join(log.play_lines(), "\n"));
+    REQUIRE(lines.size() == 1);
+    CHECK(lines[0].contains("\tplay\tMain\ta.mp4\tat "));
 }
 
 TEST_CASE("play: while a stream warms up or a request waits for bytes, the server's downloads keep Play's depth; then their own again") {
@@ -1268,4 +1356,103 @@ TEST_CASE("play: while a stream warms up or a request waits for bytes, the serve
     player.join();
     CHECK(r.body == t.content.substr(40000000, 10000000));
     CHECK(within(fetch::urgent_hold + 2s, [&] { return t.connections.read_depth("Main", fetch::grab_depth) == fetch::grab_depth; }));
+}
+
+TEST_CASE("play: grab.log says why a request ended early and how its connections stood, and when a first byte came late; nothing for requests that went well") {
+    const Scratch dir("log");
+    const LogOn log(dir.path);
+    play::Server::Options o;
+    o.release_after = 200ms;
+    o.free_after = 60s;
+    o.housekeeping = 50ms;
+    o.stalled_after = 3s; // as the 30 s
+    o.slow_first_byte = 300ms;
+    Played t(40 * mib, o, 1);
+    const auto address = t.start(t.file(2));
+    REQUIRE_MESSAGE(address, address.error());
+    const Url u = url_of(*address).value_or(Url{});
+    REQUIRE(u.port != 0);
+    CHECK(ask(u, "Range: bytes=0-99\r\n").body == t.content.substr(0, 100)); // from the cache, at once
+    CHECK(log.play_lines().empty());
+    // Another user of the server that never steps aside (a walk's seat) takes the only seat once
+    // the stream's connections went back.
+    const int walk = t.connections.new_id();
+    t.connections.join("Main", walk, 4);
+    std::atomic<bool> held{false};
+    std::jthread holding([&](const std::stop_token& stop) { held = t.connections.acquire("Main", walk, stop, false); });
+    REQUIRE(within(10s, [&] { return held.load() && t.server.value().stats().seats == 0; }));
+    // A far request: the stream's connections wait for a seat, no byte comes, and the request ends
+    // after stalled_after with a line saying so.
+    const auto stalled = ask(u, std::format("Range: bytes={}-{}\r\n", 20 * mib, 21 * mib - 1));
+    CHECK(stalled.status == 206);
+    CHECK(stalled.body.empty());
+    CHECK(within(2s, [&] { return !log.play_lines().empty(); })); // a lane may be writing it still
+    auto lines = log.play_lines();
+    REQUIRE(lines.size() == 1);
+    CHECK(lines[0].contains("\tplay\tMain\ta.mp4\t20.0-21.0 MiB\tended early at 20.0 MiB before its first byte: no bytes for 3 s\t"));
+    CHECK(lines[0].contains("waiting their turn"));
+    CHECK(lines[0].contains(" · Main: 1 of 1 in use, none Play's"));
+    // Its first byte late: it can't come before the walk gives its seat back, which it does once the
+    // request has waited well past slow_first_byte.
+    Response late;
+    std::jthread player([&] { late = ask(u, std::format("Range: bytes={}-{}\r\n", 30 * mib, 31 * mib - 1)); });
+    CHECK(within(5s, [&] { return t.server.value().stats().clients == 1; }));
+    const auto asked = std::chrono::steady_clock::now();
+    CHECK(within(5s, [&] { return std::chrono::steady_clock::now() - asked > o.slow_first_byte + 1500ms && t.connections.full("Main"); }));
+    t.connections.release("Main", walk);
+    t.connections.leave("Main", walk);
+    player.join();
+    CHECK(late.body == t.content.substr(30 * mib, mib));
+    // The lines with `text` (a lane may be writing one as the request ends: waited for, not read
+    // at once). Another may come between them on a busy runner (a later wait past 300 ms).
+    auto with = [&](std::string_view text) {
+        return std::ranges::count_if(log.play_lines(), [&](const std::string& line) { return line.contains(text); });
+    };
+    CHECK(within(2s, [&] { return with("\tfirst byte after ") == 1; }));
+    // Past the end, as a player asks of a file that grew on the server since Play began.
+    CHECK(ask(u, std::format("Range: bytes={}-\r\n", 40 * mib + 1)).status == 416);
+    CHECK(within(2s, [&] { return with("\tasked past the end\t") == 1; }));
+    lines = log.play_lines();
+    INFO(util::join(lines, "\n"));
+    REQUIRE(lines.size() >= 3);
+    CHECK(lines[1].contains("\tplay\tMain\ta.mp4\t30.0-31.0 MiB\tfirst byte after "));
+    CHECK(lines[1].contains("waiting their turn"));
+    CHECK(lines.back().ends_with(
+        std::format("\tplay\tMain\ta.mp4\tbytes={}-\tasked past the end\tthe file had 40.0 MiB when Play began", 40 * mib + 1)));
+    for (const auto& line : lines) CHECK_FALSE(line.contains(u.token)); // never the address's token
+}
+
+TEST_CASE("play: grab.log says when a request waited long for its bytes after its first, once a request") {
+    const Scratch dir("log-wait");
+    const LogOn log(dir.path);
+    play::Server::Options o;
+    o.housekeeping = 50ms;
+    o.slow_first_byte = 300ms;
+    Played t(40 * mib, o, 1);
+    auto f = t.file(1);
+    f.ahead = mib;
+    const auto address = t.start(f);
+    REQUIRE_MESSAGE(address, address.error());
+    const Url u = url_of(*address).value_or(Url{});
+    REQUIRE(u.port != 0);
+    // The warm part in, nothing on its way: the start and the last 4 MiB in memory.
+    CHECK(within(5s, [&] {
+        const auto st = t.srv().stats();
+        return st.connected == 1 && st.idle == 1;
+    }));
+    const std::uint64_t head_end = t.srv().stats().cached - 4 * mib;
+    REQUIRE(head_end > mib);
+    // From then on each read waits 1 s: a request starting in memory gets its first byte at once,
+    // then waits for the rest.
+    t.fake.slow_from_now = 1000;
+    const auto r = ask(u, std::format("Range: bytes={}-{}\r\n", head_end - mib, head_end + (16 << 10) - 1));
+    CHECK(r.body == t.content.substr(head_end - mib, mib + (16 << 10)));
+    CHECK(within(2s, [&] { return !log.play_lines().empty(); }));
+    const auto lines = log.play_lines();
+    INFO(util::join(lines, "\n"));
+    REQUIRE(lines.size() == 1);
+    CHECK(lines[0].contains("\tplay\tMain\ta.mp4\t"));
+    CHECK(lines[0].contains("\twaited "));
+    CHECK(lines[0].contains(" s for bytes at "));
+    CHECK(lines[0].contains(" s: Play's connections: "));
 }

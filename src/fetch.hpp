@@ -254,6 +254,8 @@ public:
     [[nodiscard]] bool busy(const std::string& server);
     [[nodiscard]] int active(const std::string& server, int id);
     [[nodiscard]] int budget(const std::string& server);
+    // The server's connections in use now, by every user.
+    [[nodiscard]] int in_use(const std::string& server);
     // `id`'s fair part of the server's budget now.
     [[nodiscard]] int share(const std::string& server, int id);
     // A pool id of its own for a short user (a listing): negative, so never a download's.

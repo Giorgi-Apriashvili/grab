@@ -234,6 +234,13 @@ struct Options {
     std::chrono::milliseconds start_within{60'000};  // the player starts by then while bytes come
     std::chrono::milliseconds stalled_after{30'000}; // no bytes this long: the start (or a request) fails
     std::chrono::milliseconds housekeeping{1'000};
+    // A request's first byte (or a Play's seat) later than this is a line in grab.log, with the
+    // connections' state as it waited. Play logs only what goes wrong (log.hpp): a request ended
+    // early and why, a connection lost or not logged in, a stream's reads stopped, a request closed
+    // at max_clients, a file shorter than its size; never the address's token.
+    std::chrono::milliseconds slow_first_byte{5'000};
+    // Requests closed at max_clients: a line at most this often, with how many.
+    std::chrono::milliseconds capped_lines_every{5'000};
 };
 
 class Server {
@@ -303,6 +310,9 @@ private:
     void housekeep(const std::stop_token& stop);
     void forget_old(); // under mutex_
     void kick();       // the keeper looks now
+    // Requests closed at max_clients that a line may say now (under mutex_), and that line (not).
+    int take_capped(std::chrono::steady_clock::time_point now);
+    void say_capped(int capped) const;
 
     fetch::Connections& connections_;
     Options options_;
@@ -319,6 +329,11 @@ private:
         std::jthread thread;
     };
     std::list<Client> clients_; // under mutex_
+    // Requests closed at max_clients since the last line said so, and when that was (under mutex_):
+    // a line at most every Options::capped_lines_every, however many a player opens; housekeep
+    // says the rest.
+    int capped_ = 0;
+    std::chrono::steady_clock::time_point capped_said_{};
     std::condition_variable_any changed_;
     bool kicked_ = false;
     std::atomic<bool> closing_{false};

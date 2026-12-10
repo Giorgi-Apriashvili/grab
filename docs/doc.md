@@ -429,6 +429,7 @@ them.
       connections give 1–2.5 MB/s each.
     - When grab can't log in (a key not in ssh-agent, a host key not trusted yet) Play says why
       ("Can't play <name>: ..."); a file that gets no bytes for 30 s stops with the reason.
+      grab.log's `play` lines say what went wrong (see [Logging](#logging)).
     - A Store app as the default player (Films & TV) can't open a stream; grab says so.
   - **Images, text files and PDFs** open in a viewer over the list: ←/→ go through the list's
     others (fetched ahead), Esc or Space closes, and Download saves the one shown.
@@ -3554,8 +3555,15 @@ write it, into the same file.
   key file, key in grab's store), edited, removed, trusted and tested; and update checks with what
   they found. The window adds servers made default, its changes to files on servers (rename, move,
   copy, delete, new folder) and their results, a download's When done (`when done` lines: its move,
-  from where to where and how it ended, and its open and show), file list refreshes, and the
-  changes to grab.conf's `[grab]` made in Settings.
+  from where to where and how it ended, and its open and show), file list refreshes, the
+  changes to grab.conf's `[grab]` made in Settings, and what went wrong in Play (`play` lines,
+  never one for a request that went well, never the player's address: a request that ended early
+  and why, such as "no bytes for 30 s", with how Play's connections stood ("Play's connections: 2
+  waiting their turn · Main: 2 of 2 in use, none Play's"); a first byte later than 5 s, or a wait
+  that long later in a request; a Play that waited over 5 s for a connection to start, or failed
+  to start; a connection lost or not logged in; reads that stopped; a file shorter than its size
+  said; a request past the file's end (a file still growing on the server); a request for a Play
+  let go; requests turned away when 16 were open).
 - **Never written:** passwords, passphrases, proxy passwords and keys, or anything from grab's
   password store; nothing can turn that on. Searches aren't logged at all, nor are the window's own
   settings (Appearance, Checksums, Files at once, Sleep, the update check, folders and formats,

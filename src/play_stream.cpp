@@ -1,6 +1,7 @@
 #include "play_stream.hpp"
 
 #include "conn_budget.hpp"
+#include "log.hpp"
 #include "preview.hpp"
 #include "sftp.hpp"
 #include "ssh.hpp"
@@ -11,14 +12,19 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <format>
 #include <limits>
+#include <mutex>
 #include <random>
+#include <string>
 #include <system_error>
+#include <utility>
 
 namespace grab::play {
 
@@ -31,6 +37,15 @@ using Block = std::array<char, block>;
 constexpr std::uint64_t mkv_head = std::uint64_t{64} << 10; // the first bytes that tell how far an MKV's start goes
 constexpr std::size_t send_piece = std::size_t{1} << 20;
 constexpr int high = 4;                                   // Play's weight among the server's users
+
+// Bytes as MiB for the log: "6450.3".
+std::string mib_text(std::uint64_t bytes) { return std::format("{:.1f}", static_cast<double>(bytes) / static_cast<double>(mib)); }
+// A time as seconds for the log: "7.3", "30".
+std::string seconds_text(Clock::duration d) {
+    std::string text = std::format("{:.1f}", std::chrono::duration<double>(d).count());
+    if (text.ends_with(".0")) text.resize(text.size() - 2);
+    return text;
+}
 
 std::uint64_t plus(std::uint64_t a, std::uint64_t b) { // without wrapping round
     return a > std::numeric_limits<std::uint64_t>::max() - b ? std::numeric_limits<std::uint64_t>::max() : a + b;
@@ -459,6 +474,13 @@ struct Server::Stream {
     bool forgotten = false;              // beyond Options::ids: it goes
     bool urgent = false;                 // downloads from the server keep Play's depth (urgency)
     std::uint64_t ahead_taken = 0;       // bytes of read-ahead handed out (Stats)
+    // grab.log's lines of what went wrong (Options::slow_first_byte), noted under m and written by
+    // write_notes() without it: no file is written while the stream's lock is held.
+    std::vector<std::vector<std::string>> notes;
+    std::atomic<bool> noted{false};
+    // A connection kept idle that the server closed meanwhile was noted: one line for a pause, not
+    // one for each of them (until the next request).
+    bool idle_gone_said = false;
 
     [[nodiscard]] int depth() const { return std::max(file.depth > 0 ? file.depth : server.options_.depth, 1); }
     // Under m.
@@ -477,6 +499,14 @@ struct Server::Stream {
     void leave_if_unused(); // no lane holds a seat or waits for one: out of the connections
     // Lanes out, for the caller to stop and join outside the lock.
     std::vector<std::unique_ptr<Lane>> take_lanes();
+    // A "play" line for grab.log (under m): the server, the file's name, `where` (a request's
+    // range or a place in the file, in MiB), what happened and more about it.
+    void note(std::string where, std::string what, std::string more = {});
+    // The lines noted so far, written (not under m).
+    void write_notes();
+    // The connections as they stand, for a line (under m): "Play's connections: 1 reading, 1 waiting
+    // their turn · Main: 2 of 2 in use, 1 Play's".
+    [[nodiscard]] std::string lanes_said() const;
 };
 
 // One connection of a stream: a seat, a pooled connection and its own handle on the file, kept
@@ -491,11 +521,13 @@ struct Server::Stream::Lane {
     // Under s.m:
     bool connected = false;
     bool busy = false;
+    enum class Wait { none, seat, login };
+    Wait wait = Wait::none; // what connect() waits for (lanes_said)
     // Its thread's own:
     bool seated = false;
     std::optional<ssh::Pool::Lease> lease;
     std::string handle;
-    Clock::time_point retry_after{}; // a login failed: none before then
+    Clock::time_point retry_after{}; // a login failed: none before then (set and read under s.m)
     Clock::time_point last_reply{};
     Clock::time_point pinged{};      // its last keepalive (or login)
     std::uint32_t size = 0;          // the next READ's
@@ -610,9 +642,58 @@ void Server::Stream::evict() {
 }
 
 void Server::Stream::fail(std::string why) {
-    if (!failure) failure = std::move(why);
+    if (!failure) {
+        note({}, "reads stopped: " + why, lanes_said());
+        failure = std::move(why);
+    }
     urgency();
     cv.notify_all();
+}
+
+void Server::Stream::note(std::string where, std::string what, std::string more) {
+    notes.push_back({file.server, file.name, std::move(where), std::move(what), std::move(more)});
+    noted = true;
+}
+
+void Server::Stream::write_notes() {
+    if (!noted.exchange(false)) return;
+    std::vector<std::vector<std::string>> lines;
+    {
+        std::scoped_lock lock(m);
+        lines.swap(notes);
+    }
+    for (const auto& fields : lines) log::write("play", fields);
+}
+
+std::string Server::Stream::lanes_said() const {
+    const auto now = Clock::now();
+    int reading = 0;
+    int idle = 0;
+    int seat = 0;
+    int login = 0;
+    int resting = 0;
+    int off = 0;
+    for (const auto& lane : lanes) {
+        if (lane->wait == Lane::Wait::seat) ++seat;
+        else if (lane->wait == Lane::Wait::login) ++login;
+        else if (lane->connected) ++(lane->busy ? reading : idle);
+        else if (lane->retry_after > now) ++resting;
+        else ++off;
+    }
+    std::vector<std::string> parts;
+    auto put = [&parts](int n, std::string_view what) {
+        if (n > 0) parts.push_back(std::format("{} {}", n, what));
+    };
+    put(reading, "reading");
+    put(idle, "idle");
+    put(seat, "waiting their turn");
+    put(login, "logging in");
+    put(resting, "waiting to log in again");
+    put(off, "not connected");
+    auto& c = server.connections_;
+    const int own = joined ? c.active(file.server, seat_id) : 0;
+    return std::format("Play's connections: {} · {}: {} of {} in use, {} Play's", parts.empty() ? "none" : util::join(parts, ", "),
+                       file.server, c.in_use(file.server), c.budget(file.server), own == 0 ? "none" : std::to_string(own));
 }
 
 void Server::Stream::urgency() {
@@ -640,6 +721,7 @@ std::vector<std::unique_ptr<Server::Stream::Lane>> Server::Stream::take_lanes() 
 void Server::Stream::Lane::run(const std::stop_token& stop) {
     const auto& o = s.server.options_;
     while (!stop.stop_requested()) {
+        s.write_notes(); // its own lines, and those of the reads it served
         bool work = false;
         bool due = false; // the stream is idle: the connection and the seat go back
         {
@@ -681,6 +763,7 @@ void Server::Stream::Lane::run(const std::stop_token& stop) {
                 handle.clear();
             }
         } catch (const sftp::Broken& e) {
+            const std::uint64_t at = asked.empty() ? pos : asked.begin()->first; // its first byte not in
             give_back();
             lease->broken();
             lease.reset();
@@ -689,7 +772,16 @@ void Server::Stream::Lane::run(const std::stop_token& stop) {
             // A connection the server closed is replaced (the next login); one after another
             // breaking without bytes ends the reads until the next request. One kept idle that the
             // server closed meanwhile (several, after a pause) doesn't count.
-            if (!rested && ++s.breaks >= 3) s.fail(std::format("lost the connection to {}: {}", s.file.server, e.what()));
+            if (!rested && ++s.breaks >= 3) {
+                s.fail(std::format("lost the connection to {}: {}", s.file.server, e.what()));
+            } else if (!rested) {
+                s.note(std::format("at {} MiB", mib_text(at)), std::format("lost a connection: {}", e.what()),
+                       "logs in again for the next bytes");
+            } else if (!std::exchange(s.idle_gone_said, true)) {
+                s.note(std::format("at {} MiB", mib_text(at)),
+                       std::format("a connection kept through a pause was gone: {}", e.what()),
+                       "logs in again for the next bytes");
+            }
         }
         if (yielded) { // its seat went to a download waiting for its share
             yielded = false;
@@ -698,10 +790,20 @@ void Server::Stream::Lane::run(const std::stop_token& stop) {
     }
     // Stopped: what was on its way is in (or the connection was dropped); the handle closes.
     release(true, false);
+    s.write_notes();
 }
 
 bool Server::Stream::Lane::connect(const std::stop_token& stop) {
     auto& c = s.server.connections_;
+    // What it waits for (lanes_said): a seat, then the login; nothing once it returns.
+    struct Waiting {
+        Lane& lane;
+        void now(Wait w) const {
+            std::scoped_lock lock(lane.s.m);
+            lane.wait = w;
+        }
+        ~Waiting() { now(Wait::none); }
+    } waiting{*this};
     if (!seated) {
         {
             std::scoped_lock lock(s.m);
@@ -710,6 +812,7 @@ bool Server::Stream::Lane::connect(const std::stop_token& stop) {
                 s.joined = true;
             }
             ++s.seat_users;
+            wait = Wait::seat;
         }
         // As a download waits for its connection: downloads above their share step aside.
         if (!c.acquire(s.file.server, s.seat_id, stop, false)) {
@@ -730,16 +833,21 @@ bool Server::Stream::Lane::connect(const std::stop_token& stop) {
             return false;
         }
     }
+    waiting.now(Wait::login);
     for (bool retried = false;;) {
         try {
             lease = s.file.pool->acquire_remembered(stop, ssh::interactive_retry, s.file.logins_at_once);
         } catch (const ssh::Error& e) {
             seat_back();
             std::scoped_lock lock(s.m);
+            wait = Wait::none;
             retry_after = Clock::now() + s.server.options_.stalled_after;
             // Fatal for the stream only while no connection reads for it.
             if (std::ranges::none_of(s.lanes, [](const auto& l) { return l->connected; })) {
                 s.fail(why(ssh::ReadError{.kind = ssh::ReadFailure::login, .message = e.what(), .login = e.kind}, s.file.server));
+            } else {
+                s.note({}, std::format("a connection couldn't log in: {}", e.what()),
+                       std::format("tries again in {} s; {}", seconds_text(s.server.options_.stalled_after), s.lanes_said()));
             }
             return false;
         }
@@ -753,6 +861,7 @@ bool Server::Stream::Lane::connect(const std::stop_token& stop) {
                 lease.reset();
                 seat_back();
                 std::scoped_lock lock(s.m);
+                wait = Wait::none;
                 retry_after = Clock::now() + s.server.options_.stalled_after;
                 s.fail(why(ssh::ReadError{.kind = ssh::ReadFailure::status, .message = sftp::describe(opened.error()),
                                           .code = opened.error().code},
@@ -765,6 +874,7 @@ bool Server::Stream::Lane::connect(const std::stop_token& stop) {
             lease.reset();
             seat_back();
             std::scoped_lock lock(s.m);
+            wait = Wait::none;
             s.fail(std::format("{}: {}", s.file.server, e.what()));
             return false;
         } catch (const sftp::Broken& e) {
@@ -775,12 +885,18 @@ bool Server::Stream::Lane::connect(const std::stop_token& stop) {
             if (again) continue;
             seat_back();
             std::scoped_lock lock(s.m);
+            wait = Wait::none;
             retry_after = Clock::now() + std::chrono::seconds(1);
-            if (++s.breaks >= 3) s.fail(std::format("lost the connection to {}: {}", s.file.server, e.what()));
+            if (++s.breaks >= 3) {
+                s.fail(std::format("lost the connection to {}: {}", s.file.server, e.what()));
+            } else {
+                s.note({}, std::format("lost a connection as it opened the file: {}", e.what()), "logs in again in 1 s");
+            }
             return false;
         }
         std::scoped_lock lock(s.m);
         connected = true;
+        wait = Wait::none;
         last_reply = Clock::time_point{}; // a new connection starts small
         pinged = Clock::now();
         return true;
@@ -891,8 +1007,16 @@ void Server::Stream::Lane::ask(std::uint64_t at, std::uint64_t n) {
             if (!r) {
                 s.plan.taken.remove(at, at + n);
                 // EOF: the file ends at `at` (shorter than STAT said).
-                if (r.error().code == sftp::Code::eof) s.plan.ended_at(at);
-                else s.fail(std::format("{} answered: {}", s.file.server, sftp::describe(r.error())));
+                if (r.error().code == sftp::Code::eof) {
+                    if (at < s.plan.end()) {
+                        s.note(std::format("at {} MiB", mib_text(at)),
+                               std::format("the file ends there, short of the {} MiB it had when Play began",
+                                           mib_text(s.plan.size())));
+                    }
+                    s.plan.ended_at(at);
+                } else {
+                    s.fail(std::format("{} answered: {}", s.file.server, sftp::describe(r.error())));
+                }
                 s.cv.notify_all();
                 return;
             }
@@ -927,6 +1051,9 @@ void Server::Stream::Lane::ping() {
     handle.clear();
     std::scoped_lock lock(s.m);
     connected = false;
+    if (!std::exchange(s.idle_gone_said, true)) {
+        s.note({}, "a connection kept through a pause was gone (its keepalive failed)", "logs in again for the next bytes");
+    }
 }
 
 void Server::Stream::Lane::release(bool drop, bool seat_gone) {
@@ -1065,26 +1192,47 @@ void Server::accept_loop() {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
-        std::scoped_lock lock(mutex_);
-        if (closing_) {
-            closesocket(c);
-            return;
+        int capped = 0; // closed at max_clients, for the log: those since its last line
+        {
+            std::scoped_lock lock(mutex_);
+            if (closing_) {
+                closesocket(c);
+                return;
+            }
+            const auto open = std::ranges::count_if(clients_, [](const Client& k) { return !k.done; });
+            if (std::cmp_greater_equal(open, options_.max_clients)) { // more at once: closed (review G49)
+                closesocket(c);
+                ++capped_;
+                capped = take_capped(Clock::now());
+            } else {
+                Client& client = clients_.emplace_back();
+                client.socket = c;
+                client.thread = std::jthread([this, &client] {
+                    serve(client.socket);
+                    std::scoped_lock done(mutex_);
+                    closesocket(client.socket);
+                    client.socket = INVALID_SOCKET;
+                    client.done = true;
+                });
+            }
         }
-        const auto open = std::ranges::count_if(clients_, [](const Client& k) { return !k.done; });
-        if (static_cast<std::size_t>(open) >= options_.max_clients) { // more at once: closed (review G49)
-            closesocket(c);
-            continue;
-        }
-        Client& client = clients_.emplace_back();
-        client.socket = c;
-        client.thread = std::jthread([this, &client] {
-            serve(client.socket);
-            std::scoped_lock done(mutex_);
-            closesocket(client.socket);
-            client.socket = INVALID_SOCKET;
-            client.done = true;
-        });
+        say_capped(capped);
     }
+}
+
+int Server::take_capped(Clock::time_point now) {
+    // A line at most every few seconds, however many a player opens; the rest a later line (or
+    // housekeep's).
+    if (capped_ == 0 || now - capped_said_ < options_.capped_lines_every) return 0;
+    capped_said_ = now;
+    return std::exchange(capped_, 0);
+}
+
+void Server::say_capped(int capped) const {
+    if (capped <= 0) return;
+    log::write("play", {"", "", "",
+                        std::format("turned away {} request{}: {} open already, the most at once", capped,
+                                    capped == 1 ? "" : "s", options_.max_clients)});
 }
 
 void Server::forget_old() {
@@ -1115,6 +1263,11 @@ std::expected<std::string, std::string> Server::play(File file, const Progress& 
         connections_.leave(file.server, seat_id);
         return util::fail("stopped");
     }
+    if (const auto waited = Clock::now() - started; waited > options_.slow_first_byte) {
+        log::write("play", {file.server, file.name, "", std::format("waited {} s for a connection to start", seconds_text(waited)),
+                            std::format("{}: {} of {} in use", file.server, connections_.in_use(file.server),
+                                        connections_.budget(file.server))});
+    }
     // Its size and kind from STAT, not the row (review G46): only a regular file is opened.
     std::uint64_t size = 0;
     {
@@ -1128,6 +1281,7 @@ std::expected<std::string, std::string> Server::play(File file, const Progress& 
         if (failed) {
             connections_.release(file.server, seat_id);
             connections_.leave(file.server, seat_id);
+            if (*failed != "stopped") log::write("play", {file.server, file.name, "", "start failed: " + *failed});
             return util::fail(*failed);
         }
         size = *st->size;
@@ -1204,9 +1358,12 @@ std::expected<std::string, std::string> Server::play(File file, const Progress& 
                        [&] { return s->failure.has_value() || (s->decided && !s->plan.warming()); });
     }
     if (failed) {
+        // Its reads' failure has its line already (fail()): only the stall needs one.
+        if (*failed != "stopped" && !s->failure) s->note({}, "start failed: " + *failed, s->lanes_said());
         s->abandoned = true; // the keeper stops its lanes and frees its data
         s->urgency();
         lock.unlock();
+        s->write_notes();
         kick();
         return util::fail(*failed);
     }
@@ -1271,8 +1428,16 @@ void Server::serve(SOCKET c) {
         if (const auto it = streams_.find(id); it != streams_.end()) s = it->second;
     }
     if (s) {
-        std::scoped_lock lock(s->m);
-        if (s->forgotten) s.reset(); // on its way out
+        bool gone = false;
+        {
+            std::scoped_lock lock(s->m);
+            gone = s->forgotten; // on its way out
+        }
+        if (gone) {
+            log::write("play", {s->file.server, s->file.name, "", "asked for after Play let go of it",
+                                std::format("{} Plays are kept at most", options_.ids)});
+            s.reset();
+        }
     }
     if (!s) {
         send_all(c, bare("404 Not Found"));
@@ -1283,14 +1448,25 @@ void Server::serve(SOCKET c) {
         return;
     }
     const auto a = answer(*request, s->size, s->type);
+    if (a.status == 416) { // past its end: a file that grew since Play began, or a player's wrong guess
+        log::write("play", {s->file.server, s->file.name, request->range.value_or("").substr(0, 100), "asked past the end",
+                            std::format("the file had {} MiB when Play began", mib_text(s->size))});
+    }
     if (!send_all(c, a.head) || request->method == "HEAD" || a.length == 0) return;
 
     std::unique_lock lock(s->m);
     // Its data may have been freed, or a Play stopped: the lanes start again.
     s->cv.wait(lock, [&] { return !s->halting; });
-    if (s->forgotten) return; // let go meanwhile: the player's next request gets 404
+    if (s->forgotten) { // let go meanwhile: the player's next request gets 404
+        lock.unlock();
+        log::write("play", {s->file.server, s->file.name, std::format("{}-{} MiB", mib_text(a.first), mib_text(a.first + a.length)),
+                            "ended before its first byte: Play let go of it meanwhile",
+                            std::format("{} Plays are kept at most", options_.ids)});
+        return;
+    }
     s->failure.reset(); // a new request tries again
     s->breaks = 0;
+    s->idle_gone_said = false;
     s->abandoned = false;
     if (!s->running) s->start_lanes(false);
     ++s->requests;
@@ -1299,16 +1475,50 @@ void Server::serve(SOCKET c) {
     const int reader = s->plan.add_reader(a.first, last);
     s->urgency();
     s->cv.notify_all();
+    // For the log (Options::slow_first_byte): what the request asked for, when it began, the
+    // connections as they stood once a wait for its bytes was long, and why it ended before its last.
+    const std::string range = std::format("{}-{} MiB", mib_text(a.first), mib_text(last + 1));
+    const auto began = Clock::now();
+    bool first = true;        // no byte of it in yet
+    bool slow_said = false;   // a wait after its first byte was noted (once a request)
+    std::optional<std::string> ended;
+    bool stalled = false;     // it ended for want of bytes: how the connections stood goes with it
     std::uint64_t pos = a.first;
     while (pos <= last) {
         auto in_cache = [&] { return s->plan.have.until(pos) > pos; };
-        const auto waiting_since = Clock::now();
+        const auto waiting_since = first ? began : Clock::now();
+        std::optional<std::pair<Clock::duration, std::string>> late; // this wait, once long
         while (!in_cache()) {
-            if (closing_ || s->failure || pos >= s->plan.end()) break;
-            if (Clock::now() - std::max(waiting_since, s->last_in) >= options_.stalled_after) break;
+            if (closing_) break; // the window closing: nothing to say
+            if (s->failure) {
+                ended = "its reads stopped"; // fail() said why, and how the connections stood
+                break;
+            }
+            if (pos >= s->plan.end()) {
+                ended = std::format("the file ends at {} MiB, short of its size", mib_text(s->plan.end()));
+                break;
+            }
+            const auto now = Clock::now();
+            if (now - std::max(waiting_since, s->last_in) >= options_.stalled_after) {
+                ended = std::format("no bytes for {} s", seconds_text(options_.stalled_after));
+                stalled = true;
+                break;
+            }
+            if (!late && now - waiting_since >= options_.slow_first_byte) late.emplace(now - waiting_since, s->lanes_said());
             s->cv.wait_for(lock, std::chrono::milliseconds(250), in_cache);
         }
         if (!in_cache()) break; // a failure: the player's next request tries again
+        if (const auto took = Clock::now() - waiting_since; took > options_.slow_first_byte && (first || !slow_said)) {
+            if (!late) late.emplace(took, s->lanes_said());
+            if (first) {
+                s->note(range, std::format("first byte after {} s", seconds_text(took)),
+                        std::format("at {} s: {}", seconds_text(late->first), late->second));
+            } else {
+                slow_said = true;
+                s->note(range, std::format("waited {} s for bytes at {} MiB", seconds_text(took), mib_text(pos)),
+                        std::format("at {} s: {}", seconds_text(late->first), late->second));
+            }
+        }
         const std::uint64_t n = std::min({s->plan.have.until(pos) - pos, last - pos + 1, std::uint64_t{send_piece}});
         const std::string piece = s->copy(pos, n);
         s->plan.move_reader(reader, pos + piece.size());
@@ -1318,26 +1528,40 @@ void Server::serve(SOCKET c) {
         s->urgency();
         s->cv.notify_all(); // read-ahead moves on
         lock.unlock();
+        s->write_notes();
         const bool sent = !piece.empty() && send_all(c, piece);
         lock.lock();
-        if (!sent) break;
+        if (piece.empty()) { // the cache said it had them (a bug): the player's next request tries again
+            ended = "its bytes were gone from the cache";
+            break;
+        }
+        if (!sent) break; // the player closed it (a seek, a stop): nothing to say
+        first = false;
         pos += piece.size();
     }
     s->plan.remove_reader(reader);
     --s->requests;
     s->last_request = s->used = Clock::now();
+    if (ended) {
+        s->note(range, std::format("ended early at {} MiB{}: {}", mib_text(pos), first ? " before its first byte" : "", *ended),
+                stalled ? s->lanes_said() : std::string{});
+    }
     s->urgency();
     s->cv.notify_all();
+    lock.unlock();
+    s->write_notes();
 }
 
 void Server::housekeep(const std::stop_token& stop) {
     for (;;) {
         std::vector<std::shared_ptr<Stream>> to_free;
         std::list<Client> finished;
+        int capped = 0; // requests closed at max_clients that no line said yet
         {
             std::unique_lock lock(mutex_);
             changed_.wait_for(lock, stop, options_.housekeeping, [this] { return std::exchange(kicked_, false); });
             if (stop.stop_requested()) return;
+            capped = take_capped(Clock::now());
             for (auto it = clients_.begin(); it != clients_.end();) {
                 if (it->done) finished.splice(finished.end(), clients_, it++);
                 else ++it;
@@ -1357,6 +1581,7 @@ void Server::housekeep(const std::stop_token& stop) {
                 ++it;
             }
         }
+        say_capped(capped);
         finished.clear(); // their threads are done: joined at once
         // Idle data freed (review G141, G145): the lanes stop, the id stays for a later request.
         for (const auto& s : to_free) {
