@@ -226,6 +226,11 @@ struct Options {
     // after a pause needs no login.
     std::chrono::milliseconds release_after{10'000};
     std::chrono::milliseconds free_after{300'000};   // data freed (and connections back) this long after the last request
+    // No request this long after the last one ended (or after the address went to the player): its
+    // player is taken as closed (streaming()). Past a seek's or a reconnect's gap and a player's
+    // start (MPC-HC gives up opening an address after ~10 s); most players keep their request open
+    // while paused.
+    std::chrono::milliseconds gone_after{15'000};
     std::chrono::milliseconds start_within{60'000};  // the player starts by then while bytes come
     std::chrono::milliseconds stalled_after{30'000}; // no bytes this long: the start (or a request) fails
     std::chrono::milliseconds housekeeping{1'000};
@@ -267,6 +272,11 @@ public:
         std::string path; // raw bytes, as File::path
     };
     [[nodiscard]] std::vector<Playing> playing();
+    // Whether a player still has a Play open (the queue's end says so: the PC's sleep or Close grab
+    // would cut it): a request open, a Play still starting (its warm part coming), or the last
+    // request ended (or the address went to the player) within gone_after. A stream only kept for
+    // free_after after its player closed doesn't count, though playing() lists it.
+    [[nodiscard]] bool streaming();
 
     // For tests: what the streams hold now.
     struct Stats {

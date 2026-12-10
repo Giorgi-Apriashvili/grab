@@ -4019,8 +4019,14 @@ queue_end::Summary App::summary_now() {
         }
     }
     // Play doesn't hold the end (a stream can sit paused for hours): the countdown says it streams.
-    s.streaming = !play_server_.playing().empty();
+    s.streaming = play_streaming();
     return s;
+}
+
+bool App::play_streaming() {
+    if (play_server_.streaming()) return true;
+    std::scoped_lock lock(play_mutex_);
+    return play_next_.has_value() || play_job_.has_value(); // asked for, or preparing (no stream yet)
 }
 
 json::Value App::when_done_json(const std::string& error) const {
@@ -4075,7 +4081,10 @@ void App::queue_end_tick() {
     const std::string what(queue_end::name(step.action));
     switch (step.did) {
     case queue_end::Did::nothing:
-        if (queue_end_.countdown) post_when_done({}, false); // each second of it, for the page
+        if (queue_end_.countdown) {
+            summary_.streaming = play_streaming(); // a player closed or opened meanwhile: the note follows
+            post_when_done({}, false);             // each second of it, for the page
+        }
         return;
     case queue_end::Did::started: {
         // Shut down is looked at again as it would start (3.13): it would end someone else's session.

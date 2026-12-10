@@ -1401,6 +1401,20 @@ std::vector<Server::Playing> Server::playing() {
     return out;
 }
 
+bool Server::streaming() {
+    const auto now = Clock::now();
+    std::scoped_lock lock(mutex_);
+    return std::ranges::any_of(streams_, [&](const auto& entry) {
+        const auto& s = entry.second;
+        std::scoped_lock stream_lock(s->m);
+        if (s->requests > 0) return true;
+        // Its Play stopped or failed, its reads failed, or its data went (lanes stopped): no player
+        // reads it now; one asking again counts from its request.
+        if (!s->running || s->abandoned || s->failure) return false;
+        return s->plan.warming() || now - s->last_request < options_.gone_after;
+    });
+}
+
 Server::Stats Server::stats() {
     Stats out;
     std::scoped_lock lock(mutex_);

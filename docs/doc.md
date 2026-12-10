@@ -1722,7 +1722,9 @@ The `grab` command has the same as `--then` (see [Usage](#usage)).
   - Paused rows, rows waiting for your answer (a file already there) and failures don't hold it: a
     question at 3 am doesn't keep the PC on, and you find that row paused in the morning.
   - Play doesn't hold it either (a stream can sit paused for hours); the countdown says "Play is
-    still streaming." so whoever is there can Cancel.
+    still streaming." while a player is reading a Play (a paused player that keeps its connection
+    counts) or one is starting, so whoever is there can Cancel. 15 seconds after a player's last
+    request ended it no longer counts.
   - Another grab holds it: while a `grab` command or `grab upload` on this PC transfers, the window
     waits for it, and the command's `--then` waits for the window the same way.
 - **Only an end by itself:** the countdown starts only when at least one row ended by itself since

@@ -850,6 +850,9 @@ private:
     [[nodiscard]] json::Value power_json() const;
     // What the queue came to, from the rows in the list now (a countdown's start). Takes mutex_.
     [[nodiscard]] queue_end::Summary summary_now();
+    // Whether a player still has a Play open, or a Play is preparing (the countdown's "Play is still
+    // streaming."): not a stream only kept for a while after its player closed. Takes play_mutex_.
+    [[nodiscard]] bool play_streaming();
     // Settings → Connection's values: [grab]'s connect_timeout, io_timeout and retries (in seconds
     // and tries; null: not set) and their built-in values, and the auto-retry settings; and
     // Transfers' [grab] name_replace (nameReplace, null: the look-alikes). Takes mutex_
@@ -1307,7 +1310,7 @@ private:
     // at each choice; busy() as last followed, and Local\grab-busy held while it is; a row or a Move
     // that ended by itself (done, failed: worker and mover threads), and a stop by the user (Pause,
     // Cancel, Clear finished, Stop trying), since the last tick; what the queue came to
-    // at the countdown's start.
+    // at the countdown's start (whether Play streams: each second of it).
     queue_end::State queue_end_;
     power::Caps caps_;
     bool busy_ = false;

@@ -22,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -159,6 +160,11 @@ struct Played {
         pool = fake.pool(budget);
         connections.configure("Main", budget);
         server.emplace(connections, o);
+    }
+    // The server, there until a test resets it.
+    play::Server& srv() {
+        if (!server) throw std::logic_error("the server is gone");
+        return *server;
     }
     play::Server::File file(int connections_count = 2, std::string path = "/v/a.mp4", std::string name = "a.mp4") {
         return play::Server::File{.server = "Main", .pool = pool, .path = std::move(path), .name = std::move(name),
@@ -789,6 +795,91 @@ TEST_CASE("play: a stream still warming gives its connections and seats back onc
         const auto s = t.server->stats();
         return s.seats == 0 && s.connected == 0;
     }));
+}
+
+TEST_CASE("play: streaming while a player's request is open; a stream kept after its player closed isn't, though playing() lists it") {
+    play::Server::Options o;
+    o.gone_after = 0ms; // only an open request counts here, not the gap after one
+    o.housekeeping = 50ms;
+    Played t(30 * mib, o);
+    const auto address = t.start(t.file());
+    REQUIRE_MESSAGE(address, address.error());
+    const Url u = url_of(*address).value_or(Url{});
+    REQUIRE(u.port != 0);
+    // Its warm part in, no player asking: kept for one (Browse leaves its file be), not streaming.
+    CHECK_FALSE(t.srv().streaming());
+    CHECK(t.srv().playing().size() == 1);
+    {
+        // A paused player: its request stays open, the server's sends held by its full buffer.
+        Socket paused(u.port, 4096);
+        REQUIRE(paused.ok());
+        REQUIRE(paused.send(std::format("GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", u.path, u.port)));
+        CHECK(within(5s, [&] { return t.srv().streaming(); }));
+        paused.close_now(); // the player closed
+        CHECK(within(5s, [&] { return !t.srv().streaming(); }));
+    }
+    CHECK(t.srv().playing().size() == 1); // kept until free_after (the player may ask again by path)
+}
+
+TEST_CASE("play: streaming for gone_after after the address went to the player or a request ended (a start's, a seek's gap), then not") {
+    play::Server::Options o;
+    o.gone_after = 2s;
+    o.housekeeping = 50ms;
+    Played t(30 * mib, o);
+    const auto address = t.start(t.file());
+    REQUIRE_MESSAGE(address, address.error());
+    const auto u = url_of(*address);
+    REQUIRE(u);
+    CHECK(t.srv().streaming()); // the player is starting
+    CHECK(within(10s, [&] { return !t.srv().streaming(); })); // none came
+    CHECK(t.srv().playing().size() == 1);
+    // A request ended (the server closes the connection after it counted the end): its player may
+    // seek or reconnect at once.
+    CHECK(ask(*u, "Range: bytes=10000000-10999999\r\n").body == t.content.substr(10000000, 1000000));
+    CHECK(t.srv().streaming());
+    CHECK(within(10s, [&] { return !t.srv().streaming(); })); // no request since: closed
+    CHECK(t.srv().playing().size() == 1); // its data kept (free_after: 5 min)
+}
+
+TEST_CASE("play: streaming while a Play's warm part comes, before its address and after; not once its reads failed, nor for a stopped Play") {
+    play::Server::Options o;
+    o.start_within = 300ms;
+    o.gone_after = 0ms; // only the warm part coming counts here
+    o.housekeeping = 50ms;
+    {
+        Played t(64 * mib, o);
+        t.fake.slice = std::size_t{16} << 10;
+        t.fake.slow_all = 5ms; // the warm part takes seconds: the address comes while it is still warming
+        std::expected<std::string, std::string> address;
+        std::thread play([&] { address = t.start(t.file(2)); });
+        CHECK(within(2s, [&] { return t.srv().streaming(); }));
+        play.join();
+        REQUIRE_MESSAGE(address, address.error());
+        REQUIRE(t.progress.back().first < t.progress.back().second);
+        CHECK(t.srv().streaming()); // still warming: the player is opening it
+        t.fake.closed = 1000;         // every read breaks from now on
+        CHECK(within(5s, [&] { return !t.srv().streaming(); }));
+        CHECK(t.srv().playing().size() == 1); // its lanes still up (until free_after)
+    }
+    {
+        o.start_within = 60s; // stopped while it warms, before its address
+        Played t(64 * mib, o);
+        t.fake.slice = std::size_t{16} << 10;
+        t.fake.slow_all = 5ms;
+        std::stop_source stop;
+        std::expected<std::string, std::string> stopped;
+        std::thread play([&] { stopped = t.start(t.file(2), stop.get_token()); });
+        CHECK(within(2s, [&] { return t.srv().streaming() && t.srv().stats().with_data > 0; }));
+        stop.request_stop(); // another Play, or the window closing
+        play.join();
+        REQUIRE_FALSE(stopped);
+        // Its data freed by the keeper (its lanes stopped): still not streaming.
+        CHECK(within(5s, [&] {
+            const auto s = t.srv().stats();
+            return s.with_data == 0 && s.connected == 0;
+        }));
+        CHECK_FALSE(t.srv().streaming());
+    }
 }
 
 TEST_CASE("play: read-ahead goes on past the cache's cap; the blocks behind the request go") {
