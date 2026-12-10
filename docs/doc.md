@@ -12,6 +12,7 @@ This is grab's full documentation; [README.md](../README.md) is the short introd
   - [Updating](#updating)
   - [From source](#from-source)
 - [GUI](#gui)
+  - [Selecting rows](#selecting-rows)
   - [Quick access](#quick-access)
   - [Save-to rules](#save-to-rules)
   - [Changing files on the server](#changing-files-on-the-server)
@@ -231,9 +232,9 @@ installed exe has no VC redistributable dependency.
 
 `grab-gui.exe` (the **grab** Start-menu entry) is a window over the same engine, laid out like
 Explorer: pick a server, click through its folders or search them, select rows (click,
-Shift/Ctrl-click, arrows, Ctrl+A), choose where to save, and follow the download queue with
-live progress. It reads the same grab.conf and remembers the last server, the Save-to folder per
-server (and All servers' own), the rows' sort, the window's place and size, the height Downloads
+Shift/Ctrl-click, their boxes, arrows, Ctrl+A), choose where to save, and follow the download
+queue with live progress. It reads the same grab.conf and remembers the last server, the Save-to
+folder per server (and All servers' own), the rows' sort, the window's place and size, the height Downloads
 takes and the Downloads table's sort and column widths in `%APPDATA%\grab\gui.json`. Should that file ever be damaged, the window starts with the
 defaults, keeps the old file as `gui.json.bad-<date>-<time>` and says so; the command line,
 which follows Verify downloads and the speed schedule from it, says so too and goes on without
@@ -278,22 +279,17 @@ them.
       rather than wait on a connection.
   - Each start opens the server at its top; while the window is open, each server reopens
     where you left it. To keep a folder across starts, pin it (see [Quick access](#quick-access)).
-  - **Type-ahead**, as in Explorer: with the list focused, typing a name's first letters picks
-    it ("mob" finds `MobLand…`); the same letter again steps through the names starting with
-    it, and a pause of a second starts over. What you typed shows at the bottom of the list,
-    red when no name starts with it.
-  - **A click on the list's blank part** (below the rows) picks nothing, as in Explorer: no row
-    is selected, Download is greyed and Enter does nothing, while the keyboard keeps its place (a
-    thin frame on its row), so ↓ picks the row after it and Space picks that row. Ctrl+click or
-    Shift+click there changes nothing; a right-click there picks nothing too and opens the open
-    folder's menu. Ticking off the last ticked row, or unticking Select all, also picks nothing.
-    Enter and Space go by what is picked, not by a row you ticked off: with a folder ticked off
-    and a file still ticked, Enter downloads the file, and Space on the ticked-off row picks it
-    first (the next Space plays or previews it).
+  - **Type-ahead**, as in Explorer: with the list focused, typing a name's first letters selects
+    it ("mob" finds `MobLand…`; while you select several by their boxes, it only goes there); the
+    same letter again steps through the names starting with it, and a pause of a second starts
+    over. What you typed shows at the bottom of the list, red when no name starts with it.
+  - **A click on the list's blank part** (below the rows) unselects everything, as in Explorer,
+    while the keyboard keeps its place; two or more come back with Undo (see
+    [Selecting rows](#selecting-rows)).
   - **Back and Forward**, as in Explorer: the mouse's side buttons, Alt+← and Alt+→, or the ←
     and → buttons (hovering names where they go). Back returns to the folder before, with the
-    same row picked (or nothing picked, if you left it so) and the same scroll; with search
-    results showing, it closes them first.
+    rows selected as you left them (or nothing selected, if you left it so), the same cursor and
+    the same scroll; with search results showing, it closes them first.
     One history covers every server while the window is open: going back to another server's
     folder switches the server picker too. It keeps up to 50 folders.
   - **The address bar takes a typed path.** Click its empty part or the current folder, or
@@ -316,6 +312,12 @@ them.
       pin as it was pinned). Tab completes the one picked, or else the first folder, and adds `/`
       to go on into it. The suggestions come from the file list and from folders already opened,
       so they never wait on the server.
+- **Selecting rows:** a click selects a row, Ctrl+click adds one and Shift+click a range, as in
+  Explorer. To pick several, click their boxes (anywhere in a row's left part counts, or drag
+  along them): from then on a click anywhere on a row adds it or takes it out, so a click that
+  misses a box never drops the others. Two or more rows unselected at once, by a click, a key or
+  Esc, come back with the footer's Undo or Ctrl+Z. All of it is in
+  [Selecting rows](#selecting-rows).
 - **Quick access** (pinned folders): the folders you go back to, kept for each server across
   restarts. The button between ↑ and the address bar lists the server's pins; Ctrl+D pins the
   open folder, Alt+1 to Alt+9 open the first nine, and the right-click menus of folders and
@@ -328,8 +330,9 @@ them.
 - **Search** (the box beside the address bar):
   - Typing filters the folder at once. Enter searches the folder and every folder below it,
     folders and files together; at a server's top that is the whole server. The address bar
-    then ends with "Search results for …", and Esc or ✕ goes back to the folder (or stops a
-    search still running).
+    then ends with "Search results for …", and Esc or ✕ goes back to the folder as it was, its
+    selection too (or stops a search still running). With several results selected, Esc in the
+    list unselects them first.
   - **Exact** (in the box) matches the whole name, case-sensitive. It stays on until you turn
     it off, and results on screen are searched again when you switch it.
   - Results come from the saved file lists, so they appear at once, with "from the file list,
@@ -337,7 +340,9 @@ them.
     the results update when the new list arrives; the selection is kept. "Refresh" fetches it
     at once. A server without a list yet is searched live the first time while its list is
     built, and so is a folder deeper than the list.
-  - A result's Folder column opens its folder with the result picked.
+  - A click on a result's Folder column opens its folder with the result selected. While you
+    select several by their boxes, or with Ctrl or Shift held, it is part of the row instead, and
+    Open folder location in the right-click menu opens it (see [Selecting rows](#selecting-rows)).
   - **Filters** (in the box) show only some file types and sizes, in search results and in the
     open folder, at once:
     - Types, several at a time: Folders, Video, Audio, Images, Text, Documents, Archives,
@@ -348,8 +353,9 @@ them.
     - Folders show with Folders, or when no type is picked; in an open folder its folders always
       show, so you can keep going.
     - A strip above the list says what's on: "Showing 12 of 340 · video · at least 1.0 GiB ·
-      Clear filters". Select all and Download take what's shown. Filters last while the window
-      is open.
+      Clear filters". Select all and Download take what's shown; selected rows a filter hides
+      stay selected ("· 2 more hidden" in the footer) and show again, still selected, once it is
+      cleared (see [Selecting rows](#selecting-rows)). Filters last while the window is open.
   - **Recent searches:** click into the empty search box, or press ↓ there, for the last 20
     searches with where they ran and their filters. Click or Enter runs one again there (that
     server and folder, Exact and the filters); × removes one, "Clear history" all of them. They
@@ -440,7 +446,8 @@ them.
   - Previews and Play open the file by its path: no folder on the way needs to be listable (a
     Storage Box's `/` isn't).
   - Double-click on any other file still downloads it; Enter and the Download button always
-    download. Right-click has Play or Preview first; Ctrl+Space ticks a row's checkbox.
+    download. Right-click has Play or Preview first; Ctrl+Space selects or unselects a row by its
+    box (see [Selecting rows](#selecting-rows)).
 - **Download** takes any mix of folders and files. Each pick goes to its server's Save-to folder,
   the field in Browse's footer ("Choose…" picks it), or by a save-to rule to a folder of its own
   (see [Save-to rules](#save-to-rules)); the field shows where the selection goes.
@@ -521,7 +528,9 @@ them.
     *the open folder*), Rename… and Delete…, Upload files here… and Upload folder here… (one
     folder; on other rows Upload files to *folder*… and Upload folder to *folder*…, into the
     folder that is open), Copy path (the server path), Copy name and Properties. With several
-    rows selected, they act on all of them (Rename and Properties on one at a time). The list's
+    rows selected, they act on all of them (Rename and Properties on one at a time); while you
+    select several by their boxes, a right-click on a row that isn't selected opens that row's
+    own menu, the row outlined while it shows, and the others stay selected. The list's
     empty part has Pin to Quick access (or Unpin) and Always save … to… (or Change and Stop) for
     the open folder, then Paste, New folder…, the upload entries and Properties for it.
   - **On a crumb** of the address bar (a folder's): Pin to Quick access or Unpin from Quick
@@ -545,8 +554,8 @@ them.
     done, and a double-click), Show in Explorer (the file or folder it sends), Copy server path
     and Copy error. Nothing opens or deletes a local file. A file of a folder upload has the same,
     for that file.
-  - Shift+F10 or the menu key opens the menu for the row under the cursor (the open folder's
-    when nothing is picked), or in Downloads for
+  - Shift+F10 or the menu key opens the menu for the selected rows, under the cursor's row
+    (scrolled into view first; the open folder's menu when nothing is selected), or in Downloads for
     the selected rows (the cursor's row when none is selected); on a crumb that has the focus,
     its menu, and in Quick access the highlighted pin's.
 - **The Downloads table** has a row per download, and one per upload: "↑ holiday → Main:/srv/tv",
@@ -606,17 +615,27 @@ them.
     holds the whole text, and Copy error is in the download's menu.
   - **When done** in the menu of a download still to finish opens it, moves it to a folder or shows
     it in Explorer once it is done; see [When done](#when-done).
-  - Click a row to select it, Ctrl+click to add one, Shift+click for a range: downloads, or files
-    of one folder. The right-click menu and Delete act on the selection: Delete cancels downloads
+  - Click a row to select it, Ctrl+click to add one, Shift+click for a range and Ctrl+Shift+click
+    to add a range: downloads, or files of one folder. A left click on the table's blank part,
+    below the rows, unselects, as in Browse (with Ctrl or Shift, or on the scroll bar, it changes
+    nothing). The right-click menu and Delete act on the selection: Delete cancels downloads
     or skips files. The rows are one Tab stop: a row's buttons and priority don't keep the
     keyboard, so after a click the keys below go on acting on the table.
+  - **A selection that goes by a slip comes back.** Esc with two or more rows selected, or a click
+    on the blank part, unselects them and says "3 unselected · Undo" in the head for 8 seconds, in
+    the summary's place; Undo, or Ctrl+Z in the table, brings back the rows still in it. Ctrl+Z
+    also brings back two or more rows that a click, an arrow key, a right-click or Ctrl+A replaced
+    (with no note), and a second Ctrl+Z goes back. Rows cleared, removed or hidden by Show since
+    don't come back. With one row selected or none, Esc goes on to the window as before: it leaves
+    Settings, or stops a search.
   - **Double-click a finished file to open it** in the app Windows uses for it, as in Explorer: a
     file download, or a file of a folder download once it is done. Open in its menu and Ctrl+Enter
-    do the same. Nothing else opens: a double-click on a row still downloading, queued, paused,
-    failed, cancelled or skipped (a file Skip kept too), or on a folder download's own row, only
-    selects it (a finished folder's menu has Open folder). grab opens the file it wrote, where it
-    wrote it (under a Keep both name too); one moved, deleted or changed since isn't opened, and
-    the Downloads head says so.
+    do the same. With two or more rows selected, a double-click that opens a file (or an upload's
+    row, which shows it in Browse) leaves them selected. Nothing else opens: a double-click on a
+    row still downloading, queued, paused, failed, cancelled or skipped (a file Skip kept too), or
+    on a folder download's own row, only selects it (a finished folder's menu has Open folder).
+    grab opens the file it wrote, where it wrote it (under a Keep both name too); one moved,
+    deleted or changed since isn't opened, and the Downloads head says so.
     - **A program asks first.** A file Windows would run rather than show (a program, a script or
       an installer: .exe, .bat, .cmd, .msi, .ps1, .vbs, .js, .jar, .reg, shortcuts such as .lnk
       and .url, and anything PATHEXT lists or Windows itself calls unsafe, or whose "open" runs
@@ -628,7 +647,9 @@ them.
     the cursor (a bar on its row) and select that row; with Shift they select from the last row
     picked to the cursor, keeping to downloads or to one folder's files; with Ctrl they move the
     cursor alone, and Ctrl+Space adds or drops the cursor's row. Ctrl+A selects every download,
-    or every file of the cursor's folder. → opens a folder, or on an open one goes to its first
+    or every file of the cursor's folder. Esc unselects two or more, and Ctrl+Z brings back what a
+    step unselected (above); Ctrl+A and Ctrl+Z also work with a non-Latin keyboard layout, such as
+    Georgian or Russian. → opens a folder, or on an open one goes to its first
     file; ← folds it, or from a file goes up to its folder. Enter shows a finished download or file in
     its folder; Ctrl+Enter opens it (a file in its app, a folder download's folder in Explorer);
     Delete cancels or skips the selection; Alt+↑ / Alt+↓ move a waiting download;
@@ -1017,6 +1038,139 @@ them.
 The GUI is built with the rest (`GRAB_BUILD_GUI=ON` by default); in a source build run
 `build\<preset>\grab-gui.exe`, or `cmake --install` it with grab.
 
+### Selecting rows
+
+Browse's list, whether it shows a folder, search results or All servers, selects rows as Explorer
+does, and also by the box at each row's left, for picking several without a slip dropping them.
+Download, the Save to field, the right-click menu and the keys act on what is selected, and the
+footer counts it ("3 selected (4.1 GiB)"). The keyboard's place is the cursor, a bar on its row. A
+folder, search or server opens with the cursor on its first row, which Enter, Space and Download
+act on though its box is empty (after ↑, the folder you came from is selected instead).
+
+- **As in Explorer:** a click on a row selects it alone, Ctrl+click adds or removes it, Shift+click
+  selects the rows from the last one clicked to it, and Ctrl+Shift+click adds those rows to what is
+  selected.
+- **By the boxes:** a click on a row's box, or anywhere in the row's left part up to its icon,
+  selects or unselects that row; the box gets a ring wherever a click would do that. Shift+click on
+  a box selects the rows from the last one clicked and keeps the others. From the keyboard,
+  Ctrl+Space selects or unselects the cursor's row, and Insert does the same and moves down; a row
+  you clicked is where they start, so a click and then Insert three times selects three rows.
+  Select all and Ctrl+A select every row shown. Each of these starts **selecting several**:
+  - a click anywhere on a row adds it or takes it out, so a click that misses a box by a little, or
+    lands on the name, never drops the others;
+  - the arrows, Page Up / Page Down, Home / End and typing a name only move the cursor;
+  - Shift+click, on the name too, and Shift with those keys give every row from the last one
+    clicked to the new one that row's state, selected or not, and leave the rest as they are;
+  - every box has a thin outline, and the footer's count is a coloured tag, its tooltip
+    "Selecting: a click on a row adds or removes it. Esc unselects all.";
+  - it lasts until nothing is selected (the last row unselected, Clear, Esc, a click on the blank
+    part, Select all unchecked) or another folder, search or server opens. Download leaves the
+    selection as it is.
+- **Select all**, the box in the column titles (its whole left part counts too), selects every row
+  shown, or unselects them all once all are selected; its tooltip says "Select all (Ctrl+A)", then
+  "Unselect all (Esc)". With some rows selected it shows a dash. A click on it leaves the keys in
+  the list, so ↓ goes on there.
+- **Clear**, after the count in the footer ("3 selected (4.1 GiB) · Clear"), unselects everything;
+  it shows while anything is selected.
+- **Undo:** a step that unselects two or more rows at once (a click, a key, a right-click, Clear,
+  Esc, a click on the blank part, Select all unchecked, a drag) shows "3 unselected · Undo" in the
+  footer for 8 seconds, and Select all over two or more rows you had selected shows "All 40
+  selected · Undo". Undo, or Ctrl+Z in the list, brings back the selection as it was, with its
+  cursor and whether you were selecting several, for the rows still in the list. Ctrl+Z works
+  until another folder, search or server opens, also once the line has gone, and a second Ctrl+Z
+  goes back to what the first replaced, when that was two or more rows. A press on Clear or Undo
+  leaves the keys in the list.
+- **Right-click** on a selected row: the menu acts on everything selected. On another row,
+  Explorer's way, that row alone becomes the selection (Undo brings back two or more). While you
+  select several, the selection stays instead: the menu acts on that row alone, and the row is
+  outlined while the menu shows. Shift+F10 or the menu key opens the menu for what is selected.
+- **A double-click** opens the row: a folder or server opens, a file plays or previews, anything
+  else downloads alone. While you select several, or with two or more selected, the selection
+  stays as it was before the double-click; otherwise the row double-clicked becomes the
+  selection, as in Explorer. Two quick clicks on a box are two clicks. A middle-button press on a
+  row changes nothing.
+- **Esc** in the list does one thing per press: it lets go of what Cut or Copy holds (outside
+  search results); else, while you select several or with two or more selected, it unselects
+  everything and does nothing more (a search still running goes on); else it closes search
+  results. One row selected by a click stays, so a search, a click on a result and Esc still close
+  the results at once.
+- **Space** plays or previews a selected file. On a row that isn't selected, Space selects it first
+  (alone, or added while you select several), and the next Space plays or previews it. On a
+  selected row that can't be played or previewed, such as a folder, Space unselects it, or checks
+  its box when it is a new list's first row. Plain Space never starts selecting several. Enter
+  goes by what is selected too, not by the cursor's row: one folder selected opens, anything else
+  selected downloads.
+- **Keys** in the list:
+
+  | Key | What it does |
+  |-----|--------------|
+  | ↑ ↓, Page Up, Page Down, Home, End | move the cursor and select that row alone; while you select several, only move |
+  | Ctrl with those | move the cursor only (Ctrl+Home and Ctrl+End too) |
+  | Shift with those | select from the last row clicked to the cursor; while you select several, those rows take that row's state and the rest stay |
+  | Ctrl+Shift with those | as Shift, adding to what is selected |
+  | a name's first letters | type-ahead: selects that row; while you select several, only goes there |
+  | Space | play or preview a selected file (above) |
+  | Ctrl+Space | select or unselect the cursor's row by its box |
+  | Insert | the same, then the cursor moves down |
+  | Shift+Space | what Shift+click does on the cursor's row |
+  | Ctrl+A | Select all |
+  | Ctrl+Z | Undo |
+  | Esc | let go of Cut or Copy, else unselect, else close search results |
+  | Enter | open the one folder selected, else download what is selected |
+  | Shift+F10, the menu key | the menu for what is selected |
+
+  Ctrl+A and Ctrl+Z take Ctrl alone (no Shift or Alt); they work with Caps Lock on, and with a
+  non-Latin keyboard layout, such as Georgian or Russian, by the key's place.
+- **A click on the list's blank part** (below the rows) unselects everything, as in Explorer, also
+  while you select several (Undo brings back two or more): Download is greyed and Enter does
+  nothing, while the cursor stays (a thin frame on its row), so ↓ selects the row after it and
+  Space selects that row. A click in the first 8 pixels under the last row counts as a click on
+  that row, so a slight miss below its box still lands on it. Ctrl+click or Shift+click there, or
+  the middle button, changes nothing. A right-click there opens the open folder's menu and
+  unselects too, except while you select several: then the selection stays.
+- **The search box's words and the filters hide selected rows; they don't unselect them.** The
+  footer adds "· 2 more hidden" ("1 selected (1.2 GiB) · 2 more hidden"), its tooltip "Selected
+  rows that the search words or the filters hide. Download takes only the rows shown." Download
+  and its count, the menus and the keys act on the rows shown (with all of them hidden the footer
+  says "0 selected · 3 more hidden" and Download is greyed), and Select all and Ctrl+A select the
+  rows shown. Clearing the words or the filters shows the others selected again. Clear, Esc, a
+  click on the blank part, unchecking Select all and a click that selects one row alone unselect
+  the hidden ones too, and Undo brings them back. A selected row that has gone from the server
+  (after ⟳) goes from the selection with it.
+- **Back and Forward** bring back each folder's selection as you left it, also while selecting
+  several, with its cursor and scroll. So do Esc, ✕ and Back out of search results, for the folder
+  the search started in. The results' own selection goes when they close. A list of more than
+  1,000 rows left with every row selected comes back with every row selected, rows added on the
+  server meanwhile too.
+- **Other changes keep the selection too:** sorting; ⟳ and a search's results updating (but for
+  rows that have gone); Download; closing the viewer, which moves the cursor to the
+  last one viewed and selects it alone only when one row or none was selected and you weren't
+  selecting several; New folder and Rename, which select the new or renamed row alone only then
+  (see [Changing files on the server](#changing-files-on-the-server)).
+- **In search results** a click on a result's Folder column opens its folder, unless you select
+  several or hold Ctrl or Shift: then it is part of the row. While you select several it loses its
+  underline and hand on hover, and its tooltip says "Selecting: use Open folder location in the
+  right-click menu".
+- **Drag along the boxes:** press on a row's box, or its left part, and move up or down into
+  another row: every row from that one to the pointer takes the state the first one got, selected
+  or not, and rows you move back over go back to how they were. Near the list's top or bottom
+  edge, or past it, the list scrolls by itself and goes on, faster the farther you go; the wheel
+  scrolls it too. Let go to end the drag; Esc while dragging puts every row back as it was before
+  the press. A drag that unselects two or more rows can be undone as a click can. It takes the
+  mouse and 10 pixels of movement into another row, so a click that slides a little stays a click;
+  a press on a name, a server row or the column titles, a Shift+click, a pen and a finger don't
+  drag, and other keys do nothing until you let go. The Downloads table has no drag.
+- **All servers' top** selects one server at a time: server rows have no box, Ctrl+click and
+  Shift+click (and Shift with the arrows) act as a plain click, Select all is greyed ("Servers
+  can’t be selected") and Ctrl+A does nothing. Below a server it is ordinary browsing.
+- **Screen readers** get the list as a grid whose rows say whether they are selected, the cursor's
+  row as the active one. A status line says the count once changes settle ("3 selected, 2 more
+  hidden.") and, as you start selecting several, "Selecting several: a click or Ctrl+Space adds or
+  removes a row. Esc unselects all."
+
+The Downloads table keeps Explorer's clicks and has no boxes, with the same Esc, blank click and
+Undo (see the Downloads table, under [GUI](#gui)).
+
 ### Quick access
 
 Quick access keeps the folders you go back to, for each server, across restarts: pin a folder
@@ -1318,7 +1472,8 @@ choose so.
 - **Keys**, as in Explorer: **F2** renames, **Del** deletes, **Ctrl+X** cuts, **Ctrl+C** copies,
   **Ctrl+V** pastes into the open folder, **Ctrl+Shift+N** makes a new folder and **Alt+Enter**
   shows Properties (the open folder's when no row is picked); **Esc** lets go of what Cut or
-  Copy holds (in search results it closes them first). They work only in the file list
+  Copy holds, before it unselects anything (in search results it unselects, then closes them;
+  see [Selecting rows](#selecting-rows)). They work only in the file list
   (Browse's rows and search results), never while you type in a box. Del keeps its own meaning
   in the Downloads table (cancel or skip), in the recent searches (remove one) and in Quick
   access (unpin), and F2 in Quick access renames the pin, not its folder.
@@ -1372,7 +1527,9 @@ choose so.
   (2)" when that is taken), and its button is Create. A name that can't be one (empty, "." or
   "..", or holding a /) is said as you type. A name already taken says so ("notes.txt is
   already taken in /srv") and keeps the dialog open: Rename never replaces anything. A folder
-  renames at once, whatever it holds. Afterwards Browse picks the renamed item or the new folder.
+  renames at once, whatever it holds. Afterwards Browse selects the renamed item or the new folder,
+  unless two or more rows are selected or you select several by their boxes: then the selection
+  stays and only the cursor goes there, and a selected row keeps its selection under its new name.
 - **Pinned folders and save-to rules follow:** a folder in [Quick access](#quick-access) or with a
   [save-to rule](#save-to-rules) that you rename or move (with Keep both's new name too), or that
   holds such folders, takes its pins and rules along to the new place; a copy leaves them. A
@@ -3447,6 +3604,8 @@ src/queue_end.* when the queue ends: the choice, once, the natural end, the coun
 src/power.*     what this PC can do, the choices offered, how an act goes (GRAB_NO_POWER), Local\grab-busy, keep-awake
 src/power_act.cpp the act and the two questions to Windows, in grab.exe and grab-gui.exe only
 src/cli_then.*  the command's --then: busy and keep-awake, the countdown, Ctrl+C
+src/after_done.* When done per download: what runs once a row is done (Verify, Move, Open, Show)
+src/move_to.*   When done's Move to: a rename on one drive, else a checked copy; the name question
 cmake/power_guard.cmake the power-guard tests: no other source names a call that could act on the PC
 cmake/vcpkg*    OpenSSL from vcpkg; cmake/vcpkg-ports/openssl pins 3.5 LTS
 src/gui/        grab-gui: WebView2 host, tray, settings backend, ui/ (HTML, CSS, JS)
