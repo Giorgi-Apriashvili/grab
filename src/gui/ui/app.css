@@ -220,7 +220,7 @@ button.dest-tag:hover:not(:disabled) { background: color-mix(in srgb, var(--acce
   .action.hiding:not(.saying) #summary { flex-shrink: 0.001; }
   .action.hiding #sel-hidden { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 }
-/* The ticking state's second cue (SELECTION.md 3.7): the count as an accent tag. */
+/* The ticking state's cue (SELECTION.md 3.7): the count as an accent tag. */
 #sel-count.ticking {
   padding: 0 7px;
   border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
@@ -435,11 +435,10 @@ button.primary.danger:hover:not(:disabled) { background: color-mix(in srgb, var(
   padding: 0 10px 1px 12px;
 }
 .row .tick input { width: 16px; height: 16px; margin: 0; pointer-events: none; }
-/* The ticking state's first cue (3.7): every box outlined thinly. Where a press would tick (the
-   strip, or anywhere on the row while ticking) the box gets a thicker ring, so the two don't merge. */
-#results.ticking #rows .tick input:not(:disabled) { outline: 1px solid var(--accent); outline-offset: 1px; }
-#rows .row .tick:hover input:not(:disabled),
-#results.ticking #rows .row:hover .tick input:not(:disabled),
+/* The strip under the pointer rings its box in Explorer's state, showing how far a press ticks; the
+   header's Select all strip too. While ticking (3.7) no box gets an outline or a ring: a press
+   anywhere on a row ticks, and the footer's tag says so (the user's choice, 2026-12-10). */
+#results:not(.ticking) #rows .row .tick:hover input:not(:disabled),
 .results-head .tick:hover input:not(:disabled) { outline: 2px solid var(--accent); outline-offset: 1px; }
 .name, .dir, .modified { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* A right-to-left name keeps to its own box: it can't reorder what's around it (review G51). */

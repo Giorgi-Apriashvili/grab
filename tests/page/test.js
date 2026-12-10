@@ -9299,10 +9299,10 @@ try {
       return labels.find((l) => /^Download( \d+)?$/.test(l)) || labels.join('|');
     };
     // What the case's "after" says, beside what is there now: the picks (as Download and the menus
-    // take them), the state, the rows drawn picked and their boxes, the two cues, the footer's count
-    // and Download's word, what the drop kept for Undo and the footer's line saying it (from chunk
-    // 1b), the messages that open or download, the viewer, the open menu, the right-click target's
-    // outline, a cut held.
+    // take them), the state, the rows drawn picked and their boxes, the list's ticking class and the
+    // footer's tag, the footer's count and Download's word, what the drop kept for Undo and the
+    // footer's line saying it (from chunk 1b), the messages that open or download, the viewer, the
+    // open menu, the right-click target's outline, a cut held.
     const result = (c) => {
       if (caseList === 'downloads') return dlResult(c);
       const a = c.after;
@@ -9775,10 +9775,25 @@ try {
         const ok = JSON.stringify(got) === JSON.stringify(want);
         return `${ok ? 'PASS' : 'FAIL'} ${nameOf(c, how)}${ok ? '' : `: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`}`;
       },
-      // A box's outline as drawn now (row i, or -1 for Select all's): the cues and the hover look.
+      // A box's outline as drawn now (row i, or -1 for Select all's): the hover look.
       outline(i) {
         const s = getComputedStyle(i < 0 ? $('#select-all') : row(i).querySelector('.tick input'));
         return s.outlineStyle === 'none' ? 'none' : `${s.outlineStyle} ${s.outlineWidth}`;
+      },
+      // Every row box's outline as drawn now (3.7: none on any box while ticking, wherever the
+      // pointer is): [ticking, the rows under the pointer, the strips under it, whether any box is
+      // drawn, the boxes with an outline drawn ("row: style width")]. A box has none when its
+      // outline-style is none (Chromium keeps the width at medium, 3px, then: nothing is drawn) or
+      // its width is 0.
+      rings() {
+        const rows = [...document.querySelectorAll('#rows .row')];
+        const boxes = rows.filter((r) => r.querySelector('.tick input'));
+        const under = (sel) => rows.filter((r) => { const el = sel ? r.querySelector(sel) : r; return !!el && el.matches(':hover'); })
+          .map((r) => Number(r.dataset.i));
+        return [L.classList.contains('ticking'), under(''), under('.tick'), boxes.length > 0, boxes.flatMap((r) => {
+          const s = getComputedStyle(r.querySelector('.tick input'));
+          return s.outlineStyle === 'none' || parseFloat(s.outlineWidth) === 0 ? [] : [`${r.dataset.i}: ${s.outlineStyle} ${s.outlineWidth}`];
+        })];
       },
       cursor: () => state.cursor,
       // The keyboard's place with real input: a sequence (MARKS) set up, each step worked out and
@@ -9853,8 +9868,9 @@ try {
       [on(r2.left + 1, by), on(strip2.right - 1, by), on(bx, r2.top + 1), on(bx, r2.bottom - 1), on(r2.left + 44, by), on(bx, r2.bottom)],
       [true, true, true, true, false, false]);
 
-    // The ticking state's two cues: every box outlined thinly in the accent, the count an accent tag
-    // with its title. Picks made by clicks (Explorer's state) show neither.
+    // The ticking state's cue: the count an accent tag with its title; no box gets an outline (the
+    // user's choice, 2026-12-10: no cue on the boxes). Picks made by clicks (Explorer's state) show
+    // no tag either. (The pointer's part, a ring or none, is the real-input pass's.)
     const accentHover = (() => {
       const probe = document.createElement('span');
       probe.style.color = 'var(--accent-hover)';
@@ -9867,13 +9883,14 @@ try {
       const s = getComputedStyle($('#sel-count'));
       return [s.borderTopStyle, s.color === accentHover, $('#sel-count').title];
     };
+    const boxLooks = () => { const [ticking, , , drawn, outlined] = selTest.rings(); return [ticking, drawn, outlined]; };
     setup('M1');
-    const tickingLook = [selTest.outline(0), selTest.outline(3), selTest.outline(-1), tagLook()];
+    const tickingLook = [boxLooks(), selTest.outline(-1), tagLook()];
     setup('M11');
-    const explorerLook = [selTest.outline(0), selTest.outline(2), tagLook()];
-    check('selection: while ticking every row\'s box has a thin accent outline and the count is an accent tag with its title; picks made by clicks show neither',
+    const explorerLook = [boxLooks(), tagLook()];
+    check('selection: while ticking no row\'s box has an outline and the count is an accent tag with its title; picks made by clicks show no tag',
       [tickingLook, explorerLook],
-      [['solid 1px', 'solid 1px', 'none', ['solid', true, 'Selecting: a click on a row adds or removes it. Esc unselects all.']], ['none', 'none', ['none', false, '']]]);
+      [[[true, true, []], 'none', ['solid', true, 'Selecting: a click on a row adds or removes it. Esc unselects all.']], [[false, true, []], ['none', false, '']]]);
     // In a narrow window the list's note gives way and the tag stays whole (it was cut to
     // "3 selecte..." at 760 DIP): the note is cut short, the tag ends inside the summary.
     setup('M1');

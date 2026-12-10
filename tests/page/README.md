@@ -49,13 +49,13 @@ Browse's selection (SELECTION.md 3.16: the behaviour table's rows in `selection-
 keys and the list's changes (words typed, a filter, a sort, the folder or results again, a search,
 Back and Forward, the viewer, New folder, Rename), each set up, pressed at its named point or keyed
 with synthetic events, in a folder and again in search results, and read back: the picks, the
-ticking state, the rows and boxes drawn picked and their aria-selected, the two cues, the footer's
+ticking state, the rows and boxes drawn picked and their aria-selected, the list's ticking class and the footer's tag, the footer's
 count and its " · 2 more hidden", Download's word, what a drop keeps for Undo and the footer's
 "3 unselected · Undo" line, the messages that open, download or stop a search, the viewer, the open
 menu and the right-click target's outline, a cut held, the results closed, Select all's box (greyed
 at All servers' top), and that every press was on the list, its header or the button it names and
 every key in the list or a menu, dialog or viewer it opened;
-then the tick strip's size and place, the cues' looks, the footer's tag and Clear kept whole when the
+then the tick strip's size and place, the ticking state's look (the footer's tag, no outline on any box), the footer's tag and Clear kept whole when the
 footer is narrow, Select all's strip and its tooltip, the 8 px under the last row, Clear's titles,
 the Undo line's words, time and place over a server change's progress, Undo after a refresh and
 after another folder opened, a second Ctrl+Z, the Folder link's look while ticking, the right-click
@@ -116,7 +116,7 @@ input (`Input.dispatchMouseEvent`: Chromium's own hit testing, focus and click c
 focused element; a drag's moves with the left button held in 4 px steps, sent at once, as Chromium
 hands a quick hand's moves to the page a frame at a time, and its auto-scroll waited for; a change
 of the list is the page's own call) through test.js's `selTest` (set a
-row up, work out each step when its turn comes, read the result), checks the hover ring, a key
+row up, work out each step when its turn comes, read the result), checks the hover ring (on the strip's box in Explorer's state, none on any box while ticking), a key
 after Select all's strip and the keyboard's place in both lists (real presses and keys, a real Tab
 moving the focus, Ctrl or Shift held around a click) the same way, that a real drag holds the
 pointer on the list while it goes on above the window and ends with the release there (no browser drag, no text selected, no drop

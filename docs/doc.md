@@ -1056,25 +1056,27 @@ came from is selected instead).
   selects the rows from the last one clicked to it, and Ctrl+Shift+click adds those rows to what is
   selected.
 - **By the boxes:** a click on a row's box, or anywhere in the row's left part up to its icon,
-  selects or unselects that row; the box gets a ring wherever a click would do that. Shift+click on
-  a box selects the rows from the last one clicked and keeps the others. From the keyboard,
-  Ctrl+Space selects or unselects the cursor's row, and Insert does the same and moves down; a row
-  you clicked is where they start, so a click and then Insert three times selects three rows.
-  Select all and Ctrl+A select every row shown. Each of these starts **selecting several**:
+  selects or unselects that row; the box gets a ring while the pointer is on that part, except while
+  you select several. Shift+click on a box selects the rows from the last one clicked and keeps the
+  others. From the keyboard, Ctrl+Space selects or unselects the cursor's row, and Insert does the
+  same and moves down; a row you clicked is where they start, so a click and then Insert three
+  times selects three rows. Select all and Ctrl+A select every row shown. Each of these starts
+  **selecting several**:
   - a click anywhere on a row adds it or takes it out, so a click that misses a box by a little, or
     lands on the name, never drops the others;
   - the arrows, Page Up / Page Down, Home / End and typing a name only move the cursor;
   - Shift+click, on the name too, and Shift with those keys give every row from the last one
     clicked to the new one that row's state, selected or not, and leave the rest as they are;
-  - every box has a thin outline, and the footer's count is a coloured tag, its tooltip
-    "Selecting: a click on a row adds or removes it. Esc unselects all.";
+  - the footer's count is a coloured tag, its tooltip "Selecting: a click on a row adds or removes
+    it. Esc unselects all."; the rows' boxes get no ring then, since a click anywhere on a row
+    counts;
   - it lasts until nothing is selected (the last row unselected, Clear, Esc, a click on the blank
     part, Select all unchecked) or another folder, search or server opens. Download leaves the
     selection as it is.
 - **Select all**, the box in the column titles (its whole left part counts too), selects every row
   shown, or unselects them all once all are selected; its tooltip says "Select all (Ctrl+A)", then
-  "Unselect all (Esc)". With some rows selected it shows a dash. A click on it leaves the keys in
-  the list, so ↓ goes on there.
+  "Unselect all (Esc)". With some rows selected it shows a dash. Its box gets a ring while the
+  pointer is on its left part. A click on it leaves the keys in the list, so ↓ goes on there.
 - **Clear**, after the count in the footer ("3 selected (4.1 GiB) · Clear"), unselects everything;
   it shows while anything is selected.
 - **Undo:** a step that unselects two or more rows at once (a click, a key, a right-click, Clear,

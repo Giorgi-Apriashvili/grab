@@ -539,7 +539,8 @@ function drawRows() {
   let html = '';
   const under = state.browse.under;
   $('#dir-head').textContent = under ? (under.all ? 'Server · Folder' : 'Folder') : state.browse.server ? 'Contents' : 'Login';
-  // The first cue of the ticking state (SELECTION.md 3.7): every box outlined.
+  // The ticking state (SELECTION.md 3.7) on the list: no ring on a hovered strip's box, the results'
+  // Folder link part of the row (app.css).
   list.classList.toggle('ticking', state.picks.ticking);
   // The grid as a screen reader has it (3.13): what it shows, how many rows, whether several can be
   // selected (one server at a time at All servers' top), and the cursor row (kept drawn below).
@@ -1068,7 +1069,7 @@ function renderSummary() {
   // state's tag are read beside it.
   const count = n || c.hidden ? `${fmtNum(n)} selected${c.bytes ? ` (${fmtSize(c.bytes)}${c.unknown ? '+' : ''})` : ''}` : '';
   $('#summary-note').textContent = bidiVisible(note + (note && count ? ' · ' : ''));
-  // The second cue of the ticking state (3.7): the count as an accent tag.
+  // The ticking state's cue (3.7): the count as an accent tag.
   const tag = $('#sel-count');
   tag.textContent = count;
   $('#summary').classList.toggle('has-count', !!count); // the tag stays whole (app.css)

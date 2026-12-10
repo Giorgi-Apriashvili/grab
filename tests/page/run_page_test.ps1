@@ -250,24 +250,36 @@ function Invoke-RealPass {
     }
     $point = { param($json) $xy = Invoke-PageOrThrow "JSON.stringify(selTest.point($json))" | ConvertFrom-Json; Send-Move $xy[0] $xy[1] }
     $outline = { param($i) Invoke-PageOrThrow "selTest.outline($i)" }
+    # Every row box's look (selTest.rings): ticking, the rows and strips under the pointer, boxes drawn,
+    # the boxes with an outline.
+    $rings = { Invoke-PageOrThrow 'JSON.stringify(selTest.rings())' }
     try {
-        # The hover look (3.7): a thicker ring on the box wherever a press would tick (its strip, or
-        # anywhere on the row while ticking), over the thin outline every box has while ticking; none
-        # on a name in Explorer's state; Select all's strip has it too.
+        # The hover look (3.7): while ticking no box has an outline or a ring, the pointer on a row's
+        # name or on its strip (the user's choice, 2026-12-10); Select all's strip rings its box.
         [void](Invoke-PageOrThrow "selTest.setup('M1')")
         & $point "{ row: 7, at: 'name' }"
-        $got = @((& $outline 7), (& $outline 6))
-        [void](Invoke-PageOrThrow "selTest.setup('M8')")
-        & $point "{ row: 6, at: 'name' }"
-        $got += & $outline 6
-        & $point "{ row: 6, at: 'box+2x' }"
-        $got += & $outline 6
+        $got = @(& $rings)
+        & $point "{ row: 7, at: 'box+2x' }"
+        $got += & $rings
         & $point "{ at: 'header-strip' }"
         $got += & $outline -1
         Send-Move 1 1
-        $want = @('solid 2px', 'solid 1px', 'none', 'solid 2px', 'solid 2px')
-        $name = 'selection real input: the hover ring: on a hovered row''s box while ticking (the others thin), none on a name in Explorer''s state, on the strip and Select all''s strip'
-        $lines.Add($(if (($got -join '|') -eq ($want -join '|')) { "PASS $name" } else { "FAIL ${name}: got $($got -join ', '), want $($want -join ', ')" }))
+        $want = @('[true,[7],[],true,[]]', '[true,[7],[7],true,[]]', 'solid 2px')
+        $name = 'selection real input: while ticking no box has an outline or a ring, the pointer on a row''s name or on its strip; Select all''s strip rings its box'
+        $lines.Add($(if (($got -join '|') -eq ($want -join '|')) { "PASS $name" } else { "FAIL ${name}: got $($got -join ' | '), want $($want -join ' | ')" }))
+        # In Explorer's state the strip under the pointer rings its box (2 px) and no other; a name
+        # rings none; Select all's strip rings its box.
+        [void](Invoke-PageOrThrow "selTest.setup('M8')")
+        & $point "{ row: 6, at: 'name' }"
+        $got = @(& $rings)
+        & $point "{ row: 6, at: 'box+2x' }"
+        $got += & $rings
+        & $point "{ at: 'header-strip' }"
+        $got += & $outline -1
+        Send-Move 1 1
+        $want = @('[false,[6],[],true,[]]', '[false,[6],[6],true,["6: solid 2px"]]', 'solid 2px')
+        $name = 'selection real input: in Explorer''s state the strip under the pointer rings its box (2 px) and no other, a name none, Select all''s strip its box'
+        $lines.Add($(if (($got -join '|') -eq ($want -join '|')) { "PASS $name" } else { "FAIL ${name}: got $($got -join ' | '), want $($want -join ' | ')" }))
         # 3.15 item 2: after a press on Select all's strip the Down arrow moves in the list (the focus
         # was left on the box before).
         [void](Invoke-PageOrThrow "selTest.setup('M32')")
