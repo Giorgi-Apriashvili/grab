@@ -720,11 +720,12 @@ function anchorIndex() {
   return a === null ? -1 : state.hits.findIndex((h) => rowKey(h) === a);
 }
 
-// Every change of the picks goes through here: `keys` the new picks (a new Set). `drop`: the step
-// took two or more picks at once (or buried them under Select all), so what was there is kept for
-// Undo and the footer says so; every step that can drop says so here, so the Undo can't be
-// forgotten (3.2).
-function picksSet(keys, { ticking = state.picks.ticking, anchor = state.picks.anchor, base = keys, drop = false, why = '' } = {}) {
+// Every change of the picks goes through here: `keys` the new picks (a new Set; a drag to tick
+// changes its own Set in place, 3.12). `drop`: the step took two or more picks at once (or buried
+// them under Select all), so what was there is kept for Undo and the footer says so; every step that
+// can drop says so here, so the Undo can't be forgotten (3.2). `quiet`: the live region waits (a
+// drag says it once, when it ends).
+function picksSet(keys, { ticking = state.picks.ticking, anchor = state.picks.anchor, base = keys, drop = false, why = '', quiet = false } = {}) {
   const p = state.picks;
   const was = p.ticking;
   if (drop) pickDrop(why);
@@ -735,7 +736,7 @@ function picksSet(keys, { ticking = state.picks.ticking, anchor = state.picks.an
   p.v += 1;
   if (!was && p.ticking) picksSaid.entered = true;
   if (drop) sayDrop();
-  sayPicksSoon();
+  if (!quiet) sayPicksSoon();
 }
 
 // The list's live region (3.13), for screen readers: 400 ms after the last change of the picks, what
@@ -4530,6 +4531,7 @@ $('#rows').addEventListener('contextmenu', (ev) => {
   const i = rowIndex(ev);
   if (i < 0) return;
   ev.preventDefault();
+  if (tickDrag) return; // a right press while dragging to tick (3.12): no menu
   // While ticking, a row outside the ticks is the menu's own (3.8): its entries take it alone (each
   // keeps the rows it was built with), and it is outlined while the menu shows. showMenu ends any
   // menu before it, whose close may have taken the target: it is put back.
@@ -4552,6 +4554,7 @@ $('#rows').addEventListener('contextmenu', (ev) => {
 $('#results').addEventListener('contextmenu', (ev) => {
   if (ev.target.closest('.row') || ev.target.closest('button')) return;
   ev.preventDefault();
+  if (tickDrag) return; // a right press while dragging to tick (3.12): no menu
   showMenu(ev.clientX, ev.clientY, folderMenu());
 });
 
@@ -12433,12 +12436,15 @@ function rowPress(ev, i, strip) {
     return;
   }
   // `count` takes the picks the words or the filters hide too: a double-click never drops two or more.
-  pressBefore = { i, key: keyOf(i), strip: tick, hits: state.hits, picks: picksNow(), count: Math.max(pickCount(), state.picks.keys.size) };
+  pressBefore = { i, key: keyOf(i), strip: tick, hits: state.hits, picks: picksNow(), cursor: state.cursor,
+    count: Math.max(pickCount(), state.picks.keys.size) };
   if (!(shift && pickRange(i, { tick, add: ctrl }))) {
     if (tick || state.picks.ticking) pickToggle(i, { tick });
     else if (ctrl) pickToggle(i);
     else pickOnly(i);
   }
+  // A tick on the strip (not a Shift range) may go on as a drag down or up the rows (3.12).
+  if (tick && !shift) armTickDrag(ev, i, pressBefore);
   keepInView(i);
   renderRows();
 }
@@ -12447,6 +12453,7 @@ $('#rows').addEventListener('mousedown', (ev) => {
   const i = rowIndex(ev);
   if (i < 0 || ev.button === 3 || ev.button === 4) return; // the side buttons are Back and Forward
   ev.preventDefault(); // also keeps the middle button's scrolling from starting
+  if (tickDragPress(ev)) return;
   if (ev.button === 1) return; // a middle press changes nothing: the wheel's slip (3.15 item 1)
   // The results' Folder link opens its folder on a plain left click in Explorer's state; while
   // ticking, or with Ctrl or Shift, it is part of the row (3.10; 3.15 item 10).
@@ -12464,7 +12471,13 @@ $('#rows').addEventListener('mousedown', (ev) => {
 // 8 px under the last row is that row's. Not on the scroll bar, nor on a button there; the middle
 // button does nothing.
 $('#results').addEventListener('mousedown', (ev) => {
-  if ((ev.button !== 0 && ev.button !== 2) || ev.target.closest('.row, button') || onScrollBar(ev)) return;
+  if (ev.target.closest('.row, button')) return;
+  // While a drag holds the pointer every press comes here, on the list itself.
+  if (tickDrag && tickDragPress(ev)) {
+    ev.preventDefault();
+    return;
+  }
+  if ((ev.button !== 0 && ev.button !== 2) || onScrollBar(ev)) return;
   ev.preventDefault();
   const last = ev.button === 0 ? underLastRow(ev) : -1;
   if (last >= 0) {
@@ -12477,6 +12490,289 @@ $('#results').addEventListener('mousedown', (ev) => {
   pickClear('blank');
   renderRows();
 });
+
+// ---- drag to tick (SELECTION.md 3.12) --------------------------------------------------------
+// A press on a row's tick strip, then a move into another row and at least DRAG_SLOP px up or down
+// from the press, is a drag: every row between the row pressed and the pointer takes the state the
+// press gave that row, over the picks as they were at the press (as a Shift range is laid over its
+// base); rows the pointer leaves again go back to that. Rows are found by the pointer's y, never by
+// the element under it (the rows are drawn anew on every change). Near the list's top or bottom edge
+// it scrolls by a timer and ticks on. Releasing ends it; Esc puts everything back as before the
+// press. A drag that unticks two or more is one drop, with the footer's Undo. Only the strip drags:
+// not a name, a server row or the header; the Downloads table has none. Once it drags, the pointer is
+// captured on the list (never on a row: a captured element that is drawn away lets go), so the drag
+// goes on outside the window; not at the press, which would take the hover look off the row until
+// the pointer moved again. A Shift press is a range, never a drag.
+const DRAG_SLOP = 10;        // px from the press, up or down, and another row, before a press drags
+const DRAG_EDGE = 24;        // px inside the list's top or bottom edge where it scrolls by itself
+const DRAG_TICK_MS = 16;     // the auto-scroll's timer
+const DRAG_STEP_MAX = 64;    // px a timer's step scrolls at most (two rows)
+const DRAG_FOOTER_MS = 150;  // the footer at most this often while dragging (Save to over 10,000 picks: ~15 ms)
+// The auto-scroll's timer (page tests step it by hand).
+const dragClock = { start: (fn) => setInterval(fn, DRAG_TICK_MS), stop: (t) => clearInterval(t) };
+let dragTimer = 0;
+// The last press's pointer on the list (pointerdown comes before the mousedown that decides): the
+// drag captures it. { id, type }.
+let pointerDown = null;
+// The press that may drag, and the drag once it goes: the row pressed (`i0`, its key) and the state
+// the press gave it (`tick`), the press's y and the pointer's (`y0`, `y`), the row the pointer is on
+// (`at`), the rows the drag holds (`lo`..`hi`), the picks at the press (`base`, after its own tick)
+// and the drag's own (`work`), the list (`hits`) and its picks object (`picks`: a new list makes a new
+// one), the picks and cursor before the press (`before`, `cursor` and its key: Esc and Undo), `going`
+// once it drags, whether the ticking state's words were due at the drag's start (`entered`), the
+// footer's throttle.
+let tickDrag = null;
+
+$('#results').addEventListener('pointerdown', (ev) => {
+  pointerDown = { id: ev.pointerId, type: ev.pointerType };
+}, true);
+
+// A tick on row i's strip just made (rowPress): it drags once the pointer moves far enough. A pen or
+// a finger isn't taken (they scroll the list).
+function armTickDrag(ev, i, before) {
+  const p = pointerDown;
+  if (p && p.type && p.type !== 'mouse') return;
+  tickDrag = {
+    pointerId: p ? p.id : 1, i0: i, key0: keyOf(i), tick: isPicked(i), y0: ev.clientY, y: ev.clientY, at: i, lo: i, hi: i,
+    base: state.picks.keys, work: null, hits: state.hits, picks: state.picks, before: before.picks, cursor: before.cursor,
+    cursorKey: keyOf(before.cursor), going: false, entered: false, footer: 0, footerDue: false,
+  };
+}
+
+// The row under the pointer's y, kept inside the list (above or below it: its first or last row in
+// view), by the list's scroll and the row height.
+function dragRowAt(y) {
+  const list = $('#results');
+  const top = list.getBoundingClientRect().top + list.clientTop;
+  const inside = Math.min(Math.max(y - top, 0), list.clientHeight - 1);
+  return Math.max(0, Math.min(state.hits.length - 1, Math.floor((list.scrollTop + inside) / ROW)));
+}
+
+// The row line at the pointer's y, not kept inside the list (above it negative, below it past the
+// rows in view): whether a press has left its row, also outward from the row at the list's edge.
+function dragLineAt(y) {
+  const list = $('#results');
+  const top = list.getBoundingClientRect().top + list.clientTop;
+  return Math.floor((list.scrollTop + y - top) / ROW);
+}
+
+// How far a timer's step scrolls at the pointer's y: 0 outside the edges' 24 px, more the closer to
+// the edge and past it (up negative), two rows at most.
+function dragScrollStep(y) {
+  const list = $('#results');
+  const top = list.getBoundingClientRect().top + list.clientTop;
+  const bottom = top + list.clientHeight;
+  const into = y < top + DRAG_EDGE ? -(top + DRAG_EDGE - y) : y > bottom - DRAG_EDGE ? y - (bottom - DRAG_EDGE) : 0;
+  return Math.sign(into) * Math.min(DRAG_STEP_MAX, Math.ceil(Math.abs(into) / 2));
+}
+
+// The press goes on as a drag: the pointer captured on the list, the drag's own picks (a copy,
+// changed in place as it goes), nothing said until it ends, no double-click after it.
+function startTickDrag() {
+  const d = tickDrag;
+  d.going = true;
+  try {
+    $('#results').setPointerCapture(d.pointerId);
+  } catch {
+    // Not a pressed pointer (a made-up event): the moves the page sees still come.
+  }
+  d.work = new Set(d.base);
+  pressBefore = null;
+  clearTimeout(picksSaid.timer); // the press's own words wait for the drag's end
+  picksSaid.timer = 0;
+  d.entered = picksSaid.entered;
+  picksSet(d.work, { ticking: true, anchor: d.key0, base: d.base, quiet: true });
+  picksSaid.entered = d.entered;
+}
+
+// The rows from the row pressed to the pointer's take the press's state; rows left behind go back to
+// theirs at the press. Only the rows that change are touched, and only the rows in view are drawn
+// (the footer follows at most every DRAG_FOOTER_MS). The list or the picks changed by something else
+// meanwhile (a search's update, a refresh) end the drag as it is.
+function tickDragTo() {
+  const d = tickDrag;
+  if (state.hits !== d.hits || state.picks.keys !== d.work) {
+    endTickDrag(true);
+    return;
+  }
+  const to = dragRowAt(d.y);
+  if (to === d.at) return;
+  d.at = to;
+  const keys = d.work;
+  const put = (from, upto, on) => {
+    for (let i = from; i <= upto; ++i) {
+      const k = rowKey(state.hits[i]);
+      if (on === null ? d.base.has(k) : on) keys.add(k); else keys.delete(k);
+    }
+  };
+  const [lo, hi] = to < d.i0 ? [to, d.i0] : [d.i0, to];
+  if (lo < d.lo) put(lo, d.lo - 1, d.tick); else put(d.lo, lo - 1, null);
+  if (hi > d.hi) put(d.hi + 1, hi, d.tick); else put(hi + 1, d.hi, null);
+  d.lo = lo;
+  d.hi = hi;
+  picksSet(keys, { ticking: true, anchor: d.key0, base: d.base, quiet: true });
+  // Emptied and filled again on the way, the drag hasn't entered the ticking state: only the press can.
+  picksSaid.entered = d.entered;
+  state.cursorPicks = keys.size > 0;
+  drawRows(); // the cursor stays on the row pressed until the release: a screen reader isn't told every row passed
+  tickDragFooter();
+}
+
+// The footer while dragging: at once, then at most every DRAG_FOOTER_MS (Save to's rules over 10,000
+// picks take ~15 ms); the drag's end draws it whole.
+function tickDragFooter() {
+  const d = tickDrag;
+  if (d.footer) {
+    d.footerDue = true;
+    return;
+  }
+  renderSummary();
+  d.footer = setTimeout(() => {
+    d.footer = 0;
+    if (d.footerDue && tickDrag === d) {
+      d.footerDue = false;
+      tickDragFooter();
+    }
+  }, DRAG_FOOTER_MS);
+}
+
+// One step of the auto-scroll: the list scrolled by the pointer's distance into the edge, and the
+// rows ticked on; it stops outside the edges and at the list's top or end.
+function dragScrollTick() {
+  const d = tickDrag;
+  const list = $('#results');
+  const step = d && d.going ? dragScrollStep(d.y) : 0;
+  const top = list.scrollTop;
+  const max = list.scrollHeight - list.clientHeight;
+  if (!step || (step < 0 ? top <= 0 : top >= max - 0.5)) {
+    stopDragScroll();
+    return;
+  }
+  list.scrollTop = Math.max(0, Math.min(max, top + step));
+  tickDragTo();
+}
+
+function stopDragScroll() {
+  if (dragTimer) dragClock.stop(dragTimer);
+  dragTimer = 0;
+}
+
+function dropTickCapture(d) {
+  const list = $('#results');
+  try {
+    if (list.hasPointerCapture(d.pointerId)) list.releasePointerCapture(d.pointerId);
+  } catch {
+    // gone already
+  }
+}
+
+// The release (or the pointer lost: the window left, its capture taken): the drag ends as it is, in
+// the ticking state when anything is ticked, the cursor on the row it ended on. Unticking two or more
+// is a drop: the footer's Undo and Ctrl+Z bring back the picks as they were before the press.
+// `stale`: the list or the picks changed under it (also when no move came since: a release right after
+// a refresh): the same list listed again keeps the drop, with only the rows still in it, and its own
+// cursor; a new list (a folder, a search) has nothing to undo. A press that never dragged stays the
+// press.
+function endTickDrag(stale = false) {
+  const d = tickDrag;
+  if (!d) return;
+  tickDrag = null;
+  stopDragScroll();
+  clearTimeout(d.footer);
+  dropTickCapture(d);
+  if (!d.going) return;
+  if (state.picks === d.picks) {
+    const changed = stale || state.hits !== d.hits || state.picks.keys !== d.work;
+    if (!changed) state.cursor = d.at;
+    const there = changed ? new Set(listRows().map(rowKey)) : null;
+    const now = state.picks.keys;
+    const b = d.before;
+    const lost = [];
+    for (const k of b.keys) if (!now.has(k) && (!there || there.has(k))) lost.push(k);
+    if (lost.length >= 2) {
+      const keys = there ? new Set([...b.keys].filter((k) => there.has(k))) : b.keys;
+      state.picks.dropped = { keys, anchor: b.anchor, base: b.base, cursorKey: d.cursorKey, ticking: b.ticking, why: 'drag' };
+      sayDrop();
+    }
+    sayPicksSoon(); // one message for the whole drag
+  }
+  renderRows();
+}
+
+// Esc while dragging: every row as before the press, its own tick too, and the cursor; nothing said.
+// The same list listed again meanwhile: the rows still in it, the cursor by its key; a new list: nothing.
+function cancelTickDrag() {
+  const d = tickDrag;
+  tickDrag = null;
+  stopDragScroll();
+  clearTimeout(d.footer);
+  dropTickCapture(d);
+  if (state.picks === d.picks) {
+    if (state.hits === d.hits && state.picks.keys === d.work) {
+      pickRestore(d.before);
+      state.cursor = d.cursor;
+    } else {
+      const there = new Set(listRows().map(rowKey));
+      const keys = new Set([...d.before.keys].filter((k) => there.has(k)));
+      pickRestore({ ...d.before, keys, ticking: d.before.ticking && keys.size > 0 });
+      const c = state.hits.findIndex((h) => rowKey(h) === d.cursorKey);
+      if (c >= 0) state.cursor = c;
+    }
+  }
+  renderRows();
+}
+
+// A press while a press or drag is held: another button does nothing (true); a left press, or any
+// press with the left button up, means its release went unseen: it ends there and the press goes on.
+function tickDragPress(ev) {
+  if (!tickDrag) return false;
+  if (ev.button !== 0 && (ev.buttons & 1)) return true;
+  endTickDrag();
+  return false;
+}
+
+window.addEventListener('pointermove', (ev) => {
+  const d = tickDrag;
+  if (!d || ev.pointerId !== d.pointerId) return;
+  if (!(ev.buttons & 1)) {
+    endTickDrag(); // released where the page didn't see it
+    return;
+  }
+  d.y = ev.clientY;
+  if (!d.going) {
+    // A click that slid stays a click. The row line unclamped, so a press on the edge row drags outward.
+    if (Math.abs(d.y - d.y0) < DRAG_SLOP || dragLineAt(d.y) === d.i0) return;
+    if (state.hits !== d.hits || state.picks.keys !== d.base) {
+      endTickDrag(); // the list or the picks changed while the press was held: it stays a press
+      return;
+    }
+    startTickDrag();
+  }
+  tickDragTo();
+  if (tickDrag === d && !dragTimer && dragScrollStep(d.y)) dragTimer = dragClock.start(dragScrollTick);
+}, true);
+// The release: the mouse's (the press was read as its mousedown, so its mouseup always follows the
+// pointer's, at the list while it holds the pointer).
+window.addEventListener('mouseup', (ev) => { if (tickDrag && ev.button === 0) endTickDrag(); }, true);
+window.addEventListener('pointercancel', () => { if (tickDrag) endTickDrag(); }, true);
+window.addEventListener('blur', () => { if (tickDrag) endTickDrag(); });
+$('#results').addEventListener('lostpointercapture', () => { if (tickDrag) endTickDrag(); });
+// The wheel while dragging: the rows under the pointer change with the scroll.
+$('#results').addEventListener('scroll', () => { if (tickDrag && tickDrag.going) tickDragTo(); }, { passive: true });
+// Keys while dragging (first of all, the window's capture): Esc puts the rows back and does nothing
+// else (not the list's Esc, which unselects, nor the window's, which stops a search); any other key
+// waits for the release. A key while a press is only held ends it as a press.
+window.addEventListener('keydown', (ev) => {
+  const d = tickDrag;
+  if (!d || ['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(ev.key)) return;
+  if (!d.going) {
+    endTickDrag();
+    return;
+  }
+  ev.preventDefault();
+  ev.stopImmediatePropagation();
+  if (ev.key === 'Escape') cancelTickDrag();
+}, true);
 
 // Select all by its box (Tab to it, Space): every row but server rows, ticked (the ticking state);
 // unticked, nothing picked, as a click on the list's blank part.

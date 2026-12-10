@@ -84,7 +84,17 @@ back (a folder's files too); then the note's words, title and 8 s and the summar
 where Esc goes, the Undo pressed by keys, from a button or a field and by a double-click, a held
 Ctrl+Z, a later note, a click's drop taking an older note away, a folder listed anew, the menu after
 an Undo, the note in a narrow head and its dot's spacing, and Ctrl+Z and Ctrl+A by the key's place
-with a non-Latin layout in both lists), and
+with a non-Latin layout in both lists), drag to tick (SELECTION.md 3.12, the same table's G rows: a
+press held on a row's tick strip (or on a name, a server row, the header or a Downloads row, which
+don't drag), moved with the button held in 4 px steps to a row, a few px, or past the list's top or
+bottom edge, the list's own auto-scroll stepped by hand or waited for, Esc or another key while it is
+held, then released, and read back as the other rows are, also that no drag is left going; then the
+auto-scroll's timer recorded and stepped by hand and its step by the distance into the edge, the live
+region's one message after a drag and the footer catching up while it pauses, the wheel and a new
+list while dragging (the same folder listed again keeps an unticking drag's drop and Esc; a new folder
+has nothing to undo), a release the page never saw, the pointer taken (pointercancel, the capture
+lost, the window left), keys and a right press while dragging or while a press is only held, a pen's
+press (never a drag), and a drag over 10,000 rows within half a frame a step), and
 timing budgets for 10,000 and 177,191 files. It stubs what the host would send and records what the
 page sends back.
 
@@ -98,9 +108,13 @@ with a profile of its own on a free DevTools port, and waits for the results. Th
 row of the selection table (Browse's and the Downloads table's) that has a press or a key with real
 input (`Input.dispatchMouseEvent`: Chromium's own hit testing, focus and click counts;
 `Input.dispatchKeyEvent` for the keys, to the
-focused element; a change of the list is the page's own call) through test.js's `selTest` (set a
+focused element; a drag's moves with the left button held in 4 px steps, sent at once, as Chromium
+hands a quick hand's moves to the page a frame at a time, and its auto-scroll waited for; a change
+of the list is the page's own call) through test.js's `selTest` (set a
 row up, work out each step when its turn comes, read the result), checks the hover ring and a key
-after Select all's strip the same way, reads Browse's list from the accessibility tree Edge builds
+after Select all's strip the same way, that a real drag holds the pointer on the list while it goes
+on above the window and ends with the release there (no browser drag, no text selected, no drop
+overlay in the whole pass), reads Browse's list from the accessibility tree Edge builds
 (`Accessibility.getPartialAXTree`, `Accessibility.queryAXTree`: the grid, its selected rows, the
 live region's words, an empty folder's description), checks the footer at 744 px with picks hidden
 (`Emulation.setDeviceMetricsOverride`: Download and its count inside), and counts those lines with

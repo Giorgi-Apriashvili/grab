@@ -70,6 +70,31 @@ function Invoke-Cdp([string]$method, [hashtable]$params) {
     $reply.result
 }
 
+# Several calls sent at once, then every answer read (in any order): a drag's moves, which Chromium
+# hands to the page once a frame each when sent one by one (16 ms a move).
+function Invoke-CdpBatch([object[]]$calls) {
+    $ids = [Collections.Generic.HashSet[int]]::new()
+    $cts = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(30))
+    try {
+        foreach ($c in $calls) {
+            $id = ++$script:cdpId
+            [void]$ids.Add($id)
+            $bytes = [Text.Encoding]::UTF8.GetBytes((@{ id = $id; method = $c.method; params = $c.params } | ConvertTo-Json -Depth 6 -Compress))
+            [void]$script:ws.SendAsync([ArraySegment[byte]]::new($bytes), [Net.WebSockets.WebSocketMessageType]::Text, $true, $cts.Token).GetAwaiter().GetResult()
+        }
+        while ($ids.Count) {
+            $message = [IO.MemoryStream]::new()
+            do {
+                $read = $script:ws.ReceiveAsync([ArraySegment[byte]]::new($script:buffer), $cts.Token).GetAwaiter().GetResult()
+                if ($read.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Close) { throw 'Edge closed the DevTools connection' }
+                $message.Write($script:buffer, 0, $read.Count)
+            } while (-not $read.EndOfMessage)
+            $reply = [Text.Encoding]::UTF8.GetString($message.ToArray()) | ConvertFrom-Json
+            if ($null -ne $reply.id -and $ids.Remove([int]$reply.id) -and $reply.error) { throw "DevTools $($c.method) failed: $($reply.error.message)" }
+        }
+    } finally { $cts.Dispose() }
+}
+
 function Invoke-Page([string]$expression) {
     (Invoke-Cdp 'Runtime.evaluate' @{ expression = $expression; returnByValue = $true }).result.value
 }
@@ -96,6 +121,11 @@ function Send-Press($p) {
     if ($p.mods -contains 'ctrl') { $mods += 2 }
     if ($p.mods -contains 'shift') { $mods += 8 }
     [void](Invoke-Cdp 'Input.dispatchMouseEvent' @{ type = 'mouseMoved'; x = $p.x; y = $p.y; modifiers = $mods })
+    if ($p.down) {
+        # A press held (a drag's, SELECTION.md 3.12): released by a later step.
+        [void](Invoke-Cdp 'Input.dispatchMouseEvent' @{ type = 'mousePressed'; x = $p.x; y = $p.y; button = $p.button; buttons = $mask; clickCount = 1; modifiers = $mods })
+        return
+    }
     $first = if ($p.first) { [int]$p.first } else { 1 }
     for ($k = $first; $k -le $p.count; $k++) {
         [void](Invoke-Cdp 'Input.dispatchMouseEvent' @{ type = 'mousePressed'; x = $p.x; y = $p.y; button = $p.button; buttons = $mask; clickCount = $k; modifiers = $mods })
@@ -105,6 +135,30 @@ function Send-Press($p) {
 
 function Send-Move([double]$x, [double]$y) {
     [void](Invoke-Cdp 'Input.dispatchMouseEvent' @{ type = 'mouseMoved'; x = $x; y = $y })
+}
+
+# A drag's move with the left button held (SELECTION.md 3.12): from x0, y0 to x, y in steps of 4 px,
+# as a hand moves the mouse, sent at once (Chromium hands the page the moves of a frame together, as
+# for a quick hand). `$m`: test.js's selTest.step { x0, y0, x, y }.
+function Send-DragMove($m) {
+    $dx = [double]$m.x - [double]$m.x0
+    $dy = [double]$m.y - [double]$m.y0
+    $n = [Math]::Max(1, [int][Math]::Ceiling([Math]::Max([Math]::Abs($dx), [Math]::Abs($dy)) / 4))
+    $calls = for ($k = 1; $k -le $n; $k++) {
+        @{ method = 'Input.dispatchMouseEvent'; params = @{ type = 'mouseMoved'; x = [double]$m.x0 + $dx * $k / $n; y = [double]$m.y0 + $dy * $k / $n; button = 'left'; buttons = 1 } }
+    }
+    Invoke-CdpBatch @($calls)
+}
+
+# The drag's own auto-scroll (its timer) waited for until the list is at its end or top, 10 s at most.
+function Wait-DragScroll([string]$until) {
+    $limit = $clock.Elapsed.TotalSeconds + 10
+    while (-not (Invoke-PageOrThrow "selTest.scrolled('$until')") -and $clock.Elapsed.TotalSeconds -lt $limit) { Start-Sleep -Milliseconds 30 }
+}
+
+# The left button released where the pointer is.
+function Send-Release($m) {
+    [void](Invoke-Cdp 'Input.dispatchMouseEvent' @{ type = 'mouseReleased'; x = $m.x; y = $m.y; button = 'left'; buttons = 0; clickCount = 1 })
 }
 
 # A real key as the keyboard makes it (Input.dispatchKeyEvent), to the focused element: keyDown with
@@ -135,6 +189,9 @@ function Invoke-SelCase([string]$id) {
         $s = Invoke-PageOrThrow "JSON.stringify(selTest.step('$id', $k))" | ConvertFrom-Json
         if ($s.change) { [void](Invoke-PageOrThrow "selTest.change('$id', $k)") }
         elseif ($s.vk) { Send-KeyPress $s }
+        elseif ($s.move) { Send-DragMove $s }
+        elseif ($s.scroll) { Wait-DragScroll $s.scroll }
+        elseif ($s.up) { Send-Release $s }
         else { Send-Press $s }
     }
 }
@@ -196,6 +253,24 @@ function Invoke-RealPass {
     } catch {
         $lines.Add("FAIL selection real input: the hover look and the keys: $_")
     }
+    # A real drag (3.12): the list holds the pointer while it goes, so the drag goes on above the window
+    # and ends with the release there, the pointer let go; no browser drag started in the whole pass,
+    # no text selected, the drop overlay never shown.
+    try {
+        [void](Invoke-PageOrThrow "selTest.setup('G1')")
+        Send-Press (Invoke-PageOrThrow "JSON.stringify(selTest.step('G1', 0))" | ConvertFrom-Json)
+        $mv = Invoke-PageOrThrow "JSON.stringify(selTest.step('G1', 1))" | ConvertFrom-Json
+        Send-DragMove $mv
+        $held = Invoke-PageOrThrow 'selTest.captured()'
+        Send-DragMove @{ x0 = $mv.x; y0 = $mv.y; x = $mv.x; y = -40 }
+        Send-Release @{ x = $mv.x; y = -40 }
+        $got = "$held $(Invoke-PageOrThrow 'selTest.afterDrag()')"
+        $want = 'True [[0,1,2],false,false,0,"",true]'
+        $name = 'selection real input: a drag holds the pointer on the list, goes on above the window and ends with the release there, the pointer let go; no browser drag, no text selected, no drop overlay'
+        $lines.Add($(if ($got -eq $want) { "PASS $name" } else { "FAIL ${name}: got $got, want $want" }))
+    } catch {
+        $lines.Add("FAIL selection real input: the drag outside the window: $_")
+    }
     try {
         foreach ($line in Invoke-AxCheck) { $lines.Add($line) }
     } catch {
@@ -216,7 +291,7 @@ function Invoke-RealPass {
     } catch {
         $lines.Add("FAIL selection footer at 744 px: $_")
     }
-    $lines.Add("INFO selection real input: $($ids.Count) rows and 2 more with Input.dispatchMouseEvent and Input.dispatchKeyEvent, the list $room px tall")
+    $lines.Add("INFO selection real input: $($ids.Count) rows and 3 more with Input.dispatchMouseEvent and Input.dispatchKeyEvent, the list $room px tall")
     return $lines
 }
 

@@ -16,8 +16,8 @@
 // question, chunk 7b; the message strips' ×; Browse's selection by key, the tick strip and the
 // ticking state, SELECTION.md chunk 1a, with its case table; its keys, Clear, the Undo line and
 // Ctrl+Z, the right-click target and the results' Folder link, chunk 1b; the Downloads table's
-// Ctrl+Z, Esc and blank part with the head's Undo, Ctrl+Shift+click and the double-click, chunk 2),
-// run in headless Edge by run_page_test.ps1.
+// Ctrl+Z, Esc and blank part with the head's Undo, Ctrl+Shift+click and the double-click, chunk 2;
+// drag to tick down Browse's tick strips, chunk 3), run in headless Edge by run_page_test.ps1.
 const out = [];
 window.pageTestOut = out; // read by run_page_test.ps1 when test.js never finishes, to name where it stopped
 let failed = 0;
@@ -8677,9 +8677,15 @@ try {
   // pressed with synthetic events at its named point (and again in search results, which keep the
   // same rules), and its result read; run_page_test.ps1 replays every row with real input through
   // `selTest` once this file is done. Then the tick strip's size and place, the ticking state's two
-  // cues, Select all's strip and its words, the 8 px under the last row, and timings on 10,000 rows.
+  // cues, Select all's strip and its words, the 8 px under the last row, drag to tick beside its G
+  // rows, and timings on 10,000 rows.
   {
     const SEL = window.SELECTION_CASES || { rows: [], servers: [], downloads: [], cases: [] };
+    // A run of rows written as { from, to } (a drag past the list's edge ticks every row it passes).
+    const rowsOf = (v) => (v && !Array.isArray(v) && typeof v === 'object' ? Array.from({ length: v.to - v.from + 1 }, (_, k) => v.from + k) : v);
+    for (const c of SEL.cases) {
+      for (const f of ['picks', 'undo']) if (c.after && c.after[f]) c.after[f] = rowsOf(c.after[f]);
+    }
     const b = state.browse;
     const browseWas = { ...b };
     const hitsWas = state.hits;
@@ -8702,13 +8708,18 @@ try {
     const mid = (r) => [r.left + r.width / 2, r.top + r.height / 2];
     // The messages a case's "sent" lists: those that open or download, and a search stopped.
     const opening = ['browse', 'enqueue', 'play', 'cancelSearch'];
+    // The case's list length (before.rows, for the drags past the list's edges): the fixture's rows,
+    // then files k10.bin, k11.bin...
+    let caseRows = 0;
     const listOf = (kind) => {
       if (kind === 'allServers') {
         return state.remotes.map((r, i) => ({ name: r.name, path: '', dir: true, server: r.name, remote: r.name, info: `${r.user}@${r.host}`, ord: i }));
       }
       // Search results: the same rows, one folder down, so the Folder column has its link.
       const at = kind === 'results' ? `${dir}/sub` : dir;
-      return SEL.rows.map((r, i) => ({ name: r.name, path: `${at}/${r.name}`, dir: !!r.dir, ...(r.size == null ? {} : { size: r.size }),
+      const rows = [...SEL.rows];
+      for (let i = rows.length; i < caseRows; ++i) rows.push({ name: `k${i}.bin`, size: 1000 + i });
+      return rows.map((r, i) => ({ name: r.name, path: `${at}/${r.name}`, dir: !!r.dir, ...(r.size == null ? {} : { size: r.size }),
         modified: 1764500000 + i * 3600, remote: 'Main', ord: i }));
     };
     // A case's named point (selection-cases.json's "about"), from the elements' rectangles.
@@ -8765,7 +8776,21 @@ try {
     // A press's point and buttons, from the elements' rectangles as they are now.
     const pressOf = (a) => {
       const [x, y] = pointOf(a);
-      return { x, y, button: a.button || 'left', mods: a.mods || [], count: a.count || 1, first: a.second ? 2 : 1 };
+      return { x, y, button: a.button || 'left', mods: a.mods || [], count: a.count || 1, first: a.second ? 2 : 1, ...(a.down ? { down: true } : {}) };
+    };
+    // A drag's pointer (3.12): where the held press was and where the pointer is now.
+    let pressAt = null;
+    let dragAt = null;
+    // A move's target (selection-cases.json's "about"): a row's middle at the press's x (by the list's
+    // scroll and the row height in Browse), px from the pointer, or past the list's top or bottom edge.
+    const moveTarget = (m) => {
+      if (m.dx !== undefined || m.dy !== undefined) return [dragAt[0] + (m.dx || 0), dragAt[1] + (m.dy || 0)];
+      const r = rect(L);
+      const top = r.top + L.clientTop;
+      if (m.edge === 'bottom') return [pressAt[0], top + L.clientHeight + m.by];
+      if (m.edge === 'top') return [pressAt[0], top - m.by];
+      if (caseList === 'downloads') return [pressAt[0], mid(rect(dlRowEl(m.row)))[1]];
+      return [pressAt[0], top + m.row * ROW - L.scrollTop + ROW / 2];
     };
     const presses = (c) => actsOf(c).map(pressOf);
     // A key as the keyboard gives it: its code, Windows' key code and the text it types (a letter,
@@ -8791,8 +8816,16 @@ try {
     };
     // A press as the mouse makes it, on whatever is at that point (the rows are drawn anew on each).
     // `first` 2: only a double-click's second press.
-    const press = ({ x, y, button, mods, count, first = 1 }) => {
+    const press = ({ x, y, button, mods, count, first = 1, down = false }) => {
       const which = { left: 0, middle: 1, right: 2 }[button];
+      if (down) {
+        // A press held (a drag's, 3.12): the pointer's press, then the mouse's, as Chromium sends them.
+        const at = { bubbles: true, cancelable: true, view: window, button: which, buttons: 1 << which, detail: 1, clientX: x, clientY: y,
+          ctrlKey: mods.includes('ctrl'), shiftKey: mods.includes('shift') };
+        document.elementFromPoint(x, y).dispatchEvent(new PointerEvent('pointerdown', { ...at, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+        document.elementFromPoint(x, y).dispatchEvent(new MouseEvent('mousedown', at));
+        return;
+      }
       for (let d = first; d <= count; ++d) {
         const at = { bubbles: true, cancelable: true, view: window, button: which, detail: d, clientX: x, clientY: y,
           ctrlKey: mods.includes('ctrl'), shiftKey: mods.includes('shift') };
@@ -8801,6 +8834,35 @@ try {
         up.dispatchEvent(new MouseEvent('mouseup', at));
         up.dispatchEvent(new MouseEvent(which === 0 ? 'click' : which === 2 ? 'contextmenu' : 'auxclick', at));
       }
+    };
+    // The pointer moved with the left button held, in steps of 4 px, as the real pass moves it: while
+    // a drag holds the pointer the moves go to the list (its capture); in Downloads to what is there.
+    const pointerAt = (x, y, buttons) => {
+      const el = caseList === 'downloads' ? document.elementFromPoint(x, y) || document.body : L;
+      return { el, init: { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, buttons, pointerId: 1, pointerType: 'mouse', isPrimary: true } };
+    };
+    const dragMove = ({ x0, y0, x, y }) => {
+      const n = Math.max(1, Math.ceil(Math.max(Math.abs(x - x0), Math.abs(y - y0)) / 4));
+      for (let k = 1; k <= n; ++k) {
+        const p = pointerAt(x0 + ((x - x0) * k) / n, y0 + ((y - y0) * k) / n, 1);
+        p.el.dispatchEvent(new PointerEvent('pointermove', { ...p.init, button: -1 }));
+        p.el.dispatchEvent(new MouseEvent('mousemove', { ...p.init, button: 0 }));
+      }
+    };
+    // The drag's auto-scroll (3.12) stepped by hand until the list is at its end or top: its timer
+    // never runs while this file's steps run.
+    const scrolledTo = (until) => (until === 'top' ? L.scrollTop <= 0 : L.scrollTop >= L.scrollHeight - L.clientHeight - 0.5);
+    const dragScroll = (until) => {
+      for (let k = 0; k < 5000 && !scrolledTo(until); ++k) {
+        const was = L.scrollTop;
+        dragScrollTick();
+        if (L.scrollTop === was) break; // it stopped: the check says where it is
+      }
+    };
+    const release = ({ x, y }) => {
+      const p = pointerAt(x, y, 0);
+      p.el.dispatchEvent(new PointerEvent('pointerup', { ...p.init, button: 0 }));
+      p.el.dispatchEvent(new MouseEvent('mouseup', { ...p.init, button: 0, detail: 1 }));
     };
     const caseOf = (id) => SEL.cases.find((c) => c.id === id);
     // Whether each of the case's steps landed (so a "nothing changes" row can't pass by missing):
@@ -8942,8 +9004,10 @@ try {
         summary: getComputedStyle($('#dl-summary')).display !== 'none',
         sent: sent.filter((m) => ['openFile', 'openDir', 'openFolder', 'showFile', 'cancelSearch', 'browse'].includes(m.type)).map((m) => m.type),
         landed: landed.length === actsOf(c).length && landed.every(Boolean),
+        drag: !!tickDrag || dragTimer !== 0, // Browse's drag to tick never starts here (3.12)
       };
-      const want = { picks: a.picks, rows: a.picks, aria: a.picks, undo: a.undo || null, line: a.line || '', summary: !a.line, sent: a.sent || [], landed: true };
+      const want = { picks: a.picks, rows: a.picks, aria: a.picks, undo: a.undo || null, line: a.line || '', summary: !a.line, sent: a.sent || [], landed: true,
+        drag: false };
       if ('cursor' in a) {
         got.cursor = dlIndexOf(dl.cursor);
         want.cursor = a.cursor;
@@ -9091,12 +9155,33 @@ try {
         landed[k] = true;
         return { change: a.change };
       }
+      // A drag's steps after its held press (3.12): a move from the pointer to its target, the
+      // auto-scroll waited for, the release where the pointer is.
+      if (a.move !== undefined) {
+        landed[k] = true;
+        const [x, y] = moveTarget(a.move);
+        const s = { move: true, x0: dragAt[0], y0: dragAt[1], x, y };
+        dragAt = [x, y];
+        return s;
+      }
+      if (a.scroll !== undefined) {
+        landed[k] = true;
+        return { scroll: a.scroll };
+      }
+      if (a.up !== undefined) {
+        landed[k] = true;
+        return { up: true, x: dragAt[0], y: dragAt[1] };
+      }
       if (a.key !== undefined) {
         const el = document.activeElement;
         landed[k] = !!el && !!el.closest(caseList === 'downloads' ? '#queue, #menu' : '#results, #menu, #modal, #viewer');
         return keyStepOf(a);
       }
       const p = pressOf(a);
+      if (p.down) {
+        pressAt = [p.x, p.y];
+        dragAt = [p.x, p.y];
+      }
       if (caseList === 'downloads') {
         landed[k] = dlLanded(a, p.x, p.y);
         return p;
@@ -9109,6 +9194,9 @@ try {
       const s = stepOf(c, k);
       if (s.change) doChange(actsOf(c)[k]);
       else if (s.vk) sendKey(s);
+      else if (s.move) dragMove(s);
+      else if (s.scroll) dragScroll(s.scroll);
+      else if (s.up) release(s);
       else press(s);
     };
     // The case's list and picks, as its "before" says; returns how many steps it has.
@@ -9117,6 +9205,11 @@ try {
       if (!c) throw new Error(`no case ${id}`);
       kind = kind || c.list;
       caseList = kind;
+      caseRows = (c.before && c.before.rows) || 0;
+      // No press or drag held from a case before (3.12).
+      tickDrag = null;
+      stopDragScroll();
+      pointerDown = null;
       if (kind === 'downloads') return dlSetup(c);
       dlCaseEnd(); // a D row's table and window put back
       if (viewer.open) closeViewer();
@@ -9171,6 +9264,14 @@ try {
       setSearching(!!be.searching);
       endTypeAhead();
       renderRows();
+      if (be.scroll === 'end') {
+        L.scrollTop = L.scrollHeight;
+        drawRows();
+      } else if (be.scroll && typeof be.scroll === 'object') {
+        // A row at the list's bottom edge (`bottomRow`: its bottom on the edge) or top (`topRow`).
+        L.scrollTop = be.scroll.bottomRow != null ? Math.max(0, (be.scroll.bottomRow + 1) * ROW - L.clientHeight) : be.scroll.topRow * ROW;
+        drawRows();
+      }
       picksQuiet(); // the case's own steps are what the live region says
       // Keys go to the list, as after a click on it; a press on a footer button must leave it there.
       const acts = actsOf(c);
@@ -9205,7 +9306,12 @@ try {
       const opened = sent.filter((m) => opening.includes(m.type));
       const dropped = state.picks.dropped;
       const n = a.picks.filter((i) => !state.hits[i].server).length;
-      const drawn = a.fresh ? [] : a.picks; // a fresh list's first row is the pick with no tick
+      // A fresh list's first row is the pick with no tick; of a long list only the rows in view (10 more
+      // above and below) and the cursor's are drawn (drawRows).
+      const first = Math.max(0, Math.floor(L.scrollTop / ROW) - 10);
+      const last = Math.min(state.hits.length, Math.ceil((L.scrollTop + L.clientHeight) / ROW) + 10);
+      const drawn = a.fresh ? [] : a.picks.filter((i) => (i >= first && i < last) || i === state.cursor);
+      const ticked = a.fresh ? 0 : a.picks.length;
       const gone = (a.undo || []).filter((i) => !a.picks.includes(i)).length;
       const got = {
         picks: pickIndexes(), ticking: state.picks.ticking,
@@ -9224,18 +9330,25 @@ try {
         menu: menuNow(), target: sel.filter((r) => r.classList.contains('menu-target')).map((r) => Number(r.dataset.i)),
         clip: !!ops.clip,
         landed: landed.length === actsOf(c).length && landed.every(Boolean),
+        drag: !!tickDrag || dragTimer !== 0, // no drag to tick left going (3.12)
       };
       const want = {
         picks: a.picks, ticking: a.ticking, rows: drawn, boxes: drawn.filter((i) => !state.hits[i].server), aria: drawn, cue: a.ticking, tag: a.ticking,
-        count: drawn.length || a.hidden ? String(drawn.length) : '', download: n > 1 ? `Download ${n}` : 'Download',
+        count: ticked || a.hidden ? String(ticked) : '', download: n > 1 ? `Download ${n}` : 'Download',
         hidden: a.hidden ? ` · ${a.hidden} more hidden` : '',
-        keys: drawn.length + (a.hidden || 0),
+        keys: ticked + (a.hidden || 0),
         undo: a.undo || null,
         line: a.line ?? (!a.undo ? '' : gone ? `${gone} unselected · Undo` : `All ${a.picks.length} selected · Undo`),
         sent: a.sent || [], viewer: a.viewer ?? null,
         menu: a.menu ?? null, target: a.target || [], clip: !!a.clip,
         landed: true,
+        drag: false,
       };
+      // Where a drag past the list's edge left it (3.12).
+      if (a.scrolled) {
+        got.scrolled = scrolledTo('end') ? 'end' : scrolledTo('top') ? 'top' : 'between';
+        want.scrolled = a.scrolled;
+      }
       if ('cursor' in a) {
         got.cursor = state.cursor;
         want.cursor = a.cursor;
@@ -9282,8 +9395,19 @@ try {
         $('#downloads').style.width = '';
         state.queue = [];
         renderQueue();
+        // A drag to tick never starts the browser's own drag (3.12): counted for afterDrag().
+        window.dragStarts = 0;
+        document.addEventListener('dragstart', () => { window.dragStarts += 1; }, true);
         return L.clientHeight;
       },
+      // Whether the drag's auto-scroll has brought the list to its end or top (3.12).
+      scrolled: (until) => scrolledTo(until),
+      // Whether the list holds the pointer (a drag going captures it).
+      captured: () => L.hasPointerCapture(tickDrag ? tickDrag.pointerId : 1),
+      // After a real drag: the picks, the pointer let go, no drag left, no browser drag started in the
+      // whole pass, no text selected, the drop overlay never shown.
+      afterDrag: () => JSON.stringify([pickedNow(), L.hasPointerCapture(1), !!tickDrag, window.dragStarts, String(document.getSelection()),
+        $('#drop-overlay').hidden]),
       // The case set up; how many steps it has, each worked out by step() when its turn comes: a
       // press { x, y, button, mods, count, first } or a key { key, code, vk, text, mods, count }.
       setup: (id) => setup(id),
@@ -10097,6 +10221,298 @@ try {
         [layoutDl, layoutBrowse], [[[2, 4, 5], 11, []], [true, [1, 3]]]);
     }
 
+    // Chunk 3 beside the G rows: drag to tick (3.12). Its auto-scroll by a timer stepped by hand, the
+    // live region's one message, the wheel and a new list while dragging, a release the page never
+    // saw, keys and another button while dragging.
+    {
+      const drag = {
+        down: (i, at = 'box', mods = []) => {
+          const p = pressOf({ row: i, at, mods, down: true });
+          pressAt = [p.x, p.y];
+          dragAt = [p.x, p.y];
+          press(p);
+        },
+        to: (m) => {
+          const [x, y] = moveTarget(m);
+          dragMove({ x0: dragAt[0], y0: dragAt[1], x, y });
+          dragAt = [x, y];
+        },
+        up: () => release({ x: dragAt[0], y: dragAt[1] }),
+      };
+      const bounds = () => {
+        const top = rect(L).top + L.clientTop;
+        return { top, bottom: top + L.clientHeight };
+      };
+      check('selection: the case table has the drag rows (3.12: G1-G7 and the extras), one of them in the Downloads table',
+        [['G1', 'G2', 'G3', 'G4', 'G5', 'G6', 'G7'].every((id) => caseOf(id)), SEL.cases.filter((c) => /^G/.test(c.id)).length,
+          SEL.cases.filter((c) => /^G/.test(c.id) && c.list === 'downloads').length],
+        [true, 30, 1]);
+
+      // The auto-scroll: no timer in the middle of the list; within 24 px of its bottom edge a timer
+      // starts, each step scrolling more the closer the pointer is to the edge and past it (two rows
+      // at most, up near the top), ticking the rows it brings under the pointer; out of the edge it
+      // stops, back in it starts again; the release stops it. The timer is the page's dragClock,
+      // recorded here and stepped by hand.
+      {
+        const clockWas = { start: dragClock.start, stop: dragClock.stop };
+        const timers = [];
+        dragClock.start = (fn) => {
+          timers.push(fn === dragScrollTick ? 'start' : 'start another');
+          return 7;
+        };
+        dragClock.stop = (t) => timers.push(`stop ${t}`);
+        let got;
+        try {
+          setup('G4');
+          drag.down(2);
+          drag.to({ row: 8 });
+          const inMiddle = timers.length;
+          const { top, bottom } = bounds();
+          drag.to({ dy: bottom - 4 - dragAt[1] });
+          const started = [...timers];
+          const speeds = [bottom - 24, bottom - 20, bottom - 1, bottom + 40, bottom + 400, top + 30, top + 10, top - 40].map(dragScrollStep);
+          drag.to({ edge: 'bottom', by: 40 });
+          const before = L.scrollTop;
+          for (let k = 0; k < 3; ++k) dragScrollTick();
+          const scrolled = L.scrollTop - before;
+          const last = dragRowAt(dragAt[1]);
+          const ticked = JSON.stringify(pickedNow()) === JSON.stringify(Array.from({ length: last - 1 }, (_, k) => k + 2));
+          drag.to({ dy: top + 200 - dragAt[1] });
+          const held = L.scrollTop;
+          dragScrollTick();
+          const out = [timers.at(-1), L.scrollTop === held, dragTimer];
+          drag.to({ dy: bottom - 2 - dragAt[1] });
+          const again = timers.at(-1);
+          drag.up();
+          got = [inMiddle, started, speeds, scrolled, ticked, last > 18, out, again, timers.at(-1), dragTimer, tickDrag];
+        } finally {
+          Object.assign(dragClock, clockWas);
+        }
+        check('selection: dragging into the list\'s bottom edge starts the auto-scroll\'s timer (none in the middle); its step grows with the distance into the edge and past it, two rows at most, upwards near the top; each step scrolls and ticks the rows under the pointer; out of the edge it stops, back in it starts again; the release stops it',
+          got, [0, ['start'], [0, 2, 12, 32, 64, 0, -7, -32], 96, true, true, ['stop 7', true, 0], 'start', 'stop 7', 0, null]);
+      }
+
+      // The live region says one message once a drag ends (400 ms after), not one per row or per
+      // pause: the press's own words wait for the drag's end; a drag that unticks two or more says the
+      // drop with the count.
+      {
+        const said = [];
+        const obs = new MutationObserver(() => said.push($('#sel-said').textContent));
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        setup('M7');
+        await wait(0);
+        obs.observe($('#sel-said'), { childList: true, characterData: true, subtree: true });
+        drag.down(2);
+        drag.to({ row: 3 });
+        await wait(450);
+        drag.to({ row: 5 });
+        await wait(450);
+        // The footer caught up by its trailing redraw meanwhile (at most every DRAG_FOOTER_MS).
+        const footerMid = [$('#sel-count').textContent.split(' (')[0], $('#download').textContent];
+        drag.to({ row: 7 });
+        const during = said.length;
+        drag.up();
+        await wait(500);
+        const one = [...said];
+        said.length = 0;
+        setup('G2');
+        await wait(0);
+        drag.down(4, 'strip-right');
+        drag.to({ row: 6 });
+        await wait(450);
+        drag.to({ row: 8 });
+        drag.up();
+        await wait(500);
+        obs.disconnect();
+        check('selection: the live region says one message when a drag ends, none while it goes (also over pauses longer than its 400 ms); a drag that unticks two or more says the drop',
+          [during, one, said],
+          [0, ['Selecting several: a click or Ctrl+Space adds or removes a row. Esc unselects all. 6 selected.'], ['3 unselected. Ctrl+Z brings them back. 2 selected.']]);
+        check('selection: while a drag pauses the footer catches up (its count and Download N), not only on the drag\'s first row and at the release',
+          footerMid, ['4 selected', 'Download 4']);
+        // A drag that empties the picks on the way and fills them again (T{3,4}: row 3 pressed, over
+        // row 4 and back) was ticking before the press: it doesn't say it entered the ticking state.
+        setup('G14');
+        setPicks([3, 4], true);
+        renderRows();
+        picksQuiet();
+        await wait(0);
+        said.length = 0;
+        obs.observe($('#sel-said'), { childList: true, characterData: true, subtree: true });
+        drag.down(3);
+        drag.to({ row: 4 });
+        drag.to({ row: 3 });
+        drag.up();
+        await wait(500);
+        obs.disconnect();
+        check('selection: a drag that empties the picks on the way and ticks again, from the ticking state, doesn\'t say it entered it again',
+          [pickedNow(), said], [[4], ['1 selected.']]);
+      }
+
+      // The cursor (the grid's aria-activedescendant) stays on the row pressed while dragging, so a
+      // screen reader isn't told every row passed; the release puts it on the row the drag ended on.
+      setup('G1');
+      drag.down(2);
+      const active = [];
+      for (const r of [3, 4, 5, 6]) {
+        drag.to({ row: r });
+        active.push(L.getAttribute('aria-activedescendant'));
+      }
+      drag.up();
+      active.push(L.getAttribute('aria-activedescendant'));
+      check('selection: while dragging the cursor (aria-activedescendant) stays on the row pressed; the release puts it on the row the drag ended on',
+        active, ['res-r2', 'res-r2', 'res-r2', 'res-r2', 'res-r6']);
+
+      // The wheel while dragging: the rows under the pointer change with the scroll and take the
+      // drag's state. A new list under the drag (the folder listed again) ends it as it is; a move with
+      // the button up (its release unseen) ends it too; later moves change nothing.
+      setup('G4');
+      drag.down(2);
+      drag.to({ row: 5 });
+      L.scrollTop += 3 * ROW;
+      L.dispatchEvent(new Event('scroll'));
+      const wheel = pickedNow();
+      drag.up();
+      setup('G1');
+      drag.down(2);
+      drag.to({ row: 5 });
+      doChange({ change: 'relist' });
+      drag.to({ row: 8 });
+      const relisted = [pickedNow(), tickDrag];
+      drag.up();
+      setup('G1');
+      drag.down(2);
+      drag.to({ row: 5 });
+      const [ux, uy] = moveTarget({ row: 7 });
+      L.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: ux, clientY: uy, buttons: 0, pointerId: 1, pointerType: 'mouse' }));
+      const unseen = [pickedNow(), tickDrag];
+      drag.to({ row: 8 });
+      const after = pickedNow();
+      check('selection: while dragging the wheel\'s scroll ticks the rows it brings under the pointer; a new list under the drag ends it as it is; a move with the button up ends it (its release unseen), and later moves change nothing',
+        [wheel, relisted, unseen, after], [[2, 3, 4, 5, 6, 7, 8], [[2, 3, 4, 5], null], [[2, 3, 4, 5], null], [2, 3, 4, 5]]);
+      // A new list while a press is only held (before it drags): it stays a press, and its row, gone
+      // from the list, doesn't come back as a pick.
+      setup('G1');
+      drag.down(2);
+      doChange({ change: 'relist', without: [2] });
+      drag.to({ row: 5 });
+      const heldRelist = [pickedNow(), state.picks.keys.size, tickDrag];
+      drag.up();
+      check('selection: a new list while a press is only held ends it as a press: no drag, and the pressed row gone from the list doesn\'t come back as a pick',
+        heldRelist, [[], 0, null]);
+      // The same folder listed again under a drag that unticked two or more: released with no move
+      // after it, or ended by the next move, the drop is kept (the Undo line, Ctrl+Z). Esc with no move
+      // after it still puts the rows back. A new folder under it: nothing to undo there, the cursor in
+      // its list.
+      const relistEnd = (move) => {
+        setup('G2');
+        drag.down(4, 'strip-right');
+        drag.to({ row: 8 });
+        doChange({ change: 'relist' });
+        if (move) drag.to({ row: 9 });
+        drag.up();
+        const got = [pickedNow(), tickDrag, lineNow()];
+        L.focus();
+        keyIn('z', ['ctrl']);
+        got.push(pickedNow());
+        return got;
+      };
+      setup('G2');
+      drag.down(4, 'strip-right');
+      drag.to({ row: 8 });
+      doChange({ change: 'relist' });
+      keyIn('Escape');
+      const relistEsc = [pickedNow(), tickDrag, state.cursor];
+      drag.up();
+      const newListEnd = (path) => {
+        setup('G2');
+        drag.down(4, 'strip-right');
+        drag.to({ row: 8 });
+        doChange({ change: 'go', path });
+        drag.up();
+        return [tickDrag, lineNow(), state.cursor >= 0 && state.cursor < state.hits.length, state.picks.dropped];
+      };
+      // Another folder, and the same folder opened anew (its rows the same keys): a new list either way.
+      const newList = [newListEnd('/tmp/grab-sel-t/alpha'), newListEnd(dir)];
+      check('selection: the folder listed again under a drag that unticked two or more keeps its drop (the Undo line, Ctrl+Z), released with no move after it or ended by the next move; Esc with no move after it puts the rows back; a new folder under it has nothing to undo and its cursor in its list',
+        [relistEnd(false), relistEnd(true), relistEsc, newList],
+        [[[2, 3], null, '3 unselected · Undo', [2, 3, 4, 5, 6]], [[2, 3], null, '3 unselected · Undo', [2, 3, 4, 5, 6]], [[2, 3, 4, 5, 6], null, 6],
+          [[null, '', true, null], [null, '', true, null]]]);
+      // Only a mouse drags: a pen's or a finger's press on the strip is a tick (they scroll the list).
+      setup('G1');
+      {
+        const [px, py] = pointOf({ row: 2, at: 'box' });
+        const at = { bubbles: true, cancelable: true, view: window, button: 0, buttons: 1, detail: 1, clientX: px, clientY: py };
+        document.elementFromPoint(px, py).dispatchEvent(new PointerEvent('pointerdown', { ...at, pointerId: 2, pointerType: 'pen', isPrimary: true }));
+        document.elementFromPoint(px, py).dispatchEvent(new MouseEvent('mousedown', at));
+        pressAt = [px, py];
+        dragAt = [px, py];
+      }
+      const penArmed = tickDrag;
+      drag.to({ row: 6 });
+      drag.up();
+      check('selection: a pen\'s press on the strip ticks its row and never drags',
+        [penArmed, pickedNow(), tickDrag], [null, [2], null]);
+      // A right press on a row while a left press is held (not yet a drag): no menu.
+      setup('G1');
+      drag.down(2);
+      {
+        const [cx, cy] = pointOf({ row: 5, at: 'name' });
+        const at = { bubbles: true, cancelable: true, view: window, button: 2, buttons: 3, clientX: cx, clientY: cy };
+        row(5).dispatchEvent(new MouseEvent('mousedown', at));
+        row(5).dispatchEvent(new MouseEvent('contextmenu', at));
+      }
+      const heldMenu = $('#menu').hidden;
+      drag.up();
+      closeMenu();
+      check('selection: a right press on a row while a left press is held opens no menu', heldMenu, true);
+      // The pointer taken from the drag (pointercancel, the list's capture lost, the window left): it
+      // ends as it is, and later moves change nothing.
+      const endsBy = (fire) => {
+        setup('G1');
+        drag.down(2);
+        drag.to({ row: 5 });
+        fire();
+        drag.to({ row: 8 });
+        const got = [pickedNow(), tickDrag];
+        drag.up();
+        return got;
+      };
+      check('selection: a drag whose pointer is taken (pointercancel, the capture lost, the window left) ends as it is; later moves change nothing',
+        [endsBy(() => L.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true, pointerId: 1, pointerType: 'mouse' }))),
+          endsBy(() => L.dispatchEvent(new PointerEvent('lostpointercapture', { bubbles: true, pointerId: 1, pointerType: 'mouse' }))),
+          endsBy(() => window.dispatchEvent(new Event('blur')))],
+        [[[2, 3, 4, 5], null], [[2, 3, 4, 5], null], [[2, 3, 4, 5], null]]);
+
+      // Keys and other buttons while dragging: a key waits for the release (no move, no Select all,
+      // no tick); a right press opens no menu and the drag goes on; a left press whose drag's release
+      // went unseen ends that drag (its auto-scroll's timer stopped) and is a press of its own.
+      setup('G1');
+      drag.down(2);
+      drag.to({ row: 5 });
+      keyIn('ArrowDown');
+      keyIn('a', ['ctrl']);
+      keyIn(' ');
+      const keys = [state.cursor, pickedNow()];
+      const [rx, ry] = dragAt;
+      L.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window, button: 2, buttons: 3, clientX: rx, clientY: ry }));
+      L.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, view: window, button: 2, buttons: 3, clientX: rx, clientY: ry }));
+      const menu = !$('#menu').hidden;
+      drag.to({ row: 7 });
+      drag.up();
+      const right = [menu, pickedNow()];
+      closeMenu();
+      setup('G2');
+      drag.down(4, 'strip-right');
+      drag.to({ edge: 'bottom', by: 20 }); // rows 4-9 unticked, the timer going
+      const timing = dragTimer !== 0;
+      const [nx, ny] = pointOf({ row: 9, at: 'box' });
+      press({ x: nx, y: ny, button: 'left', mods: [], count: 1 }); // a press: the old drag's release went unseen
+      const dropped = state.picks.dropped ? state.hits.flatMap((h, i) => (state.picks.dropped.keys.has(rowKey(h)) ? [i] : [])) : null;
+      const left = [timing, dragTimer, tickDrag, pickedNow(), dropped, lineNow()];
+      check('selection: while dragging a key waits for the release (no move, no Select all, no tick); a right press opens no menu and the drag goes on; a left press after a release the page never saw ends that drag where it was (its timer stopped, its drop kept for Undo) and ticks its own row',
+        [keys, right, left], [[2, [2, 3, 4, 5]], [false, [2, 3, 4, 5, 6, 7]], [true, 0, null, [2, 3, 9], [2, 3, 4, 5, 6], '3 unselected · Undo']]);
+    }
+
     // Timings on 10,000 rows (3.16): Select all and unselect all by the header's strip, a click
     // while all are ticked (one frame at most), and a scroll frame with all ticked against one with
     // none (no slower than 10 %, plus the timer's grain). Before this chunk, on the PC it was written
@@ -10155,6 +10571,77 @@ try {
       renderSummary();
       check('selection: 10,000 rows: Select all and unselect all by the strip <= 50 ms, a click while all are ticked <= one frame (16 ms), a scroll frame with all ticked no slower than with none (10 % and 0.3 ms), and it leaves the footer alone',
         [m.all <= 50, m.clear <= 50, m.click <= 16, m.ticked <= m.none * 1.1 + 0.3, footerKept], [true, true, true, true, 'as it was']);
+    }
+
+    // A drag over 10,000 rows with its auto-scroll (3.12): every move and every step of the timer
+    // draws the rows in view only, and the footer (Save to's rules, Download's count) at most every
+    // DRAG_FOOTER_MS, so each stays well inside a frame; the release draws the footer once. Over
+    // none ticked (it ticks) and over all ticked (it unticks: one drop).
+    {
+      setup('M1');
+      Object.assign(b, { items: Array.from({ length: 10000 }, (_, i) => ({ name: `e${String(i).padStart(5, '0')}.bin`, path: `${dir}/e${i}.bin`,
+        size: 1000 + i, modified: 1700000000 + i, remote: 'Main', ord: i })) });
+      L.scrollTop = 0;
+      showFolder();
+      await frame();
+      const summaryWas = renderSummary;
+      let footers = 0;
+      // eslint-disable-next-line no-global-assign
+      renderSummary = () => {
+        footers += 1;
+        summaryWas();
+      };
+      const pct = (v, q) => [...v].sort((x, y) => x - y)[Math.min(v.length - 1, Math.floor(v.length * q))];
+      const runs = [];
+      try {
+        for (const all of [false, true]) {
+          L.scrollTop = 0;
+          setPicks(all ? state.hits.map((_, i) => i) : [], all);
+          state.picks.dropped = null;
+          renderRows();
+          const p = pressOf({ row: 0, at: 'box', down: true });
+          pressAt = [p.x, p.y];
+          dragAt = [p.x, p.y];
+          press(p);
+          const bottom = rect(L).top + L.clientTop + L.clientHeight;
+          const steps = [];
+          let most = 0;
+          footers = 0;
+          for (let y = p.y + 4; y <= bottom + 30; y += 4) {
+            const t0 = performance.now();
+            L.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: p.x, clientY: y, buttons: 1, pointerId: 1, pointerType: 'mouse' }));
+            steps.push(performance.now() - t0);
+            most = Math.max(most, $('#rows').children.length);
+          }
+          dragAt = [p.x, bottom + 30];
+          for (let k = 0; k < 300; ++k) {
+            const t0 = performance.now();
+            dragScrollTick();
+            steps.push(performance.now() - t0);
+            most = Math.max(most, $('#rows').children.length);
+          }
+          const during = footers;
+          const scrolled = L.scrollTop;
+          const t0 = performance.now();
+          release({ x: dragAt[0], y: dragAt[1] });
+          const end = performance.now() - t0;
+          const last = dragRowAt(dragAt[1]);
+          const want = all ? 10000 - (last + 1) : last + 1;
+          runs.push({ p50: pct(steps, 0.5), p95: pct(steps, 0.95), max: Math.max(...steps), end, during, after: footers - during, most, scrolled,
+            right: pickedNow().length === want && (all ? !isPicked(last) && isPicked(last + 1) : isPicked(last) && !isPicked(last + 1)),
+            drop: all ? !!state.picks.dropped && state.picks.dropped.why === 'drag' : !state.picks.dropped });
+        }
+      } finally {
+        // eslint-disable-next-line no-global-assign
+        renderSummary = summaryWas;
+      }
+      const inView = Math.ceil(L.clientHeight / ROW) + 22; // the rows in view, 10 above and below, the cursor's
+      out.push(`INFO selection: a drag over 10,000 rows (none ticked / all ticked): a step ${runs.map((r) => `${r.p50.toFixed(2)} ms median, ` +
+        `${r.p95.toFixed(2)} ms p95, ${r.max.toFixed(2)} ms at most`).join(' / ')}; the release ${runs.map((r) => r.end.toFixed(2)).join(' / ')} ms; ` +
+        `scrolled ${runs.map((r) => r.scrolled).join(' / ')} px`);
+      check('selection: 10,000 rows: a drag\'s every move and auto-scroll step draws the rows in view only and the footer at most every 150 ms (once in this run), within half a frame at the 95th percentile; the release draws the footer once within 50 ms; the rows passed are ticked (or, over all ticked, unticked as one drop)',
+        runs.map((r) => [r.p95 <= 8, r.during, r.after, r.most <= inView, r.end <= 50, r.scrolled > 5000, r.right, r.drop]),
+        [[true, 1, 1, true, true, true, true, true], [true, 1, 1, true, true, true, true, true]]);
     }
 
     dlCaseEnd();
