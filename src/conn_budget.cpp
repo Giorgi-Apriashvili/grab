@@ -317,9 +317,9 @@ const ServerPool::User* ServerPool::find(int id) const {
     return it == users_.end() ? nullptr : &*it;
 }
 
-void ServerPool::add_user(int id, int weight) {
+void ServerPool::add_user(int id, int weight, bool play) {
     if (find(id) == nullptr) {
-        users_.push_back(User{.id = id, .active = 0, .waiting = 0, .weight = std::max(weight, 1)});
+        users_.push_back(User{.id = id, .active = 0, .waiting = 0, .weight = std::max(weight, 1), .play = play});
     }
 }
 
@@ -374,6 +374,10 @@ bool ServerPool::may_start(int id, Clock::time_point now, bool staggered) const 
     // has none waits its turn ahead of those that have one.
     if (total_active() >= budget_) return false;
     if (staggered && last_start_ && now - *last_start_ < stagger) return false;
+    // A Play stream waiting with none goes first: the seat a transfer handed over for it
+    // (should_yield) isn't taken back by that transfer's other streams (which would make the next
+    // one step aside, and so on), nor by anyone else.
+    if (!u->play && play_waits()) return false;
     if (u->active > 0 && std::ranges::any_of(users_, [&](const User& o) { return o.id != id && o.waiting > 0 && o.active == 0; })) {
         return false;
     }
@@ -383,6 +387,15 @@ bool ServerPool::may_start(int id, Clock::time_point now, bool staggered) const 
 bool ServerPool::free_for(int id) const {
     if (find(id) == nullptr || total_active() >= budget_) return false;
     return std::ranges::none_of(users_, [&](const User& u) { return u.id != id && u.waiting > 0; });
+}
+
+bool ServerPool::may_add(int id) const {
+    const auto* u = find(id);
+    return u != nullptr && total_active() < budget_ && (u->play || !play_waits());
+}
+
+bool ServerPool::play_waits() const {
+    return std::ranges::any_of(users_, [](const User& u) { return u.play && u.waiting > 0 && u.active == 0; });
 }
 
 void ServerPool::waiting(int id, int delta) {
@@ -400,14 +413,25 @@ bool ServerPool::others_present(int id) const {
 
 bool ServerPool::should_yield(int id) const {
     const auto* u = find(id);
-    if (u == nullptr || u->active <= share(id)) return false;
+    if (u == nullptr || u->active == 0) return false;
+    // Over a lowered budget the free ones go below 0: only someone waiting is a reason to give one up.
+    const int free = budget_ - total_active();
+    // Play streams waiting with none, one connection each, against the free ones: any other user
+    // holding one hands it over, even at its share (one at 1 of a share of 1 never would). The
+    // first to ask does, under its owner's lock, so the free one covers the stream and no other
+    // user steps aside for it; may_start keeps it for the stream.
+    if (!u->play) {
+        const auto play_lacking =
+            std::ranges::count_if(users_, [](const User& o) { return o.play && o.waiting > 0 && o.active == 0; });
+        if (play_lacking > 0 && play_lacking > free) return true;
+    }
+    if (u->active <= share(id)) return false;
     // The connections those waiting below their shares still lack, against the free ones.
     int lacking = 0;
     for (const auto& o : users_) {
         if (o.id != id && o.waiting > 0 && o.active < share(o.id)) lacking += std::min(o.waiting, share(o.id) - o.active);
     }
-    // Over a lowered budget the free ones go below 0: only someone waiting is a reason to give one up.
-    return lacking > 0 && lacking > budget_ - total_active();
+    return lacking > 0 && lacking > free;
 }
 
 ServerPool::Clock::time_point ServerPool::next_start(Clock::time_point now) const {

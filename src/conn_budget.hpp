@@ -251,8 +251,12 @@ public:
     [[nodiscard]] int budget() const { return budget_; }
     void set_budget(int budget) { budget_ = budget < 1 ? 1 : budget; }
 
-    // `weight`: the download's bandwidth priority (high 4, normal 2, low 1).
-    void add_user(int id, int weight = 2);
+    // `weight`: the download's bandwidth priority (high 4, normal 2, low 1). `play`: a Play stream's
+    // seat (play_stream.hpp). While one waits holding none and the budget is full, one transfer
+    // steps aside for it even at its share (should_yield), and nobody else starts ahead of it
+    // (may_start): a player's start or far seek gets its bytes in seconds, not when a download's
+    // range ends. A flag, not its weight: a High download weighs as much.
+    void add_user(int id, int weight = 2, bool play = false);
     void set_weight(int id, int weight);
     void remove_user(int id);
     [[nodiscard]] int users() const { return static_cast<int>(users_.size()); }
@@ -265,9 +269,10 @@ public:
 
     // Whether `id` may open another connection now: within the budget (a hard cap, also with more
     // users than connections), at least `stagger` after the previous start on this server, not
-    // ahead of a waiting user that has none, and either below its share or borrowing capacity no
-    // other download is waiting for (a small file that can only use one connection leaves the
-    // rest of its share to the others).
+    // ahead of a waiting Play stream that has none (should_yield handed it one: no transfer takes
+    // it back), nor of a waiting user that has none, and either below its share or borrowing
+    // capacity no other download is waiting for (a small file that can only use one connection
+    // leaves the rest of its share to the others).
     // `staggered`: kept `stagger` after the previous start (the first seat of a search, a list
     // fetch, a walk or Verify, fetch::Connections::reserve); a download's starts aren't, its
     // ssh::Pool pacing the logins itself.
@@ -275,6 +280,12 @@ public:
     // Whether `id` (a user) may take a connection that is free now without anyone handing one
     // back or waiting longer for it: below the budget, and no other user waiting for one.
     [[nodiscard]] bool free_for(int id) const;
+    // Whether `id`, holding one already, may take one more at once without waiting its turn (the
+    // rest of fetch::Connections::reserve's): below the budget, and no Play stream waiting with none
+    // (the seat a transfer just handed over is the stream's).
+    [[nodiscard]] bool may_add(int id) const;
+    // Whether a Play user (add_user's `play`) waits for a connection while it holds none.
+    [[nodiscard]] bool play_waits() const;
     // Downloads waiting for a connection, so borrowed ones are handed back.
     void waiting(int id, int delta);
     // Whether a user waits for a connection now.
@@ -285,7 +296,9 @@ public:
     // download waits below its own, and the free connections don't cover those waiting already
     // (several streams handing one back at once for one waiter would give back more than it needs).
     // Never with nobody waiting: a lone download over a lowered budget keeps its working streams
-    // (LIMITS.md 3.1 point 5).
+    // (LIMITS.md 3.1 point 5). Also, for a user that isn't Play holding one or more, even at its
+    // share: Play streams wait holding none and the free connections don't cover them (add_user's
+    // `play`); the first to ask hands one over, so one steps aside for each such stream.
     [[nodiscard]] bool should_yield(int id) const;
     // When the next start could happen, for waiting (now if nothing is in the way but the share).
     [[nodiscard]] Clock::time_point next_start(Clock::time_point now) const;
@@ -298,6 +311,7 @@ private:
         int active;
         int waiting = 0;
         int weight = 2;
+        bool play = false; // a Play stream's seat (add_user)
     };
     [[nodiscard]] const User* find(int id) const;
     [[nodiscard]] bool other_starved(int id) const;

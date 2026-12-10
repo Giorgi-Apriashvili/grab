@@ -267,6 +267,40 @@ struct LogOn {
     }
 };
 
+// A download from the same server ("Main", the stream's seats), from a fake of its own at about
+// 4 MiB/s, so it holds its seat for seconds; into `target`.
+struct Downloading {
+    test::FakePool fake;
+    std::string content;
+    std::atomic<std::uint64_t> received{0};
+    std::atomic<bool> done{false};
+    fetch::Result result;
+    std::jthread thread; // last: stopped and joined first
+
+    Downloading(fetch::Connections& connections, const std::filesystem::path& target, std::uint64_t size)
+        : content(test::pattern(size)) {
+        fake.files["/d/big.bin"] = content;
+        fake.shared = true;
+        fake.slice = std::size_t{16} << 10;
+        fake.slow_all = 4ms;
+        fetch::Download d;
+        d.source = fetch::Source{.rclone_remote = "Main", .path = "/d/big.bin"};
+        d.server = "Main";
+        d.id = 1;
+        d.target = target;
+        d.pool = fake.pool(1);
+        d.on_received = [this](std::uint64_t n) { received += n; };
+        thread = std::jthread([this, &connections, job = std::move(d)](const std::stop_token& stop) {
+            result = fetch::run(job, connections, {}, stop);
+            done = true;
+        });
+    }
+    Downloading(const Downloading&) = delete;
+    Downloading& operator=(const Downloading&) = delete;
+    // At full speed from its next connection on (the one it takes after stepping aside).
+    void hurry() { fake.slow_from_now = 0; }
+};
+
 } // namespace
 
 TEST_CASE("play: byte ranges kept merged, and the first gap two sets leave") {
@@ -1356,6 +1390,66 @@ TEST_CASE("play: while a stream warms up or a request waits for bytes, the serve
     player.join();
     CHECK(r.body == t.content.substr(40000000, 10000000));
     CHECK(within(fetch::urgent_hold + 2s, [&] { return t.connections.read_depth("Main", fetch::grab_depth) == fetch::grab_depth; }));
+}
+
+TEST_CASE("play: a far seek after the stream's connections went back gets its bytes at once, though a download at its share holds every seat; the download goes on") {
+    play::Server::Options o;
+    o.release_after = 200ms;
+    o.free_after = 60s;
+    o.housekeeping = 50ms;
+    // Without the seat rule (budget::ServerPool::should_yield) the seek waited here for a seat that
+    // never came, then ended without a byte (the live runs: 8 far seeks of 9 closed after 30 s).
+    o.stalled_after = 10s;
+    const Scratch dir("seek-seat");
+    Played t(64 * mib, o, 1); // the server's only seat: the download's at its share of 1
+    const auto address = t.start(t.file(2));
+    REQUIRE_MESSAGE(address, address.error());
+    const auto u = url_of(*address);
+    REQUIRE(u);
+    const auto target = dir.path / "big.bin";
+    Downloading download(t.connections, target, 48 * mib);
+    // No request for release_after with the download waiting: the stream's connections go back
+    // (it takes them) and the download reads.
+    REQUIRE(within(10s, [&] {
+        return download.received > 0 && t.server.value().stats().seats == 0 && t.connections.active("Main", 1) == 1;
+    }));
+    const auto sought = seek(*u, t.content, 40 * mib, mib); // outside the warm part: a seat and a login
+    CHECK(sought.right);
+    CHECK(sought.took < 5s);
+    // The download stepped aside at its next reply and goes on once the stream's seat is back.
+    download.hurry();
+    CHECK(within(60s, [&] { return download.done.load(); }));
+    CHECK(download.result.outcome == fetch::Outcome::done);
+    CHECK(util::read_file(target).value_or("") == download.content);
+}
+
+TEST_CASE("play: a Play starts at once while a download at its share holds every seat; the download takes its seat back") {
+    play::Server::Options o;
+    o.release_after = 200ms;
+    o.housekeeping = 50ms;
+    const Scratch dir("start-seat");
+    Played t(64 * mib, o, 1);
+    const auto target = dir.path / "big.bin";
+    Downloading download(t.connections, target, 48 * mib);
+    REQUIRE(within(10s, [&] { return download.received > 0 && t.connections.active("Main", 1) == 1; }));
+    // Live run 4: Play's start waited 70.5 s for a download's range to end. Without the seat rule
+    // it waited here until the download was done (12 s at its pace).
+    std::stop_source give_up;
+    std::jthread watchdog([&](const std::stop_token& stop) {
+        for (int i = 0; i < 400 && !stop.stop_requested(); ++i) std::this_thread::sleep_for(50ms);
+        give_up.request_stop();
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto address = t.start(t.file(2), give_up.get_token());
+    const auto took = std::chrono::steady_clock::now() - t0;
+    watchdog.request_stop();
+    REQUIRE_MESSAGE(address, address.error());
+    CHECK(took < 5s);
+    CHECK(download.received < download.content.size());
+    download.hurry();
+    CHECK(within(60s, [&] { return download.done.load(); }));
+    CHECK(download.result.outcome == fetch::Outcome::done);
+    CHECK(util::read_file(target).value_or("") == download.content);
 }
 
 TEST_CASE("play: grab.log says why a request ended early and how its connections stood, and when a first byte came late; nothing for requests that went well") {

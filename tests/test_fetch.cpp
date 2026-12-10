@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -676,6 +677,174 @@ TEST_CASE("unused share is borrowed, and handed back when its owner waits") {
     CHECK(pool.may_start(2, t));
     pool.waiting(2, +1); // two of its streams wait: one more
     CHECK(pool.should_yield(1));
+}
+
+TEST_CASE("a Play stream waiting with none makes one transfer step aside even at its share; the free one stays the stream's") {
+    budget::ServerPool pool(2);
+    auto t = budget::ServerPool::Clock::time_point{} + 10s;
+    pool.add_user(1); // two downloads at one connection each: their share of 1 (G194's minimum)
+    pool.add_user(2);
+    pool.started(1, t);
+    pool.started(2, t);
+    pool.add_user(-1, 4, true); // a Play stream (High) and its seat
+    CHECK(pool.share(1) == 1);
+    CHECK(pool.share(2) == 1);
+    CHECK_FALSE(pool.should_yield(1)); // joined, not waiting yet
+    CHECK_FALSE(pool.play_waits());
+    pool.waiting(-1, +2); // both its connections wait (a far seek after they went back)
+    CHECK(pool.play_waits());
+    CHECK_FALSE(pool.may_start(-1, t, false)); // the budget is a hard cap
+    // Whichever download's READ reply comes first steps aside; the other doesn't.
+    REQUIRE(pool.should_yield(2));
+    pool.finished(2);
+    CHECK_FALSE(pool.should_yield(1));
+    CHECK_FALSE(pool.should_yield(2)); // holds none now
+    // Its own streams, waiting again, don't take the seat back (the next would step aside, and so
+    // on); nor does anyone else, a listing's rest of its seats included.
+    pool.waiting(2, +1);
+    CHECK_FALSE(pool.may_start(2, t, false));
+    pool.add_user(-9, 4); // a walk (fetch::Listing), not Play
+    CHECK_FALSE(pool.may_add(-9));
+    CHECK(pool.may_start(-1, t, false));
+    pool.waiting(-1, -1);
+    pool.started(-1, t);
+    CHECK_FALSE(pool.play_waits());
+    // Its second connection waits holding one: nobody steps aside for that one, Play included.
+    CHECK_FALSE(pool.should_yield(1));
+    CHECK_FALSE(pool.should_yield(-1));
+    // The one that stepped aside is ahead of that second connection for the next free seat; the
+    // stream holding one, a free seat is anyone's again.
+    pool.finished(1);
+    CHECK_FALSE(pool.may_start(-1, t, false));
+    CHECK(pool.may_start(2, t, false));
+    CHECK(pool.may_add(-9));
+}
+
+TEST_CASE("Play's seat: none step aside while seats are free or for others than Play; enough over a lowered budget") {
+    {
+        budget::ServerPool pool(3); // a seat free: the stream takes it, nobody steps aside
+        auto t = budget::ServerPool::Clock::time_point{} + 10s;
+        pool.add_user(1);
+        pool.add_user(2);
+        pool.started(1, t);
+        pool.started(2, t);
+        pool.add_user(-1, 4, true);
+        pool.waiting(-1, +1);
+        CHECK_FALSE(pool.should_yield(1));
+        CHECK_FALSE(pool.should_yield(2));
+        CHECK(pool.may_start(-1, t, false));
+    }
+    {
+        budget::ServerPool pool(2); // a High download (Play's weight) waiting with none: no one at its share steps aside
+        auto t = budget::ServerPool::Clock::time_point{} + 10s;
+        pool.add_user(1);
+        pool.add_user(2);
+        pool.started(1, t);
+        pool.started(2, t);
+        pool.add_user(3, 4);
+        pool.waiting(3, +1);
+        CHECK_FALSE(pool.should_yield(1));
+        CHECK_FALSE(pool.should_yield(2));
+        pool.remove_user(3);
+        pool.add_user(-1, 4, true); // Play in its place: one does
+        pool.waiting(-1, +1);
+        CHECK(pool.should_yield(1));
+    }
+    {
+        budget::ServerPool pool(4); // a limit learned below what is open: as many go as the stream needs
+        auto t = budget::ServerPool::Clock::time_point{} + 10s;
+        pool.add_user(1);
+        pool.add_user(2);
+        pool.started(1, t);
+        pool.started(2, t);
+        pool.set_budget(1);
+        pool.add_user(-1, 4, true);
+        CHECK_FALSE(pool.should_yield(1)); // over the budget, but nobody waits: they keep their streams
+        pool.waiting(-1, +1);
+        REQUIRE(pool.should_yield(1));
+        pool.finished(1);
+        REQUIRE(pool.should_yield(2)); // still at the budget: the stream can't start
+        pool.finished(2);
+        CHECK(pool.may_start(-1, t, false));
+        CHECK_FALSE(pool.should_yield(1));
+    }
+}
+
+TEST_CASE("Play's seat over several seeks: one transfer steps aside each time, none while the stream holds one, no ping-pong") {
+    budget::ServerPool pool(2);
+    auto t = budget::ServerPool::Clock::time_point{} + 10s;
+    pool.add_user(1);
+    pool.add_user(2);
+    pool.started(1, t);
+    pool.started(2, t);
+    pool.add_user(-1, 4, true);
+    for (int round = 0; round < 5; ++round) {
+        CAPTURE(round);
+        pool.waiting(-1, +1); // a seek: the stream waits holding none
+        int stepped = 0;
+        // The downloads' READ replies, in turn: the first steps aside, the free seat stays the
+        // stream's (no stream of theirs takes it back).
+        for (int reply = 0; reply < 8; ++reply) {
+            const int id = 1 + reply % 2;
+            if (pool.should_yield(id)) {
+                pool.finished(id);
+                pool.waiting(id, +1); // its stream waits for the next seat
+                ++stepped;
+            }
+            CHECK_FALSE(pool.may_start(id, t, false));
+        }
+        CHECK(stepped == 1);
+        REQUIRE(pool.may_start(-1, t, false));
+        pool.waiting(-1, -1);
+        pool.started(-1, t);
+        // While the stream holds one: more replies, Play's read-ahead too, and nobody steps aside.
+        for (int reply = 0; reply < 8; ++reply) CHECK_FALSE(pool.should_yield(1 + reply % 2));
+        CHECK_FALSE(pool.should_yield(-1));
+        // release_after past its request: its seat back, taken by the download that stepped aside.
+        pool.finished(-1);
+        const int back = pool.active(1) == 0 ? 1 : 2;
+        REQUIRE(pool.may_start(back, t, false));
+        pool.waiting(back, -1);
+        pool.started(back, t);
+        CHECK(pool.total_active() == 2);
+    }
+}
+
+TEST_CASE("Play's start: a download at its share steps aside at its next reply for the stream's first seat, the other keeps its own") {
+    fetch::Connections conns;
+    conns.configure("Main", 2);
+    conns.join("Main", 1);
+    conns.join("Main", 2);
+    std::stop_source never;
+    REQUIRE(conns.acquire("Main", 1, never.get_token(), false));
+    REQUIRE(conns.acquire("Main", 2, never.get_token(), false));
+    const int play = conns.new_id();
+    conns.join("Main", play, 4, true);
+    std::atomic<bool> seated{false};
+    std::jthread starting([&](const std::stop_token& stop) { seated = conns.acquire("Main", play, stop, false); });
+    // The downloads' READ replies until one steps aside (the stream waiting with none by then).
+    int stepped = 0;
+    int gave = 0;
+    for (int i = 0; i < 1000 && stepped == 0; ++i) {
+        for (const int id : {1, 2}) {
+            if (stepped == 0 && conns.yield_if_over_share("Main", id)) {
+                ++stepped;
+                gave = id;
+            }
+        }
+        if (stepped == 0) std::this_thread::sleep_for(10ms);
+    }
+    REQUIRE(stepped == 1);
+    starting.join();
+    CHECK(seated.load());
+    CHECK(conns.active("Main", play) == 1);
+    for (const int id : {1, 2}) CHECK_FALSE(conns.yield_if_over_share("Main", id)); // one was enough
+    CHECK(conns.active("Main", gave == 1 ? 2 : 1) == 1);
+    // The stream's seat back: the one that stepped aside takes it.
+    conns.release("Main", play);
+    conns.leave("Main", play);
+    CHECK(conns.acquire("Main", gave, never.get_token(), false));
+    CHECK(conns.in_use("Main") == 2);
 }
 
 TEST_CASE("Play's urgency: the server's downloads keep its depth while one of its streams is urgent, and urgent_hold after") {

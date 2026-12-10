@@ -418,7 +418,10 @@ them.
     - **Connections:** Play takes up to 8 of a Storage Box's connections (2 elsewhere) for the
       whole video, paused too, ahead of downloads: downloads from that server step aside for
       it (it gets fewer beside several of them) and get them back 10 s after the player stops
-      reading. While nothing else uses that server, Play keeps them until it frees the file
+      reading. When downloads or uploads hold every connection to the server, Play's start, or
+      a seek after Play gave its connections back, doesn't wait for them: one of them steps
+      aside at its next reply, even one on a single connection, and gets its connection back
+      first. While nothing else uses that server, Play keeps them until it frees the file
       (five minutes), so a seek after a pause needs no new login. Two of them stay idle for a
       seek on a Storage Box (one elsewhere; fewer when Play has only a few). While Play fetches the start or a seek, the downloads from that server
       keep as few requests on their way as Play does, so they don't hold its bytes back; a

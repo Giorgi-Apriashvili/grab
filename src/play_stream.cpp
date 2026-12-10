@@ -808,13 +808,15 @@ bool Server::Stream::Lane::connect(const std::stop_token& stop) {
         {
             std::scoped_lock lock(s.m);
             if (!s.joined) {
-                c.join(s.file.server, s.seat_id, high);
+                c.join(s.file.server, s.seat_id, high, /*play=*/true);
                 s.joined = true;
             }
             ++s.seat_users;
             wait = Wait::seat;
         }
-        // As a download waits for its connection: downloads above their share step aside.
+        // As a download waits for its connection: downloads above their share step aside, and one
+        // steps aside even at its share while the stream holds none (a seek after its connections
+        // went back: budget::ServerPool::should_yield).
         if (!c.acquire(s.file.server, s.seat_id, stop, false)) {
             std::scoped_lock lock(s.m);
             --s.seat_users;
@@ -1256,9 +1258,10 @@ void Server::forget_old() {
 std::expected<std::string, std::string> Server::play(File file, const Progress& on_progress, std::stop_token stop) {
     if (!file.pool) return util::fail("no connection to the server");
     const auto started = Clock::now();
-    // A seat first, at High priority: downloads above their share step aside.
+    // A seat first, at High priority: downloads above their share step aside, and one steps aside
+    // even at its share while the Play holds none (budget::ServerPool::should_yield).
     const int seat_id = connections_.new_id();
-    connections_.join(file.server, seat_id, high);
+    connections_.join(file.server, seat_id, high, /*play=*/true);
     if (!connections_.acquire(file.server, seat_id, stop, false)) {
         connections_.leave(file.server, seat_id);
         return util::fail("stopped");

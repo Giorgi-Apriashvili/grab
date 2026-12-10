@@ -18,7 +18,9 @@
 // part are dealt out among the connections and shrink near its end, each connection's bytes in
 // flight capped at its share of what's left, so the slowest connection doesn't set the time (a
 // box's ran at 0.7-1.7 MiB/s side by side). While a stream warms up or a request waits for bytes,
-// the server's downloads keep Play's depth (fetch::Connections::urgent).
+// the server's downloads keep Play's depth (fetch::Connections::urgent). Its seats are a Play
+// user's (fetch::Connections::join's `play`): its start, or a seek after its connections went back,
+// takes one at the next reply of a transfer holding every seat, even one at its share.
 //
 // The scheduler (Plan), the request parsing and the answers are here without sockets, for tests;
 // Server runs them. src/gui/app.cpp starts the player with the address play() gives.

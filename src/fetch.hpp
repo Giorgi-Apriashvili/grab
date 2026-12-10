@@ -198,8 +198,10 @@ public:
 
     // Sets a server's budget (creating its pool); running streams above it finish normally.
     void configure(const std::string& server, int budget);
-    // `weight`: bandwidth priority (high 4, normal 2, low 1); shares follow it.
-    void join(const std::string& server, int id, int weight = 2);
+    // `weight`: bandwidth priority (high 4, normal 2, low 1); shares follow it. `play`: a Play
+    // stream's seat, which a transfer steps aside for even at its share while it waits holding none
+    // (budget::ServerPool::add_user).
+    void join(const std::string& server, int id, int weight = 2, bool play = false);
     void set_weight(const std::string& server, int id, int weight);
     void leave(const std::string& server, int id);
     // Waits until `id` may open one more connection; false when `stop` was requested first.

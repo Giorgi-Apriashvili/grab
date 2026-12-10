@@ -304,9 +304,9 @@ void Connections::configure(const std::string& server, int budget) {
     changed_.notify_all();
 }
 
-void Connections::join(const std::string& server, int id, int weight) {
+void Connections::join(const std::string& server, int id, int weight, bool play) {
     std::lock_guard lock(mutex_);
-    pool(server).add_user(id, weight);
+    pool(server).add_user(id, weight, play);
     changed_.notify_all();
 }
 
@@ -373,7 +373,7 @@ int Connections::reserve(const std::string& server, int id, std::stop_token stop
     for (;;) {
         const int wanted = std::min(p.share(id), at_most);
         const auto now = budget::ServerPool::Clock::now();
-        while (got < wanted && p.total_active() < p.budget()) {
+        while (got < wanted && p.may_add(id)) {
             p.started(id, now); // the walk's pool paces its own logins
             ++got;
         }
