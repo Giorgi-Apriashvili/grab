@@ -147,7 +147,7 @@ public:
     // read, Box.Guest, whose statvfs then says ST_RDONLY).
     bool read_only = false;
     sftp::Code read_only_as = sftp::Code::permission_denied;
-    std::uint64_t quota_bytes = 0;  // 0: none; else what all files may hold: a WRITE past it fails ("Failure", ENOSPC)
+    std::uint64_t quota_bytes = 0;  // 0: none; else what all files may hold: a WRITE past it fails ("Failure", ENOSPC), and MKDIR once it is all used
     bool posix_rename = true;       // posix-rename@openssh.com offered (and answered)
     bool rename_overwrites = false; // RENAME replaces an existing file, as a server unlike OpenSSH's might
     std::uint32_t max_write = 0;    // nonzero: limits@openssh.com offered, saying so; a bigger WRITE ends the session
@@ -223,6 +223,10 @@ public:
     std::function<void(const std::string&)> on_stat;            // told each STAT's and LSTAT's path before it is answered
     std::function<void(const std::string&, std::uint32_t)> on_read; // told each READ's path and length
     std::function<void(std::uint64_t)> on_copy;                 // told each copy-data's length before it is answered (a pace)
+    // Told each statvfs@openssh.com's path (as asked) on the session's thread before the store's
+    // lock is taken, so it may wait for another session's step.
+    std::function<void(const std::string&)> on_statvfs;
+    std::function<void(const std::string&)> on_remove;          // told each file a REMOVE took away (the store's lock held: signal only)
     std::size_t most_waiting = 0;                               // most requests answered in one batch
     std::uint64_t most_read_bytes = 0;                          // most bytes of DATA answered in one batch
 
@@ -233,6 +237,9 @@ public:
             std::uint32_t len = be32(in_.data());
             if (in_.size() < 4 + len) break;
             if (len > 0 && static_cast<std::uint8_t>(in_[4]) == 6) ++paced; // WRITE
+            if (on_statvfs) {
+                if (const auto path = statvfs_path(std::string_view(in_).substr(4, len))) on_statvfs(*path);
+            }
             {
                 const auto lock = locked();
                 handle(std::string_view(in_).substr(4, len));
@@ -359,6 +366,17 @@ private:
             return a;
         }
     };
+    // The path a packet asks statvfs@openssh.com for; nothing for any other packet.
+    static std::optional<std::string> statvfs_path(std::string_view packet) {
+        constexpr std::string_view name = "statvfs@openssh.com";
+        if (packet.size() < 1 + 4 + 4 + name.size() + 4 || static_cast<std::uint8_t>(packet[0]) != 200) return std::nullopt;
+        In in{packet.substr(1 + 4)}; // after the type and the id
+        if (in.u32() != name.size() || !in.s.starts_with(name)) return std::nullopt;
+        in.s.remove_prefix(name.size());
+        const std::uint32_t n = in.u32();
+        if (n > in.s.size()) return std::nullopt;
+        return std::string(in.s.substr(0, n));
+    }
     static void u8(std::string& o, std::uint8_t v) { o.push_back(static_cast<char>(v)); }
     static void u32(std::string& o, std::uint32_t v) {
         for (int sh = 24; sh >= 0; sh -= 8) o.push_back(static_cast<char>((v >> sh) & 0xFF));
@@ -840,6 +858,7 @@ private:
             if (locked_dirs.contains(parent_of(path))) return status(id, 3, "Permission denied");
             fs.unlink(path);
             unlisted(path);
+            if (on_remove) on_remove(path);
             return status(id, 0);
         }
         case 14: { // MKDIR
@@ -853,6 +872,7 @@ private:
             }
             if (!parent_there(path)) return status(id, 2, "No such file");
             if (locked_dirs.contains(parent_of(path))) return status(id, 3, "Permission denied");
+            if (quota_bytes != 0 && fs.used() >= quota_bytes) return status(id, 4, "Failure"); // ENOSPC: no block left for it
             fs.dirs[path] = {".", ".."};
             if (a.permissions) fs.modes[path] = *a.permissions & 07777;
             listed(path);

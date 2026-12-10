@@ -89,6 +89,10 @@ struct FakePool {
     bool symlink_refused = false;
     std::set<std::string> mounts;                // file systems of their own: no RENAME between them
     std::function<void(std::uint64_t)> on_copy;  // each copy-data's length, on its session's thread (a pace)
+    // Every session's statvfs@openssh.com path, on its thread before the store's lock (it may
+    // wait); each file a REMOVE took away, the lock held (it may only signal).
+    std::function<void(const std::string&)> on_statvfs;
+    std::function<void(const std::string&)> on_remove;
     bool readdir_follows_links = false;          // READDIR lists a link as what it leads to
     bool readdir_no_types = false;               // READDIR lists names without a type
     std::string home;                            // the login folder relative paths are below
@@ -158,6 +162,8 @@ struct FakePool {
             server.readdir_no_types = f.readdir_no_types;
             server.home = f.home;
             if (f.on_copy) server.on_copy = [&f](std::uint64_t length) { f.on_copy(length); };
+            if (f.on_statvfs) server.on_statvfs = [&f](const std::string& path) { f.on_statvfs(path); };
+            if (f.on_remove) server.on_remove = [&f](const std::string& path) { f.on_remove(path); };
             if (f.break_at) server.break_at = [&f](const std::string& path) { return f.break_at(path); };
             if (f.on_open && f.writable) server.on_open = [&f](const std::string& path) { f.on_open(f.store, path); };
             if (f.reads_wait_for_logins > 0) {

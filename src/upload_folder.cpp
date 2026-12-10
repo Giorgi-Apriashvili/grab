@@ -134,12 +134,18 @@ void refuse_queued(const FolderJob& job, Tree& tree, std::mutex& m, Refused& ref
 // when it holds for more than the file, fails the queued files it holds for (refuse_queued).
 std::string refused_in(const FolderJob& job, Tree& tree, std::mutex& m, Refused& refused, sftp::Client& c, const Caps& caps,
                        const std::string& dir, const sftp::Status& status, std::uint64_t needed) {
-    {
+    auto known = [&]() -> std::optional<std::string> {
         std::lock_guard lock(m);
-        if (refused.server) return *refused.server;
+        if (refused.server) return refused.server;
         if (const auto it = refused.folders.find(dir); it != refused.folders.end()) return it->second;
-    }
+        return std::nullopt;
+    };
+    if (auto why = known()) return *std::move(why);
     const Refusal r = refusal(c, caps, job.server, dir, rclone_enc::raw_path(dir), status, needed);
+    // Asked again: another connection's verdict may have come while statvfs was asked, and the temp
+    // it refused removed since (noted first, then removed), so this statvfs may have seen room that
+    // temp held when this change was refused, and a full disk would be told as the bare "Failure".
+    if (auto why = known()) return *std::move(why);
     switch (r.scope) {
     case Refusal::Scope::server: refuse_queued(job, tree, m, refused, std::nullopt, r.why); break;
     case Refusal::Scope::folder: refuse_queued(job, tree, m, refused, dir, r.why); break;
@@ -263,7 +269,8 @@ bool make_folders(const FolderJob& job, Tree& tree, std::mutex& m, sftp::Client&
             } else if (a.status->code == sftp::Code::no_such_file) {
                 why = std::format("there is no folder {} on {}", shown_dir(dir), job.server);
             } else {
-                why = refused_in(job, tree, m, refused, c, caps, dir, *a.status, 0);
+                // A folder takes room too: 1 byte needed, so a disk with nothing free is told as full.
+                why = refused_in(job, tree, m, refused, c, caps, dir, *a.status, 1);
             }
             failed.emplace_back(a.rel, std::move(why));
         }
@@ -650,7 +657,8 @@ sched::SmallRun send_small(const FolderJob& job, Tree& tree, std::mutex& m, cons
             why = std::format("there is no folder {} on {}", shown_dir(s.dir), job.server);
             refuse_queued(job, tree, m, refused, s.dir, why);
         } else {
-            why = refused_in(job, tree, m, refused, c, caps, s.dir, *s.refused, s.data.size());
+            // An empty file needs 1 byte as a folder does: nothing free is still a full disk.
+            why = refused_in(job, tree, m, refused, c, caps, s.dir, *s.refused, std::max<std::uint64_t>(s.data.size(), 1));
         }
         std::lock_guard lock(m);
         if (refused.server) taking = false;

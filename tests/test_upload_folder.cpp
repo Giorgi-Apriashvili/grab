@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -184,6 +185,26 @@ std::string content_of(std::size_t n, std::size_t seed) {
     std::string s = test::pattern(n + seed);
     return s.substr(seed);
 }
+
+// Steps of a run's threads put in order: each waits for one another marked, 10 s at most (one
+// waited for in vain is named in `late`, for the test's thread to check).
+struct Steps {
+    std::mutex m;
+    std::condition_variable cv;
+    std::set<std::string> marked;
+    std::vector<std::string> late;
+    void mark(const std::string& step) {
+        {
+            std::lock_guard lock(m);
+            marked.insert(step);
+        }
+        cv.notify_all();
+    }
+    void await(const std::string& step) {
+        std::unique_lock lock(m);
+        if (!cv.wait_for(lock, std::chrono::seconds(10), [&] { return marked.contains(step); })) late.push_back(step);
+    }
+};
 
 #ifdef _WIN32
 // A junction at `link` to the folder `target` (mklink /J), as the user makes one.
@@ -806,6 +827,88 @@ TEST_CASE("folder uploads: a full disk fails the files that don't fit, saying so
     CHECK(full == 10 - done);
     CHECK(server.temps().empty());
     CHECK(up.tree.temps.empty());
+}
+
+TEST_CASE("folder uploads: a full disk says so on each connection though one asks statvfs after another's temp went") {
+    // Two connections' WRITEs refused at the quota. big.bin's asks statvfs first and is held there
+    // until f.bin's was refused too and asks in turn, finding nothing noted yet; that one is held
+    // until big.bin's verdict is noted and its refused temp removed, so its statvfs sees the room
+    // that temp held. Its row says the disk is full all the same, not the server's bare "Failure".
+    Dir d("quota-race");
+    const fs::path src = d.path / "src";
+    put_local(src, "big.bin", content_of(std::size_t{1} << 20, 1)); // a small file still (under 2 MiB)
+    put_local(src, "f.bin", content_of(std::size_t{50} * 1024, 2));
+    Server server;
+    server.fake.quota_bytes = std::uint64_t{300} * 1024; // big.bin's 32 KiB WRITEs fill 288 KiB of it
+    server.fake.statvfs = true;
+    Up up(server, src, "/up/src", 2);
+    up.walk();
+    Steps steps;
+    std::map<std::thread::id, std::string> file_on; // a thread that created a temp -> its file (steps.m)
+    auto file_of_this_thread = [&] {
+        std::lock_guard lock(steps.m);
+        const auto it = file_on.find(std::this_thread::get_id());
+        return it == file_on.end() ? std::string() : it->second;
+    };
+    up.job.on_command = [&](const std::vector<std::string>& c) {
+        if (c.size() != 3 || c[0] != "sftp" || c[1] != "create") return;
+        const std::string file = c[2].starts_with("/up/src/.big.bin.") ? "big.bin" : "f.bin";
+        {
+            std::lock_guard lock(steps.m);
+            file_on[std::this_thread::get_id()] = file;
+        }
+        steps.mark(file + " created");
+        // This thread waits here, so the other file's temp is created on another: a connection each.
+        steps.await(file == "big.bin" ? "f.bin created" : "big.bin created");
+        if (file == "f.bin") steps.await("big.bin asks statvfs"); // the disk full by then
+    };
+    server.fake.on_statvfs = [&](const std::string&) {
+        const std::string file = file_of_this_thread();
+        if (file == "big.bin") {
+            steps.mark("big.bin asks statvfs");
+            steps.await("f.bin asks statvfs");
+        } else if (file == "f.bin") {
+            steps.mark("f.bin asks statvfs");
+            steps.await("big.bin's temp removed");
+        }
+    };
+    server.fake.on_remove = [&](const std::string& path) {
+        if (path.starts_with("/up/src/.big.bin.")) steps.mark("big.bin's temp removed");
+    };
+    up.run();
+    {
+        std::lock_guard lock(steps.m);
+        REQUIRE_MESSAGE(steps.late.empty(), "waited in vain for: ", util::join(steps.late, "; "));
+    }
+    const auto& big = up.file("big.bin");
+    const auto& f = up.file("f.bin");
+    CHECK(big.status == folder::State::failed);
+    CHECK(f.status == folder::State::failed);
+    CHECK_MESSAGE(big.error.starts_with("Fake:/up/src is full: "), big.error);
+    CHECK_MESSAGE(big.error.ends_with(" needed"), big.error);
+    CHECK(f.error == big.error); // the run's verdict, though its own statvfs found room
+    CHECK(server.temps().empty());
+    CHECK(up.tree.temps.empty());
+}
+
+TEST_CASE("folder uploads: a disk with nothing free fails a folder it can't make as full, not as the bare Failure") {
+    // MKDIR needs no bytes of a file's, but a block all the same: refused with "Failure" when nothing
+    // is free, it is told as the full disk it is (1 byte needed), and the files below it with it.
+    Dir d("quota-mkdir");
+    const fs::path src = d.path / "src";
+    put_local(src, "sub/a.txt", "a");
+    Server server;
+    server.folder("/up/src");
+    server.put("/up/src/old.bin", content_of(std::size_t{100} * 1024, 1));
+    server.fake.quota_bytes = std::uint64_t{100} * 1024; // all used
+    server.fake.statvfs = true;
+    Up up(server, src);
+    up.walk();
+    up.run();
+    CHECK(up.file("sub/a.txt").status == folder::State::failed);
+    CHECK(up.file("sub/a.txt").error == "Fake:/up/src is full: 0 B free, 1 B needed");
+    CHECK_FALSE(server.is_dir("/up/src/sub"));
+    CHECK(server.temps().empty());
 }
 
 TEST_CASE("folder uploads: a stop keeps what was sent and every temp it left is known; the next run finishes") {
