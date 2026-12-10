@@ -1394,7 +1394,10 @@ std::vector<Server::Playing> Server::playing() {
     std::scoped_lock lock(mutex_);
     for (const auto& [id, s] : streams_) {
         std::scoped_lock stream_lock(s->m);
-        if (s->requests > 0 || (!s->abandoned && (s->running || (s->plan.warming() && !s->failure)))) {
+        // Its lanes up (a warm part coming, or kept for the player until free_after): the file is
+        // in use. Not once its data went, even with its warm part unfinished (warming()): a Play
+        // stopped or stalled, or one let go (forget_old). A later request starts its lanes again.
+        if (s->requests > 0 || (!s->abandoned && s->running)) {
             out.push_back(Playing{.server = s->file.server, .path = s->file.path});
         }
     }

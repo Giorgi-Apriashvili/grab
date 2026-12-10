@@ -56,7 +56,9 @@ struct FakePool {
     std::atomic<int> closed{0};                    // logins up to this one the server has closed
     // > 0: no session answers a READ until this many logins happened (a Play stream's connections
     // all find work as they log in, however late their threads run on a busy machine); 20 s at most.
-    int reads_wait_for_logins = 0;
+    // Read at each READ of a session that began with it > 0: raised later, the READs stall until
+    // it is lowered again.
+    std::atomic<int> reads_wait_for_logins{0};
     bool shared = false; // the sessions read `files` itself, not a copy each (big files; not changed meanwhile)
     // Every session reads and writes `store` instead (FakeServer::shared), one server's file system
     // for all its logins: uploads, several connections writing one file. `files` and `dirs` unused.

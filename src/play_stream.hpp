@@ -267,6 +267,8 @@ public:
     // The files Play is using: a stream with a request open, its warm part coming, or its reads
     // kept going for the player (until its data goes, free_after after the last request): the
     // player asks for them again by path, so changes on the server leave them be (SERVER-OPS.md).
+    // Not a Play that stopped or failed, even while its warm part was coming, nor a stream whose
+    // data went.
     struct Playing {
         std::string server;
         std::string path; // raw bytes, as File::path

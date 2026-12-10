@@ -873,13 +873,97 @@ TEST_CASE("play: streaming while a Play's warm part comes, before its address an
         stop.request_stop(); // another Play, or the window closing
         play.join();
         REQUIRE_FALSE(stopped);
-        // Its data freed by the keeper (its lanes stopped): still not streaming.
+        // Its data freed by the keeper (its lanes stopped), its warm part never in: still not
+        // streaming, nor in use (Browse may change its file).
         CHECK(within(5s, [&] {
             const auto s = t.srv().stats();
             return s.with_data == 0 && s.connected == 0;
         }));
         CHECK_FALSE(t.srv().streaming());
+        CHECK(t.srv().playing().empty());
     }
+}
+
+TEST_CASE("play: a Play stopped while it warms for another Play isn't in use once its data goes; the other, kept for its player, is") {
+    play::Server::Options o;
+    o.housekeeping = 50ms;
+    Played t(64 * mib, o);
+    t.fake.files["/v/b.mp4"] = test::pattern(2 * mib); // all of it the warm part
+    t.fake.slice = std::size_t{16} << 10;
+    t.fake.slow_all = 5ms; // ~3 MiB/s a connection: the first one's warm part takes seconds
+    std::stop_source stop;
+    std::expected<std::string, std::string> first;
+    std::thread play([&] { first = t.start(t.file(2), stop.get_token()); });
+    CHECK(within(2s, [&] { return t.srv().stats().with_data > 0; }));
+    CHECK(t.srv().playing().size() == 1); // warming: in use (no REQUIRE: `play` still runs)
+    // Browse's second Play: the first gives way (App::play), then the second starts.
+    stop.request_stop();
+    play.join();
+    REQUIRE_FALSE(first);
+    const auto second = t.start(t.file(2, "/v/b.mp4", "b.mp4"));
+    REQUIRE_MESSAGE(second, second.error());
+    // The first one's data freed by the keeper; the second keeps its own (free_after: 5 min).
+    CHECK(within(5s, [&] { return t.srv().stats().with_data == 1; }));
+    const auto in_use = t.srv().playing();
+    REQUIRE(in_use.size() == 1);
+    CHECK(in_use[0].path == "/v/b.mp4");
+}
+
+TEST_CASE("play: a Play whose warm part stalled isn't in use once its data goes") {
+    play::Server::Options o;
+    o.stalled_after = 1s;
+    o.drop_over = 0; // the keeper's stop drops what is on its way: no wait for slow replies
+    o.housekeeping = 50ms;
+    Played t(64 * mib, o);
+    t.fake.slice = std::size_t{16} << 10;
+    t.fake.slow_all = 5ms;           // the warm part takes seconds
+    t.fake.reads_wait_for_logins = 1; // READs answered (a login happened): raised below, they stall
+    std::expected<std::string, std::string> stalled;
+    std::thread play([&] { stalled = t.start(t.file(2)); });
+    CHECK(within(2s, [&] { return t.srv().stats().with_data > 0; }));
+    t.fake.reads_wait_for_logins = 1000; // no READ answered from now on: no bytes come
+    play.join();
+    t.fake.reads_wait_for_logins = 0; // the lanes held in a READ go on, for the keeper to stop them
+    REQUIRE_FALSE(stalled);
+    CHECK(stalled.error() == "no data from Main for 1 s");
+    CHECK(within(5s, [&] {
+        const auto s = t.srv().stats();
+        return s.with_data == 0 && s.connected == 0;
+    }));
+    CHECK(t.srv().playing().empty());
+    CHECK_FALSE(t.srv().streaming());
+}
+
+TEST_CASE("play: a stream kept for its player is in use until free_after, even while its warm part comes; once let go, not") {
+    play::Server::Options o;
+    o.start_within = 300ms; // the address while the warm part still comes
+    o.free_after = 2s;
+    o.drop_over = 0; // a stream let go drops what is on its way: its data goes at once
+    o.housekeeping = 50ms;
+    Played t(64 * mib, o);
+    t.fake.files["/v/b.mp4"] = test::pattern(mib);
+    t.fake.files["/v/c.mp4"] = test::pattern(mib);
+    t.fake.slice = std::size_t{16} << 10;
+    t.fake.slow_all = 5ms; // ~3 MiB/s a connection: the first one's 12 MiB warm part on one takes seconds
+    const auto address = t.start(t.file(1));
+    REQUIRE_MESSAGE(address, address.error());
+    REQUIRE(t.progress.back().first < t.progress.back().second);
+    CHECK(t.srv().playing().size() == 1); // no request yet: kept for the player, which is opening it
+    // Two newer Plays: only `kept` (2) streams keep their data, so the first is let go, still
+    // warming; the newer two are kept for their players.
+    std::this_thread::sleep_for(20ms); // `used` apart
+    REQUIRE(t.start(t.file(2, "/v/b.mp4", "b.mp4")));
+    std::this_thread::sleep_for(20ms);
+    REQUIRE(t.start(t.file(2, "/v/c.mp4", "c.mp4")));
+    CHECK(within(5s, [&] { return t.srv().stats().with_data == 2; }));
+    auto in_use = t.srv().playing();
+    std::ranges::sort(in_use, {}, &play::Server::Playing::path);
+    REQUIRE(in_use.size() == 2);
+    CHECK(in_use[0].path == "/v/b.mp4");
+    CHECK(in_use[1].path == "/v/c.mp4");
+    // Theirs freed free_after after their addresses went out: no longer in use.
+    CHECK(within(10s, [&] { return t.srv().playing().empty(); }));
+    CHECK(t.srv().stats().with_data == 0);
 }
 
 TEST_CASE("play: read-ahead goes on past the cache's cap; the blocks behind the request go") {
