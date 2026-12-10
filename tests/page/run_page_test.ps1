@@ -101,6 +101,16 @@ function Invoke-Page([string]$expression) {
 
 function Seconds { '{0:0.0} s' -f $clock.Elapsed.TotalSeconds }
 
+# A page call that returns a promise: its value once settled; what the page threw is an error here.
+function Invoke-PageAwait([string]$expression) {
+    $reply = Invoke-Cdp 'Runtime.evaluate' @{ expression = $expression; returnByValue = $true; awaitPromise = $true }
+    if ($reply.exceptionDetails) {
+        $what = if ($reply.exceptionDetails.exception) { $reply.exceptionDetails.exception.description } else { $reply.exceptionDetails.text }
+        throw "the page threw: $what"
+    }
+    $reply.result.value
+}
+
 # The real-input pass's page calls: what the page threw is an error here.
 function Invoke-PageOrThrow([string]$expression) {
     $reply = Invoke-Cdp 'Runtime.evaluate' @{ expression = $expression; returnByValue = $true }
@@ -291,6 +301,7 @@ function Invoke-RealPass {
     } catch {
         $lines.Add("FAIL selection footer at 744 px: $_")
     }
+    foreach ($line in Invoke-FooterCuts) { $lines.Add($line) }
     $lines.Add("INFO selection real input: $($ids.Count) rows and 3 more with Input.dispatchMouseEvent and Input.dispatchKeyEvent, the list $room px tall")
     return $lines
 }
@@ -341,6 +352,78 @@ function Invoke-AxCheck {
         & $report 'an empty folder''s words are the grid''s description' @($grid.description.value) @('This folder is empty.')
     } finally {
         [void](Invoke-Cdp 'Accessibility.disable' @{})
+    }
+    return $out
+}
+
+# The footer's texts cut short with an ellipsis (what Cut or Copy holds, #summary's note, the rows' or
+# results' source, " - 2 more hidden", the Undo line's words): one cut to a letter or two reads as garbage (the chunk 3
+# lander saw a lone "l..." of "listed from the server 2 min ago" at 744 px with 5 ticked), so each
+# shows whole, cut with 40 px or more of it, or not at all, in every state test.js's selTest.footerScan
+# sets, at 1264, 1000, 950, 901, 900, 899, 760 and 744 px (both sides of the 900 px rules; just above
+# them the footer is fullest), light and dark. Then: above 900 px Refresh stays beside the Undo line,
+# below it in search results it steps aside so the line keeps its words, but stays with picks hidden; a note with room enough still
+# shows cut with its ellipsis; the footer widened and narrowed again (its ResizeObserver) brings the
+# source back whole and takes it away. PASS/FAIL lines.
+function Invoke-FooterCuts {
+    $out = [Collections.Generic.List[string]]::new()
+    $width = { param($w) [void](Invoke-Cdp 'Emulation.setDeviceMetricsOverride' @{ width = $w; height = 700; deviceScaleFactor = 1; mobile = $false }) }
+    $theme = { param($t) [void](Invoke-Cdp 'Emulation.setEmulatedMedia' @{ features = @(@{ name = 'prefers-color-scheme'; value = $t }) }) }
+    $look = { param($state, $kind) Invoke-PageAwait "selTest.footerLook('$state', '$kind')" | ConvertFrom-Json }
+    $report = {
+        param($name, $got, $want)
+        $g = ConvertTo-Json -InputObject $got -Compress -Depth 5
+        $w = ConvertTo-Json -InputObject $want -Compress -Depth 5
+        $out.Add($(if ($g -eq $w) { "PASS selection footer: $name" } else { "FAIL selection footer: ${name}: got $g, want $w" }))
+    }
+    # The texts cut to a fragment in every state at that width, light and dark.
+    $scan = {
+        param($w)
+        & $width $w
+        $frags = @()
+        foreach ($t in 'light', 'dark') {
+            & $theme $t
+            $frags += @(Invoke-PageAwait 'selTest.footerScan()' | ConvertFrom-Json | ForEach-Object { "$t $_" })
+        }
+        & $theme 'light'
+        return , $frags
+    }
+    $states = '40 states: a folder and search results, a long note, nothing picked, 1, 5 ticked, 2 of them hidden, the Undo line, 1,232 ticked, 2 rows copied; light and dark'
+    try {
+        foreach ($w in 1000, 950, 901, 900, 899, 760, 744) {
+            try {
+                & $report "at $w px each text it cuts short shows 40 px or more of itself or nothing ($states)" (& $scan $w) @()
+            } catch { $out.Add("FAIL selection footer: at $w px: $_") }
+        }
+        # A wide window: no fragment either, and nothing of the narrow window's rules (Refresh stays).
+        $frags = & $scan 1264
+        $l = & $look 'undo-all' 'results'
+        & $report "at 1264 px no text is cut to under 40 px ($states); in search results the source and Refresh stay beside the Undo line, all whole" `
+            @($frags, $l.'list-status', $l.refresh, $l.'ops-text') @(@(), 'whole', $true, 'whole')
+        # A source already cut to nothing stays in place (no fragment there): nothing moves.
+        & $width 1000
+        $l = & $look 'undo-all' 'folder'
+        & $report 'at 1000 px in a folder with the Undo line nothing steps aside (the source, cut to nothing, keeps its place)' @($l.'browse-status', $l.'ops-text', $l.stepped) @('away', 'whole', @())
+        & $width 899
+        $l = & $look 'five-hidden' 'results'
+        & $report 'at 899 px in search results with 2 picks hidden (no Undo line) Refresh stays and the source is whole' @($l.refresh, $l.'list-status') @($true, 'whole')
+        & $width 744
+        $l = & $look 'undo-all' 'results'
+        & $report 'at 744 px in search results the Undo line keeps its words with its dot (Refresh steps aside below 900 px), Download inside' @($l.'ops-text', $l.dot, $l.refresh, $l.inside) @('whole', $true, $false, $true)
+        $l = & $look 'five' 'folder'
+        & $report 'at 744 px with 5 ticked the list''s note, with room enough, shows cut with its ellipsis; the source not at all' @($l.'summary-note', $l.'browse-status', $l.stepped) @('cut', 'away', @())
+        $got = @((& $look 'undo-all' 'folder').'browse-status')
+        & $width 1264
+        $got += (Invoke-PageAwait "selTest.footerLook('')" | ConvertFrom-Json).'browse-status'
+        & $width 744
+        $got += (Invoke-PageAwait "selTest.footerLook('')" | ConvertFrom-Json).'browse-status'
+        & $report 'the source stepped aside at 744 px (the Undo line showing) comes back whole in a window 1264 px wide and goes again at 744 px' $got @('away', 'whole', 'away')
+    } catch {
+        $out.Add("FAIL selection footer: the cut texts: $_")
+    } finally {
+        [void](Invoke-Cdp 'Emulation.setEmulatedMedia' @{ features = @() })
+        [void](Invoke-Cdp 'Emulation.clearDeviceMetricsOverride' @{})
+        try { [void](Invoke-PageOrThrow 'selTest.footerEnd()') } catch { $out.Add("FAIL selection footer: the page put back: $_") }
     }
     return $out
 }

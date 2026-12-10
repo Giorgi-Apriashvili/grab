@@ -9438,16 +9438,128 @@ try {
         state.resultNote = '0 folders, 8 files';
         renderSummary();
         $('#browse-status').textContent = 'listed from the server 2 min ago';
+        fitFooterCuts(); // as the footer's observer does before the window shows it
         const f = rect($('footer.action'));
         const dl = rect($('#download'));
         const words = $('#sel-hidden');
         const got = [dl.right <= f.right + 0.5, document.documentElement.scrollWidth <= innerWidth, $('#download').textContent, $('#sel-hidden').textContent,
-          words.scrollWidth <= words.clientWidth];
+          words.getClientRects().length > 0 && words.scrollWidth <= words.clientWidth];
         $('#query').value = '';
         state.resultNote = '';
         setup('M7');
         renderBrowseBar();
         return JSON.stringify(got);
+      },
+      // The footer's texts cut short with an ellipsis (what Cut or Copy holds, #summary's note, the rows'
+      // or results' source, " · 2 more hidden", the Undo line's words), which run_page_test.ps1 sees at 1264 px down to 744
+      // px, light and dark: a state set (`name` as below, in a folder or search results, with a
+      // long list's note), then how each text shows: whole, cut (40 px or more, with its ellipsis),
+      // away (not shown) or "N px": cut to a fragment (the chunk 3 lander's lone "l…" of "listed from
+      // the server 2 min ago" at 744 px with 5 ticked).
+      footerSet(name, kind = 'folder', long = false) {
+        clearClip();
+        setup(kind === 'results' ? 'M29' : 'M1');
+        if (kind === 'results') {
+          state.lists = [{ remote: 'Main', age: 300 }]; // "from the file list, 5 min old" and Refresh
+        } else {
+          Object.assign(b, { source: 'live', age: 120 }); // "listed from the server 2 min ago"
+          state.lists = [];
+        }
+        const ticks = (n) => Array.from({ length: n }, (_, i) => i + 2);
+        // i.mkv and j.png (rows 8 and 9) hidden by a size filter.
+        const hide = () => {
+          state.filters = { kinds: new Set(), min: null, max: 7500, minText: '', maxText: '7.5 KB' };
+          refilter();
+        };
+        // 1,300 rows of about 7 MiB.
+        const big = () => {
+          const rows = (kind === 'results' ? state.results : b.items).slice();
+          for (let i = rows.length; i < 1300; i++) rows.push({ ...rows[3], name: `k${i}.bin`, path: `${rows[3].path}.k${i}`, size: 7340032 + i, ord: i });
+          if (kind === 'results') {
+            state.searchId += 1;
+            onSearchResult({ type: 'searchResult', id: state.searchId, hits: rows, lists: [], elapsedMs: 5 });
+            state.lists = [{ remote: 'Main', age: 300 }];
+          } else {
+            b.items = rows;
+            showFolder();
+          }
+        };
+        switch (name) {
+          case 'none': setPicks([]); state.cursorPicks = false; break;
+          case 'one': setPicks([4]); break;
+          case 'five': setPicks(ticks(5), true); break;
+          case 'five-hidden': setPicks([...ticks(5), 8, 9], true); hide(); break;
+          case 'undo-clear': setPicks(ticks(5), true); $('#sel-clear').click(); break; // "5 unselected · Undo"
+          case 'undo-all': setPicks(ticks(5), true); pickAll(); break; // "All 10 selected · Undo"
+          case 'undo-all-hidden': setPicks([...ticks(5), 8, 9], true); hide(); pickAll(); break;
+          case 'big': big(); setPicks(ticks(1232), true); break;
+          case 'big-undo': big(); setPicks(ticks(1232), true); pickAll(); break;
+          case 'clip': holdRows('copy', (kind === 'results' ? state.results : b.items).slice(2, 4)); setPicks(ticks(5), true); break; // "2 items ready to paste · Esc clears"
+          default: throw new Error(`no footer state ${name}`);
+        }
+        renderRows();
+        if (long) state.resultNote = kind === 'results' ? '13377 results in 12.4 s' : '1204 folders, 13377 files';
+        renderSummary();
+        renderBrowseBar();
+        renderListStatus();
+        return true;
+      },
+      footerSee() {
+        const footer = rect($('footer.action'));
+        const shown = (el) => el.getClientRects().length > 0;
+        const look = (el) => {
+          if (!el.textContent || !shown(el)) return 'away';
+          // The width on screen: the summary's grid clips its items too.
+          const r = rect(el);
+          let [left, right] = [r.left, r.right];
+          for (let p = el.parentElement; p !== document.body; p = p.parentElement) {
+            if (getComputedStyle(p).overflowX === 'visible') continue;
+            left = Math.max(left, rect(p).left);
+            right = Math.min(right, rect(p).right);
+          }
+          const w = Math.max(0, right - left);
+          if (el.scrollWidth <= el.clientWidth && w + 0.5 >= r.width) return 'whole';
+          if (w < 0.5) return 'away'; // cut to nothing: nothing of it on screen
+          return w >= 40 ? 'cut' : `${Math.round(w * 10) / 10} px`;
+        };
+        const texts = Object.fromEntries(['clip', 'summary-note', 'browse-status', 'list-status', 'sel-hidden', 'ops-text'].map((id) => [id, look($(`#${id}`))]));
+        return { ...texts, refresh: shown($('#refresh-lists')), dot: shown($('#ops-sep')), undo: shown($('#ops-act')),
+          inside: rect($('#download')).right <= footer.right + 0.5,
+          stepped: [...document.querySelectorAll('footer.action .cut-away')].map((el) => el.id) };
+      },
+      // Every state, each read once the footer has worked out its cut texts (a task later): the texts
+      // cut to a fragment, as "results five long: list-status 26.1 px".
+      async footerScan() {
+        const frags = [];
+        for (const kind of ['folder', 'results']) {
+          for (const long of [false, true]) {
+            for (const name of ['none', 'one', 'five', 'five-hidden', 'undo-clear', 'undo-all', 'undo-all-hidden', 'big', 'big-undo', 'clip']) {
+              selTest.footerSet(name, kind, long);
+              await tick();
+              for (const [id, how] of Object.entries(selTest.footerSee())) {
+                if (typeof how === 'string' && how.endsWith(' px')) frags.push(`${kind} ${name}${long ? ' long' : ''}: ${id} ${how}`);
+              }
+            }
+          }
+        }
+        return JSON.stringify(frags);
+      },
+      // One state's look, read after two frames (the footer's ResizeObserver has had a window resize).
+      async footerLook(name, kind, long = false) {
+        if (name) selTest.footerSet(name, kind, long);
+        await frame();
+        await frame();
+        return JSON.stringify(selTest.footerSee());
+      },
+      footerEnd() {
+        clearClip();
+        $('#query').value = '';
+        state.resultNote = '';
+        state.lists = [];
+        setup('M7');
+        renderBrowseBar();
+        renderListStatus();
+        return true;
       },
       // An empty folder on screen (its words describe the grid).
       empty() {
@@ -9812,10 +9924,11 @@ try {
       renderSummary();
       $('#browse-status').textContent = 'listed from the server 5 minutes ago';
       footer.style.width = `${w}px`;
+      fitFooterCuts(); // as the footer's observers do before the window shows it
       const tagBox = rect($('#sel-count'));
       const text = $('#ops-text');
       const got = [tagBox.right <= rect($('#summary')).right + 0.5, $('#sel-count').scrollWidth <= Math.ceil(tagBox.width),
-        rect($('#sel-clear')).left >= tagBox.right, text.scrollWidth <= text.clientWidth, rect($('#download')).right <= rect(footer).right + 0.5,
+        rect($('#sel-clear')).left >= tagBox.right, text.getClientRects().length > 0 && text.scrollWidth <= text.clientWidth, rect($('#download')).right <= rect(footer).right + 0.5,
         lineNow()];
       footer.style.width = '';
       state.resultNote = noteWas;
@@ -9830,6 +9943,33 @@ try {
     check('selection: in a narrow footer the tag stays whole and uncovered by Clear, the Undo line keeps its words (the note and the source give way first), Download stays inside',
       [footerAt(960), [...narrowFooter.slice(0, 3), narrowFooter[4], $('footer.action').classList.contains('saying')]],
       [[true, true, true, true, true, '8 unselected · Undo'], [true, true, true, true, true]]);
+    // The Undo line's words with no room left (app.js fitFooterCuts): never cut to a fragment under
+    // 40 px; they step aside whole with their dot, its Undo staying. At each footer width from 960 down
+    // to 600 px (the footer's ResizeObserver does it a frame later; the real-input pass checks that).
+    {
+      run('M34b');
+      state.resultNote = '3 folders, 31 files';
+      renderSummary();
+      const shown = (el) => el.getClientRects().length > 0;
+      const looks = new Set();
+      const wrong = [];
+      for (let w = 960; w >= 600; w -= 4) {
+        footer.style.width = `${w}px`;
+        fitFooterCuts();
+        const t = $('#ops-text');
+        const look = !shown(t) ? 'away' : t.scrollWidth <= t.clientWidth ? 'whole' : rect(t).width >= 40 ? 'cut' : 'fragment';
+        looks.add(look);
+        if (look === 'fragment' || shown($('#ops-sep')) === (look === 'away') || !shown($('#ops-act'))) wrong.push(`${w} px: ${look}`);
+      }
+      footer.style.width = '';
+      fitFooterCuts();
+      const lineBack = [lineNow(), shown($('#ops-text')), shown($('#ops-sep'))];
+      state.resultNote = noteWas;
+      renderBrowseBar();
+      renderSummary();
+      check('selection: in a narrowing footer the Undo line\'s words are whole, cut at 40 px or more, or gone with their dot, Undo staying; back whole in a wide one',
+        [[...looks], wrong, lineBack], [['whole', 'cut', 'away'], [], ['8 unselected · Undo', true, true]]);
+    }
     setPicks([]);
     ops.result = null;
     renderOps();
@@ -9968,6 +10108,7 @@ try {
       renderSummary();
       $('#browse-status').textContent = 'listed from the server 5 minutes ago';
       footer.style.width = '960px';
+      fitFooterCuts(); // as the footer's observers do before the window shows it
       const whole = (el) => el.scrollWidth <= el.clientWidth;
       const tagRect = rect($('#sel-count'));
       // Cut short, the hidden picks' words end in "…" inside their own box, never running under Clear.

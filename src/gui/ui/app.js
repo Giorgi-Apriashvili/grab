@@ -12808,6 +12808,41 @@ $('#sel-clear').addEventListener('click', (ev) => {
   renderRows();
 });
 
+// A text the footer cuts short with an ellipsis reads as garbage once cut to a letter or two (the
+// "l…" of "listed from the server 2 min ago" at 744 px): under CUT_MIN px it steps aside whole
+// (`cut-away`, app.css), its room going to the others. The least needed goes first, as they give way:
+// what Cut or Copy holds, the rows' or results' source, the list's note, " · 2 more hidden", then the
+// selection's Undo line's words (its Undo stays). A text already cut to nothing stays as it is, so a
+// footer with no fragment doesn't move (but for the Undo line's words, whose dot would show alone).
+// Worked out again whenever the footer's contents, classes or width change; CSS alone can't tell how
+// much room a flex item was left.
+const CUT_MIN = 40;
+const footerCuts = ['#clip', '#browse-status', '#list-status', '#summary-note', '#sel-hidden', '#ops-text'].map((s) => $(s));
+let footerCutWatch = null;
+function fitFooterCuts() {
+  for (const el of footerCuts) el.classList.remove('cut-away');
+  const short = (el) => {
+    if (el.id === 'ops-text' && !el.parentElement.classList.contains('picks')) return false; // only the selection's line
+    if (!el.getClientRects().length || el.scrollWidth <= el.clientWidth) return false; // not shown, or whole
+    // One already cut to nothing stays (nothing moves), but for the Undo line's words: their dot
+    // would show alone (" · Undo").
+    const w = el.getBoundingClientRect().width;
+    return (w >= 0.5 || el.id === 'ops-text') && w < CUT_MIN;
+  };
+  // One at a time from the least needed: the room one leaves can make another whole, or another
+  // fragment (the source takes back the room first).
+  for (let el = footerCuts.find(short); el; el = footerCuts.find((e) => !e.classList.contains('cut-away') && short(e))) {
+    el.classList.add('cut-away');
+  }
+  if (footerCutWatch) footerCutWatch.takeRecords(); // its own changes
+}
+{
+  const footer = $('footer.action');
+  footerCutWatch = new MutationObserver(fitFooterCuts);
+  footerCutWatch.observe(footer, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'hidden'] });
+  new ResizeObserver(fitFooterCuts).observe(footer);
+}
+
 // ---- type-ahead: typing a name's first letters picks it, as in Explorer ------------------
 
 const TYPE_PAUSE = 1000; // ms: after a longer pause the next letter starts over

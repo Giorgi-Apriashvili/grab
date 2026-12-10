@@ -167,11 +167,14 @@ button.dest-tag:hover:not(:disabled) { background: color-mix(in srgb, var(--acce
 }
 /* The selection's Undo line (SELECTION.md 3.6) beside the count's tag and Clear: in a narrow window
    Save to gives way while it shows (8 s), as for an activity, so "3 unselected · Undo" is read whole;
-   the same while " · 2 more hidden" shows (`hiding`, 3.9), so Download stays inside the footer. */
+   the same while " · 2 more hidden" shows (`hiding`, 3.9), so Download stays inside the footer. In
+   search results the lists' Refresh steps aside while the Undo line shows, as for an activity, so the
+   line isn't cut to "All …" (its 8 s only; with picks hidden Refresh stays). */
 @media (max-width: 900px) {
   .action.saying .dest input, .action.hiding .dest input { width: 150px; }
   .action.saying .dest.tagged input, .action.hiding .dest.tagged input { width: 130px; }
   .action.saying .dest .label, .action.hiding .dest .label { display: none; }
+  .action.saying #refresh-lists { display: none; }
 }
 /* the results' summary: cut short in a narrow window rather than wrapping the bar. The list's note
    gives way first, so the count (the ticking state's tag) stays whole: the note's column may shrink
@@ -224,6 +227,10 @@ button.dest-tag:hover:not(:disabled) { background: color-mix(in srgb, var(--acce
 /* The rows' source gives way first in a narrow window, then the summary; the buttons never. */
 .action .browse-status, .action .list-status { flex: 0 100 auto; }
 .action > button { flex: none; }
+/* A text cut to less than 40 px ("l…") steps aside whole (app.js fitFooterCuts): what Cut or Copy
+   holds, the source, the list's note, " · 2 more hidden", or the Undo line's words with their dot
+   (its Undo stays). */
+footer.action .cut-away, footer.action #ops-text.cut-away ~ #ops-sep { display: none; }
 /* The activity: a bar that always moves (a shimmer runs along it, so it never looks stuck) and
    what grab is doing; the rows' source steps aside meanwhile. */
 .activity { display: inline-flex; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 0; font-size: 12px; }
