@@ -438,7 +438,7 @@ function onSearchResult(msg) {
   const n = msg.hits.length;
   const noun = `result${n === 1 ? '' : 's'}`;
   const live = state.lists.length && state.lists.every((l) => l.live);
-  state.resultNote = live ? `${n} ${noun} in ${(msg.elapsedMs / 1000).toFixed(1)} s` : `${n} ${noun}`;
+  state.resultNote = live ? `${fmtNum(n)} ${noun} in ${(msg.elapsedMs / 1000).toFixed(1)} s` : `${fmtNum(n)} ${noun}`;
   renderBrowseBar();
   renderListStatus();
   if (state.searching) setSearching(false);
@@ -1043,7 +1043,7 @@ function renderSummary() {
   const note = state.resultNote || '';
   // With every pick hidden the count still shows ("0 selected"), so the hidden ones and the ticking
   // state's tag are read beside it.
-  const count = n || c.hidden ? `${n} selected${c.bytes ? ` (${fmtSize(c.bytes)}${c.unknown ? '+' : ''})` : ''}` : '';
+  const count = n || c.hidden ? `${fmtNum(n)} selected${c.bytes ? ` (${fmtSize(c.bytes)}${c.unknown ? '+' : ''})` : ''}` : '';
   $('#summary-note').textContent = bidiVisible(note + (note && count ? ' · ' : ''));
   // The second cue of the ticking state (3.7): the count as an accent tag.
   const tag = $('#sel-count');
@@ -1065,7 +1065,7 @@ function renderSummary() {
   renderDest(picks); // the Save to field follows the selection (SAVETO.md 3.6)
   const btn = $('#download');
   btn.disabled = many === 0 || !state.remote;
-  btn.textContent = many > 1 ? `Download ${many}` : 'Download';
+  btn.textContent = many > 1 ? `Download ${fmtNum(many)}` : 'Download';
   // Select all goes by the rows shown (3.9); greyed at All servers' top, whose servers can't be
   // selected (3.10).
   const all = $('#select-all');
@@ -1979,8 +1979,7 @@ function showFolder({ keep = false, select = null, unpicked = false, picks = nul
   if (!keep) picksQuiet(); // a new list, or a place come back to with its picks: nothing said
   const folders = state.hits.filter((h) => h.dir).length;
   const files = state.hits.length - folders;
-  const count = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
-  state.resultNote = state.browse.server ? `${count(folders, 'folder')}, ${count(files, 'file')}` : '';
+  state.resultNote = state.browse.server ? `${counted(folders, 'folder')}, ${counted(files, 'file')}` : '';
   const list = $('#results');
   if (state.cursor >= 0 && select !== null) {
     list.scrollTop = Math.max(0, state.cursor * ROW - list.clientHeight / 2);
@@ -4501,7 +4500,7 @@ function resultMenu() {
   if (opens && one.path) items.push(pinEntry(serverOf(one), one.path));
   const kind = kindOf(one);
   if (kind) items.push({ label: plays(kind) ? 'Play' : 'Preview', key: 'Space', act: () => openFile(one) });
-  items.push({ label: picks.length > 1 ? `Download ${picks.length}` : 'Download', key: opens ? '' : 'Enter',
+  items.push({ label: picks.length > 1 ? `Download ${fmtNum(picks.length)}` : 'Download', key: opens ? '' : 'Enter',
     act: () => download(picks) });
   items.push({ label: 'Download to…', act: () => downloadTo(picks) });
   // Its save-to rule (SAVETO.md 3.5): one folder row (a hit on its own server), not the whole server.
@@ -8107,9 +8106,9 @@ function cancelDownloads(qs, ask) {
   const gone = ups === 0 ? 'their partly downloaded files are deleted'
     : ups === list.length ? 'what they sent but didn’t finish is removed from the server'
       : 'partly downloaded files are deleted, and what uploads sent but didn’t finish is removed from the server';
-  confirmDelete(ask, list.some(startedBytes), one ? `Cancel “${list[0].name}”?` : `Cancel ${list.length} ${kind}?`,
+  confirmDelete(ask, list.some(startedBytes), one ? `Cancel “${list[0].name}”?` : `Cancel ${fmtNum(list.length)} ${kind}?`,
     `${one ? 'It stops' : 'They stop'} (files a folder finished are kept)`,
-    one ? (ups ? 'Cancel upload' : 'Cancel download') : `Cancel ${list.length}`,
+    one ? (ups ? 'Cancel upload' : 'Cancel download') : `Cancel ${fmtNum(list.length)}`,
     () => list.forEach((q) => send({ type: 'cancelItem', id: q.id })), gone,
     ups === 0 ? 'Keep downloading' : ups === list.length ? 'Keep uploading' : 'Keep going');
 }
@@ -8136,8 +8135,8 @@ function skipFiles(q, st, list, ask) {
   const skipping = list.filter((i) => fileActs(q, st, i)[1]?.[0] === 'skip');
   if (!skipping.length) return;
   const one = skipping.length === 1;
-  confirmDelete(ask, skipping.some((i) => st.bytes[i] > 0), one ? `Skip “${st.path[skipping[0]]}”?` : `Skip ${skipping.length} files?`,
-    `${one ? 'It isn’t' : 'They aren’t'} downloaded`, one ? 'Skip file' : `Skip ${skipping.length}`,
+  confirmDelete(ask, skipping.some((i) => st.bytes[i] > 0), one ? `Skip “${st.path[skipping[0]]}”?` : `Skip ${fmtNum(skipping.length)} files?`,
+    `${one ? 'It isn’t' : 'They aren’t'} downloaded`, one ? 'Skip file' : `Skip ${fmtNum(skipping.length)}`,
     () => fileAction(q, st, 'skip', skipping));
 }
 
@@ -8159,7 +8158,7 @@ function deleteSelection() {
 function downloadsMenu(qs) {
   const n = qs.length;
   const one = n === 1 ? qs[0] : null;
-  const counted = (label, list) => (n > 1 ? `${label} ${list.length}` : label);
+  const counted = (label, list) => (n > 1 ? `${label} ${fmtNum(list.length)}` : label);
   const items = [];
   const pausing = qs.filter((q) => q.status === 'queued' || q.status === 'running' || moveBusy(q));
   // Several: those without the question about files already there (its own Resume asks it).
@@ -8179,7 +8178,7 @@ function downloadsMenu(qs) {
   }
   if (resuming.length) items.push({ label: move ? 'Resume move' : counted('Resume', resuming), act: () => resuming.forEach(resumeItem) });
   if (retrying.length) {
-    items.push({ label: one ? (one.status === 'failed' && one.bytes > 0 ? 'Resume' : 'Retry') : `Retry ${retrying.length}`,
+    items.push({ label: one ? (one.status === 'failed' && one.bytes > 0 ? 'Resume' : 'Retry') : `Retry ${fmtNum(retrying.length)}`,
       act: () => retrying.forEach((q) => send({ type: 'retryItem', id: q.id })) });
   }
   if (stopping.length) {
@@ -8234,7 +8233,7 @@ function downloadsMenu(qs) {
 // of them, 5.10), their paths and errors. Each entry acts on the files it applies to, at once.
 function filesMenu(q, st, list) {
   const n = list.length;
-  const counted = (label, l) => (n > 1 ? `${label} ${l.length}` : label);
+  const counted = (label, l) => (n > 1 ? `${label} ${fmtNum(l.length)}` : label);
   const by = { pause: [], resume: [], retry: [], skip: [] };
   for (const i of list) {
     for (const slot of fileActs(q, st, i)) if (slot && by[slot[0]]) by[slot[0]].push(i);
@@ -12817,10 +12816,35 @@ $('#sel-clear').addEventListener('click', (ev) => {
 // Worked out again whenever the footer's contents, classes or width change; CSS alone can't tell how
 // much room a flex item was left.
 const CUT_MIN = 40;
+const footerBar = $('footer.action');
 const footerCuts = ['#clip', '#browse-status', '#list-status', '#summary-note', '#sel-hidden', '#ops-text'].map((s) => $(s));
 let footerCutWatch = null;
+// Before that, Save to gives way in a footer short of room (`tight`, app.css): below 900 px a media
+// query does it while the Undo line or hidden picks show or an activity runs (SELECTION.md 3.6, 3.9),
+// but a window just wider (half a 1920 px screen is 960 px) or a long count leaves the footer as
+// short. So Save to's label steps aside and its field narrows at any width and in any state whenever
+// the footer's contents don't fit without it: Download pushed past the footer's edge, or the Undo
+// line's words cut, an activity squeezed below its bar (which would be drawn over the Undo line), or
+// " · 2 more hidden" cut to nothing or a fragment while the Undo line shows. Measured each time from
+// the footer with neither `tight` nor `cut-away` on, then set, so it never feeds on itself and
+// nothing moves where everything fitted.
+const cutShort = (el) => el.getClientRects().length > 0 && el.scrollWidth > el.clientWidth;
+function footerShort() {
+  const right = footerBar.getBoundingClientRect().right - parseFloat(getComputedStyle(footerBar).paddingRight);
+  if ($('#download').getBoundingClientRect().right > right + 0.5) return true;
+  if ($('#ops').classList.contains('picks') && cutShort($('#ops-text'))) return true;
+  if (cutShort($('#activity'))) return true;
+  const hid = $('#sel-hidden');
+  return footerBar.classList.contains('hiding') && cutShort(hid) && hid.getBoundingClientRect().width < CUT_MIN;
+}
 function fitFooterCuts() {
+  // The pass lays Save to's field out wide and narrow again, which would scroll a long path typed
+  // there back to its start: its scroll is kept.
+  const dest = $('#dest');
+  const at = dest.scrollLeft;
+  footerBar.classList.remove('tight');
   for (const el of footerCuts) el.classList.remove('cut-away');
+  if (footerShort()) footerBar.classList.add('tight');
   const short = (el) => {
     if (el.id === 'ops-text' && !el.parentElement.classList.contains('picks')) return false; // only the selection's line
     if (!el.getClientRects().length || el.scrollWidth <= el.clientWidth) return false; // not shown, or whole
@@ -12834,14 +12858,12 @@ function fitFooterCuts() {
   for (let el = footerCuts.find(short); el; el = footerCuts.find((e) => !e.classList.contains('cut-away') && short(e))) {
     el.classList.add('cut-away');
   }
+  if (dest.scrollLeft !== at) dest.scrollLeft = at;
   if (footerCutWatch) footerCutWatch.takeRecords(); // its own changes
 }
-{
-  const footer = $('footer.action');
-  footerCutWatch = new MutationObserver(fitFooterCuts);
-  footerCutWatch.observe(footer, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'hidden'] });
-  new ResizeObserver(fitFooterCuts).observe(footer);
-}
+footerCutWatch = new MutationObserver(fitFooterCuts);
+footerCutWatch.observe(footerBar, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'hidden'] });
+new ResizeObserver(fitFooterCuts).observe(footerBar);
 
 // ---- type-ahead: typing a name's first letters picks it, as in Explorer ------------------
 

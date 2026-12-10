@@ -9523,7 +9523,8 @@ try {
           return w >= 40 ? 'cut' : `${Math.round(w * 10) / 10} px`;
         };
         const texts = Object.fromEntries(['clip', 'summary-note', 'browse-status', 'list-status', 'sel-hidden', 'ops-text'].map((id) => [id, look($(`#${id}`))]));
-        return { ...texts, refresh: shown($('#refresh-lists')), dot: shown($('#ops-sep')), undo: shown($('#ops-act')),
+        return { ...texts, refresh: shown($('#refresh-lists')), dot: shown($('#ops-sep')), undo: shown($('#ops-act')), label: shown($('.dest .label')),
+          field: Math.round(rect($('#dest')).width), tag: shown($('#dest-once')) && $('#dest-once').scrollWidth <= Math.ceil(rect($('#dest-once')).width),
           inside: rect($('#download')).right <= footer.right + 0.5,
           stepped: [...document.querySelectorAll('footer.action .cut-away')].map((el) => el.id) };
       },
@@ -9543,6 +9544,92 @@ try {
           }
         }
         return JSON.stringify(frags);
+      },
+      // The footer's room in every state footerScan sets, at the window's width (run_page_test.ps1:
+      // 1300 down to 700 px, light and dark; the footer fragment fix's run saw Download pushed out at
+      // 901 px in search results with picks hidden, and the Undo line's words cut between 901 and 1000
+      // px, where the 900 px give-way steps were off): `bad`, what must stay whole and doesn't, as
+      // "results five-hidden: Download 27 px out" (Download with its count, Choose… inside the footer's
+      // content box; the count's tag whole and uncovered, Clear whole after it; the give-way steps
+      // (`tight`, app.js fitFooterCuts) taken where everything fitted without them, which moves what
+      // had no need to; " · 2 more hidden" cut to a fragment or nothing while the steps are off);
+      // `cut`, the states whose Undo line's words aren't whole; `steps`, the states that took the steps;
+      // `over`, the states whose activity's bar is drawn over the Undo line (an activity running,
+      // "+busy": the review of the mid-width fix saw it at 901 to about 1015 px).
+      async footerFit() {
+        const footer = $('footer.action');
+        const shown = (el) => el.getClientRects().length > 0;
+        const out = (el) => {
+          const f = rect(footer);
+          return Math.round((rect(el).right - f.right + parseFloat(getComputedStyle(footer).paddingRight)) * 10) / 10;
+        };
+        const words = $('#ops-text');
+        const wordsCut = () => $('#ops').classList.contains('picks') && !(shown(words) && words.scrollWidth <= words.clientWidth);
+        const act = $('#activity');
+        const actSqueezed = () => shown(act) && act.scrollWidth > act.clientWidth;
+        const hid = $('#sel-hidden');
+        const hidFrag = () => footer.classList.contains('hiding') && !!hid.textContent &&
+          !(shown(hid) && (hid.scrollWidth <= hid.clientWidth || rect(hid).width >= 40));
+        const quiet = () => {
+          activities.clear();
+          drawActivity();
+        };
+        const [bad, cut, steps, over] = [[], [], [], []];
+        for (const kind of ['folder', 'results']) {
+          for (const long of [false, true]) {
+            for (const st of ['none', 'one', 'five', 'five-hidden', 'undo-clear', 'undo-all', 'undo-all-hidden', 'big', 'big-undo', 'clip',
+              'undo-all+busy', 'undo-all-hidden+busy', 'big-undo+busy']) {
+              const busy = st.endsWith('+busy');
+              const name = st.replace('+busy', '');
+              quiet();
+              selTest.footerSet(name, kind, long);
+              if (busy) {
+                // Shown at once (not after SHOW_AFTER), its bar and its words as while listing a folder.
+                onActivity({ id: 'fit', text: 'Listing /srv/media/television/Some Long Show Name (2019)', estimate: 60000 });
+                activities.get('fit').start -= SHOW_AFTER + 50;
+                drawActivity();
+              }
+              await tick();
+              const at = `${kind} ${st}${long ? ' long' : ''}`;
+              for (const [what, el] of [['Download', $('#download')], ['Choose', $('#choose-dest')]]) {
+                const o = out(el);
+                if (o > 0.5) bad.push(`${at}: ${what} ${o} px out`);
+              }
+              const tag = $('#sel-count');
+              const t = rect(tag);
+              const s = rect($('#summary'));
+              if (tag.textContent && !(shown(tag) && tag.scrollWidth <= Math.ceil(t.width) && t.left >= s.left - 0.5 && t.right <= s.right + 0.5)) {
+                bad.push(`${at}: the tag cut`);
+              }
+              const clear = $('#sel-clear-box');
+              const c = rect(clear);
+              if (!clear.hidden && !(shown(clear) && c.left >= t.right - 0.5 && clear.scrollWidth <= Math.ceil(c.width))) bad.push(`${at}: Clear cut or covered`);
+              if (wordsCut()) cut.push(at);
+              if (busy && $('#ops').classList.contains('picks') && rect(act.querySelector('.act-bar')).right > rect($('#ops')).left + 0.5) over.push(at);
+              if (footer.classList.contains('tight')) {
+                steps.push(at);
+                // Without the steps (and the texts stepped aside after them): all of it fitted?
+                const away = [...footer.querySelectorAll('.cut-away')];
+                footer.classList.remove('tight');
+                for (const el of away) el.classList.remove('cut-away');
+                if (out($('#download')) <= 0.5 && !wordsCut() && !actSqueezed() && !hidFrag()) bad.push(`${at}: the steps taken where everything fitted`);
+                footer.classList.add('tight');
+                for (const el of away) el.classList.add('cut-away');
+              } else if (hidFrag()) {
+                bad.push(`${at}: " · 2 more hidden" cut to a fragment or nothing`);
+              }
+            }
+          }
+        }
+        quiet();
+        await tick();
+        return JSON.stringify({ bad, cut, steps, over });
+      },
+      // "This time" in Save to's field, with its tag (SAVETO.md 3.6), or not.
+      footerOnce(on = true) {
+        destField.once = on ? { folder: 'D:\\This time', at: destPlace() } : null;
+        renderDest();
+        return true;
       },
       // One state's look, read after two frames (the footer's ResizeObserver has had a window resize).
       async footerLook(name, kind, long = false) {
@@ -9936,9 +10023,9 @@ try {
       renderSummary();
       return got;
     };
-    // (Below 900 px Save to gives way while the line shows: a media query, which the live check
-    // covers at 760 DIP. Here Save to is at its wide size, so the narrower footer is checked for the
-    // tag only: the Undo line has no room left there.)
+    // (Save to gives way while the line shows below 900 px, a media query, which the live check covers
+    // at 760 DIP, and in a footer short of room at any width, checked below; here the narrower footer
+    // is checked for the tag.)
     const narrowFooter = footerAt(840);
     check('selection: in a narrow footer the tag stays whole and uncovered by Clear, the Undo line keeps its words (the note and the source give way first), Download stays inside',
       [footerAt(960), [...narrowFooter.slice(0, 3), narrowFooter[4], $('footer.action').classList.contains('saying')]],
@@ -9969,6 +10056,81 @@ try {
       renderSummary();
       check('selection: in a narrowing footer the Undo line\'s words are whole, cut at 40 px or more, or gone with their dot, Undo staying; back whole in a wide one',
         [[...looks], wrong, lineBack], [['whole', 'cut', 'away'], [], ['8 unselected · Undo', true, true]]);
+    }
+    // The give-way steps go by the footer's room, not only by the window's width (app.js
+    // fitFooterCuts): a footer 840 px wide in a wider window, the Undo line showing, takes them (Save
+    // to's label steps aside, its field narrows) so the line keeps its words, and gives them back once
+    // wide again.
+    {
+      run('M34b');
+      state.resultNote = '3 folders, 31 files';
+      renderSummary();
+      const look = () => {
+        fitFooterCuts();
+        const t = $('#ops-text');
+        return [t.getClientRects().length > 0 && t.scrollWidth <= t.clientWidth, $('.dest .label').getClientRects().length > 0, Math.round(rect($('#dest')).width)];
+      };
+      const wide = look();
+      footer.style.width = '840px';
+      const narrow = look();
+      // A path typed past the field's end, scrolled to it: a pass in the tight footer (which lays the
+      // field out wide and narrow again) leaves it there.
+      const dest = $('#dest');
+      const destWas = dest.value;
+      dest.value = 'D:\Media\Television\Some Long Show Name (2019)\Season 01\Extras\Behind the scenes';
+      dest.scrollLeft = dest.scrollWidth;
+      const scrolled = dest.scrollLeft;
+      fitFooterCuts();
+      const kept = [scrolled > 0, dest.scrollLeft, footer.classList.contains('tight')];
+      dest.value = destWas;
+      check('selection: a pass over a tight footer keeps a long path in Save to\'s field scrolled where it was',
+        kept, [true, scrolled, true]);
+      footer.style.width = '';
+      const back = look();
+      state.resultNote = noteWas;
+      renderBrowseBar();
+      renderSummary();
+      check('selection: a footer 840 px wide in a wide window gives Save to\'s label and field\'s room to the Undo line, which keeps its words; wide again, Save to is back whole',
+        [wide, narrow, back], [[true, true, 300], [true, false, 150], [true, true, 300]]);
+    }
+    // A count of a thousand or more reads as the Undo line's does ("All 1,300 selected"): the tag,
+    // Download's count and the menu's Download.
+    {
+      const counts = () => [$('#sel-count').textContent.replace(/ \(.*/, ''), $('#download').textContent,
+        resultMenu().map((i) => i.label).find((l) => /^Download \d/.test(l)), lineNow()];
+      selTest.footerSet('big', 'folder');
+      const ticked = counts();
+      selTest.footerSet('big-undo', 'results');
+      const all = counts();
+      selTest.footerEnd();
+      check('selection: the tag, Download and the menu\'s Download count 1,232 and 1,300 with a thousands separator, as the Undo line does',
+        [ticked, all], [['1,232 selected', 'Download 1,232', 'Download 1,232', ''], ['1,300 selected', 'Download 1,300', 'Download 1,300', 'All 1,300 selected · Undo']]);
+      // The list's note beside them, and the Downloads menus' counts.
+      const notes = [];
+      selTest.footerSet('big', 'results');
+      notes.push(state.resultNote);
+      selTest.footerSet('big', 'folder');
+      notes.push(state.resultNote);
+      selTest.footerEnd();
+      const many = Array.from({ length: 1300 }, (_, i) => ({ status: 'queued', id: `sep${i}`, bytes: 1 }));
+      const first = (items, word) => items.map((i) => i.label).find((l) => new RegExp(`^${word} [0-9]`).test(l || ''));
+      const menu = downloadsMenu(many);
+      const dl = [first(menu, 'Pause'), first(menu, 'Cancel'), first(downloadsMenu(many.map((q) => ({ ...q, status: 'failed' }))), 'Retry')];
+      menu.find((m) => m.label && m.label === dl[1])?.act?.(); // started: it asks
+      dl.push($('#modal-title').textContent, $('#modal-ok').textContent);
+      closeModal(false);
+      // A folder download's 1,300 files, all picked: their menu and Skip's question.
+      const n = 1300;
+      const st = { gen: 1, status: Array(n).fill(FS.queued), bytes: Array(n).fill(1), path: Array.from({ length: n }, (_, i) => `f${i}.bin`), prio: Array(n).fill(0) };
+      const fq = { id: 'sepF', status: 'running', mode: 'folder', path: '/srv/sep', files: { total: n }, gen: 1 };
+      const fmenu = filesMenu(fq, st, [...st.path.keys()]);
+      const files = [first(fmenu, 'Pause'), first(fmenu, 'Skip')];
+      fmenu.find((m) => m.label && m.label === files[1])?.act?.();
+      files.push($('#modal-title').textContent, $('#modal-ok').textContent);
+      closeModal(false);
+      check('selection: the list\'s note and the Downloads menus and their questions count 1,300 with a thousands separator too',
+        [notes, dl, files], [['1,300 results', '2 folders, 1,298 files'], ['Pause 1,300', 'Cancel 1,300', 'Retry 1,300', 'Cancel 1,300 downloads?', 'Cancel 1,300'],
+          ['Pause 1,300', 'Skip 1,300', 'Skip 1,300 files?', 'Skip 1,300']]);
     }
     setPicks([]);
     ops.result = null;
@@ -10123,8 +10285,9 @@ try {
       state.resultNote = noteWas;
       renderBrowseBar();
       renderSummary();
-      check('selection: a narrow footer with picks hidden and the Undo line: the line keeps its words, the tag whole, Download inside, " · 2 more hidden" cut short with "…" before Clear; once the line goes it is whole',
-        [withLine, afterLine], [['All 2 selected · Undo', true, true, true, true, false, true, true], [false, true, true]]);
+      // (" · 2 more hidden" would be cut to nothing here: Save to gives way instead, so they are whole.)
+      check('selection: a narrow footer with picks hidden and the Undo line: the line keeps its words, the tag whole, Download inside, " · 2 more hidden" whole (Save to giving way) before Clear; once the line goes it is whole',
+        [withLine, afterLine], [['All 2 selected · Undo', true, true, true, true, true, true, true], [false, true, true]]);
 
       // Select all at All servers' top: greyed, its strip saying why, a press there doing nothing.
       run('M43d');

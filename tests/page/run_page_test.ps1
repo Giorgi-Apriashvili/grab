@@ -360,11 +360,20 @@ function Invoke-AxCheck {
 # results' source, " - 2 more hidden", the Undo line's words): one cut to a letter or two reads as garbage (the chunk 3
 # lander saw a lone "l..." of "listed from the server 2 min ago" at 744 px with 5 ticked), so each
 # shows whole, cut with 40 px or more of it, or not at all, in every state test.js's selTest.footerScan
-# sets, at 1264, 1000, 950, 901, 900, 899, 760 and 744 px (both sides of the 900 px rules; just above
-# them the footer is fullest), light and dark. Then: above 900 px Refresh stays beside the Undo line,
-# below it in search results it steps aside so the line keeps its words, but stays with picks hidden; a note with room enough still
-# shows cut with its ellipsis; the footer widened and narrowed again (its ResizeObserver) brings the
-# source back whole and takes it away. PASS/FAIL lines.
+# sets, at 1300 down to 700 px (both sides of the 900 px rules; just above them the footer is
+# fullest), light and dark. And in each (selTest.footerFit): Download with its count and Choose... stay
+# inside the footer, the count's tag and Clear whole, the Undo line's words whole from 744 px (the
+# window's least width; but for "All 1,300 selected" at 760 px and less), the give-way steps taken
+# only where something didn't fit, none from 1100 px (but with an activity, picks hidden and the Undo
+# line at 1100 px), " - 2 more hidden" never cut to a fragment while they are off, an activity's bar
+# never over the Undo line from 899 px (the footer fragment fix's run saw Download pushed out at 901 px
+# in search results with picks hidden and at 744 px with 1,232 ticked, and the line's words cut
+# between 901 and 1000 px, where the 900 px rules were off; its review saw the bar over the line's
+# words at 901 to 1015 px and " - 2 more hidden" gone at 972 to 1012 px). Then: in a wide window Refresh
+# stays beside the Undo line, below 900 px in search results it steps aside so the line keeps its
+# words, but stays with picks hidden; a note with room enough still shows cut with its ellipsis; the
+# footer widened and narrowed again (its ResizeObserver) brings the source and Save to's label back
+# and takes them away. PASS/FAIL lines.
 function Invoke-FooterCuts {
     $out = [Collections.Generic.List[string]]::new()
     $width = { param($w) [void](Invoke-Cdp 'Emulation.setDeviceMetricsOverride' @{ width = $w; height = 700; deviceScaleFactor = 1; mobile = $false }) }
@@ -388,12 +397,48 @@ function Invoke-FooterCuts {
         & $theme 'light'
         return , $frags
     }
+    # The footer's room in every state at that width, light and dark: what must stay whole and doesn't,
+    # the states whose Undo line's words aren't whole, the states that took the give-way steps.
+    $fit = {
+        param($w)
+        & $width $w
+        $r = [ordered]@{ bad = @(); cut = @(); steps = @(); over = @() }
+        foreach ($t in 'light', 'dark') {
+            & $theme $t
+            $f = Invoke-PageAwait 'selTest.footerFit()' | ConvertFrom-Json
+            foreach ($k in 'bad', 'cut', 'steps', 'over') { $r[$k] += @($f.$k | ForEach-Object { "$t $_" }) }
+        }
+        & $theme 'light'
+        return $r
+    }
     $states = '40 states: a folder and search results, a long note, nothing picked, 1, 5 ticked, 2 of them hidden, the Undo line, 1,232 ticked, 2 rows copied; light and dark'
+    $fitStates = '52 states: those 40 and an activity running with the Undo line (with picks hidden, with All 1,300 selected); light and dark'
     try {
-        foreach ($w in 1000, 950, 901, 900, 899, 760, 744) {
+        foreach ($w in 1300, 1100, 1000, 960, 950, 920, 901, 900, 899, 760, 744, 700) {
             try {
                 & $report "at $w px each text it cuts short shows 40 px or more of itself or nothing ($states)" (& $scan $w) @()
             } catch { $out.Add("FAIL selection footer: at $w px: $_") }
+        }
+        foreach ($w in 1300, 1264, 1100, 1000, 960, 950, 920, 901, 900, 899, 760, 744, 700) {
+            try {
+                $f = & $fit $w
+                & $report "at $w px Download with its count and Choose... stay inside the footer, the count's tag and Clear whole, the give-way steps taken only where something didn't fit, ' - 2 more hidden' never a fragment while they are off ($fitStates)" $f.bad @()
+                # At 760 px and less the 900 px rules have taken every step already: "All 1,300 selected"
+                # beside the tag "1,300 selected (8.8 GiB+)" has no more room and is cut with its ellipsis.
+                if ($w -ge 744) {
+                    $want = @(if ($w -le 760) { foreach ($t in 'light', 'dark') { foreach ($k in 'folder', 'results') { foreach ($l in '', ' long') { foreach ($u in 'big-undo', 'big-undo+busy') { "$t $k $u$l" } } } } })
+                    & $report "at $w px the Undo line's words show whole in the 28 states with the line$(if ($w -le 760) { ' but All 1,300 selected' }) (the give-way steps make room)" $f.cut $want
+                }
+                # With an activity running, picks hidden and the Undo line, " - 2 more hidden" would be
+                # cut to a fragment at 1100 px (15 to 28 px): Save to gives way there too.
+                if ($w -ge 1100) {
+                    $want = @(if ($w -eq 1100) { foreach ($t in 'light', 'dark') { foreach ($k in 'folder', 'results') { "$t $k undo-all-hidden+busy"; "$t $k undo-all-hidden+busy long" } } })
+                    & $report "at $w px nothing gives way: Save to keeps its label and its wide field$(if ($w -eq 1100) { ' but with an activity, picks hidden and the Undo line' }) ($fitStates)" $f.steps $want
+                }
+                # The activity's bar never drawn over the Undo line from 899 px (below, every step is
+                # taken and there is no room left for both).
+                if ($w -ge 899) { & $report "at $w px an activity's bar stays clear of the Undo line (12 states with both, light and dark)" $f.over @() }
+            } catch { $out.Add("FAIL selection footer: the room at $w px: $_") }
         }
         # A wide window: no fragment either, and nothing of the narrow window's rules (Refresh stays).
         $frags = & $scan 1264
@@ -418,6 +463,25 @@ function Invoke-FooterCuts {
         & $width 744
         $got += (Invoke-PageAwait "selTest.footerLook('')" | ConvertFrom-Json).'browse-status'
         & $report 'the source stepped aside at 744 px (the Undo line showing) comes back whole in a window 1264 px wide and goes again at 744 px' $got @('away', 'whole', 'away')
+        # Save to's room follows the window's width too: given at 960 px in search results with the Undo
+        # line (Save to's alone: Refresh stays), taken back at 1264 px, given again at 960 px.
+        & $width 960
+        $l = & $look 'undo-all' 'results'
+        $got = @(, @($l.label, $l.'ops-text', $l.refresh))
+        & $width 1264
+        $l = Invoke-PageAwait "selTest.footerLook('')" | ConvertFrom-Json
+        $got += , @($l.label, $l.'ops-text', $l.refresh)
+        & $width 960
+        $l = Invoke-PageAwait "selTest.footerLook('')" | ConvertFrom-Json
+        $got += , @($l.label, $l.'ops-text', $l.refresh)
+        & $report 'in search results with the Undo line Save to''s label steps aside at 960 px (the line whole, Refresh staying), comes back in a window 1264 px wide and goes again at 960 px' `
+            $got @(@($false, 'whole', $true), @($true, 'whole', $true), @($false, 'whole', $true))
+        # With a tag in Save to's field ("This time") its field narrows further, as below 900 px.
+        [void](Invoke-PageOrThrow 'selTest.footerOnce()')
+        $l = Invoke-PageAwait "selTest.footerLook('')" | ConvertFrom-Json
+        [void](Invoke-PageOrThrow 'selTest.footerOnce(false)')
+        & $report 'at 960 px in search results with the Undo line and This time in Save to, its field narrows to 130 px beside its whole tag, the line whole, Download inside' `
+            @($l.field, $l.tag, $l.label, $l.'ops-text', $l.inside) @(130, $true, $false, 'whole', $true)
     } catch {
         $out.Add("FAIL selection footer: the cut texts: $_")
     } finally {

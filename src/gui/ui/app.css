@@ -176,6 +176,17 @@ button.dest-tag:hover:not(:disabled) { background: color-mix(in srgb, var(--acce
   .action.saying .dest .label, .action.hiding .dest .label { display: none; }
   .action.saying #refresh-lists { display: none; }
 }
+/* The first of those steps wherever the footer's contents don't fit as they are, at any width and in
+   any state (`tight`, app.js fitFooterCuts: Download pushed past the footer's edge, the Undo line's
+   words cut, an activity squeezed below its bar, or " · 2 more hidden" cut to a fragment): a window
+   just over 900 px (half a 1920 px screen is 960) or a long count can be as short of room. Save to's
+   label steps aside and its field narrows; that room is enough above 900 px in every footer state
+   (the page tests, 901 to 1300 px; with an activity its bar then fits at 140 px), so the list's note,
+   Refresh, " · 2 more hidden" and the activity's bar still give way only below 900 px. Where
+   everything fits nothing moves. */
+.action.tight .dest input { width: 150px; }
+.action.tight .dest.tagged input { width: 130px; }
+.action.tight .dest .label { display: none; }
 /* the results' summary: cut short in a narrow window rather than wrapping the bar. The list's note
    gives way first, so the count (the ticking state's tag) stays whole: the note's column may shrink
    to nothing, so with a count the summary's least width is the tag's (`has-count`) and " · Clear"
