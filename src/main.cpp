@@ -539,7 +539,8 @@ private:
 // wasn't stopped or quit, and the PC didn't sleep during it, waits for another grab, counts down on
 // stderr (Ctrl+C cancels it) and acts. The countdown is as long as the window's Settings → Transfers
 // says: `gui_json`, the configuration's gui.json (whose Keep the PC awake the run followed), read
-// again as each countdown starts (after any wait for grab's window).
+// again as each countdown starts (after any wait for grab's window); with its Keep the PC awake, the
+// PC is kept from sleeping for being idle while a countdown runs, and let go before the act.
 // Only this calls the act (src/power_act.hpp), which a debug build or GRAB_NO_POWER never lets reach
 // the PC. The run's exit code stays the command's.
 int then_after(queue_end::Action a, int code, const cli_then::RunEnd& ended, bool dry_run, const std::filesystem::path& gui_json) {
@@ -559,6 +560,7 @@ int then_after(queue_end::Action a, int code, const cli_then::RunEnd& ended, boo
     std::mutex m;
     std::condition_variable_any woken;
     const power::BusyMark mark; // asks only: this run holds none any more
+    power::KeepAwakeFor awake;  // while a countdown runs (count_down lets go before it returns)
     // Read as each countdown starts, after any wait for the window.
     const auto length = [&gui_json] {
         std::chrono::seconds setting = cli_then::countdown_setting(gui_json);
@@ -582,7 +584,9 @@ int then_after(queue_end::Action a, int code, const cli_then::RunEnd& ended, boo
         .live = [&](const std::string& text) { line.show(text, true); },
         .finish = [&](const std::string& text) { line.finish(text); },
         .log = [](const std::vector<std::string>& fields) { log::write("queue", fields); },
-        .length = length};
+        .length = length,
+        .keep_awake = [&gui_json] { return cli_then::keep_awake_setting(gui_json); },
+        .awake = [&awake](const std::wstring& reason) { awake.follow(reason); }};
     if (cli_then::count_down(a, code, world) != cli_then::Ended::act) return code;
     const power::Acted acted = power::act(a);
     if (const auto words = cli_then::acted_words(a, acted.seam, debug_build, acted.refused); !words.empty()) {

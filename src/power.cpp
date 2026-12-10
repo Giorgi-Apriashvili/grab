@@ -1,5 +1,6 @@
 #include "power.hpp"
 
+#include "log.hpp"
 #include "queue_end.hpp"
 #include "util.hpp"
 
@@ -9,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #ifdef _WIN32
 #include <windows.h> // IWYU pragma: keep (umbrella header for the Win32 API)
@@ -157,5 +159,47 @@ KeepAwake::~KeepAwake() = default;
 bool KeepAwake::set(bool, std::string*) { return false; }
 
 #endif
+
+std::wstring awake_reason(bool keep_awake, bool busy, std::optional<queue_end::Action> counting) {
+    if (!keep_awake) return {};
+    if (busy) return std::wstring(busy_reason);
+    switch (counting.value_or(queue_end::Action::none)) {
+    case queue_end::Action::close: return L"grab is counting down to close";
+    case queue_end::Action::sleep: return L"grab is counting down to sleep";
+    case queue_end::Action::hibernate: return L"grab is counting down to hibernate";
+    case queue_end::Action::shutdown: return L"grab is counting down to shut down";
+    case queue_end::Action::none: break;
+    }
+    return {};
+}
+
+KeepAwakeFor::KeepAwakeFor(Request request) : request_(std::move(request)) {
+    if (!request_) {
+        request_ = [this](const std::wstring& reason, bool on, std::string* failed) {
+            return made_.try_emplace(reason, reason).first->second.set(on, failed);
+        };
+    }
+}
+
+KeepAwakeFor::~KeepAwakeFor() {
+    try {
+        follow({});
+    } catch (...) {
+        // No memory left for grab.log's line: the requests made here let go as made_ goes, below.
+        reason_.clear();
+    }
+}
+
+void KeepAwakeFor::follow(const std::wstring& reason) {
+    if (reason == reason_) return;
+    // The new one on first: the PC is never without one between the two.
+    if (!reason.empty()) {
+        std::string failed;
+        if (request_(reason, true, &failed)) log::write("power", {"keep awake", "on", util::to_utf8(reason)});
+        else if (!failed.empty()) log::write("power", {"keep awake", "failed", failed});
+    }
+    if (!reason_.empty() && request_(reason_, false, nullptr)) log::write("power", {"keep awake", "off", util::to_utf8(reason_)});
+    reason_ = reason;
+}
 
 } // namespace grab::power

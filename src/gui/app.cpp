@@ -4070,12 +4070,23 @@ void App::post_when_done(const std::string& error, bool tell) {
 }
 
 void App::queue_end_tick() {
-    // busy() followed: the host's keep-awake (3.16) and Local\grab-busy (3.12).
+    // busy() followed: Local\grab-busy (3.12) now, the host's keep-awake (3.16) after the step, which
+    // may start or stop a countdown with it: the host then sees both at once (awake_reason).
+    const bool was = busy_;
     if (const bool now = busy(); now != busy_) {
         busy_ = now;
         busy_mark_.hold(busy_);
-        if (host_.busy_changed) host_.busy_changed(busy_);
     }
+    queue_end_step();
+    if (busy_ != was && host_.busy_changed) host_.busy_changed(busy_);
+}
+
+std::wstring App::awake_reason() const {
+    return power::awake_reason(state_.keep_awake, busy_,
+                               queue_end_.countdown ? std::optional(queue_end_.countdown->action) : std::nullopt);
+}
+
+void App::queue_end_step() {
     // Another grab is asked only while one is armed and this one isn't busy (it holds no handle then).
     const bool armed = queue_end_.action != queue_end::Action::none;
     const queue_end::Inputs in{.busy = busy_,
@@ -4274,7 +4285,7 @@ void App::set_setting(const Value& msg) {
         const auto length = blank ? std::optional(queue_end::countdown_default) : countdown_from_json(*value);
         if (!length) {
             const auto held = static_cast<double>(state_.queue_end_countdown.count());
-            return answer(num(held), "a whole number of seconds from 10 to 3600");
+            return answer(num(held), "a whole number of seconds from 10 to 300 (5 minutes)");
         }
         state_.queue_end_countdown = *length;
         queue_end_.length = test_countdown_.value_or(*length);

@@ -365,16 +365,19 @@ function Invoke-CountdownSetting {
         }
     }
     $verdict = { param([string]$name, [string]$want) $out.Add((Invoke-PageOrThrow "cdTest.verdict('$name', $want)")) }
-    $why = "'Type a whole number of seconds from 10 to 3600 (an hour).'"
+    $why = "'Type a whole number of seconds from 10 to 300 (5 minutes).'"
     try {
         $at = Invoke-PageOrThrow 'JSON.stringify(cdTest.setup())' | ConvertFrom-Json
         & $click $at.box
         & $type '5'
         & $key 'Enter'
         & $verdict '5 and Enter: refused, why under the box, nothing sent, 60 kept' "{ value: '60', why: $why, sent: [], focus: 'queue-end-countdown' }"
-        & $type '3601'
+        & $type '301'
         & $key 'Enter'
-        & $verdict '3601 and Enter: refused the same way' "{ value: '60', why: $why, sent: [] }"
+        & $verdict '301 and Enter: refused the same way' "{ value: '60', why: $why, sent: [] }"
+        & $type '3600'
+        & $key 'Enter'
+        & $verdict '3600 (the most before the 5-minute cap) and Enter: refused too' "{ value: '60', why: $why, sent: [] }"
         & $type '12'
         & $click $at.away
         & $verdict '12 and a click on the panel title: set (setSetting queueEndCountdown 12)' "{ value: '12', why: '', sent: [['queueEndCountdown', 12]] }"
@@ -386,13 +389,18 @@ function Invoke-CountdownSetting {
         & $click $at.away
         & $verdict 'a click elsewhere after Esc sends nothing' "{ value: '12', sent: [] }"
         & $click $at.box
+        & $type '300'
+        & $key 'Enter'
+        & $verdict '300 (5 minutes, the most) and Enter: set' "{ value: '300', why: '', sent: [['queueEndCountdown', 300]], focus: 'queue-end-countdown' }"
+        [void](Invoke-PageOrThrow 'cdTest.answer(300)')
+        & $click $at.box
         & $type '45'
         & $key 'Enter'
         & $verdict '45 and Enter: set' "{ value: '45', why: '', sent: [['queueEndCountdown', 45]], focus: 'queue-end-countdown' }"
         [void](Invoke-PageOrThrow 'cdTest.answer(45)')
         & $click $at.find
         & $type 'countdown'
-        & $verdict 'Find a setting: countdown typed lists it' "{ found: ['Transfers $([char]0x203A) Countdown before grab acts'] }"
+        & $verdict 'Find a setting: countdown typed lists it, then Keep the PC awake' "{ found: ['Transfers $([char]0x203A) Countdown before grab acts', 'Transfers $([char]0x203A) Keep the PC awake'] }"
         & $key 'Enter'
         & $verdict 'Find a setting: Enter opens Transfers with the focus in the box' "{ page: 'transfers', focus: 'queue-end-countdown', value: '45' }"
     } catch {

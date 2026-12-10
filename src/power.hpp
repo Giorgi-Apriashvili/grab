@@ -11,10 +11,13 @@
 //   file, else grab.log), and GRAB_NO_POWER stops any build (a line in grab.log).
 // - BusyMark: Local\grab-busy, held while a grab program is busy, so another grab's queue end waits
 //   (3.12).
-// - KeepAwake: the request that keeps the PC from sleeping for being idle while grab is busy (3.16).
+// - KeepAwake: the request that keeps the PC from sleeping for being idle while grab is busy (3.16),
+//   or counts down to its queue-end act; awake_reason says which, KeepAwakeFor follows it.
 
 #include "queue_end.hpp"
 
+#include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -105,12 +108,15 @@ private:
     void* handle_ = nullptr;
 };
 
+// Keep-awake's reason while grab is busy (3.16): transfers, a Move, a Browse change, an update.
+inline constexpr std::wstring_view busy_reason = L"grab is downloading";
+
 // Keep-awake (3.16): a power request that the system stays on (never the display: the screen may
 // turn off), with a reason Windows shows in `powercfg /requests`. It can't stop a sleep someone
 // starts (the lid, the power button, Start).
 class KeepAwake {
 public:
-    explicit KeepAwake(std::wstring reason = L"grab is downloading") : reason_(std::move(reason)) {}
+    explicit KeepAwake(std::wstring reason = std::wstring(busy_reason)) : reason_(std::move(reason)) {}
     ~KeepAwake();
     KeepAwake(const KeepAwake&) = delete;
     KeepAwake& operator=(const KeepAwake&) = delete;
@@ -122,6 +128,39 @@ private:
     std::wstring reason_;
     void* request_ = nullptr;
     bool on_ = false;
+};
+
+// Why grab keeps the PC awake now, as `powercfg /requests` shows it; "" when it doesn't. Only with
+// Settings' Keep the PC awake on (`keep_awake`): while grab is busy, busy_reason; else while a
+// queue-end countdown runs (`counting`: its action), "grab is counting down to sleep" ("... to
+// close", "... to hibernate", "... to shut down"), so Windows' own idle sleep can't cut it short (on
+// waking, grab would drop the choice: 3.15). The act itself is never held (the caller lets go first).
+[[nodiscard]] std::wstring awake_reason(bool keep_awake, bool busy, std::optional<queue_end::Action> counting);
+
+// The keep-awake request for one reason at a time (awake_reason's): the window's, busy or counting
+// down, and the grab command's countdown. A new reason's request goes on before the old one's goes
+// off, so the PC is never left without one between them (the queue ending into its countdown, busy
+// again during one, another action chosen during one); "" lets go. grab.log says each change:
+// "power keep awake on <reason>", "... off <reason>", "... failed <why>" (nothing is held then; the
+// next change tries again).
+class KeepAwakeFor {
+public:
+    // Turns the request for `reason` on or off: whether it changed, and why turning it on failed. By
+    // default a KeepAwake per reason (Windows keeps a request's reason from its making); the tests
+    // pass their own.
+    using Request = std::function<bool(const std::wstring& reason, bool on, std::string* failed)>;
+    explicit KeepAwakeFor(Request request = {});
+    ~KeepAwakeFor();
+    KeepAwakeFor(const KeepAwakeFor&) = delete;
+    KeepAwakeFor& operator=(const KeepAwakeFor&) = delete;
+    void follow(const std::wstring& reason);
+    // The reason followed now ("" none).
+    [[nodiscard]] const std::wstring& reason() const { return reason_; }
+
+private:
+    Request request_;
+    std::map<std::wstring, KeepAwake, std::less<>> made_; // the default Request's, one per reason
+    std::wstring reason_;
 };
 
 } // namespace grab::power

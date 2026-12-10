@@ -64,9 +64,10 @@ connections, building and releasing) is in the full documentation,
   download goes, and the `grab` command goes by the rules when it is given no `DEST`.
 - **Sleep or shut down when the queue ends.** Choose Then: Sleep (or Hibernate, Shut down, Close
   grab) in the Downloads head or the tray, for once: when nothing is left to do, a countdown you
-  can cancel (60 seconds, or as long as you set), then the PC sleeps. Paused rows and questions
-  don't keep it on, an app with unsaved work is never force-closed, and while grab works Windows
-  doesn't put the PC to sleep for being idle. On the command line: `--then sleep`.
+  can cancel (60 seconds, or as long as you set, up to 5 minutes), then the PC sleeps. Paused rows
+  and questions don't keep it on, an app with unsaved work is never force-closed, and while grab
+  works or counts down Windows doesn't put the PC to sleep for being idle. On the command line:
+  `--then sleep`.
 - **Settings in categories.** The window's Settings lists Servers, Connection, Transfers,
   Interface, Language, Updates, Logging and About, with a Find box: timeouts and tries for every
   server, dates and sizes your way, and more. **Logging to a file** is one of them, off by

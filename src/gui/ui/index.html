@@ -506,7 +506,8 @@
             either side since, or a server without md5sum, is kept as "not verified".</div>
         </section>
 
-        <!-- AFTER-DOWNLOAD.md 3.16 (decision 8): gui.json's keepAwake (on), which the host follows at once. -->
+        <!-- AFTER-DOWNLOAD.md 3.16 (decision 8): gui.json's keepAwake (on), which the host follows at once,
+             for the transfers and for the queue-end countdown. -->
         <section id="keep-awake-panel" class="setting">
           <div class="setting-row">
             <span class="section-title">Sleep</span>
@@ -517,9 +518,9 @@
             </label>
           </div>
           <div class="hint" id="keep-awake-hint">While grab has something to do (a download, an upload, a finished
-            download it moves to its folder), Windows doesn't put the PC to sleep for being idle, so a download isn't
-            cut in the middle. The screen can still turn off, and the lid, the power button and Start → Sleep work
-            as always.</div>
+            download it moves to its folder, the countdown when the queue ends), Windows doesn't put the PC to sleep
+            for being idle, so a download isn't cut in the middle and the countdown runs to its end. The screen can
+            still turn off, and the lid, the power button and Start → Sleep work as always.</div>
         </section>
 
         <!-- gui.json's queueEndCountdown (seconds; 60 when absent), which the next countdown and the grab
@@ -537,9 +538,9 @@
           <div class="num-why bad" id="queue-end-countdown-why" role="alert" hidden></div>
           <div class="hint" id="queue-end-hint">With Then: Close grab, Sleep, Hibernate or Shut down chosen (in Downloads
             or the tray), grab counts down this long when the queue ends, so whoever is there can cancel; the grab
-            command's --then waits as long too. A countdown already going keeps its length. If Windows puts the PC to
-            sleep for being idle before the countdown ends, grab does nothing when it wakes. 10 to 3600 seconds (an
-            hour). Default: 60 s.</div>
+            command's --then waits as long too. A countdown already going keeps its length. With Keep the PC awake off,
+            Windows may put the PC to sleep for being idle before the countdown ends, and then grab does nothing when
+            it wakes. 10 to 300 seconds (5 minutes). Default: 60 s.</div>
         </section>
 
         <section id="uploads-panel" class="setting">

@@ -63,6 +63,10 @@ struct Fake {
     seconds length{60};
     std::function<seconds(Time)> length_at; // the setting at that moment, over `length`
     int length_reads = 0;
+    bool keep = false;                      // the window's Keep the PC awake
+    std::function<bool(Time)> keep_at;      // at that moment, over `keep`
+    // What the keep-awake request was told: when (from t0) and the reason ("" none).
+    std::vector<std::pair<seconds, std::string>> awake;
 
     cli_then::World world() {
         return cli_then::World{.now = [this] { return t; },
@@ -88,6 +92,11 @@ struct Fake {
                                    [this] {
                                        ++length_reads;
                                        return length_at ? length_at(t) : length;
+                                   },
+                               .keep_awake = [this] { return keep_at ? keep_at(t) : keep; },
+                               .awake =
+                                   [this](const std::wstring& reason) {
+                                       awake.emplace_back(std::chrono::duration_cast<seconds>(t - t0), util::to_utf8(reason));
                                    }};
     }
     [[nodiscard]] bool has(std::string_view s) const { return std::ranges::find(said, s) != said.end(); }
@@ -221,7 +230,7 @@ TEST_CASE("--then: the length is read as each countdown starts: a change while g
     CHECK(g.length_reads == 2);
 }
 
-TEST_CASE("--then: Settings' least and most countdown, 10 s and an hour, in the window's time style") {
+TEST_CASE("--then: Settings' least and most countdown, 10 s and 5 minutes, in the window's time style") {
     Fake least;
     least.length = queue_end::countdown_least;
     CHECK(cli_then::count_down(Action::shutdown, 0, least.world()) == Ended::act);
@@ -235,10 +244,15 @@ TEST_CASE("--then: Settings' least and most countdown, 10 s and an hour, in the 
     most.length = queue_end::countdown_most;
     most.ctrl_c_at = t0 + seconds(61);
     CHECK(cli_then::count_down(Action::hibernate, 0, most.world()) == Ended::cancelled);
-    CHECK(most.said.front() == "line: grab: going to hibernate in 1:00:00; Ctrl+C cancels");
-    CHECK(most.has("live: going to hibernate in 59:59"));
-    CHECK(most.has("live: going to hibernate in 59:00"));
-    CHECK(std::ranges::contains(most.logged, std::vector<std::string>{"counting down", "3600 s", "hibernate"}));
+    CHECK(most.said.front() == "line: grab: going to hibernate in 5:00; Ctrl+C cancels");
+    CHECK(most.has("live: going to hibernate in 4:59"));
+    CHECK(most.has("live: going to hibernate in 4:00"));
+    CHECK(std::ranges::contains(most.logged, std::vector<std::string>{"counting down", "300 s", "hibernate"}));
+    // The whole 5 minutes, by the clock.
+    Fake whole;
+    whole.length = queue_end::countdown_most;
+    CHECK(cli_then::count_down(Action::sleep, 0, whole.world()) == Ended::act);
+    CHECK(whole.t - t0 == seconds(300));
 }
 
 TEST_CASE("--then: Ctrl+C cancels the countdown at any moment; nothing acts, and the run's code stays") {
@@ -440,7 +454,7 @@ TEST_CASE("--then: the clock watched during the run: steps more than 10 s apart,
 }
 
 TEST_CASE("--then: GRAB_TEST_COUNTDOWN's length over the setting: 1 to 3600 s, else the setting's") {
-    for (const auto setting : {seconds(60), seconds(10), seconds(900)}) {
+    for (const auto setting : {seconds(60), seconds(10), seconds(300)}) {
         CAPTURE(setting.count());
         CHECK(cli_then::countdown_length(setting, std::nullopt) == setting);
         CHECK(cli_then::countdown_length(setting, "5") == seconds(5));
@@ -467,8 +481,9 @@ TEST_CASE("--then reads Settings → Transfers' countdown from the configuration
     CHECK(cli_then::countdown_setting(gui) == seconds(15)); // as the window saves it
     CHECK(cli_then::countdown_length(cli_then::countdown_setting(gui), std::nullopt) == seconds(15));
     CHECK(cli_then::countdown_length(cli_then::countdown_setting(gui), "3") == seconds(3)); // a debug build's override
-    for (const auto& [text, want] : {std::pair{R"({"queueEndCountdown":3600})", 3600}, std::pair{R"({"queueEndCountdown":10})", 10},
-                                     std::pair{R"({"queueEndCountdown":9})", 60}, std::pair{R"({"queueEndCountdown":3601})", 60},
+    for (const auto& [text, want] : {std::pair{R"({"queueEndCountdown":300})", 300}, std::pair{R"({"queueEndCountdown":10})", 10},
+                                     std::pair{R"({"queueEndCountdown":9})", 60}, std::pair{R"({"queueEndCountdown":301})", 60},
+                                     std::pair{R"({"queueEndCountdown":3600})", 60}, std::pair{R"({"queueEndCountdown":3601})", 60},
                                      std::pair{R"({"queueEndCountdown":"15"})", 60}, std::pair{R"({"queueEndCountdown":15.5})", 60},
                                      std::pair{R"({"keepAwake":false})", 60}, std::pair{R"({"queueEndCountdown":)", 60},
                                      std::pair{"[15]", 60}}) {
@@ -476,5 +491,102 @@ TEST_CASE("--then reads Settings → Transfers' countdown from the configuration
         REQUIRE(util::write_file_atomic(gui, text));
         CHECK(cli_then::countdown_setting(gui) == seconds(want)); // can't be read or used: 60 s, quietly
     }
+    // Keep the PC awake, read the same way: on unless gui.json says off, and on when it can't be
+    // read (as the run took it).
+    std::filesystem::remove(gui);
+    CHECK(cli_then::keep_awake_setting(gui));
+    GuiState off;
+    off.keep_awake = false;
+    REQUIRE(save_gui_state(gui, off));
+    CHECK_FALSE(cli_then::keep_awake_setting(gui)); // as the window saves it
+    for (const auto& [text, want] : {std::pair{R"({"keepAwake":false})", false}, std::pair{R"({"keepAwake":true})", true},
+                                     std::pair{R"({"queueEndCountdown":300})", true}, std::pair{R"({"keepAwake":)", true},
+                                     std::pair{"[false]", true}}) {
+        CAPTURE(text);
+        REQUIRE(util::write_file_atomic(gui, text));
+        CHECK(cli_then::keep_awake_setting(gui) == want);
+    }
     std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("--then keeps the PC awake while its countdown runs, with the window's Keep the PC awake, and lets go before the act") {
+    using Told = std::vector<std::pair<seconds, std::string>>;
+    for (const auto& [a, reason] : {std::pair{Action::sleep, "grab is counting down to sleep"},
+                                    std::pair{Action::hibernate, "grab is counting down to hibernate"},
+                                    std::pair{Action::shutdown, "grab is counting down to shut down"}}) {
+        CAPTURE(queue_end::name(a));
+        Fake f;
+        f.keep = true;
+        CHECK(cli_then::count_down(a, 0, f.world()) == Ended::act);
+        // On as it starts, off at its end: before count_down returns, so before main.cpp acts.
+        CHECK(f.awake == Told{{seconds(0), reason}, {seconds(60), ""}});
+    }
+    // Keep the PC awake off: nothing held, ever.
+    Fake off;
+    CHECK(cli_then::count_down(Action::sleep, 0, off.world()) == Ended::act);
+    CHECK(off.awake.empty());
+    // At 5 minutes, Settings' most: held the whole time.
+    Fake most;
+    most.keep = true;
+    most.length = queue_end::countdown_most;
+    CHECK(cli_then::count_down(Action::shutdown, 0, most.world()) == Ended::act);
+    CHECK(most.awake == Told{{seconds(0), "grab is counting down to shut down"}, {seconds(300), ""}});
+}
+
+TEST_CASE("--then lets the keep-awake request go on Ctrl+C, a drop, someone else signed in, and while another grab is busy") {
+    using Told = std::vector<std::pair<seconds, std::string>>;
+    const std::string sleep = "grab is counting down to sleep";
+    Fake cancelled;
+    cancelled.keep = true;
+    cancelled.ctrl_c_at = t0 + seconds(30);
+    CHECK(cli_then::count_down(Action::sleep, 0, cancelled.world()) == Ended::cancelled);
+    CHECK(cancelled.awake == Told{{seconds(0), sleep}, {seconds(30), ""}});
+
+    Fake dropped;
+    dropped.keep = true;
+    dropped.jump = std::pair{t0 + seconds(20), seconds(3600)}; // the PC slept anyway (the lid, Start)
+    CHECK(cli_then::count_down(Action::sleep, 0, dropped.world()) == Ended::dropped);
+    CHECK(dropped.awake == Told{{seconds(0), sleep}, {seconds(3620), ""}});
+
+    Fake someone;
+    someone.keep = true;
+    someone.others = [](Time t) { return t >= t0 + seconds(30); };
+    CHECK(cli_then::count_down(Action::shutdown, 0, someone.world()) == Ended::someone_else);
+    CHECK(someone.awake == Told{{seconds(0), "grab is counting down to shut down"}, {seconds(60), ""}});
+    // Someone else signed in as it would start: it never starts, nothing is held.
+    Fake at_start;
+    at_start.keep = true;
+    at_start.others = [](Time) { return true; };
+    CHECK(cli_then::count_down(Action::shutdown, 0, at_start.world()) == Ended::someone_else);
+    CHECK(at_start.awake.empty());
+
+    // Waiting for grab's window holds nothing (the window's own request does, while it is busy); busy
+    // again during the countdown lets go too; the next countdown holds again.
+    Fake waits;
+    waits.keep = true;
+    waits.other = [](Time t) { return t < t0 + seconds(100) || (t >= t0 + seconds(120) && t < t0 + seconds(125)); };
+    CHECK(cli_then::count_down(Action::sleep, 0, waits.world()) == Ended::act);
+    CHECK(waits.awake == Told{{seconds(100), sleep}, {seconds(120), ""}, {seconds(125), sleep}, {seconds(185), ""}});
+    // Ctrl+C while it waits: nothing was held.
+    Fake pressed;
+    pressed.keep = true;
+    pressed.other = [](Time) { return true; };
+    pressed.ctrl_c_at = t0 + seconds(30);
+    CHECK(cli_then::count_down(Action::sleep, 0, pressed.world()) == Ended::cancelled);
+    CHECK(pressed.awake.empty());
+}
+
+TEST_CASE("--then reads Keep the PC awake as each countdown starts, as the length: a change in the window meanwhile counts") {
+    using Told = std::vector<std::pair<seconds, std::string>>;
+    // Off for the first countdown, switched on in the window while it was busy again.
+    Fake f;
+    f.keep_at = [](Time t) { return t >= t0 + seconds(110); };
+    f.other = [](Time t) { return t >= t0 + seconds(20) && t < t0 + seconds(120); };
+    CHECK(cli_then::count_down(Action::hibernate, 0, f.world()) == Ended::act);
+    CHECK(f.awake == Told{{seconds(120), "grab is counting down to hibernate"}, {seconds(180), ""}});
+    // Switched off during a countdown: that one keeps what it started with.
+    Fake g;
+    g.keep_at = [](Time t) { return t < t0 + seconds(10); };
+    CHECK(cli_then::count_down(Action::sleep, 0, g.world()) == Ended::act);
+    CHECK(g.awake == Told{{seconds(0), "grab is counting down to sleep"}, {seconds(60), ""}});
 }

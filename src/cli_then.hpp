@@ -7,7 +7,9 @@
 // - --then sleep|hibernate|shutdown: refused before any login when this PC can't (refused); after the
 //   run's last pick, never after -n, Ctrl+C or a quit (goes_on); then it waits while
 //   another grab is busy and counts down on stderr, as long as the window's Settings → Transfers says
-//   (countdown_setting; 60 s by default), Ctrl+C cancelling (count_down). The clock,
+//   (countdown_setting; 60 s by default), Ctrl+C cancelling (count_down); with the window's Keep the
+//   PC awake (keep_awake_setting) the PC doesn't sleep for being idle meanwhile, and nothing is held
+//   at the act. The clock,
 //   the console and the other grab are passed in (World), so grab_tests hold every rule; main.cpp
 //   makes the real ones and only it calls the act itself (src/power_act.hpp), at the end.
 
@@ -35,7 +37,7 @@ public:
     Busy(const Busy&) = delete;
     Busy& operator=(const Busy&) = delete;
     // Busy or not: the mark held or let go, and with keepAwake the request on or off (grab.log's
-    // "power keep awake on/off", as the window's).
+    // "power keep awake on/off grab is downloading", as the window's).
     void hold(bool busy);
     [[nodiscard]] bool held() const { return mark_.held(); }
 
@@ -102,9 +104,12 @@ private:
 [[nodiscard]] std::string slept_words(queue_end::Action a);
 
 // The countdown Settings → Transfers sets for the window, which --then follows too: gui.json's
-// queueEndCountdown at `gui_json` (gui_state.hpp, 10 to 3600 s), read as each countdown starts
+// queueEndCountdown at `gui_json` (gui_state.hpp, 10 to 300 s), read as each countdown starts
 // (World::length), and quietly (the run said so when gui.json can't be used); 60 s when it has none or can't be read.
 [[nodiscard]] std::chrono::seconds countdown_setting(const std::filesystem::path& gui_json);
+// The window's Keep the PC awake (gui.json's keepAwake at `gui_json`), read as `countdown_setting` is
+// (World::keep_awake); on when gui.json has none or can't be read, as the run took it.
+[[nodiscard]] bool keep_awake_setting(const std::filesystem::path& gui_json);
 // The countdown's length: `setting`, or GRAB_TEST_COUNTDOWN's (`test`; debug builds only, 3.18) over
 // it: 1 to 3600 s (more is 3600). One unset, not a whole number, or 0 and less leaves the setting.
 [[nodiscard]] std::chrono::seconds countdown_length(std::chrono::seconds setting, const std::optional<std::string>& test);
@@ -131,6 +136,13 @@ struct World {
     // The countdown's length, asked as each countdown starts (once more after "busy again"), so a
     // change made in the window meanwhile counts.
     std::function<std::chrono::seconds()> length = [] { return queue_end::countdown_default; };
+    // The window's Keep the PC awake, asked as `length` is.
+    std::function<bool()> keep_awake = [] { return false; };
+    // The keep-awake request to hold now (power::awake_reason: "grab is counting down to sleep" while a
+    // countdown runs with keep_awake, "" for none): main.cpp's power::KeepAwakeFor::follow. Told only
+    // of a change: on as a countdown starts; "" as it stops (another grab busy again: that one's own
+    // request takes over), and before count_down returns, however it ends (before the act too).
+    std::function<void(const std::wstring&)> awake = [](const std::wstring&) {};
 };
 
 enum class Ended {
@@ -143,7 +155,8 @@ enum class Ended {
 // another grab is busy ("grab: waiting for grab's window to finish"), then the countdown, the
 // window's queue_end::step every second: "grab: going to sleep in 1:00; Ctrl+C cancels", the live
 // line counting, and how it ended. Another grab busy again during it stops it, and the next idle
-// moment counts down again from the start. Never late (3.15): a gap in the steps drops it.
+// moment counts down again from the start. Never late (3.15): a gap in the steps drops it. The PC
+// is kept awake while a countdown runs (World::awake), and let go before it returns.
 [[nodiscard]] Ended count_down(queue_end::Action a, int code, const World& w);
 
 // What the command says after the act (power::act), "" for nothing: Windows' refusal ("grab: error:

@@ -5,6 +5,7 @@
 #include "power.hpp"
 #include "process.hpp"
 #include "queue_end.hpp"
+#include "util.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -74,7 +75,9 @@ void Busy::hold(bool busy) {
     mark_.hold(busy);
     if (!keep_awake_) return;
     std::string failed;
-    if (awake_(busy, &failed)) log::write("power", {"keep awake", busy ? "on" : "off"});
+    if (awake_(busy, &failed)) {
+        log::write("power", {"keep awake", busy ? "on" : "off", util::to_utf8(power::busy_reason)});
+    }
     else if (!failed.empty()) log::write("power", {"keep awake", "failed", failed});
 }
 
@@ -110,6 +113,11 @@ std::chrono::seconds countdown_setting(const std::filesystem::path& gui_json) {
     return saved && *saved ? (*saved)->queue_end_countdown : queue_end::countdown_default;
 }
 
+bool keep_awake_setting(const std::filesystem::path& gui_json) {
+    const auto saved = read_gui_state(gui_json);
+    return saved && *saved ? (*saved)->keep_awake : GuiState{}.keep_awake;
+}
+
 std::chrono::seconds countdown_length(std::chrono::seconds setting, const std::optional<std::string>& test) {
     if (!test) return setting;
     const char* const end = test->data() + test->size();
@@ -138,6 +146,18 @@ Ended count_down(Action a, int code, const World& w) {
     bool first = true;        // the run's end: the step that counts as a row ended by itself
     bool waiting = false;     // "waiting for grab's window to finish" said, and no countdown since
     std::optional<int> shown; // the countdown's seconds on the live line
+    bool keep_awake = false;  // the window's Keep the PC awake, as the countdown starts
+    std::wstring held;        // the keep-awake request's reason told to `w.awake` ("" none)
+    const auto hold = [&](const std::wstring& reason) {
+        if (reason == held) return;
+        held = reason;
+        w.awake(reason);
+    };
+    // However it ends, nothing stays held: before the act above all (main.cpp acts once this returns).
+    const auto ended = [&](Ended how) {
+        hold({});
+        return how;
+    };
     // The live line's last words when it shows, else a line of their own.
     const auto end_with = [&](const std::string& words) {
         if (shown) w.finish(words);
@@ -154,12 +174,16 @@ Ended count_down(Action a, int code, const World& w) {
         if (w.stopped()) {
             end_with("cancelled: the PC stays on");
             w.log({"countdown cancelled", "Ctrl+C"});
-            return Ended::cancelled;
+            return ended(Ended::cancelled);
         }
         const bool other = w.other_busy();
         const auto now = w.now();
-        // The length as this countdown starts: nothing counting and nothing busy, the step starts one.
-        if (!s.countdown && !other) s.length = w.length();
+        // The length (and Keep the PC awake) as this countdown starts: nothing counting and nothing
+        // busy, the step starts one.
+        if (!s.countdown && !other) {
+            s.length = w.length();
+            keep_awake = w.keep_awake();
+        }
         const queue_end::Inputs in{.busy = false, .other_busy = other, .ended_by_itself = first, .by_user = false};
         const auto st = queue_end::step(s, in, now);
         first = false;
@@ -167,14 +191,16 @@ Ended count_down(Action a, int code, const World& w) {
         case Did::dropped:
             end_with(std::format("the PC slept meanwhile, or its clock moved: grab won't {} now", doing_it(a)));
             w.log({"dropped", "the steps more than 10 s apart: the PC slept, or the clock moved"});
-            return Ended::dropped;
+            return ended(Ended::dropped);
         case Did::act:
-            if (someone_else()) return Ended::someone_else;
+            if (someone_else()) return ended(Ended::someone_else);
             end_with(std::format("{} now", doing(a)));
             w.log({"ended", what});
-            return Ended::act;
+            return ended(Ended::act);
         case Did::started:
-            if (someone_else()) return Ended::someone_else;
+            if (someone_else()) return ended(Ended::someone_else);
+            // Kept awake while it runs: Windows' idle sleep would cut a long one short (3.15).
+            hold(power::awake_reason(keep_awake, false, a));
             w.line(std::format("grab: {} in {}; Ctrl+C cancels", doing(a),
                                queue_end::time_left(queue_end::seconds_left(s, now).value_or(0))));
             w.log({"counting down", std::format("{} s", s.length.count()), what});
@@ -182,7 +208,9 @@ Ended count_down(Action a, int code, const World& w) {
             shown.reset();
             break;
         case Did::stopped:
-            // Another grab busy again: the next idle moment counts down from the start.
+            // Another grab busy again: the next idle moment counts down from the start; that grab's
+            // own request keeps the PC awake meanwhile.
+            hold({});
             end_with("stopped: another grab is busy again");
             w.log({"countdown stopped", "another grab is busy"});
             shown.reset();

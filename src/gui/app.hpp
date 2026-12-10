@@ -105,8 +105,9 @@ public:
         // are saved and the choice is back to Do nothing before it is called; the host releases its
         // keep-awake request and acts (src/power_act.cpp), off the UI thread for a sleep.
         std::function<void(queue_end::Action)> power;
-        // UI thread: busy() turned true or false (3.12, without another grab), or Keep awake was
-        // switched: the host keeps the PC awake while busy and state().keep_awake (3.16).
+        // UI thread: busy() turned true or false (3.12, without another grab; told after that tick's
+        // queue-end step), or Keep awake was switched: the host's keep-awake follows awake_reason()
+        // (3.16), as it does after each when_done.
         std::function<void(bool busy)> busy_changed;
         // UI thread: the queue-end choice or its countdown changed (chosen, started, stopped, dropped,
         // cancelled, acted, refused): the tray follows, and a countdown's start brings the window out
@@ -156,6 +157,9 @@ public:
 
     // The queue's end (AFTER-DOWNLOAD.md part B), UI thread. The choice and its countdown now.
     [[nodiscard]] WhenDone when_done() const;
+    // Why the host keeps the PC awake now (power::awake_reason), "" for not at all: with Keep the PC
+    // awake on, busy() as last followed, or a queue-end countdown running (3.16). UI thread.
+    [[nodiscard]] std::wstring awake_reason() const;
     // The choices this PC offers, as asked last (at the start and at each choice); `look_again`: who
     // else is signed in is looked at again first (the tray menu, as it opens).
     [[nodiscard]] power::Offers power_offers(bool look_again = false);
@@ -835,10 +839,14 @@ private:
     void auto_retry_tick();
     // "stopRetry" {id}: the row stays Failed and isn't tried again by itself. Takes mutex_.
     void stop_auto_retry(int id);
-    // The queue's end, every second from tick (AFTER-DOWNLOAD.md 3.12, 3.15): busy() followed (the
-    // host's busy_changed, Local\grab-busy), then queue_end::step with what ended by itself and what
-    // the user stopped since, and what it did carried out.
+    // The queue's end, every second from tick (AFTER-DOWNLOAD.md 3.12, 3.15): busy() followed
+    // (Local\grab-busy), then queue_end_step, then the host's busy_changed: after the step, so a
+    // countdown that starts as the queue ends (or stops as it is busy again) is the host's to see at
+    // once, and its keep-awake request takes over from the transfers' with no moment between.
     void queue_end_tick();
+    // queue_end::step with what ended by itself and what the user stopped since, and what it did
+    // carried out.
+    void queue_end_step();
     // At 0, or Now: saved first, the log's line, then the host acts (Host::power).
     void act_now(queue_end::Action a);
     // "whenDone" {action, power, countdown?: {action, left, of, endsAt, downloaded, uploaded,

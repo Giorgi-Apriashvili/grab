@@ -40,7 +40,7 @@ the other buttons, the scroll bar and the header leaving the selection alone), t
 Downloads head's "Then:" choice and its menu, greyed choices with the host's reason, the icon in a
 narrow head, the countdown over an open dialog with its keys, init's countdown, Keep the PC awake,
 Settings → Transfers' Countdown before grab acts: a number saved on Enter or leaving its box, 10 to
-3600 s, refusals, Esc, the host's answer, init's value, the countdown's words at 10 s and an hour, Find),
+300 s, refusals, Esc, the host's answer, init's value, the countdown's words at 10 s and 5 minutes, Find),
 When done per download (the rows' When done submenu for one row and several: its checks for all,
 some or none, one setAfter per change, Move to… through the folder picker, Don't move, its keys and
 pointer; the row's tooltip line; a Move's words, bar, buttons and message rows on a finished download;

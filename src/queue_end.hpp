@@ -13,8 +13,9 @@
 //   not the user's (Pause, Cancel, Clear finished). An end right after a user's
 //   stop doesn't count down; the next end by itself does.
 // - The countdown goes by the clock (State::length: Settings → Transfers' Countdown before grab acts,
-//   10 s to an hour, 60 s by default; one already going keeps its own), the wall clock that moves on
-//   while the PC sleeps. The queue busy again (a download added, a Resume, a Retry, another grab)
+//   10 s to 5 minutes, 60 s by default; one already going keeps its own), the wall clock that moves on
+//   while the PC sleeps; with Keep the PC awake on, Windows' idle sleep is held off meanwhile
+//   (power::awake_reason). The queue busy again (a download added, a Resume, a Retry, another grab)
 //   stops it and keeps the choice: the next end counts down again. Cancel stops it and the choice
 //   goes back to Do nothing.
 // - It never acts late (3.15): a step more than `gap` after the one before (the PC slept by someone's
@@ -37,9 +38,9 @@ namespace grab::queue_end {
 using Clock = std::chrono::system_clock;
 
 inline constexpr std::chrono::seconds countdown_default{60};
-// The countdown Settings takes (gui.json's queueEndCountdown): 10 s to an hour.
+// The countdown Settings takes (gui.json's queueEndCountdown): 10 s to 5 minutes.
 inline constexpr std::chrono::seconds countdown_least{10};
-inline constexpr std::chrono::seconds countdown_most{3600};
+inline constexpr std::chrono::seconds countdown_most{300};
 // The most a step may come after the one before while a choice is armed (the tick is every second).
 inline constexpr std::chrono::seconds gap{10};
 

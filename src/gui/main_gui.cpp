@@ -97,7 +97,8 @@ struct Globals {
     // A queue-end countdown brought the window out of the tray: after the act grab leaves, as it would
     // have (AFTER-DOWNLOAD.md 3.13); Cancel keeps it.
     bool shown_for_countdown = false;
-    power::KeepAwake keep_awake; // while grab is busy and Keep awake is on (3.16)
+    // While grab is busy or counts down to its queue-end act, and Keep awake is on (3.16).
+    power::KeepAwakeFor keep_awake;
     std::mutex power_mutex;                // guards power_done
     std::optional<PowerDone> power_done;   // set by the act's thread, taken by wm_power_done
     std::uint64_t last_notice = 0;  // GetTickCount64() of the last notification
@@ -318,14 +319,11 @@ void on_change_finished(HWND hwnd, const std::string& what, bool ok, const std::
     leave_when_done(hwnd);
 }
 
-// The PC kept awake while grab is busy and Keep awake is on (AFTER-DOWNLOAD.md 3.16), and released
-// otherwise; grab.log says each time it turns on or off.
-void follow_busy(bool busy) {
-    const bool want = busy && g.app && g.app->state().keep_awake;
-    std::string failed;
-    if (g.keep_awake.set(want, &failed)) log::write("power", {"keep awake", want ? "on" : "off"});
-    else if (!failed.empty()) log::write("power", {"keep awake", "failed", failed});
-}
+// The PC kept awake while grab is busy or counts down to its queue-end act, and Keep awake is on
+// (AFTER-DOWNLOAD.md 3.16: App::awake_reason), and released otherwise; grab.log says each time it
+// turns on or off, and why (power::KeepAwakeFor). Asked as busy() changes, after each change to the
+// queue-end choice or its countdown (on_when_done) and when Keep awake is switched.
+void follow_awake() { g.keep_awake.follow(g.app ? g.app->awake_reason() : std::wstring()); }
 
 // A queue-end countdown started (3.15): the window comes out of the tray, or up from the taskbar,
 // without taking the focus (Windows doesn't let a program in the background take it); its taskbar
@@ -348,6 +346,7 @@ void show_for_countdown(HWND hwnd) {
 // countdown over everything there), says so in a notification; a refusal is said when the window
 // isn't in front.
 void on_when_done(HWND hwnd, const gui::App::WhenDone& w) {
+    follow_awake(); // a countdown started, stopped, cancelled or dropped, or another action chosen in one
     refresh_tray_tip();
     const bool in_front = IsWindowVisible(hwnd) && !IsIconic(hwnd) && GetForegroundWindow() == hwnd;
     if (!w.error.empty() && !in_front) notify(L"grab", util::to_wide(w.error), true);
@@ -392,7 +391,7 @@ void on_power_done(HWND hwnd, queue_end::Action a, const power::Acted& acted, bo
 // going to sleep, and this one must be free to answer; a sleep returns once the PC wakes).
 void on_power(HWND hwnd, queue_end::Action a) {
     const bool leave_after = std::exchange(g.shown_for_countdown, false);
-    follow_busy(false);
+    g.keep_awake.follow({}); // let go first: grab holds nothing across the act
     if (a == queue_end::Action::close) {
         PostMessageW(hwnd, wm_quit, 0, 0);
         return;
@@ -681,7 +680,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         KillTimer(hwnd, timer_tray);
         KillTimer(hwnd, timer_flush);
         KillTimer(hwnd, timer_exit);
-        follow_busy(false); // the keep-awake request released
+        g.keep_awake.follow({}); // the keep-awake request released
         g.app.reset(); // joins the worker threads (told to stop by App::close) while the window still exists
         g.tray.remove();
         g.webview.close();
@@ -912,7 +911,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int show)
     host.power = [](queue_end::Action a) {
         if (g.hwnd != nullptr) on_power(g.hwnd, a);
     };
-    host.busy_changed = [](bool busy) { follow_busy(busy); };
+    host.busy_changed = [](bool) { follow_awake(); };
     host.when_done = [](const gui::App::WhenDone& w) {
         if (g.hwnd != nullptr) on_when_done(g.hwnd, w);
     };

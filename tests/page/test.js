@@ -11497,10 +11497,11 @@ try {
         $('#keep-awake-panel').classList.contains('setting'), flat('#keep-awake-panel .section-title'), flat('#keep-awake-panel .switch'),
         $('#keep-awake-on').tabIndex],
       [false, 'switch', 'SECTION', true, 'Sleep', 'Keep the PC awake while grab downloads or uploads', 0]);
-    check('keep awake: the hint: what keeps it awake, idle sleep only, the screen, the lid and Start',
-      ['(a download, an upload, a finished download it moves to its folder)', 'Windows doesn\'t put the PC to sleep for being idle',
+    check('keep awake: the hint: what keeps it awake (the queue-end countdown too), idle sleep only, the screen, the lid and Start',
+      ['(a download, an upload, a finished download it moves to its folder, the countdown when the queue ends)',
+        'Windows doesn\'t put the PC to sleep for being idle', 'so a download isn\'t cut in the middle and the countdown runs to its end.',
         'The screen can still turn off', 'the lid, the power button and Start → Sleep'].map((w) => flat('#keep-awake-hint').includes(w)),
-      [true, true, true, true]);
+      [true, true, true, true, true]);
     sent.length = 0;
     $('#keep-awake-on').click();
     const asked = [sent.map((m) => JSON.stringify(m)), status()];
@@ -11525,9 +11526,9 @@ try {
     $('#keep-awake-panel').classList.remove('found');
 
     // Settings → Transfers → When the queue ends → Countdown before grab acts (gui.json's
-    // queueEndCountdown, 10 to 3600 s, 60 at first): a number saved on Enter or leaving its box, as
+    // queueEndCountdown, 10 to 300 s, 60 at first): a number saved on Enter or leaving its box, as
     // Connection's (the speed limits' rule): the pending look, why under it, Esc, "Saved" only with
-    // the backend's answer; init's value; the countdown's words at 10 s and an hour; Find.
+    // the backend's answer; init's value; the countdown's words at 10 s and 5 minutes; Find.
     {
       const cd = $('#queue-end-countdown');
       const cdPress = (k) => {
@@ -11543,7 +11544,7 @@ try {
       const cdWhy = () => [$('#queue-end-countdown-why').hidden, $('#queue-end-countdown-why').textContent, cd.getAttribute('aria-invalid')];
       const cdSent = () => sent.filter((m) => m.type === 'setSetting').map((m) => [m.key, m.value]);
       const pending = () => $('#queue-end-countdown-set').classList.contains('pending');
-      const refusal = 'Type a whole number of seconds from 10 to 3600 (an hour).';
+      const refusal = 'Type a whole number of seconds from 10 to 300 (5 minutes).';
       // init's value (onInit above: 90) is in the box already.
       check('countdown setting: its own line after Keep the PC awake, under "When the queue ends": a labelled box with seconds, init\'s value in it',
         [$('#keep-awake-panel').nextElementSibling === $('#queue-end-panel'), $('#queue-end-panel').classList.contains('setting'),
@@ -11551,10 +11552,11 @@ try {
           flat('#queue-end-countdown-set .unit'), cd.getAttribute('inputmode'), cd.getAttribute('aria-describedby'), $('#queue-end-panel .num-default')],
         [true, true, 'When the queue ends', 'Countdown before grab acts', 'queue-end-countdown', '90', 'seconds', 'numeric',
           'queue-end-countdown-why queue-end-hint', null]);
-      check('countdown setting: the hint: the four actions, --then, a countdown going kept, the range and the default',
+      check('countdown setting: the hint: the four actions, --then, a countdown going kept, idle sleep only with Keep the PC awake off, the range and the default',
         ['Close grab, Sleep, Hibernate or Shut down', 'the grab command\'s --then waits as long too', 'A countdown already going keeps its length',
-          'If Windows puts the PC to sleep for being idle before the countdown ends, grab does nothing when it wakes.',
-          '10 to 3600 seconds (an hour)', 'Default: 60 s.'].map((w) => flat('#queue-end-hint').includes(w)), [true, true, true, true, true, true]);
+          'With Keep the PC awake off, Windows may put the PC to sleep for being idle before the countdown ends, and then grab does nothing when it wakes.',
+          '10 to 300 seconds (5 minutes).', 'Default: 60 s.', '3600', 'an hour'].map((w) => flat('#queue-end-hint').includes(w)),
+        [true, true, true, true, true, true, false, false]);
       // Enter sets; "Saved" only with the backend's answer.
       quiet();
       sent.length = 0;
@@ -11575,15 +11577,15 @@ try {
       onSetting({ type: 'setting', key: 'queueEndCountdown', value: 45, token: conn.token });
       cdType('10');
       cdPress('Enter');
-      cdType('3600');
+      cdType('300');
       cdPress('Enter');
       cd.blur();
-      check('countdown setting: leaving the box sets it; 10 and 3600 are taken', [away, cdSent(), status()],
-        [[['queueEndCountdown', 45]], [['queueEndCountdown', 45], ['queueEndCountdown', 10], ['queueEndCountdown', 3600]], '✓ Saved']);
+      check('countdown setting: leaving the box sets it; 10 and 300 (5 minutes) are taken', [away, cdSent(), status()],
+        [[['queueEndCountdown', 45]], [['queueEndCountdown', 45], ['queueEndCountdown', 10], ['queueEndCountdown', 300]], '✓ Saved']);
       onSetting({ type: 'setting', key: 'queueEndCountdown', value: 45, token: conn.token });
       quiet();
       // A value it can't take: why under the box, nothing sent, the held value back.
-      const refused = ['5', '3601', '0', '-10', '12.5', 'abc', ''].map((text) => {
+      const refused = ['5', '301', '3600', '3601', '0', '-10', '12.5', 'abc', ''].map((text) => {
         sent.length = 0;
         cdType(text);
         const pend = pending();
@@ -11592,8 +11594,11 @@ try {
         showNumWhy(connNum('queue-end-countdown'), '');
         return r;
       });
-      check('countdown setting: 5, 3601 and the like say why under the box and send nothing; the held value stays',
-        refused, ['5', '3601', '0', '-10', '12.5', 'abc', ''].map((text) => [text, false, [false, refusal, 'true'], 0, '45', 45]));
+      check('countdown setting: 5, 301, 3600 and the like say why under the box and send nothing; the held value stays',
+        refused, ['5', '301', '3600', '3601', '0', '-10', '12.5', 'abc', ''].map((text) => [text, false, [false, refusal, 'true'], 0, '45', 45]));
+      // The most, typed in the box's own words: 5 minutes, and a second more refused.
+      check('countdown setting: its range is 10 to 300 seconds', [connNum('queue-end-countdown').least, connNum('queue-end-countdown').most,
+        numValue(connNum('queue-end-countdown'), '300').value, numValue(connNum('queue-end-countdown'), '301').why], [10, 300, 300, refusal]);
       sent.length = 0;
       cdType('9');
       cd.blur();
@@ -11617,31 +11622,32 @@ try {
       // The host refusing the value: the one it holds back in the box.
       cdType('25');
       cdPress('Enter');
-      onSetting({ type: 'setting', key: 'queueEndCountdown', value: 20, token: conn.token, error: 'a whole number of seconds from 10 to 3600' });
+      onSetting({ type: 'setting', key: 'queueEndCountdown', value: 20, token: conn.token, error: 'a whole number of seconds from 10 to 300 (5 minutes)' });
       check('countdown setting: not written, or refused by the host: what grab holds in the box, and Not saved',
         [notWritten, cd.value, conn.queueEnd.queueEndCountdown, status()],
-        [['20', 'Not saved: C:\\x\\gui.json: Access is denied.'], '20', 20, 'Not saved: a whole number of seconds from 10 to 3600']);
+        [['20', 'Not saved: C:\\x\\gui.json: Access is denied.'], '20', 20, 'Not saved: a whole number of seconds from 10 to 300 (5 minutes)']);
       quiet();
       cd.blur();
       // init's value, only a whole number.
       takeQueueEnd({ queueEndCountdown: '30' });
       const kept = cd.value;
-      takeQueueEnd({ queueEndCountdown: 3600 });
-      check('countdown setting: init\'s value shows; one that isn\'t a whole number is left out', [kept, cd.value], ['20', '3600']);
+      takeQueueEnd({ queueEndCountdown: 300 });
+      check('countdown setting: init\'s value shows; one that isn\'t a whole number is left out', [kept, cd.value], ['20', '300']);
       // The countdown itself at the ends of the range, in the window's time style.
-      const ends = [10, 3600].map((s) => {
+      const ends = [10, 300].map((s) => {
         host('sleep', { countdown: countdown({ left: s, of: s, endsAt: Date.now() + s * 1000 }) });
         return $('#wd-going').textContent;
       });
       host('none');
-      check('countdown setting: the countdown at 10 s and at an hour: "0:10", "1:00:00"', ends,
-        ['The PC goes to sleep in 0:10.', 'The PC goes to sleep in 1:00:00.']);
+      check('countdown setting: the countdown at 10 s and at 5 minutes: "0:10", "5:00"', ends,
+        ['The PC goes to sleep in 0:10.', 'The PC goes to sleep in 5:00.']);
       // Find a setting.
       const found = (text) => findSettings(text).map((s) => s.id);
+      // "countdown" lists Keep the PC awake second: its hint says it keeps the PC awake through one.
       check('countdown setting: Find reaches it by countdown, wait, delay, timer, shut down, sleep, hibernate, close and --then',
         [found('countdown')[0], ...['wait', 'delay', 'timer', 'shut down', 'sleep', 'hibernate', 'close grab', '--then', 'seconds'].map((w) => found(w).includes('queue-end-panel')),
-          found('sleep')[0], found('countdown').length],
-        ['queue-end-panel', true, true, true, true, true, true, true, true, true, 'keep-awake-panel', 1]);
+          found('sleep')[0], found('countdown')],
+        ['queue-end-panel', true, true, true, true, true, true, true, true, true, 'keep-awake-panel', ['queue-end-panel', 'keep-awake-panel']]);
       revealSetting('queue-end-panel');
       check('countdown setting: a match opens Transfers with the focus in the box', [settings.page, document.activeElement === cd], ['transfers', true]);
       clearTimeout(settings.foundTimer);

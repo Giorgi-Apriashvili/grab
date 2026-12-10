@@ -318,7 +318,9 @@ TEST_CASE("queue end: the countdown's length is the state's (GRAB_TEST_COUNTDOWN
 
 TEST_CASE("queue end: the time left in the window's style, at Settings' least and most countdown too") {
     CHECK(queue_end::countdown_least == seconds(10));
-    CHECK(queue_end::countdown_most == seconds(3600));
+    CHECK(queue_end::countdown_most == seconds(300)); // 5 minutes (GRAB_TEST_COUNTDOWN goes to an hour)
+    CHECK(queue_end::time_left(300) == "5:00");
+    CHECK(queue_end::time_left(299) == "4:59");
     CHECK(queue_end::time_left(0) == "0:00");
     CHECK(queue_end::time_left(9) == "0:09");
     CHECK(queue_end::time_left(10) == "0:10");
@@ -326,8 +328,10 @@ TEST_CASE("queue end: the time left in the window's style, at Settings' least an
     CHECK(queue_end::time_left(60) == "1:00");
     CHECK(queue_end::time_left(3599) == "59:59");
     CHECK(queue_end::time_left(3600) == "1:00:00");
-    // The tray tip, the notification and the tray menu at a 10 s countdown and at an hour.
+    // The tray tip, the notification and the tray menu at a 10 s countdown, at 5 minutes and at an hour.
     CHECK(queue_end::tip("grab", Action::sleep, Action::sleep, 10) == "grab: going to sleep in 0:10");
+    CHECK(queue_end::tip("grab", Action::sleep, Action::sleep, 300) == "grab: going to sleep in 5:00");
+    CHECK(queue_end::going(Action::shutdown, 300) == "the PC shuts down in 5:00");
     CHECK(queue_end::tip("grab", Action::sleep, Action::sleep, 3600) == "grab: going to sleep in 1:00:00");
     CHECK(queue_end::tip("grab", Action::close, Action::close, 3600) == "grab: closing in 1:00:00");
     CHECK(queue_end::going(Action::shutdown, 10) == "the PC shuts down in 0:10");

@@ -1735,12 +1735,12 @@ The `grab` command has the same as `--then` (see [Usage](#usage)).
   next end. A choice made while nothing runs waits for a real end. A run with failures still acts:
   the countdown says how many failed.
 - **The countdown,** 60 seconds unless **Countdown before grab acts** in Settings → Transfers says
-  otherwise (10 seconds to an hour; see [Settings](#settings)), shows over everything in the window,
-  an open dialog too, and brings the window out of the tray or up from the taskbar without taking
-  the focus (its taskbar button flashes):
+  otherwise (10 seconds to 5 minutes; see [Settings](#settings)), shows over everything in the
+  window, an open dialog too, and brings the window out of the tray or up from the taskbar without
+  taking the focus (its taskbar button flashes):
   - "The queue is done", what it came to ("12 downloaded, 2 uploaded, 1 failed."), the notes ("1
     download waits for your answer.", "Play is still streaming.") and "The PC goes to sleep in
-    0:47." ("grab closes in", "The PC hibernates in", "The PC shuts down in"; an hour is "1:00:00");
+    0:47." ("grab closes in", "The PC hibernates in", "The PC shuts down in"; 5 minutes is "5:00");
   - **Sleep now** (Close now, Hibernate now, Shut down now) and **Cancel**, which has the focus; Esc
     is Cancel. Nobody answering, it goes ahead at 0;
   - the tray tip says "grab: going to sleep in 0:45", and the tray menu has Cancel sleep and Sleep
@@ -1752,8 +1752,9 @@ The `grab` command has the same as `--then` (see [Usage](#usage)).
   - the PC sleeping meanwhile (someone put it to sleep, or it slept by itself), or grab's once-a-
     second step coming more than 10 seconds after the one before (the clock set forward or back),
     drops the choice, with or without a countdown, back to Do nothing: it never acts late, when the
-    PC wakes. Windows' own sleep for being idle isn't held off during a countdown, so one longer
-    than Windows' idle time can end that way;
+    PC wakes. With Keep the PC awake on (below), Windows' own sleep for being idle is held off
+    while a countdown runs; with it off, a countdown longer than Windows' idle time can end that
+    way;
   - Windows ending the session (someone signing out, a restart someone started, an installer)
     drops it too, and grab saves and quits as always.
 - **The actions:**
@@ -1781,14 +1782,19 @@ The `grab` command has the same as `--then` (see [Usage](#usage)).
 - **Keep the PC awake while grab downloads or uploads** (Settings → Transfers → Sleep; on by
   default, gui.json `"keepAwake": false` when off): while grab has something to do by itself (a
   download or upload queued or running, a failed transfer waiting to be tried again, a finished
-  download it moves to its folder, a change on a server, an update), Windows doesn't put the PC to
-  sleep for being idle, so a download isn't cut in the middle.
+  download it moves to its folder, a change on a server, an update), and while the countdown runs
+  when the queue ends, Windows doesn't put the PC to sleep for being idle, so a download isn't cut
+  in the middle and the countdown runs to its end.
+  - The countdown's hold goes when it is cancelled, stopped (the queue busy again: the transfers'
+    own hold takes over) or dropped, and just before grab acts: nothing of grab's is held while it
+    puts the PC to sleep, hibernates it or shuts it down.
   - The screen can still turn off, and the lid, the power button and Start → Sleep work as always.
   - `powercfg /requests`, in an administrator prompt, lists grab's program under SYSTEM with "grab
-    is downloading" (also while it uploads); grab.log has `power` lines, `keep awake` with `on` or
-    `off`.
-  - The `grab` command follows the same switch while its picks transfer, but not while it waits for
-    your answer.
+    is downloading" (also while it uploads), or during a countdown "grab is counting down to sleep"
+    ("... to close", "... to hibernate", "... to shut down"); grab.log has `power` lines, `keep
+    awake` with `on` or `off` and that reason.
+  - The `grab` command follows the same switch while its picks transfer (but not while it waits for
+    your answer) and during `--then`'s countdown.
 
 ### Settings
 
@@ -1927,19 +1933,22 @@ server's own value (Servers, Edit), then these, then grab's own.
   the `grab` command follows too; gui.json keeps it as `"parallel"`.
 - **Checksums:** Verify downloads and uploads against the server's checksum (see Verify downloads,
   under [GUI](#gui)).
-- **Sleep:** **Keep the PC awake while grab downloads or uploads** (on by default; see
+- **Sleep:** **Keep the PC awake while grab downloads or uploads** (on by default; it also keeps
+  the PC awake through the countdown when the queue ends; see
   [When the queue ends](#when-the-queue-ends)); Find a setting finds it as "Keep the PC awake"
-  ("sleep", "awake", "standby"...). Which action grab takes when the queue ends isn't a setting: it
-  is chosen each time (only the countdown's length is, below).
+  ("sleep", "awake", "standby"...). Which action grab takes
+  when the queue ends isn't a setting: it is chosen each time (only the countdown's length is,
+  below).
 - **When the queue ends:** **Countdown before grab acts [ 60 ] seconds**: how long the countdown
-  before Close grab, Sleep, Hibernate or Shut down lasts, the same for all four, from 10 to 3600
-  seconds (an hour). It is saved when you press Enter or leave the box; a number outside that range
-  (or not a whole number) says "Type a whole number of seconds from 10 to 3600 (an hour)." under the
-  box and the old one stays, and Esc puts the old one back. The next countdown takes it at once; one
-  already going keeps its length. The `grab` command's `--then` waits as long. Windows' own sleep
-  for being idle isn't held off during a countdown: if it puts the PC to sleep before the countdown
-  ends, grab does nothing when the PC wakes. Find a setting finds it as "Countdown before grab
-  acts" ("countdown", "wait", "delay", "timer", "shut down"...).
+  before Close grab, Sleep, Hibernate or Shut down lasts, the same for all four, from 10 to 300
+  seconds (5 minutes). It is saved when you press Enter or leave the box; a number outside that
+  range (or not a whole number) says "Type a whole number of seconds from 10 to 300 (5 minutes)."
+  under the box and the old one stays, and Esc puts the old one back. The next countdown takes it at
+  once; one already going keeps its length. The `grab` command's `--then` waits as long. With Keep
+  the PC awake on (above), Windows doesn't put the PC to sleep for being idle during a countdown;
+  with it off, it may before the countdown ends, and then grab does nothing when the PC wakes. Find
+  a setting finds it as "Countdown before grab acts" ("countdown", "wait", "delay", "timer", "shut
+  down"...).
   gui.json keeps it as `"queueEndCountdown"` (seconds) when it isn't 60; an older grab ignores it.
 - **Uploads:** When a file is already on the server: Ask, Replace, Replace if different, Replace if
   newer, Skip or Keep both (see [Uploading](#uploading)).
@@ -3051,7 +3060,7 @@ grab config [-c PATH]
   once the run's downloads (or `grab upload`'s uploads) are over, after a countdown as long as the
   window's **Countdown before grab acts** (Settings → Transfers; 60 seconds at first), read from
   gui.json as each countdown starts, after any wait for grab's window: `grab: going to sleep in
-  1:00; Ctrl+C cancels` (`going to hibernate`, `shutting down`; an hour is `1:00:00`), the time
+  1:00; Ctrl+C cancels` (`going to hibernate`, `shutting down`; 5 minutes is `5:00`), the time
   left counting down in place, then `going to sleep now`. Ctrl+C cancels it (`cancelled: the PC
   stays on`); nobody answering, it goes ahead. The run's exit code stays the command's.
   - It acts only after a run that got to its transfers, failures included: never after `-n`,
@@ -3069,8 +3078,12 @@ grab config [-c PATH]
     shutdown` while someone else is signed in to this PC is refused the same way, and dropped if
     someone signs in before it acts. Shut down never force-closes an app: one with unsaved work
     holds it at Windows' "closing apps" screen (see [When the queue ends](#when-the-queue-ends)).
-  - Nothing of the run is held during the countdown: it no longer keeps the PC awake or holds
-    back grab's window, and its jump host logins have ended.
+  - Nothing of the run is held during the countdown: it no longer holds back grab's window, and
+    its jump host logins have ended. With the window's Keep the PC awake on (read from gui.json as
+    each countdown starts), the countdown itself keeps the PC from sleeping for being idle ("grab
+    is counting down to sleep"), and lets go when Ctrl+C cancels it, another grab is busy again
+    (that one's own hold takes over) or it is dropped, and just before it acts. While it waits for
+    grab's window it holds nothing (the window does, while it is busy).
   - With `GRAB_NO_POWER=1` it never acts: `grab: sleep not done: GRAB_NO_POWER is set`. When
     Windows refuses: `grab: error: Windows didn't let grab put the PC to sleep: <why>.`
   - `-n` says what would follow: `grab: then: sleep`. `--then` is for downloads and `grab upload`:

@@ -10653,8 +10653,8 @@ const CONN_NUMS = [
     why: 'Type the minutes apart, from 1 to 60.' },
   { key: 'logKeep', box: 'log-keep', least: -1, most: 99, unit: ['file', 'files'],
     why: 'Type a whole number of older files from -1 (all of them) to 99; 0 keeps none.' },
-  { key: 'queueEndCountdown', box: 'queue-end-countdown', least: 10, most: 3600, queueEnd: true, unit: ['second', 'seconds'],
-    why: 'Type a whole number of seconds from 10 to 3600 (an hour).' },
+  { key: 'queueEndCountdown', box: 'queue-end-countdown', least: 10, most: 300, queueEnd: true, unit: ['second', 'seconds'],
+    why: 'Type a whole number of seconds from 10 to 300 (5 minutes).' },
 ];
 for (const n of CONN_NUMS) Object.assign(n, { edited: false, typed: 0, whyTimer: 0 });
 const connNum = (box) => CONN_NUMS.find((n) => n.box === box);
@@ -10754,7 +10754,7 @@ function sendNum(n, value) {
 }
 
 // Settings → Transfers → When the queue ends: init's countdown before grab acts (gui.json's
-// queueEndCountdown, which the host checked: 10 to 3600 s).
+// queueEndCountdown, which the host checked: 10 to 300 s).
 function takeQueueEnd(m) {
   if (Number.isInteger(m.queueEndCountdown)) conn.queueEnd.queueEndCountdown = m.queueEndCountdown;
   renderConnection();

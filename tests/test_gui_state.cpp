@@ -953,12 +953,12 @@ TEST_CASE("gui.json: Keep the PC awake is on unless saved off (AFTER-DOWNLOAD.md
     }
 }
 
-TEST_CASE("gui.json: the countdown before grab acts is 60 s unless saved otherwise, 10 to 3600 s") {
+TEST_CASE("gui.json: the countdown before grab acts is 60 s unless saved otherwise, 10 to 300 s (5 minutes)") {
     using std::chrono::seconds;
     CHECK(GuiState{}.queue_end_countdown == seconds(60));
     CHECK(parse_gui_state("{}").queue_end_countdown == seconds(60));
     CHECK(gui_state_to_json(GuiState{}).find("queueEndCountdown") == std::string::npos); // an older grab's gui.json, as it was
-    for (const int n : {10, 11, 45, 61, 900, 3599, 3600}) {
+    for (const int n : {10, 11, 45, 61, 299, 300}) {
         CAPTURE(n);
         GuiState s;
         s.queue_end_countdown = seconds(n);
@@ -968,22 +968,34 @@ TEST_CASE("gui.json: the countdown before grab acts is 60 s unless saved otherwi
     }
     // Absent, of another kind, not whole, or out of range: 60 s.
     for (const char* odd : {R"({"queueEndCountdown":9})", R"({"queueEndCountdown":0})", R"({"queueEndCountdown":-60})",
-                            R"({"queueEndCountdown":3601})", R"({"queueEndCountdown":1e9})", R"({"queueEndCountdown":12.5})",
+                            R"({"queueEndCountdown":301})", R"({"queueEndCountdown":3601})", R"({"queueEndCountdown":1e9})",
+                            R"({"queueEndCountdown":12.5})", R"({"queueEndCountdown":300.5})",
                             R"({"queueEndCountdown":"120"})", R"({"queueEndCountdown":null})", R"({"queueEndCountdown":true})",
                             R"({"queueEndCountdown":[120]})", R"({"queueEndCountdown":{"seconds":120}})"}) {
         CAPTURE(odd);
         CHECK(parse_gui_state(odd).queue_end_countdown == seconds(60));
     }
     CHECK(parse_gui_state(R"({"queueEndCountdown":10})").queue_end_countdown == seconds(10));
-    CHECK(parse_gui_state(R"({"queueEndCountdown":3600.0})").queue_end_countdown == seconds(3600));
+    CHECK(parse_gui_state(R"({"queueEndCountdown":300.0})").queue_end_countdown == seconds(300));
+    // 301 to 3600, which the build before the 5-minute cap could save: 60 s, and not written back.
+    for (const int n : {301, 900, 3599, 3600}) {
+        CAPTURE(n);
+        const auto read = parse_gui_state(std::format(R"({{"queueEndCountdown":{}}})", n));
+        CHECK(read.queue_end_countdown == seconds(60));
+        CHECK(gui_state_to_json(read).find("queueEndCountdown") == std::string::npos);
+    }
     // One out of range held in memory isn't written (the next start reads 60 s anyway), nor 60 itself.
     GuiState far;
     far.queue_end_countdown = seconds(7200);
     CHECK(gui_state_to_json(far).find("queueEndCountdown") == std::string::npos);
+    far.queue_end_countdown = seconds(301);
+    CHECK(gui_state_to_json(far).find("queueEndCountdown") == std::string::npos);
     // What Settings takes, as the host checks the page's value.
     CHECK(countdown_from_json(json::Value::make_number(10)) == seconds(10));
-    CHECK(countdown_from_json(json::Value::make_number(3600)) == seconds(3600));
+    CHECK(countdown_from_json(json::Value::make_number(300)) == seconds(300));
     CHECK_FALSE(countdown_from_json(json::Value::make_number(9)));
+    CHECK_FALSE(countdown_from_json(json::Value::make_number(301)));
+    CHECK_FALSE(countdown_from_json(json::Value::make_number(3600)));
     CHECK_FALSE(countdown_from_json(json::Value::make_number(3601)));
     CHECK_FALSE(countdown_from_json(json::Value::make_number(10.5)));
     CHECK_FALSE(countdown_from_json(json::Value::make_string("60")));

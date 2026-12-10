@@ -1,5 +1,6 @@
 #include "power.hpp"
 #include "queue_end.hpp"
+#include "util.hpp"
 
 #include <doctest/doctest.h>
 
@@ -7,12 +8,17 @@
 #include <windows.h> // IWYU pragma: keep (umbrella header for the Win32 API)
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <ctime>
 #include <format>
 #include <optional>
+#include <set>
 #include <string>
+#include <utility>
+#include <vector>
 
 using namespace grab;
 using power::Caps;
@@ -176,4 +182,88 @@ TEST_CASE("power: keep-awake starts off, and turning it off again changes nothin
     CHECK_FALSE(k.on());
     CHECK_FALSE(k.set(false));
     CHECK_FALSE(k.on());
+}
+
+TEST_CASE("power: why grab keeps the PC awake: busy, or a queue-end countdown running, only with Keep the PC awake on") {
+    using std::nullopt;
+    CHECK(util::to_utf8(power::awake_reason(true, true, nullopt)) == "grab is downloading");
+    CHECK(power::awake_reason(true, false, nullopt).empty());
+    // A countdown: its action's words (Windows shows them in powercfg /requests).
+    CHECK(util::to_utf8(power::awake_reason(true, false, Action::close)) == "grab is counting down to close");
+    CHECK(util::to_utf8(power::awake_reason(true, false, Action::sleep)) == "grab is counting down to sleep");
+    CHECK(util::to_utf8(power::awake_reason(true, false, Action::hibernate)) == "grab is counting down to hibernate");
+    CHECK(util::to_utf8(power::awake_reason(true, false, Action::shutdown)) == "grab is counting down to shut down");
+    CHECK(power::awake_reason(true, false, Action::none).empty());
+    // Busy goes first (a countdown runs only while grab isn't busy anyway).
+    CHECK(util::to_utf8(power::awake_reason(true, true, Action::sleep)) == "grab is downloading");
+    // Keep the PC awake off: nothing, busy or counting down.
+    for (const bool busy : {false, true}) {
+        for (const auto counting : {std::optional<Action>(), std::optional(Action::close), std::optional(Action::sleep),
+                                    std::optional(Action::hibernate), std::optional(Action::shutdown)}) {
+            CHECK(power::awake_reason(false, busy, counting).empty());
+        }
+    }
+    CHECK(util::to_utf8(power::busy_reason) == "grab is downloading");
+}
+
+TEST_CASE("power: the keep-awake request follows one reason at a time, the new one on before the old one off") {
+    // What the requests were told, in order, and which are on after each.
+    std::vector<std::pair<std::wstring, bool>> told;
+    std::set<std::wstring> on;
+    bool fail = false;
+    std::vector<std::size_t> held_at_each; // how many were on right after each call
+    const auto request = [&](const std::wstring& reason, bool turn_on, std::string* failed) {
+        told.emplace_back(reason, turn_on);
+        if (turn_on && fail) {
+            if (failed != nullptr) *failed = "Access is denied.";
+            return false;
+        }
+        const bool changed = turn_on ? on.insert(reason).second : on.erase(reason) > 0;
+        held_at_each.push_back(on.size());
+        return changed;
+    };
+    const std::wstring busy(power::busy_reason);
+    const std::wstring sleep = power::awake_reason(true, false, Action::sleep);
+    const std::wstring hibernate = power::awake_reason(true, false, Action::hibernate);
+    {
+        power::KeepAwakeFor k(request);
+        CHECK(k.reason().empty());
+        k.follow({}); // nothing to let go
+        CHECK(told.empty());
+        // The window: downloads, then the queue ends into its countdown, busy again, the countdown again,
+        // another action chosen during it, Cancel.
+        k.follow(busy);
+        k.follow(busy); // the same reason: nothing told
+        k.follow(sleep);
+        k.follow(busy);
+        k.follow(sleep);
+        k.follow(hibernate);
+        CHECK(k.reason() == hibernate);
+        k.follow({});
+        CHECK(k.reason().empty());
+        CHECK(told == std::vector<std::pair<std::wstring, bool>>{{busy, true},  {sleep, true},     {busy, false}, {busy, true},
+                                                                  {sleep, false}, {sleep, true},    {busy, false}, {hibernate, true},
+                                                                  {sleep, false}, {hibernate, false}});
+        // Never a moment with none between two reasons: only the last call let the PC go.
+        REQUIRE_FALSE(held_at_each.empty());
+        CHECK(held_at_each.back() == 0);
+        CHECK(std::ranges::count(held_at_each, std::size_t{0}) == 1);
+        CHECK(on.empty());
+
+        // Turning one on fails: nothing is held (the old one goes anyway), and the next change tries again.
+        told.clear();
+        k.follow(busy);
+        fail = true;
+        k.follow(sleep);
+        CHECK(on.empty());
+        fail = false;
+        k.follow(busy);
+        CHECK(on == std::set<std::wstring>{busy});
+        CHECK(told == std::vector<std::pair<std::wstring, bool>>{{busy, true}, {sleep, true}, {busy, false}, {busy, true}, {sleep, false}});
+        told.clear();
+        k.follow(sleep);
+    }
+    // Gone: it let go.
+    CHECK(on.empty());
+    CHECK(told == std::vector<std::pair<std::wstring, bool>>{{sleep, true}, {busy, false}, {sleep, false}});
 }
