@@ -3,6 +3,7 @@
 #include "existing.hpp"
 #include "folder_sched.hpp"
 #include "local_walk.hpp"
+#include "log.hpp"
 #include "rclone_encoding.hpp"
 #include "sftp.hpp"
 #include "ssh.hpp"
@@ -14,11 +15,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <format>
 #include <iterator>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -100,11 +104,16 @@ bool partial_of(const FolderJob& job, const std::string& remote, const fs::path&
 }
 
 // The refusals of a run that hold for more than one file (Refusal::scope): the whole server's
-// (read-only, full), or a folder's (no write access, no such folder), by the folder (grab's form).
-// Under the tree's mutex.
+// (read-only, full), or a folder's (no write access, no such folder), by the folder (grab's form);
+// and the small files sent once more after a WRITE refused with room free (Refusal::room), by
+// their index: once each in the run, and none once such a retry was refused so again (`no_use`:
+// a server that keeps saying "Failure" with room, a user's quota used up, which statvfs doesn't
+// show). Under the tree's mutex.
 struct Refused {
     std::optional<std::string> server;
     std::map<std::string, std::string> folders;
+    std::set<std::size_t> retried;
+    bool no_use = false;
 };
 
 // A refusal for the whole server (`dir` nullopt) or the folder `dir`: noted, and the queued files
@@ -129,29 +138,36 @@ void refuse_queued(const FolderJob& job, Tree& tree, std::mutex& m, Refused& ref
     notify(job, Event::changed);
 }
 
+// What the user is told for a refusal (`why`), and whether it was the server's bare "Failure"
+// though statvfs found the room needed, no verdict of the run's holding for it (Refusal::room).
+struct Told {
+    std::string why;
+    bool room = false;
+};
+
 // What the user is told for `status`, a change refused in the folder `dir` (grab's form): what the
 // run knows already for the server or that folder, else refusal()'s answer (statvfs asked), which,
 // when it holds for more than the file, fails the queued files it holds for (refuse_queued).
-std::string refused_in(const FolderJob& job, Tree& tree, std::mutex& m, Refused& refused, sftp::Client& c, const Caps& caps,
-                       const std::string& dir, const sftp::Status& status, std::uint64_t needed) {
+Told refused_in(const FolderJob& job, Tree& tree, std::mutex& m, Refused& refused, sftp::Client& c, const Caps& caps,
+                const std::string& dir, const sftp::Status& status, std::uint64_t needed) {
     auto known = [&]() -> std::optional<std::string> {
         std::lock_guard lock(m);
         if (refused.server) return refused.server;
         if (const auto it = refused.folders.find(dir); it != refused.folders.end()) return it->second;
         return std::nullopt;
     };
-    if (auto why = known()) return *std::move(why);
+    if (auto why = known()) return {.why = *std::move(why), .room = false};
     const Refusal r = refusal(c, caps, job.server, dir, rclone_enc::raw_path(dir), status, needed);
     // Asked again: another connection's verdict may have come while statvfs was asked, and the temp
     // it refused removed since (noted first, then removed), so this statvfs may have seen room that
     // temp held when this change was refused, and a full disk would be told as the bare "Failure".
-    if (auto why = known()) return *std::move(why);
+    if (auto why = known()) return {.why = *std::move(why), .room = false};
     switch (r.scope) {
     case Refusal::Scope::server: refuse_queued(job, tree, m, refused, std::nullopt, r.why); break;
     case Refusal::Scope::folder: refuse_queued(job, tree, m, refused, dir, r.why); break;
     case Refusal::Scope::file: break;
     }
-    return r.why;
+    return {.why = r.why, .room = r.room};
 }
 
 // Runs `step(client)` on a connection of the pool, a broken reused one tried once more. Without a
@@ -270,7 +286,7 @@ bool make_folders(const FolderJob& job, Tree& tree, std::mutex& m, sftp::Client&
                 why = std::format("there is no folder {} on {}", shown_dir(dir), job.server);
             } else {
                 // A folder takes room too: 1 byte needed, so a disk with nothing free is told as full.
-                why = refused_in(job, tree, m, refused, c, caps, dir, *a.status, 1);
+                why = refused_in(job, tree, m, refused, c, caps, dir, *a.status, 1).why;
             }
             failed.emplace_back(a.rel, std::move(why));
         }
@@ -419,7 +435,13 @@ sched::BigEnd send_big(const FolderJob& job, Tree& tree, std::mutex& m, const Ow
 // smaller WRITEs, each after its tokens, as a folder download's small files read
 // (folder_job.cpp): a limit switched on or lowered below what is on its way ends the turn (`cut`),
 // its files carried to the next. A file paused or skipped meanwhile has its temp removed; one left
-// by a stop or a broken connection keeps it in Tree::temps, removed at the next run.
+// by a stop or a broken connection keeps it in Tree::temps, removed at the next run. A WRITE
+// refused with the server's bare "Failure" though statvfs found the room the file needs, no
+// verdict of the run's holding (refused_in's `room`), has its temp removed and the file sent again
+// from the start, under a new temp, in the same slot (its row stays as it is): once in the run
+// (Refused::retried), the log saying so. Refused again, it fails as any refusal does; refused so
+// again with room free, no file of the run is sent again after (Refused::no_use), those already
+// on their way excepted.
 sched::SmallRun send_small(const FolderJob& job, Tree& tree, std::mutex& m, const Caps& caps, Refused& refused, const Own& own,
                            std::uint32_t member, sftp::Client& c, const std::stop_token& stop, std::vector<std::size_t>& carried) {
     constexpr std::size_t max_files = 32;
@@ -450,6 +472,7 @@ sched::SmallRun send_small(const FolderJob& job, Tree& tree, std::mutex& m, cons
         bool dropped = false;     // paused or skipped meanwhile: its temp goes, nothing else
         std::string why;          // removing: why it failed
         Outcome outcome = Outcome::failed; // removing: how it ends
+        bool again = false;       // removing: then sent again from the start (a refusal with room free)
         bool done = false;       // ended: the slot goes once its replies are in
     };
     std::map<int, Slot> slots;
@@ -652,17 +675,57 @@ sched::SmallRun send_small(const FolderJob& job, Tree& tree, std::mutex& m, cons
     // server fails the queued files there too, and this connection takes no more once the server
     // refuses everything (refused_in).
     auto refused_why = [&](const Slot& s) {
-        std::string why;
+        Told told;
         if (s.step == Step::opening && s.refused->code == sftp::Code::no_such_file) {
-            why = std::format("there is no folder {} on {}", shown_dir(s.dir), job.server);
-            refuse_queued(job, tree, m, refused, s.dir, why);
+            told.why = std::format("there is no folder {} on {}", shown_dir(s.dir), job.server);
+            refuse_queued(job, tree, m, refused, s.dir, told.why);
         } else {
             // An empty file needs 1 byte as a folder does: nothing free is still a full disk.
-            why = refused_in(job, tree, m, refused, c, caps, s.dir, *s.refused, std::max<std::uint64_t>(s.data.size(), 1));
+            told = refused_in(job, tree, m, refused, c, caps, s.dir, *s.refused, std::max<std::uint64_t>(s.data.size(), 1));
         }
         std::lock_guard lock(m);
         if (refused.server) taking = false;
-        return why;
+        return told;
+    };
+    // A WRITE refused with room free (refused_in's `room`): whether the file may be sent once more,
+    // which it may once in the run, unless a retry was refused so already (Refused::no_use: this
+    // file's own retry sets it); the log says it is, with the server's words.
+    auto may_try_again = [&](const Slot& s, const std::string& said) {
+        {
+            std::scoped_lock lock(m);
+            if (refused.no_use) return false;
+            if (!refused.retried.insert(s.index).second) {
+                refused.no_use = true;
+                return false;
+            }
+        }
+        log::write("upload", {"tried again", job.server, s.target, "the server refused a write with room for it: " + said});
+        return true;
+    };
+    // The file from the start again, its temp removed: a new temp (another token), every byte sent
+    // again; its row keeps running, its bytes counted from 0.
+    auto send_again = [&](int id) {
+        Slot& s = slots.at(id);
+        s.again = false;
+        s.handle.clear();
+        s.opens = 0;
+        s.sent = 0;
+        s.acked = 0;
+        s.refused.reset();
+        s.looked = false;
+        s.there.reset();
+        s.look_failed.reset();
+        s.renamed = false;
+        s.placing.clear();
+        s.why.clear();
+        s.outcome = Outcome::failed;
+        s.step = Step::opening;
+        {
+            std::scoped_lock lock(m);
+            auto& f = tree.files[s.index];
+            if (f.status == State::running) f.bytes = 0;
+        }
+        send_open(id);
     };
     // Anything but a plain RENAME to a free name: the rules (upload::place), waited for, the other
     // files' replies taken meanwhile. The name each rename goes to is kept in the slot (placing),
@@ -749,11 +812,18 @@ sched::SmallRun send_small(const FolderJob& job, Tree& tree, std::mutex& m, cons
                 s.done = true;
                 return;
             }
-            return land(s, Outcome::failed, refused_why(s));
+            return land(s, Outcome::failed, refused_why(s).why); // an OPEN isn't tried again for room
         case Step::writing: return; // its WRITEs go from the main loop
         case Step::closing:
             if (s.dropped) return send_remove(id, Outcome::stopped, {});
-            if (s.refused) return send_remove(id, Outcome::failed, refused_why(s));
+            if (s.refused) {
+                Told told = refused_why(s);
+                if (told.room && may_try_again(s, told.why)) {
+                    s.again = true;
+                    return send_remove(id, Outcome::failed, {});
+                }
+                return send_remove(id, Outcome::failed, std::move(told.why));
+            }
             if (s.looked && !s.there && !s.look_failed) {
                 // A free name: RENAME, which never replaces anything on OpenSSH.
                 s.step = Step::renaming;
@@ -784,6 +854,7 @@ sched::SmallRun send_small(const FolderJob& job, Tree& tree, std::mutex& m, cons
                 s.done = true;
                 return;
             }
+            if (s.again) return send_again(id);
             return land(s, s.outcome, s.why);
         }
     };

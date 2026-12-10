@@ -13,6 +13,7 @@
 #include "folder_job.hpp"
 #include "folder_sched.hpp"
 #include "local_walk.hpp"
+#include "log.hpp"
 #include "rate.hpp"
 #include "rclone_encoding.hpp"
 #include "sftp.hpp"
@@ -205,6 +206,40 @@ struct Steps {
         if (!cv.wait_for(lock, std::chrono::seconds(10), [&] { return marked.contains(step); })) late.push_back(step);
     }
 };
+
+// grab's log on while it lives (log.hpp), into a file of the test's own in `dir`.
+struct LogOn {
+    fs::path file;
+    fs::path conf;
+    explicit LogOn(const fs::path& dir) : file(dir / "grab.log"), conf(dir / "grab.conf") {
+        log::configure(log::Settings{.on = true, .file = file, .keep = 1}, conf);
+    }
+    ~LogOn() { log::configure(log::Settings{}, conf); }
+    LogOn(const LogOn&) = delete;
+    LogOn& operator=(const LogOn&) = delete;
+    // Its lines holding `text`.
+    [[nodiscard]] std::vector<std::string> lines_with(std::string_view text) const {
+        std::vector<std::string> out;
+        const std::string all = util::read_file(file).value_or("");
+        for (std::size_t at = 0; at < all.size();) {
+            const auto nl = all.find('\n', at);
+            std::string line = all.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+            if (line.find(text) != std::string::npos) out.push_back(std::move(line));
+            at = nl == std::string::npos ? all.size() : nl + 1;
+        }
+        return out;
+    }
+};
+
+// Another program's file at `path` in `store`, of `n` bytes, or gone again (the store's lock held).
+void put_file(test::FakeFiles& store, const std::string& path, std::size_t n) {
+    store.files[path] = std::string(n, 'x');
+    store.dirs[path.substr(0, path.rfind('/'))].push_back(path.substr(path.rfind('/') + 1));
+}
+void drop_file(test::FakeFiles& store, const std::string& path) {
+    store.files.erase(path);
+    std::erase(store.dirs[path.substr(0, path.rfind('/'))], path.substr(path.rfind('/') + 1));
+}
 
 #ifdef _WIN32
 // A junction at `link` to the folder `target` (mklink /J), as the user makes one.
@@ -909,6 +944,210 @@ TEST_CASE("folder uploads: a disk with nothing free fails a folder it can't make
     CHECK(up.file("sub/a.txt").error == "Fake:/up/src is full: 0 B free, 1 B needed");
     CHECK_FALSE(server.is_dir("/up/src/sub"));
     CHECK(server.temps().empty());
+}
+
+TEST_CASE("folder uploads: a small file's write refused with room free is sent once more; refused again, the full disk or the server's words") {
+    // /up/other.bin and the quota leave room for f.bin's first 32 KiB WRITE only: the others are
+    // refused ("Failure", ENOSPC). Its statvfs finds other.bin gone, as if another program had
+    // deleted it meanwhile: room for f.bin's 100 KiB. Its refused temp goes, and it is sent again
+    // from the start under a new temp, once.
+    struct Case {
+        std::string label;
+        bool statvfs;
+        bool refill;     // another program fills the disk as the retry makes its temp...
+        bool room_again; // ...and frees it again by the retry's statvfs
+        std::optional<sftp::Code> refused_as; // every WRITE to its temps refused so instead (room or not)
+        std::string says;                     // ...in these words ("": OpenSSH's)
+        std::string error; // "": done; "... needed": the full disk's start
+        int creates;       // temps made for f.bin: each a try
+        bool tried_again;  // the log's line
+    };
+    for (const auto& c : {Case{.label = "room: sent again, whole",
+                               .statvfs = true,
+                               .refill = false,
+                               .room_again = false,
+                               .refused_as = std::nullopt,
+                               .says = "",
+                               .error = "",
+                               .creates = 2,
+                               .tried_again = true},
+                          Case{.label = "the retry refused, the disk full by then: the full disk",
+                               .statvfs = true,
+                               .refill = true,
+                               .room_again = false,
+                               .refused_as = std::nullopt,
+                               .says = "",
+                               .error = "Fake:/up/src is full: 0 B free, ... needed",
+                               .creates = 2,
+                               .tried_again = true},
+                          Case{.label = "the retry refused with room again: the server's words, no second retry",
+                               .statvfs = true,
+                               .refill = true,
+                               .room_again = true,
+                               .refused_as = std::nullopt,
+                               .says = "",
+                               .error = "Failure",
+                               .creates = 2,
+                               .tried_again = true},
+                          Case{.label = "no statvfs: no retry, the server's words as before",
+                               .statvfs = false,
+                               .refill = false,
+                               .room_again = false,
+                               .refused_as = std::nullopt,
+                               .says = "",
+                               .error = "Failure",
+                               .creates = 1,
+                               .tried_again = false},
+                          Case{.label = "permission denied, room or not: never tried again",
+                               .statvfs = true,
+                               .refill = false,
+                               .room_again = false,
+                               .refused_as = sftp::Code::permission_denied,
+                               .says = "",
+                               .error = "Fake doesn't let this account write in /up/src",
+                               .creates = 1,
+                               .tried_again = false},
+                          Case{.label = "\"Failure\" in words saying denied, room or not: never tried again",
+                               .statvfs = true,
+                               .refill = false,
+                               .room_again = false,
+                               .refused_as = sftp::Code::failure,
+                               .says = "Permission denied",
+                               .error = "Permission denied",
+                               .creates = 1,
+                               .tried_again = false}}) {
+        CAPTURE(c.label);
+        Dir d("room");
+        const fs::path src = d.path / "src";
+        const std::string content = content_of(std::size_t{100} * 1024, 3);
+        put_local(src, "f.bin", content);
+        Server server;
+        server.put("/up/other.bin", std::string(std::size_t{200} * 1024, 'o'));
+        server.fake.quota_bytes = std::uint64_t{250} * 1024;
+        server.fake.statvfs = c.statvfs;
+        const LogOn logged(d.path);
+        std::atomic<int> creates{0};
+        std::atomic<int> asked{0};
+        server.fake.on_open = [&](test::FakeFiles& store, const std::string& path) {
+            if (!path.starts_with("/up/src/.f.bin.")) return;
+            if (++creates == 2 && c.refill) put_file(store, "/up/filler.bin", std::size_t{260} * 1024);
+        };
+        server.fake.on_statvfs = [&](const std::string&) {
+            std::scoped_lock lock(server.fake.store.mutex);
+            drop_file(server.fake.store, "/up/other.bin");
+            if (++asked == 2 && c.room_again) drop_file(server.fake.store, "/up/filler.bin");
+        };
+        if (c.refused_as) {
+            server.fake.refuse_write_says = c.says;
+            server.fake.refuse_write = [&](const std::string& path) -> std::optional<sftp::Code> {
+                if (path.starts_with("/up/src/.f.bin.")) return c.refused_as;
+                return std::nullopt;
+            };
+        }
+        Up up(server, src);
+        up.walk();
+        up.run();
+        const auto& f = up.file("f.bin");
+        if (c.error.empty()) {
+            REQUIRE_MESSAGE(f.status == folder::State::done, f.error);
+            CHECK(server.file("/up/src/f.bin") == content);
+        } else {
+            CHECK(f.status == folder::State::failed);
+            if (c.error.ends_with("... needed")) {
+                CHECK_MESSAGE(f.error.starts_with(c.error.substr(0, c.error.size() - 10)), f.error);
+                CHECK_MESSAGE(f.error.ends_with(" needed"), f.error);
+            } else {
+                CHECK(f.error == c.error);
+            }
+            CHECK_FALSE(server.file("/up/src/f.bin"));
+        }
+        CHECK(server.temps().empty());
+        CHECK(up.tree.temps.empty());
+        CHECK(creates == c.creates);
+        const auto lines = logged.lines_with("\tupload\ttried again\t");
+        if (c.tried_again) {
+            REQUIRE(lines.size() == 1);
+            CHECK(lines[0].ends_with("\tFake\t/up/src/f.bin\tthe server refused a write with room for it: Failure"));
+        } else {
+            CHECK(lines.empty());
+        }
+    }
+}
+
+TEST_CASE("folder uploads: a big file's writes refused with room free go on at once from what the server took") {
+    // big.bin (3 MiB: ranges over several connections, its record kept) fills the disk past
+    // /up/other.bin (3 MiB) and the quota (5 MiB) at 2 MiB; each refusal's statvfs finds other.bin
+    // gone, as if another program had deleted it meanwhile: then at least 3 MiB is free, never less
+    // than the file still needs, in whatever order its ranges went. Its ranges go on from what the
+    // server took, in the same temp (upload::run's one retry; every range whose try began before it
+    // goes on once too, each with its log line).
+    // [grab] retries 0: the tries after a failure play no part (each would fail the file at once).
+    Dir d("room-big");
+    const fs::path src = d.path / "src";
+    const std::string content = content_of(std::size_t{3} << 20, 5);
+    put_local(src, "big.bin", content);
+    Server server;
+    server.put("/up/other.bin", std::string(std::size_t{3} << 20, 'o'));
+    server.fake.quota_bytes = std::uint64_t{5} << 20;
+    server.fake.statvfs = true;
+    const LogOn logged(d.path);
+    std::atomic<int> asked{0};
+    server.fake.on_statvfs = [&](const std::string&) {
+        ++asked;
+        std::scoped_lock lock(server.fake.store.mutex);
+        drop_file(server.fake.store, "/up/other.bin");
+    };
+    Up up(server, src);
+    up.job.retries = 0;
+    up.walk();
+    up.run();
+    const auto& big = up.file("big.bin");
+    REQUIRE_MESSAGE(big.status == folder::State::done, big.error);
+    CHECK(asked >= 1); // refused at the quota indeed
+    CHECK(server.file("/up/src/big.bin") == content);
+    CHECK(server.temps().empty());
+    CHECK_FALSE(upload::saved_progress(up.records, "Fake", "/up/src/big.bin"));
+    const auto lines = logged.lines_with("\tupload\ttried again\t");
+    REQUIRE_FALSE(lines.empty());
+    CHECK(lines.size() <= static_cast<std::size_t>(asked.load()));
+    for (const auto& line : lines) {
+        CHECK(line.ends_with("\tFake\t/up/src/big.bin\tthe server refused a write with room for it: Failure"));
+    }
+}
+
+TEST_CASE("folder uploads: a server that keeps refusing with room free has no more files sent again once a retry was refused so") {
+    // Every WRITE to a temp refused with the bare "Failure" while statvfs shows room, as a user's
+    // used-up quota does. One connection takes 32 files at a time; a slot frees only when its file
+    // has ended, which takes its retry refused again: by then no later file is sent again.
+    Dir d("no-use");
+    const fs::path src = d.path / "src";
+    constexpr int files = 40;
+    for (int i = 0; i < files; ++i) put_local(src, std::format("f{:02}.bin", i), content_of(1024, static_cast<std::size_t>(i)));
+    Server server;
+    server.fake.statvfs = true;
+    const LogOn logged(d.path);
+    std::atomic<int> creates{0};
+    server.fake.on_open = [&](test::FakeFiles&, const std::string& path) {
+        if (path.starts_with("/up/src/.f")) ++creates;
+    };
+    server.fake.refuse_write = [](const std::string& path) -> std::optional<sftp::Code> {
+        if (path.starts_with("/up/src/.f")) return sftp::Code::failure;
+        return std::nullopt;
+    };
+    Up up(server, src, "/up/src", 1, 1);
+    up.walk();
+    up.run();
+    for (int i = 0; i < files; ++i) {
+        const auto& f = up.file(std::format("f{:02}.bin", i));
+        CHECK(f.status == folder::State::failed);
+        CHECK(f.error == "Failure");
+    }
+    const auto lines = logged.lines_with("\tupload\ttried again\t");
+    CHECK_FALSE(lines.empty());
+    CHECK(lines.size() <= 32);
+    CHECK(creates == files + static_cast<int>(lines.size()));
+    CHECK(server.temps().empty());
+    CHECK(up.tree.temps.empty());
 }
 
 TEST_CASE("folder uploads: a stop keeps what was sent and every temp it left is known; the next run finishes") {

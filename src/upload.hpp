@@ -126,12 +126,17 @@ struct Caps {
 // `kept_temp`: place's "the old X was removed, but the new file couldn't take its name": the temp
 // holds the only copy now, and stays. Without `uploading` (a rename, delete or copy on the server,
 // SERVER-OPS.md), a read-only server is only "<Server> is read-only for this account".
+// `room`: the server's bare "Failure" though statvfs then found `needed` bytes free: room something
+// else held when it refused (another upload's temp, a bigger file being replaced) and freed by the
+// time statvfs answered. A refused WRITE of that kind is tried once more (run); without statvfs,
+// or when the server's words say "denied", it is never set.
 struct Refusal {
     enum class Scope { file, folder, server };
     std::string why;
     bool fatal = false;
     Scope scope = Scope::file;
     bool kept_temp = false;
+    bool room = false;
 };
 [[nodiscard]] Refusal refusal(sftp::Client& client, const Caps& caps, std::string_view server, std::string_view dir,
                               std::string_view raw_dir, const sftp::Status& status, std::uint64_t needed,
@@ -261,7 +266,9 @@ struct Result {
 
 // Uploads `u.local` to `u.remote_path` on `u.pool`'s server, going on from a partial upload's
 // record. Stopping keeps the temp file and the record (Outcome::stopped); a failure too, so a
-// retry goes on. A file that changes while it is sent starts over once, then fails.
+// retry goes on. A file that changes while it is sent starts over once, then fails. A WRITE
+// refused with room free (Refusal::room) goes on from what the server took, at once, once in
+// the upload; refused so again, it is counted as any refusal (u.retries, then the server's words).
 [[nodiscard]] Result run(const Upload& u, fetch::Connections& connections,
                          const std::function<void(const fetch::Progress&)>& on_progress, std::stop_token stop);
 

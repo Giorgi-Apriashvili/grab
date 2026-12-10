@@ -93,6 +93,9 @@ struct FakePool {
     // wait); each file a REMOVE took away, the lock held (it may only signal).
     std::function<void(const std::string&)> on_statvfs;
     std::function<void(const std::string&)> on_remove;
+    // Every session's WRITEs' files, the store's lock held: a code to refuse one with (FakeServer).
+    std::function<std::optional<sftp::Code>(const std::string&)> refuse_write;
+    std::string refuse_write_says; // its words instead of OpenSSH's
     bool readdir_follows_links = false;          // READDIR lists a link as what it leads to
     bool readdir_no_types = false;               // READDIR lists names without a type
     std::string home;                            // the login folder relative paths are below
@@ -164,6 +167,8 @@ struct FakePool {
             if (f.on_copy) server.on_copy = [&f](std::uint64_t length) { f.on_copy(length); };
             if (f.on_statvfs) server.on_statvfs = [&f](const std::string& path) { f.on_statvfs(path); };
             if (f.on_remove) server.on_remove = [&f](const std::string& path) { f.on_remove(path); };
+            if (f.refuse_write) server.refuse_write = [&f](const std::string& path) { return f.refuse_write(path); };
+            server.refuse_write_says = f.refuse_write_says;
             if (f.break_at) server.break_at = [&f](const std::string& path) { return f.break_at(path); };
             if (f.on_open && f.writable) server.on_open = [&f](const std::string& path) { f.on_open(f.store, path); };
             if (f.reads_wait_for_logins > 0) {

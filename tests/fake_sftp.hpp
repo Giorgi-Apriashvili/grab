@@ -227,6 +227,10 @@ public:
     // lock is taken, so it may wait for another session's step.
     std::function<void(const std::string&)> on_statvfs;
     std::function<void(const std::string&)> on_remove;          // told each file a REMOVE took away (the store's lock held: signal only)
+    // Told each WRITE's file (its path as opened; the store's lock held) before it is done: a code
+    // to refuse it with instead, in OpenSSH's words ("Permission denied", "Failure"), or none.
+    std::function<std::optional<sftp::Code>(const std::string&)> refuse_write;
+    std::string refuse_write_says; // refuse_write's words instead of OpenSSH's (a server's own)
     std::size_t most_waiting = 0;                               // most requests answered in one batch
     std::uint64_t most_read_bytes = 0;                          // most bytes of DATA answered in one batch
 
@@ -729,6 +733,12 @@ private:
                 refuse(id);
                 write_of_.back() = len;
                 return;
+            }
+            if (refuse_write) {
+                if (const auto code = refuse_write(h->second.path)) {
+                    if (!refuse_write_says.empty()) return answer(static_cast<std::uint32_t>(*code), refuse_write_says);
+                    return answer(static_cast<std::uint32_t>(*code), *code == sftp::Code::permission_denied ? "Permission denied" : "Failure");
+                }
             }
             // Into the file's bytes, also once its name is gone (an inode).
             std::string& content = *h->second.content;

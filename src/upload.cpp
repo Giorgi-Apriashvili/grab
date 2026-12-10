@@ -3,6 +3,7 @@
 #include "existing.hpp"
 #include "fetch.hpp"
 #include "json.hpp"
+#include "log.hpp"
 #include "rclone_encoding.hpp"
 #include "sftp.hpp"
 #include "speed.hpp"
@@ -306,30 +307,40 @@ Refusal refusal(sftp::Client& client, const Caps& caps, std::string_view server,
                                  : std::format("{} is read-only for this account", server),
                 .fatal = true,
                 .scope = Refusal::Scope::server,
-                .kept_temp = false};
+                .kept_temp = false,
+                .room = false};
     }
     if (status.code == sftp::Code::permission_denied ||
         (!fs && status.code == sftp::Code::failure && said.find("denied") != std::string::npos)) {
         return {.why = std::format("{} doesn't let this account write in {}", server, where),
                 .fatal = true,
                 .scope = Refusal::Scope::folder,
-                .kept_temp = false};
+                .kept_temp = false,
+                .room = false};
     }
     if (status.code == sftp::Code::failure && fs && fs->free_bytes() < needed) {
         return {.why = std::format("{}:{} is full: {} free, {} needed", server, where, util::format_size(fs->free_bytes()),
                                    util::format_size(needed)),
                 .fatal = true,
                 .scope = Refusal::Scope::server,
-                .kept_temp = false};
+                .kept_temp = false,
+                .room = false};
     }
     if (status.code == sftp::Code::bad_message) {
-        return {.why = "the name is too long for the server", .fatal = true, .scope = Refusal::Scope::file, .kept_temp = false};
+        return {.why = "the name is too long for the server",
+                .fatal = true,
+                .scope = Refusal::Scope::file,
+                .kept_temp = false,
+                .room = false};
     }
     const bool fatal = status.code == sftp::Code::no_such_file || status.code == sftp::Code::op_unsupported;
+    // A "Failure" past the checks above had statvfs's answer: the room `needed` is free, not read-only;
+    // one whose words say "denied" is a refusal of access all the same, not tried again.
     return {.why = sftp::describe(status),
             .fatal = fatal,
             .scope = status.code == sftp::Code::no_such_file ? Refusal::Scope::folder : Refusal::Scope::file,
-            .kept_temp = false};
+            .kept_temp = false,
+            .room = status.code == sftp::Code::failure && fs.has_value() && said.find("denied") == std::string::npos};
 }
 
 std::expected<Probe, std::string> probe(ssh::Pool& pool, std::string_view server, std::string_view dir,
@@ -605,7 +616,8 @@ std::expected<Placement, Refusal> place(sftp::Client& c, const Caps& caps, const
     const std::string raw_dir = rclone_enc::raw_path(dir);
     const std::string raw_temp = rclone_enc::raw_path(r.temp);
     auto fatal = [](std::string why, bool kept_temp = false) {
-        return std::unexpected(Refusal{.why = std::move(why), .fatal = true, .scope = Refusal::Scope::file, .kept_temp = kept_temp});
+        return std::unexpected(
+            Refusal{.why = std::move(why), .fatal = true, .scope = Refusal::Scope::file, .kept_temp = kept_temp, .room = false});
     };
     std::string target = r.target;
     for (int tries = 0; tries < 8; ++tries) {
@@ -631,7 +643,11 @@ std::expected<Placement, Refusal> place(sftp::Client& c, const Caps& caps, const
             if (r.on_command) r.on_command({"sftp", "rm", r.temp});
             if (auto removed = sftp::remove(c, raw_temp); !removed && removed.error().code != sftp::Code::no_such_file) {
                 return std::unexpected(
-                    Refusal{.why = sftp::describe(removed.error()), .fatal = false, .scope = Refusal::Scope::file, .kept_temp = false});
+                    Refusal{.why = sftp::describe(removed.error()),
+                            .fatal = false,
+                            .scope = Refusal::Scope::file,
+                            .kept_temp = false,
+                            .room = false});
             }
             return Placement{.outcome = Outcome::skipped, .placed = {}, .clash = clash, .note = d.note};
         }
@@ -668,8 +684,11 @@ std::expected<Placement, Refusal> place(sftp::Client& c, const Caps& caps, const
         }
         return Placement{.outcome = Outcome::done, .placed = target, .clash = {}, .note = {}};
     }
-    return std::unexpected(Refusal{
-        .why = "the name kept being taken on the server meanwhile", .fatal = false, .scope = Refusal::Scope::file, .kept_temp = false});
+    return std::unexpected(Refusal{.why = "the name kept being taken on the server meanwhile",
+                                   .fatal = false,
+                                   .scope = Refusal::Scope::file,
+                                   .kept_temp = false,
+                                   .room = false});
 }
 
 namespace {
@@ -700,8 +719,14 @@ struct Job {
 // connection of the pool writing its range with up to write_depth WRITEs and max_unacked bytes in
 // flight (Play's depth while it is urgent), its done bytes those the server acknowledged in a row
 // from its start. The record is saved every 3 s and at the end.
+// A WRITE refused with the server's bare "Failure" though statvfs then found the room the file
+// still needed (Refusal::room: something else held it a moment) is tried again at once, its range
+// going on from what the server acknowledged, not counted in u.retries' tries: once in the upload
+// (`tried_again`, the caller's, kept across a start over). Another such refusal on a range sent
+// since is counted as any refusal (u.retries' tries with their waits, then the server's words);
+// a range whose try began before the retry was taken goes on once too, the log saying so as well.
 Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch::Progress&)>& on_progress,
-              const std::stop_token& stop) {
+              const std::stop_token& stop, bool& tried_again) {
     const Upload& u = job.u;
     fetch::Connections& connections = job.connections;
     fetch::State& state = rec.state;
@@ -780,6 +805,8 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
         std::optional<budget::Failure> failure;
         std::string error;
         bool connection = false;    // the error was its connection's: a login that didn't get through, a link that broke
+        bool room = false;          // a WRITE refused with room free (Refusal::room)
+        bool after_retry = false;   // begun after the upload's one retry for such a refusal was taken
     };
     // Range `i` acknowledged up to the file offset `to`. False: stop sending, the range is done
     // (a split may have shortened it meanwhile).
@@ -1011,6 +1038,7 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
                 const Refusal no = refusal(c, job.caps, u.server, job.dir, job.raw_dir, *write_failed, still_needed());
                 a.failure = no.fatal ? budget::Failure::fatal : budget::Failure::other;
                 a.error = no.why;
+                a.room = no.room;
             }
             // A handle that won't close leaves nothing that matters here: the bytes were acknowledged.
             [[maybe_unused]] auto closed = sftp::close_file(c, *handle);
@@ -1070,6 +1098,7 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
             std::size_t i = 0;
             std::uint64_t offset = 0;
             std::uint64_t count = 0;
+            bool after_retry = false;
             {
                 std::unique_lock lock(m);
                 std::optional<Clock::time_point> retry_at;
@@ -1088,8 +1117,10 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
                 busy[i] = 1;
                 offset = state.ranges[i].start + state.ranges[i].done;
                 count = state.ranges[i].remaining();
+                after_retry = tried_again;
             }
             Attempt a;
+            a.after_retry = after_retry;
             if (u.on_command) {
                 u.on_command({"sftp", "write", job.temp, "--offset", std::to_string(offset), "--count", std::to_string(count)});
             }
@@ -1120,7 +1151,7 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
             if (!a.yielded) connections.release(u.server, u.id);
             if (!a.gave_way) --holding;
 
-            std::lock_guard lock(m);
+            std::unique_lock lock(m);
             busy[i] = 0;
             sent_to[i] = 0;
             wake.notify_all();
@@ -1140,6 +1171,17 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
                 return;
             }
             if (state.ranges[i].remaining() == 0) continue;
+            // A refusal with room free: the range goes on at once (not_before as it was), the upload's
+            // one retry, taken now; a range whose try began before it was taken goes on once too
+            // (at most one a stream). Refused so again on a range sent since: counted below, as any
+            // refusal (u.retries' tries, their waits).
+            if (a.room && (!tried_again || !a.after_retry)) {
+                tried_again = true;
+                lock.unlock();
+                log::write("upload", {"tried again", u.server, u.remote_path,
+                                      "the server refused a write with room for it: " + a.error});
+                continue;
+            }
             if (refused) {
                 const auto now = Clock::now();
                 if (fetch::refused_too_long(*u.pool, refused_since)) {
@@ -1275,6 +1317,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
 
     Result result;
     std::string note;
+    bool tried_again = false; // a WRITE refused with room free was tried again (send_all): once in the upload
     auto stopped = [&] {
         Result r;
         r.outcome = Outcome::stopped;
@@ -1445,7 +1488,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
             return r;
         };
 
-        const Sent sent = send_all(job, rec, on_progress, stop);
+        const Sent sent = send_all(job, rec, on_progress, stop, tried_again);
         if (stop.stop_requested()) return ended(Outcome::stopped, {});
         // Started over once when the local file changed, or the server lost the temp or its bytes.
         bool changed = sent.changed;

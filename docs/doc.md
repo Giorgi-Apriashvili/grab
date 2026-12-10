@@ -3132,7 +3132,14 @@ the same rules.
   again (".grab-probe-0a1b2c"). A server that won't take files says so plainly: "Box.Guest is
   read-only for this account: nothing can be uploaded to software", "Main doesn't let this
   account write in /srv", or, when it runs out of room, "Main:/srv is full: 1.2 GiB free, 3.2
-  GiB needed".
+  GiB needed". A write the server refuses with its bare "Failure" though it has the room (another
+  upload or program held it for a moment) is tried once more, at once. Refused again with the
+  disk full, the file fails with the full disk's words; with room again, a small file in a folder
+  fails with the server's own words (and the folder's later files get no such retry: a used-up
+  quota looks like this, room on the disk but none for the account), and a bigger one, or a file
+  on its own, is tried again as after any failed write ("Tries again before failing"), then fails
+  with them. A server without
+  OpenSSH's statvfs, which tells grab what is free, gets no such retry.
 - **Verify** (Settings → Transfers, Checksums, or `--verify`) covers uploads: the server's MD5 of its copy
   against yours. A copy that differs fails the upload, "the server's copy differs (MD5)", and is
   sent again over that copy with Retry in the window. The command lists such files with the
@@ -3507,7 +3514,8 @@ write it, into the same file.
   ended, with the error, Verify's result and "to be tried again
   by itself" where there is one: in the window done, failed, paused, cancelled or skipped; from
   the command done, failed, stopped, skipped or quit (an upload: done, skipped, stopped or
-  failed), with the seconds); the queue's end (`queue` lines: the choice, the countdown and how
+  failed), with the seconds; and "tried again" for an uploaded file whose write the server
+  refused with room free, with its words); the queue's end (`queue` lines: the choice, the countdown and how
   long, a stop, Cancel, a drop and why, the act and when it was chosen; for the command the run's
   exit code with its `--then`) and what grab asked of Windows (`power` lines: keep awake on and off,
   an act, waking up, why one wasn't done); servers added (with how they log in: password, ssh-agent,

@@ -161,7 +161,9 @@ void answer_again(Tree& tree, const Tree& fresh);
 // first (look, apply) when that wasn't done. Files still running at a stop are queued again; their
 // temps on the server are kept (Tree::temps) and removed at the next run. A refusal that holds for
 // the whole server (read-only, full) fails every queued file with it, one for a folder (no write
-// access) the queued files that go there. At the end, unless stopped, the partial uploads of big
+// access) the queued files that go there. A small file whose WRITE is refused with room free
+// (Refusal::room) is sent once more from the start under a new temp, once in the run; a big file
+// goes on as upload::run does. At the end, unless stopped, the partial uploads of big
 // files skipped meanwhile go (upload::discard).
 void run(const FolderJob& job, Tree& tree, std::mutex& m, std::stop_token stop);
 
