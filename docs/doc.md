@@ -517,7 +517,8 @@ them.
   [Changing files on the server](#changing-files-on-the-server).
 - **When the queue ends:** **Then:** in the Downloads head (or the tray icon's menu) closes grab, or
   puts the PC to sleep, hibernates it or shuts it down once nothing is left to do, after a
-  60-second countdown you can cancel; once, then back to Do nothing. All of it is in
+  countdown you can cancel (60 seconds, or as long as Settings → Transfers says); once, then back
+  to Do nothing. All of it is in
   [When the queue ends](#when-the-queue-ends).
 - **Right-click menus:**
   - **On a row:** Open (folders), Pin to Quick access or Unpin from Quick access (one folder),
@@ -1733,24 +1734,26 @@ The `grab` command has the same as `--then` (see [Usage](#usage)).
   files paused or skipped never start it: someone is at the PC then. The choice stays set for the
   next end. A choice made while nothing runs waits for a real end. A run with failures still acts:
   the countdown says how many failed.
-- **The countdown,** 60 seconds, shows over everything in the window, an open dialog too, and
-  brings the window out of the tray or up from the taskbar without taking the focus (its taskbar
-  button flashes):
+- **The countdown,** 60 seconds unless **Countdown before grab acts** in Settings → Transfers says
+  otherwise (10 seconds to an hour; see [Settings](#settings)), shows over everything in the window,
+  an open dialog too, and brings the window out of the tray or up from the taskbar without taking
+  the focus (its taskbar button flashes):
   - "The queue is done", what it came to ("12 downloaded, 2 uploaded, 1 failed."), the notes ("1
     download waits for your answer.", "Play is still streaming.") and "The PC goes to sleep in
-    0:47." ("grab closes in", "The PC hibernates in", "The PC shuts down in");
+    0:47." ("grab closes in", "The PC hibernates in", "The PC shuts down in"; an hour is "1:00:00");
   - **Sleep now** (Close now, Hibernate now, Shut down now) and **Cancel**, which has the focus; Esc
     is Cancel. Nobody answering, it goes ahead at 0;
-  - the tray tip says "grab: going to sleep in 45 s", and the tray menu has Cancel sleep and Sleep
-    now first; when the window isn't in front, a notification says "grab: the PC goes to sleep in 60
-    s".
+  - the tray tip says "grab: going to sleep in 0:45", and the tray menu has Cancel sleep and Sleep
+    now first; when the window isn't in front, a notification says "grab: the PC goes to sleep in
+    1:00".
 - **What stops or drops it:**
   - the queue busy again (a download added, a Resume, a Retry, another grab busy) stops the
     countdown and keeps the choice: the next end counts down again;
   - the PC sleeping meanwhile (someone put it to sleep, or it slept by itself), or grab's once-a-
     second step coming more than 10 seconds after the one before (the clock set forward or back),
     drops the choice, with or without a countdown, back to Do nothing: it never acts late, when the
-    PC wakes;
+    PC wakes. Windows' own sleep for being idle isn't held off during a countdown, so one longer
+    than Windows' idle time can end that way;
   - Windows ending the session (someone signing out, a restart someone started, an installer)
     drops it too, and grab saves and quits as always.
 - **The actions:**
@@ -1805,9 +1808,10 @@ the window is open (Servers at first).
   moment once grab has written the change; a change it couldn't write says "Not saved:" and why,
   in red. For a grab.conf key (Connection's times and tries, the replacement character, Logging)
   the old value comes back; the window's own settings (Appearance, Checksums, Files at once,
-  Sleep, Uploads, the speed schedule, the update check, folders listed from the server, the date
-  and size formats, trying again by itself) keep the new value until grab closes. **Default**, beside a number you set, goes back to grab's
-  own (for a grab.conf key, its line is removed). Only the server form has a Save and Cancel.
+  Sleep, the countdown when the queue ends, Uploads, the speed schedule, the update check, folders
+  listed from the server, the date and size formats, trying again by itself) keep the new value
+  until grab closes. **Default**, beside a number you set, goes back to grab's own (for a grab.conf
+  key, its line is removed). Only the server form has a Save and Cancel.
 - **Find a setting**, the box above the list (Ctrl+F in Settings), lists up to 10 settings as you
   type: those whose name or category match first, then those whose hint or other words for them
   do (timeout, SSL, cipher, retry, reconnect, KiB, proxy, jump host, destination, theme, log,
@@ -1925,8 +1929,18 @@ server's own value (Servers, Edit), then these, then grab's own.
   under [GUI](#gui)).
 - **Sleep:** **Keep the PC awake while grab downloads or uploads** (on by default; see
   [When the queue ends](#when-the-queue-ends)); Find a setting finds it as "Keep the PC awake"
-  ("sleep", "awake", "standby"...). What happens when the queue ends isn't a setting: it is chosen
-  each time.
+  ("sleep", "awake", "standby"...). Which action grab takes when the queue ends isn't a setting: it
+  is chosen each time (only the countdown's length is, below).
+- **When the queue ends:** **Countdown before grab acts [ 60 ] seconds**: how long the countdown
+  before Close grab, Sleep, Hibernate or Shut down lasts, the same for all four, from 10 to 3600
+  seconds (an hour). It is saved when you press Enter or leave the box; a number outside that range
+  (or not a whole number) says "Type a whole number of seconds from 10 to 3600 (an hour)." under the
+  box and the old one stays, and Esc puts the old one back. The next countdown takes it at once; one
+  already going keeps its length. The `grab` command's `--then` waits as long. Windows' own sleep
+  for being idle isn't held off during a countdown: if it puts the PC to sleep before the countdown
+  ends, grab does nothing when the PC wakes. Find a setting finds it as "Countdown before grab
+  acts" ("countdown", "wait", "delay", "timer", "shut down"...).
+  gui.json keeps it as `"queueEndCountdown"` (seconds) when it isn't 60; an older grab ignores it.
 - **Uploads:** When a file is already on the server: Ask, Replace, Replace if different, Replace if
   newer, Skip or Keep both (see [Uploading](#uploading)).
 - **Names Windows can't use** says what grab does with them: look-alikes (a:b is saved as a：b and
@@ -2894,9 +2908,10 @@ grab config [-c PATH]
       --timeout TIME   the longest wait for the server once connected (1s to 24h), over its
                        io_timeout
       --then WHAT      sleep, hibernate or shutdown: what the PC does once the downloads (or
-                       uploads) are over, after a 60 s countdown that Ctrl+C cancels. It
-                       waits while grab's window is busy, and goes ahead after a failure
-                       too; never after -n, Ctrl+C or a quit at a question
+                       uploads) are over, after a countdown that Ctrl+C cancels (the length
+                       set in grab's window, 60 s at first). It waits while grab's window is
+                       busy, and goes ahead after a failure too; never after -n, Ctrl+C or a
+                       quit at a question
   -n, --dry-run        resolve the target and show what would be fetched; transfers nothing
                        and creates no folders (grab upload: what would go where, and what is
                        there already; nothing is written on the server or here)
@@ -3033,11 +3048,12 @@ grab config [-c PATH]
   the PC awake is on (the default), and lets grab's window know it is busy, so the window's queue
   end waits for it; neither while it waits for your answer.
 - `--then sleep`, `hibernate` or `shutdown` puts the PC to sleep, hibernates it or shuts it down
-  once the run's downloads (or `grab upload`'s uploads) are over, after a 60-second countdown:
-  `grab: going to sleep in 60 s; Ctrl+C cancels` (`going to hibernate`, `shutting down`), its
-  seconds counting down in place, then `going to sleep now`. Ctrl+C cancels
-  it (`cancelled: the PC stays on`); nobody answering, it goes ahead. The run's exit code stays the
-  command's.
+  once the run's downloads (or `grab upload`'s uploads) are over, after a countdown as long as the
+  window's **Countdown before grab acts** (Settings → Transfers; 60 seconds at first), read from
+  gui.json as each countdown starts, after any wait for grab's window: `grab: going to sleep in
+  1:00; Ctrl+C cancels` (`going to hibernate`, `shutting down`; an hour is `1:00:00`), the time
+  left counting down in place, then `going to sleep now`. Ctrl+C cancels it (`cancelled: the PC
+  stays on`); nobody answering, it goes ahead. The run's exit code stays the command's.
   - It acts only after a run that got to its transfers, failures included: never after `-n`,
     Ctrl+C or a quit at a question, a usage or configuration error, nothing found, a pick list
     left with `q`, or a run stopped before fetching (not enough space, files already there with no
@@ -3284,9 +3300,10 @@ grab upload LOCAL... [-r SERVER] REMOTE_DIR [options]
   connection budget and `limits.json`. A run and the window never upload a big file to the same
   place at once: the second says "Main:/srv/x is being uploaded already, by another grab".
 - `--then sleep|hibernate|shutdown` works as for downloads (see [Usage](#usage)): after the last
-  item, a 60-second countdown that Ctrl+C cancels; never after `-n`, Ctrl+C or `q` at the
-  question. While it uploads, the run keeps the PC from sleeping for being idle (the window's Keep
-  the PC awake) and lets grab's window know it is busy, but not while it waits for your answer.
+  item, a countdown as long as the window's (60 seconds at first) that Ctrl+C cancels; never after
+  `-n`, Ctrl+C or `q` at the question. While it uploads, the run keeps the PC from sleeping for
+  being idle (the window's Keep the PC awake) and lets grab's window know it is busy, but not while
+  it waits for your answer.
 
 ```powershell
 grab upload E:\Photos\holiday -r Main /srv/photos     # a folder: Main:/srv/photos/holiday

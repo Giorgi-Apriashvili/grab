@@ -38,7 +38,9 @@ nothing as in Explorer (the keyboard's place kept; the keys, menus, Download and
 with nothing picked; Enter and Space by the picks; Back bringing nothing picked back; Ctrl, Shift,
 the other buttons, the scroll bar and the header leaving the selection alone), the queue's end (the
 Downloads head's "Then:" choice and its menu, greyed choices with the host's reason, the icon in a
-narrow head, the countdown over an open dialog with its keys, init's countdown, Keep the PC awake),
+narrow head, the countdown over an open dialog with its keys, init's countdown, Keep the PC awake,
+Settings → Transfers' Countdown before grab acts: a number saved on Enter or leaving its box, 10 to
+3600 s, refusals, Esc, the host's answer, init's value, the countdown's words at 10 s and an hour, Find),
 When done per download (the rows' When done submenu for one row and several: its checks for all,
 some or none, one setAfter per change, Move to… through the folder picker, Don't move, its keys and
 pointer; the row's tooltip line; a Move's words, bar, buttons and message rows on a finished download;
@@ -127,8 +129,9 @@ pointer on the list while it goes on above the window and ends with the release 
 overlay in the whole pass), reads Browse's list from the accessibility tree Edge builds
 (`Accessibility.getPartialAXTree`, `Accessibility.queryAXTree`: the grid, its selected rows, the
 live region's words, an empty folder's description), checks the footer at 744 px with picks hidden
-(`Emulation.setDeviceMetricsOverride`: Download and its count inside), and counts those lines with
-test.js's. It
+(`Emulation.setDeviceMetricsOverride`: Download and its count inside), then Settings → Transfers'
+countdown box (test.js's `cdTest`: a real click in it, Ctrl+A and the digits as keys, Enter, a real
+click beside it, Esc, Find a setting typed and Enter), and counts those lines with test.js's. It
 closes that Edge and prints the failures, the `INFO` lines and one summary line. Nothing is built.
 
 ## Run

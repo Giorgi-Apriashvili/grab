@@ -537,9 +537,12 @@ private:
 // --then (AFTER-DOWNLOAD.md 3.17), after the run that ended with `code` as `ended` says (`dry_run`:
 // -n itself): cli_then::after decides; -n says what would follow; a run that got to its transfers and
 // wasn't stopped or quit, and the PC didn't sleep during it, waits for another grab, counts down on
-// stderr (Ctrl+C cancels it) and acts. Only this calls the act (src/power_act.hpp), which a debug
-// build or GRAB_NO_POWER never lets reach the PC. The run's exit code stays the command's.
-int then_after(queue_end::Action a, int code, const cli_then::RunEnd& ended, bool dry_run) {
+// stderr (Ctrl+C cancels it) and acts. The countdown is as long as the window's Settings → Transfers
+// says: `gui_json`, the configuration's gui.json (whose Keep the PC awake the run followed), read
+// again as each countdown starts (after any wait for grab's window).
+// Only this calls the act (src/power_act.hpp), which a debug build or GRAB_NO_POWER never lets reach
+// the PC. The run's exit code stays the command's.
+int then_after(queue_end::Action a, int code, const cli_then::RunEnd& ended, bool dry_run, const std::filesystem::path& gui_json) {
     switch (cli_then::after(ended, dry_run)) {
     case cli_then::After::nothing: return code;
     case cli_then::After::dry_run_line: std::println(stderr, "grab: {}", cli_then::dry_run_words(a)); return code;
@@ -556,11 +559,15 @@ int then_after(queue_end::Action a, int code, const cli_then::RunEnd& ended, boo
     std::mutex m;
     std::condition_variable_any woken;
     const power::BusyMark mark; // asks only: this run holds none any more
-    std::chrono::seconds length = queue_end::countdown_default;
+    // Read as each countdown starts, after any wait for the window.
+    const auto length = [&gui_json] {
+        std::chrono::seconds setting = cli_then::countdown_setting(gui_json);
 #ifndef NDEBUG
-    // Live checks: a shorter countdown (AFTER-DOWNLOAD.md 3.18); release builds have none.
-    length = cli_then::countdown_length(util::getenv_utf8("GRAB_TEST_COUNTDOWN"));
+        // Live checks: a shorter countdown over the setting (AFTER-DOWNLOAD.md 3.18); release builds have none.
+        setting = cli_then::countdown_length(setting, util::getenv_utf8("GRAB_TEST_COUNTDOWN"));
 #endif
+        return setting;
+    };
     const cli_then::World world{
         .now = [] { return queue_end::Clock::now(); },
         .pause =
@@ -670,7 +677,8 @@ int main(int argc, char** argv) {
     jump::stop_all();
     if (opts.then && !refused) {
         if (watch) ended.slept = watch->slept();
-        code = then_after(*opts.then, code, ended, opts.dry_run); // -n never acts, whatever the run said
+        // -n never acts, whatever the run said.
+        code = then_after(*opts.then, code, ended, opts.dry_run, state_dir(cfg_path) / "gui.json");
     }
     log::write("stop", {std::format("exit code {}", code)});
     return code;

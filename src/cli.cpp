@@ -126,9 +126,10 @@ Options:
       --timeout TIME   the longest wait for the server once connected (1s to 24h), over its
                        io_timeout
       --then WHAT      sleep, hibernate or shutdown: what the PC does once the downloads (or
-                       uploads) are over, after a 60 s countdown that Ctrl+C cancels. It
-                       waits while grab's window is busy, and goes ahead after a failure
-                       too; never after -n, Ctrl+C or a quit at a question
+                       uploads) are over, after a countdown that Ctrl+C cancels (the length
+                       set in grab's window, 60 s at first). It waits while grab's window is
+                       busy, and goes ahead after a failure too; never after -n, Ctrl+C or a
+                       quit at a question
   -n, --dry-run        resolve the target and show what would be fetched, transfer nothing
                        (grab upload: what would go where, and what is there already; nothing
                        is written on the server or here)

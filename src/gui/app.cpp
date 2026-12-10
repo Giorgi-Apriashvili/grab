@@ -323,14 +323,17 @@ App::App(Host host, std::filesystem::path config_path, std::filesystem::path sta
         std::size_t n = 0;
         if (std::from_chars(fake->data(), fake->data() + fake->size(), n).ec == std::errc{} && n > 0) add_fake_folder(n);
     }
-    // Live checks of the queue's end: a shorter countdown (AFTER-DOWNLOAD.md 3.18), 1 to 3600 s.
+    // Live checks of the queue's end: a shorter countdown (AFTER-DOWNLOAD.md 3.18), 1 to 3600 s, over
+    // Settings' (below and in set_setting).
     if (const auto s = util::getenv_utf8("GRAB_TEST_COUNTDOWN")) {
         int n = 0;
         if (std::from_chars(s->data(), s->data() + s->size(), n).ec == std::errc{} && n > 0) {
-            queue_end_.length = std::chrono::seconds(std::min(n, 3600));
+            test_countdown_ = std::chrono::seconds(std::min(n, 3600));
         }
     }
 #endif
+    // The countdown's length: Settings → Transfers' (gui.json's queueEndCountdown).
+    queue_end_.length = test_countdown_.value_or(state_.queue_end_countdown);
     // What this PC can do when the queue ends (3.13): asked now, and again at each choice.
     caps_ = power::ask();
     lists_dir_ = file_list::dir_for(config_path_);
@@ -1693,6 +1696,7 @@ void App::send_init() {
     // choice now as the whenDone message has it (Do nothing at every start; a page reloaded during a
     // countdown gets the countdown here too).
     init.set("keepAwake", Value::make_bool(state_.keep_awake));
+    init.set("queueEndCountdown", num(static_cast<double>(state_.queue_end_countdown.count())));
     init.set("power", power_json());
     init.set("whenDone", when_done_json({}));
     init.set("uploadExisting", str(std::string(upload::name(upload_existing_.load()))));
@@ -4038,7 +4042,8 @@ json::Value App::when_done_json(const std::string& error) const {
         Value c = Value::make_object();
         c.set("action", str(std::string(queue_end::name(*w.counting))));
         c.set("left", num(w.seconds));
-        c.set("of", num(static_cast<double>(queue_end_.length.count())));
+        // Its own length: a change in Settings meanwhile is the next countdown's.
+        c.set("of", num(static_cast<double>(queue_end_.countdown->length().count())));
         const auto ends = std::chrono::duration_cast<std::chrono::milliseconds>(queue_end_.countdown->ends.time_since_epoch());
         c.set("endsAt", num(static_cast<double>(ends.count())));
         c.set("downloaded", num(summary_.downloaded));
@@ -4261,6 +4266,20 @@ void App::set_setting(const Value& msg) {
         const auto saved = save_state_said();
         if (host_.busy_changed) host_.busy_changed(busy_);
         return answer(Value::make_bool(state_.keep_awake), saved ? std::string() : saved.error());
+    }
+    if (key == "queueEndCountdown") {
+        // Settings → Transfers → When the queue ends (gui.json, which the grab command's --then reads
+        // too; null: 60 s, the default): the next countdown's length, at once; one going keeps its own.
+        // A debug build's GRAB_TEST_COUNTDOWN stays over it.
+        const auto length = blank ? std::optional(queue_end::countdown_default) : countdown_from_json(*value);
+        if (!length) {
+            const auto held = static_cast<double>(state_.queue_end_countdown.count());
+            return answer(num(held), "a whole number of seconds from 10 to 3600");
+        }
+        state_.queue_end_countdown = *length;
+        queue_end_.length = test_countdown_.value_or(*length);
+        const auto saved = save_state_said();
+        return answer(num(static_cast<double>(length->count())), saved ? std::string() : saved.error());
     }
     if (key == "browseLive") {
         // Settings → Interface's folders (gui.json, the window's only): the page sends `fresh` with

@@ -6,7 +6,8 @@
 //   while a question waits for the user (decision 5: a question at 3 am doesn't hold the end).
 // - --then sleep|hibernate|shutdown: refused before any login when this PC can't (refused); after the
 //   run's last pick, never after -n, Ctrl+C or a quit (goes_on); then it waits while
-//   another grab is busy and counts down 60 s on stderr, Ctrl+C cancelling (count_down). The clock,
+//   another grab is busy and counts down on stderr, as long as the window's Settings → Transfers says
+//   (countdown_setting; 60 s by default), Ctrl+C cancelling (count_down). The clock,
 //   the console and the other grab are passed in (World), so grab_tests hold every rule; main.cpp
 //   makes the real ones and only it calls the act itself (src/power_act.hpp), at the end.
 
@@ -14,6 +15,7 @@
 #include "queue_end.hpp"
 
 #include <chrono>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
@@ -99,9 +101,13 @@ private:
 // The line for After::slept: "the PC slept during the run: grab won't put it to sleep now".
 [[nodiscard]] std::string slept_words(queue_end::Action a);
 
-// GRAB_TEST_COUNTDOWN's countdown (debug builds, 3.18): 1 to 3600 s (more is 3600), else the
-// default 60 s (unset, not a whole number, or 0 and less).
-[[nodiscard]] std::chrono::seconds countdown_length(const std::optional<std::string>& value);
+// The countdown Settings → Transfers sets for the window, which --then follows too: gui.json's
+// queueEndCountdown at `gui_json` (gui_state.hpp, 10 to 3600 s), read as each countdown starts
+// (World::length), and quietly (the run said so when gui.json can't be used); 60 s when it has none or can't be read.
+[[nodiscard]] std::chrono::seconds countdown_setting(const std::filesystem::path& gui_json);
+// The countdown's length: `setting`, or GRAB_TEST_COUNTDOWN's (`test`; debug builds only, 3.18) over
+// it: 1 to 3600 s (more is 3600). One unset, not a whole number, or 0 and less leaves the setting.
+[[nodiscard]] std::chrono::seconds countdown_length(std::chrono::seconds setting, const std::optional<std::string>& test);
 
 // Why `--then a` can't be done on this PC (`caps`), before any login: "--then hibernate: this PC
 // can't hibernate (hibernation is off)"; nullopt when it can. Shut down with someone else signed in
@@ -122,7 +128,9 @@ struct World {
     std::function<void(const std::string&)> live;          // the live line, redrawn (a console only)
     std::function<void(const std::string&)> finish;        // the live line's last words, kept
     std::function<void(const std::vector<std::string>&)> log; // a grab.log "queue" line
-    std::chrono::seconds length = queue_end::countdown_default;
+    // The countdown's length, asked as each countdown starts (once more after "busy again"), so a
+    // change made in the window meanwhile counts.
+    std::function<std::chrono::seconds()> length = [] { return queue_end::countdown_default; };
 };
 
 enum class Ended {
@@ -133,7 +141,7 @@ enum class Ended {
 };
 // After the run that ended with exit code `code`: the code logged first, then the wait while
 // another grab is busy ("grab: waiting for grab's window to finish"), then the countdown, the
-// window's queue_end::step every second: "grab: going to sleep in 60 s; Ctrl+C cancels", the live
+// window's queue_end::step every second: "grab: going to sleep in 1:00; Ctrl+C cancels", the live
 // line counting, and how it ended. Another grab busy again during it stops it, and the next idle
 // moment counts down again from the start. Never late (3.15): a gap in the steps drops it.
 [[nodiscard]] Ended count_down(queue_end::Action a, int code, const World& w);

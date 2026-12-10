@@ -386,9 +386,10 @@ TEST_CASE("--then sleep, hibernate or shutdown: a download run's and grab upload
 TEST_CASE("the help names --then and gives the exit codes") {
     const auto help = usage();
     CHECK(help.contains("      --then WHAT      sleep, hibernate or shutdown: what the PC does once the downloads (or\n"
-                        "                       uploads) are over, after a 60 s countdown that Ctrl+C cancels. It\n"
-                        "                       waits while grab's window is busy, and goes ahead after a failure\n"
-                        "                       too; never after -n, Ctrl+C or a quit at a question\n"));
+                        "                       uploads) are over, after a countdown that Ctrl+C cancels (the length\n"
+                        "                       set in grab's window, 60 s at first). It waits while grab's window is\n"
+                        "                       busy, and goes ahead after a failure too; never after -n, Ctrl+C or a\n"
+                        "                       quit at a question\n"));
     CHECK(help.contains("3 target not found /\npick aborted (upload: a LOCAL or REMOTE_DIR not found, or quit at the question)"));
     CHECK(help.contains("6 download or upload failed (also a\nserver that refuses writing), 130 stopped by Ctrl+C."));
     // Each line fits the 94 columns the help has always kept to.

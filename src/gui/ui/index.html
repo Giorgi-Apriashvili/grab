@@ -522,6 +522,26 @@
             as always.</div>
         </section>
 
+        <!-- gui.json's queueEndCountdown (seconds; 60 when absent), which the next countdown and the grab
+             command's --then follow. Saved on Enter or when the box is left, as Connection's numbers. -->
+        <section id="queue-end-panel" class="setting">
+          <div class="setting-row">
+            <span class="section-title">When the queue ends</span>
+            <label for="queue-end-countdown">Countdown before grab acts</label>
+            <span class="num-set" id="queue-end-countdown-set">
+              <input id="queue-end-countdown" type="text" inputmode="numeric" class="num"
+                aria-describedby="queue-end-countdown-why queue-end-hint">
+              <span class="unit">seconds</span>
+            </span>
+          </div>
+          <div class="num-why bad" id="queue-end-countdown-why" role="alert" hidden></div>
+          <div class="hint" id="queue-end-hint">With Then: Close grab, Sleep, Hibernate or Shut down chosen (in Downloads
+            or the tray), grab counts down this long when the queue ends, so whoever is there can cancel; the grab
+            command's --then waits as long too. A countdown already going keeps its length. If Windows puts the PC to
+            sleep for being idle before the countdown ends, grab does nothing when it wakes. 10 to 3600 seconds (an
+            hour). Default: 60 s.</div>
+        </section>
+
         <section id="uploads-panel" class="setting">
           <div class="setting-row">
             <span class="section-title">Uploads</span>

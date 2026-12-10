@@ -4087,9 +4087,9 @@ try {
         builtin: { connectTimeout: 30, ioTimeout: 30, retries: 6, maxRetries: 30, proxyConnect: 120 },
         autoRetry: { on: false, times: 3, minutes: 5 } } });
     openSettings(false, 'transfers');
-    check('transfers: Sleep after Checksums; Names and Disk space after Uploads; Save-to rules after them, before the schedule',
+    check('transfers: Sleep and When the queue ends after Checksums; Names and Disk space after Uploads; Save-to rules after them, before the schedule',
       [[...$('#page-transfers').querySelectorAll(':scope > section.setting')].map((s) => s.id), $('#page-transfers').hidden],
-      [['parallel-panel', 'downloads-panel', 'keep-awake-panel', 'uploads-panel', 'names-panel', 'space-panel', 'saveto-panel', 'schedule-panel'], false]);
+      [['parallel-panel', 'downloads-panel', 'keep-awake-panel', 'queue-end-panel', 'uploads-panel', 'names-panel', 'space-panel', 'saveto-panel', 'schedule-panel'], false]);
     check('transfers: grab\'s look-alikes by default: the box blank, no Default, a:b as a：b; the mapping explained with examples',
       [$('#name-replace').value, $('#name-replace-default').hidden, $('#name-replace-example').textContent,
         ['a:b is saved as a：b', 'what? as what？', 'a symbol such as ␉', 'ends in ． or ␠', 'CON becomes CON_'].map((w) => flat('#names-mapping').includes(w))],
@@ -11479,7 +11479,7 @@ try {
     onInit({ type: 'init', version: '0.0.0', remotes: state.remotes, remote: state.remote, destinations: {}, theme: state.theme,
       connection: { connectTimeout: null, ioTimeout: null, retries: null, nameReplace: null,
         builtin: { connectTimeout: 30, ioTimeout: 30, retries: 6, maxRetries: 30, proxyConnect: 120 },
-        autoRetry: { on: false, times: 3, minutes: 5 } }, keepAwake: false, power,
+        autoRetry: { on: false, times: 3, minutes: 5 } }, keepAwake: false, queueEndCountdown: 90, power,
       whenDone: { action: 'hibernate', power, countdown: countdown({ action: 'hibernate', left: 12 }) } });
     const reloaded = [ov.hidden, $('#wd-going').textContent, $('#when-done-word').textContent, document.activeElement === cancel];
     host('none');
@@ -11523,6 +11523,191 @@ try {
       ['transfers', true]);
     clearTimeout(settings.foundTimer);
     $('#keep-awake-panel').classList.remove('found');
+
+    // Settings → Transfers → When the queue ends → Countdown before grab acts (gui.json's
+    // queueEndCountdown, 10 to 3600 s, 60 at first): a number saved on Enter or leaving its box, as
+    // Connection's (the speed limits' rule): the pending look, why under it, Esc, "Saved" only with
+    // the backend's answer; init's value; the countdown's words at 10 s and an hour; Find.
+    {
+      const cd = $('#queue-end-countdown');
+      const cdPress = (k) => {
+        const ev = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true });
+        cd.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      };
+      const cdType = (text) => {
+        cd.focus();
+        cd.value = text;
+        cd.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      const cdWhy = () => [$('#queue-end-countdown-why').hidden, $('#queue-end-countdown-why').textContent, cd.getAttribute('aria-invalid')];
+      const cdSent = () => sent.filter((m) => m.type === 'setSetting').map((m) => [m.key, m.value]);
+      const pending = () => $('#queue-end-countdown-set').classList.contains('pending');
+      const refusal = 'Type a whole number of seconds from 10 to 3600 (an hour).';
+      // init's value (onInit above: 90) is in the box already.
+      check('countdown setting: its own line after Keep the PC awake, under "When the queue ends": a labelled box with seconds, init\'s value in it',
+        [$('#keep-awake-panel').nextElementSibling === $('#queue-end-panel'), $('#queue-end-panel').classList.contains('setting'),
+          flat('#queue-end-panel .section-title'), flat('#queue-end-panel label'), $('#queue-end-panel label').htmlFor, cd.value,
+          flat('#queue-end-countdown-set .unit'), cd.getAttribute('inputmode'), cd.getAttribute('aria-describedby'), $('#queue-end-panel .num-default')],
+        [true, true, 'When the queue ends', 'Countdown before grab acts', 'queue-end-countdown', '90', 'seconds', 'numeric',
+          'queue-end-countdown-why queue-end-hint', null]);
+      check('countdown setting: the hint: the four actions, --then, a countdown going kept, the range and the default',
+        ['Close grab, Sleep, Hibernate or Shut down', 'the grab command\'s --then waits as long too', 'A countdown already going keeps its length',
+          'If Windows puts the PC to sleep for being idle before the countdown ends, grab does nothing when it wakes.',
+          '10 to 3600 seconds (an hour)', 'Default: 60 s.'].map((w) => flat('#queue-end-hint').includes(w)), [true, true, true, true, true, true]);
+      // Enter sets; "Saved" only with the backend's answer.
+      quiet();
+      sent.length = 0;
+      cdType('12');
+      const typed = [pending(), cdSent()];
+      const entered = cdPress('Enter');
+      const asked = [sent.map((m) => JSON.stringify(m)), status()];
+      onSetting({ type: 'setting', key: 'queueEndCountdown', value: 12, token: conn.token });
+      check('countdown setting: typing edits only (the pending look); Enter sends setSetting queueEndCountdown; "✓ Saved" with the answer',
+        [typed, entered, asked, status(), cd.value, pending(), conn.queueEnd.queueEndCountdown],
+        [[true, []], true, [[JSON.stringify({ type: 'setSetting', key: 'queueEndCountdown', value: 12, token: conn.token })], ''], '✓ Saved', '12', false, 12]);
+      quiet();
+      // Leaving the box sets too; the ends of the range are taken.
+      sent.length = 0;
+      cdType('45');
+      cd.blur();
+      const away = cdSent();
+      onSetting({ type: 'setting', key: 'queueEndCountdown', value: 45, token: conn.token });
+      cdType('10');
+      cdPress('Enter');
+      cdType('3600');
+      cdPress('Enter');
+      cd.blur();
+      check('countdown setting: leaving the box sets it; 10 and 3600 are taken', [away, cdSent(), status()],
+        [[['queueEndCountdown', 45]], [['queueEndCountdown', 45], ['queueEndCountdown', 10], ['queueEndCountdown', 3600]], '✓ Saved']);
+      onSetting({ type: 'setting', key: 'queueEndCountdown', value: 45, token: conn.token });
+      quiet();
+      // A value it can't take: why under the box, nothing sent, the held value back.
+      const refused = ['5', '3601', '0', '-10', '12.5', 'abc', ''].map((text) => {
+        sent.length = 0;
+        cdType(text);
+        const pend = pending();
+        cdPress('Enter');
+        const r = [text, pend, cdWhy(), cdSent().length, cd.value, conn.queueEnd.queueEndCountdown];
+        showNumWhy(connNum('queue-end-countdown'), '');
+        return r;
+      });
+      check('countdown setting: 5, 3601 and the like say why under the box and send nothing; the held value stays',
+        refused, ['5', '3601', '0', '-10', '12.5', 'abc', ''].map((text) => [text, false, [false, refusal, 'true'], 0, '45', 45]));
+      sent.length = 0;
+      cdType('9');
+      cd.blur();
+      const awayRefused = [cdWhy(), cdSent().length, cd.value];
+      showNumWhy(connNum('queue-end-countdown'), '');
+      check('countdown setting: one it can\'t take left by a click elsewhere says why too, and sends nothing', awayRefused, [[false, refusal, 'true'], 0, '45']);
+      // Esc: the held value back, nothing sent, Settings stays open.
+      sent.length = 0;
+      cdType('30');
+      const escaped = cdPress('Escape');
+      const afterEsc = [cd.value, pending(), cdSent().length, settings.open, $('#queue-end-countdown-why').hidden];
+      cd.blur();
+      check('countdown setting: Esc puts the held value back, sends nothing and leaves Settings open; leaving the box then sends nothing',
+        [escaped, afterEsc, cdSent().length], [true, ['45', false, 0, true, true], 0]);
+      // The backend's refusal to write gui.json: Not saved, the value grab holds in the box.
+      cdType('20');
+      cdPress('Enter');
+      onSetting({ type: 'setting', key: 'queueEndCountdown', value: 20, token: conn.token, error: 'C:\\x\\gui.json: Access is denied.' });
+      const notWritten = [cd.value, status()];
+      quiet();
+      // The host refusing the value: the one it holds back in the box.
+      cdType('25');
+      cdPress('Enter');
+      onSetting({ type: 'setting', key: 'queueEndCountdown', value: 20, token: conn.token, error: 'a whole number of seconds from 10 to 3600' });
+      check('countdown setting: not written, or refused by the host: what grab holds in the box, and Not saved',
+        [notWritten, cd.value, conn.queueEnd.queueEndCountdown, status()],
+        [['20', 'Not saved: C:\\x\\gui.json: Access is denied.'], '20', 20, 'Not saved: a whole number of seconds from 10 to 3600']);
+      quiet();
+      cd.blur();
+      // init's value, only a whole number.
+      takeQueueEnd({ queueEndCountdown: '30' });
+      const kept = cd.value;
+      takeQueueEnd({ queueEndCountdown: 3600 });
+      check('countdown setting: init\'s value shows; one that isn\'t a whole number is left out', [kept, cd.value], ['20', '3600']);
+      // The countdown itself at the ends of the range, in the window's time style.
+      const ends = [10, 3600].map((s) => {
+        host('sleep', { countdown: countdown({ left: s, of: s, endsAt: Date.now() + s * 1000 }) });
+        return $('#wd-going').textContent;
+      });
+      host('none');
+      check('countdown setting: the countdown at 10 s and at an hour: "0:10", "1:00:00"', ends,
+        ['The PC goes to sleep in 0:10.', 'The PC goes to sleep in 1:00:00.']);
+      // Find a setting.
+      const found = (text) => findSettings(text).map((s) => s.id);
+      check('countdown setting: Find reaches it by countdown, wait, delay, timer, shut down, sleep, hibernate, close and --then',
+        [found('countdown')[0], ...['wait', 'delay', 'timer', 'shut down', 'sleep', 'hibernate', 'close grab', '--then', 'seconds'].map((w) => found(w).includes('queue-end-panel')),
+          found('sleep')[0], found('countdown').length],
+        ['queue-end-panel', true, true, true, true, true, true, true, true, true, 'keep-awake-panel', 1]);
+      revealSetting('queue-end-panel');
+      check('countdown setting: a match opens Transfers with the focus in the box', [settings.page, document.activeElement === cd], ['transfers', true]);
+      clearTimeout(settings.foundTimer);
+      $('#queue-end-panel').classList.remove('found');
+      cd.blur();
+      takeQueueEnd({ queueEndCountdown: 60 });
+      sent.length = 0;
+    }
+
+    // For run_page_test.ps1's real-input pass: the countdown box with real clicks and keys (Enter, a
+    // click elsewhere, Esc, Find). setup() opens Settings → Transfers with 60 held and says where the
+    // box, a plain place beside it (the page's title) and Find are; read() what the box and the page
+    // show and what was sent since; answer(v) the host's word; verdict() the PASS/FAIL line.
+    window.cdTest = {
+      setup() {
+        const done = $('#test-out');
+        if (done) done.hidden = true;
+        if (!$('#when-done-overlay').hidden) host('none');
+        closeMenu();
+        if (!settings.open) openSettings(false, 'transfers');
+        showSettingsPage('transfers');
+        takeQueueEnd({ queueEndCountdown: 60 });
+        showNumWhy(connNum('queue-end-countdown'), '');
+        $('#queue-end-panel').scrollIntoView({ block: 'center' });
+        sent.length = 0;
+        const mid = (el) => {
+          const r = el.getBoundingClientRect();
+          return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)];
+        };
+        const title = $('#queue-end-panel .section-title');
+        return { box: mid($('#queue-end-countdown')), away: mid(title), find: mid($('#find-setting')) };
+      },
+      read() {
+        const why = $('#queue-end-countdown-why');
+        return JSON.stringify({
+          value: $('#queue-end-countdown').value,
+          why: why.hidden ? '' : why.textContent,
+          sent: sent.filter((m) => m.type === 'setSetting').map((m) => [m.key, m.value]),
+          focus: document.activeElement ? document.activeElement.id : '',
+          open: settings.open,
+          page: settings.page,
+          found: [...$('#find-list').querySelectorAll('.opt')].map((o) => o.textContent),
+        });
+      },
+      answer(v) {
+        onSetting({ type: 'setting', key: 'queueEndCountdown', value: v, token: conn.token });
+        showNumWhy(connNum('queue-end-countdown'), '');
+        sent.length = 0;
+        return true;
+      },
+      // `want`: the fields of read() to compare, as they should be now.
+      verdict(name, want) {
+        const now = JSON.parse(this.read());
+        const got = Object.fromEntries(Object.keys(want).map((k) => [k, now[k]]));
+        const ok = JSON.stringify(got) === JSON.stringify(want);
+        return `${ok ? 'PASS' : 'FAIL'} countdown setting real input: ${name}${ok ? '' : `: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`}`;
+      },
+      end() {
+        clearTimeout(settings.foundTimer);
+        $('#queue-end-panel').classList.remove('found');
+        if (document.activeElement) document.activeElement.blur();
+        if (settings.open) closeSettings();
+        sent.length = 0;
+        return true;
+      },
+    };
     closeSettings();
 
     // The speed limits' boxes take a theme's colours at once (a fade of their own showed the light

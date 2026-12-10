@@ -12,9 +12,11 @@
 //   the choice was made (done, failed, a Move ended), and only when the latest stop was such an end,
 //   not the user's (Pause, Cancel, Clear finished). An end right after a user's
 //   stop doesn't count down; the next end by itself does.
-// - The countdown goes by the clock (60 s; State::length), the wall clock that moves on while the PC
-//   sleeps. The queue busy again (a download added, a Resume, a Retry, another grab) stops it and keeps
-//   the choice: the next end counts down again. Cancel stops it and the choice goes back to Do nothing.
+// - The countdown goes by the clock (State::length: Settings → Transfers' Countdown before grab acts,
+//   10 s to an hour, 60 s by default; one already going keeps its own), the wall clock that moves on
+//   while the PC sleeps. The queue busy again (a download added, a Resume, a Retry, another grab)
+//   stops it and keeps the choice: the next end counts down again. Cancel stops it and the choice
+//   goes back to Do nothing.
 // - It never acts late (3.15): a step more than `gap` after the one before (the PC slept by someone's
 //   hand or by itself, grab stood still, the clock was set forward or back) drops the choice, with or
 //   without a countdown running, back to Do nothing; so does Windows' own notice that the PC is going
@@ -35,6 +37,9 @@ namespace grab::queue_end {
 using Clock = std::chrono::system_clock;
 
 inline constexpr std::chrono::seconds countdown_default{60};
+// The countdown Settings takes (gui.json's queueEndCountdown): 10 s to an hour.
+inline constexpr std::chrono::seconds countdown_least{10};
+inline constexpr std::chrono::seconds countdown_most{3600};
 // The most a step may come after the one before while a choice is armed (the tick is every second).
 inline constexpr std::chrono::seconds gap{10};
 
@@ -50,6 +55,10 @@ struct Countdown {
     Action action = Action::none;
     Clock::time_point started{};
     Clock::time_point ends{};
+    // Its own length, which a change of State::length meanwhile leaves alone.
+    [[nodiscard]] std::chrono::seconds length() const {
+        return std::chrono::duration_cast<std::chrono::seconds>(ends - started);
+    }
     bool operator==(const Countdown&) const = default;
 };
 
@@ -60,7 +69,7 @@ struct State {
     bool user_last = false;        // the latest stop or end was the user's
     std::optional<Countdown> countdown;
     std::optional<Clock::time_point> last_step;
-    std::chrono::seconds length = countdown_default;
+    std::chrono::seconds length = countdown_default; // the next countdown's; one going keeps its own
     bool operator==(const State&) const = default;
 };
 
@@ -105,14 +114,16 @@ bool suspended(State& s);
 
 // ---- words ------------------------------------------------------------------------------------
 
+// The time left as the window's countdown writes it: "0:45", "1:00", "59:59", "1:00:00" (an hour).
+[[nodiscard]] std::string time_left(int seconds);
 // The tray tip with the choice: "grab: 2 downloading, 43%; then sleep" ("grab: then sleep" from a
-// bare "grab"); during a countdown "grab: going to sleep in 45 s". `base` is gui_state's tray_tip.
+// bare "grab"); during a countdown "grab: going to sleep in 0:45". `base` is gui_state's tray_tip.
 [[nodiscard]] std::string tip(const std::string& base, Action armed, std::optional<Action> counting, int seconds);
 // The tray menu's entries during a countdown: "Cancel sleep", "Sleep now".
 [[nodiscard]] std::string cancel_words(Action a);
 [[nodiscard]] std::string now_words(Action a);
-// "the PC goes to sleep in 60 s", "grab closes in 45 s", "the PC hibernates in 1 s", "the PC shuts down
-// in 60 s".
+// "the PC goes to sleep in 1:00", "grab closes in 0:45", "the PC hibernates in 0:01", "the PC shuts
+// down in 1:00:00".
 [[nodiscard]] std::string going(Action a, int seconds);
 // "Windows didn't let grab put the PC to sleep: <why>" (3.13), "... hibernate the PC: ...", "... shut
 // down the PC: ...".

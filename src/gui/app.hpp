@@ -1312,6 +1312,9 @@ private:
     // Cancel, Clear finished, Stop trying), since the last tick; what the queue came to
     // at the countdown's start (whether Play streams: each second of it).
     queue_end::State queue_end_;
+    // A debug build's GRAB_TEST_COUNTDOWN, over Settings' countdown (AFTER-DOWNLOAD.md 3.18); never set
+    // in release builds.
+    std::optional<std::chrono::seconds> test_countdown_;
     power::Caps caps_;
     bool busy_ = false;
     power::BusyMark busy_mark_;

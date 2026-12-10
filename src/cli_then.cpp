@@ -1,5 +1,6 @@
 #include "cli_then.hpp"
 
+#include "gui_state.hpp"
 #include "log.hpp"
 #include "power.hpp"
 #include "process.hpp"
@@ -9,6 +10,7 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <filesystem>
 #include <format>
 #include <optional>
 #include <string>
@@ -103,12 +105,17 @@ std::string slept_words(Action a) {
     return std::format("grab: the PC slept during the run, or its clock moved: grab won't {} now", doing_it(a));
 }
 
-std::chrono::seconds countdown_length(const std::optional<std::string>& value) {
-    if (!value) return queue_end::countdown_default;
-    const char* const end = value->data() + value->size();
+std::chrono::seconds countdown_setting(const std::filesystem::path& gui_json) {
+    const auto saved = read_gui_state(gui_json);
+    return saved && *saved ? (*saved)->queue_end_countdown : queue_end::countdown_default;
+}
+
+std::chrono::seconds countdown_length(std::chrono::seconds setting, const std::optional<std::string>& test) {
+    if (!test) return setting;
+    const char* const end = test->data() + test->size();
     int n = 0;
-    const auto [ptr, ec] = std::from_chars(value->data(), end, n);
-    if (ec != std::errc{} || ptr != end || n <= 0) return queue_end::countdown_default;
+    const auto [ptr, ec] = std::from_chars(test->data(), end, n);
+    if (ec != std::errc{} || ptr != end || n <= 0) return setting;
     return std::chrono::seconds(std::min(n, 3600));
 }
 
@@ -127,7 +134,6 @@ Ended count_down(Action a, int code, const World& w) {
     // The run's exit code first: a shut down may leave no later line, and a sleep's comes after waking.
     w.log({"run ended", std::format("exit code {}", code), "then " + what});
     queue_end::State s;
-    s.length = w.length;
     queue_end::choose(s, a, w.now());
     bool first = true;        // the run's end: the step that counts as a row ended by itself
     bool waiting = false;     // "waiting for grab's window to finish" said, and no countdown since
@@ -152,6 +158,8 @@ Ended count_down(Action a, int code, const World& w) {
         }
         const bool other = w.other_busy();
         const auto now = w.now();
+        // The length as this countdown starts: nothing counting and nothing busy, the step starts one.
+        if (!s.countdown && !other) s.length = w.length();
         const queue_end::Inputs in{.busy = false, .other_busy = other, .ended_by_itself = first, .by_user = false};
         const auto st = queue_end::step(s, in, now);
         first = false;
@@ -167,7 +175,8 @@ Ended count_down(Action a, int code, const World& w) {
             return Ended::act;
         case Did::started:
             if (someone_else()) return Ended::someone_else;
-            w.line(std::format("grab: {} in {} s; Ctrl+C cancels", doing(a), queue_end::seconds_left(s, now).value_or(0)));
+            w.line(std::format("grab: {} in {}; Ctrl+C cancels", doing(a),
+                               queue_end::time_left(queue_end::seconds_left(s, now).value_or(0))));
             w.log({"counting down", std::format("{} s", s.length.count()), what});
             waiting = false;
             shown.reset();
@@ -187,7 +196,7 @@ Ended count_down(Action a, int code, const World& w) {
             waiting = true;
         }
         const auto left = queue_end::seconds_left(s, now);
-        if (left && left != shown && st.did != Did::started) w.live(std::format("{} in {} s", doing(a), *left));
+        if (left && left != shown && st.did != Did::started) w.live(std::format("{} in {}", doing(a), queue_end::time_left(*left)));
         if (left) shown = left;
         // A step every second, and one at the countdown's end.
         auto wait = std::chrono::milliseconds(1000);

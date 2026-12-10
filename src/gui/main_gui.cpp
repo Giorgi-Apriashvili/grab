@@ -260,7 +260,7 @@ void quit(HWND hwnd) {
 }
 
 // "grab", "grab: 2 downloading, 43%", "grab: copying holiday" (gui_state's tray_tip), with the
-// queue-end choice: "grab: 2 downloading, 43%; then sleep", "grab: going to sleep in 45 s".
+// queue-end choice: "grab: 2 downloading, 43%; then sleep", "grab: going to sleep in 0:45".
 std::wstring tray_tip() {
     if (!g.app) return L"grab";
     const auto w = g.app->when_done();

@@ -3,8 +3,8 @@
 # folder with test.js loaded after app.js (and the save-to rules' case table, tests/saveto-cases.json,
 # and Browse's selection table, selection-cases.json, as scripts before it) and the CSP meta removed,
 # opens it in a headless Microsoft Edge with a profile of its own on a free DevTools port, reads the
-# results (#test-out) over DevTools, replays the selection table with real mouse and key input
-# (Input.dispatchMouseEvent, Input.dispatchKeyEvent) in the same Edge, then closes that Edge (only
+# results (#test-out) over DevTools, replays the selection table and Settings' countdown box with real
+# mouse and key input (Input.dispatchMouseEvent, Input.dispatchKeyEvent) in the same Edge, then closes that Edge (only
 # the processes started with this profile).
 # Prints the failures, the INFO lines and one summary line. Exit code: 0 every check passed,
 # 1 a check failed or no result, 77 skipped (no Microsoft Edge).
@@ -336,6 +336,73 @@ function Invoke-RealPass {
     return $lines
 }
 
+# Settings > Transfers' countdown box (Countdown before grab acts, gui.json's queueEndCountdown) with
+# real input, once test.js is done: a real click in the box, Ctrl+A and each character typed as its
+# key, Enter; a real click on the panel's title to leave the box; Esc; Find a setting typed and
+# Enter. test.js's cdTest sets it up (60 held), answers as the host and reads it back. PASS/FAIL lines.
+function Invoke-CountdownSetting {
+    $out = [Collections.Generic.List[string]]::new()
+    if (-not (Invoke-PageOrThrow '(() => !!window.cdTest)()')) {
+        $out.Add('FAIL countdown setting real input: test.js left no cdTest')
+        return $out
+    }
+    [void](Invoke-Cdp 'Emulation.setFocusEmulationEnabled' @{ enabled = $true })
+    $click = { param($xy) Send-Press @{ x = $xy[0]; y = $xy[1]; button = 'left'; mods = @(); count = 1 } }
+    $key = {
+        param([string]$name)
+        $k = @{ Enter = @('Enter', 13, "`r"); Escape = @('Escape', 27, '') }[$name]
+        Send-KeyPress @{ key = $k[0]; code = $k[0]; vk = $k[1]; text = $k[2]; mods = @(); count = 1 }
+    }
+    # What the box holds selected (Ctrl+A), then each character typed as its key: a digit or a letter.
+    $type = {
+        param([string]$text)
+        Send-KeyPress @{ key = 'a'; code = 'KeyA'; vk = 65; text = ''; mods = @('ctrl'); count = 1 }
+        foreach ($ch in $text.ToCharArray()) {
+            $s = [string]$ch
+            $u = $s.ToUpperInvariant()
+            $code = if ($s -match '^\d$') { "Digit$s" } else { "Key$u" }
+            Send-KeyPress @{ key = $s; code = $code; vk = [int][char]$u; text = $s; mods = @(); count = 1 }
+        }
+    }
+    $verdict = { param([string]$name, [string]$want) $out.Add((Invoke-PageOrThrow "cdTest.verdict('$name', $want)")) }
+    $why = "'Type a whole number of seconds from 10 to 3600 (an hour).'"
+    try {
+        $at = Invoke-PageOrThrow 'JSON.stringify(cdTest.setup())' | ConvertFrom-Json
+        & $click $at.box
+        & $type '5'
+        & $key 'Enter'
+        & $verdict '5 and Enter: refused, why under the box, nothing sent, 60 kept' "{ value: '60', why: $why, sent: [], focus: 'queue-end-countdown' }"
+        & $type '3601'
+        & $key 'Enter'
+        & $verdict '3601 and Enter: refused the same way' "{ value: '60', why: $why, sent: [] }"
+        & $type '12'
+        & $click $at.away
+        & $verdict '12 and a click on the panel title: set (setSetting queueEndCountdown 12)' "{ value: '12', why: '', sent: [['queueEndCountdown', 12]] }"
+        [void](Invoke-PageOrThrow 'cdTest.answer(12)')
+        & $click $at.box
+        & $type '30'
+        & $key 'Escape'
+        & $verdict '30 and Esc: 12 back in the box, nothing sent, Settings open' "{ value: '12', why: '', sent: [], focus: 'queue-end-countdown', open: true, page: 'transfers' }"
+        & $click $at.away
+        & $verdict 'a click elsewhere after Esc sends nothing' "{ value: '12', sent: [] }"
+        & $click $at.box
+        & $type '45'
+        & $key 'Enter'
+        & $verdict '45 and Enter: set' "{ value: '45', why: '', sent: [['queueEndCountdown', 45]], focus: 'queue-end-countdown' }"
+        [void](Invoke-PageOrThrow 'cdTest.answer(45)')
+        & $click $at.find
+        & $type 'countdown'
+        & $verdict 'Find a setting: countdown typed lists it' "{ found: ['Transfers $([char]0x203A) Countdown before grab acts'] }"
+        & $key 'Enter'
+        & $verdict 'Find a setting: Enter opens Transfers with the focus in the box' "{ page: 'transfers', focus: 'queue-end-countdown', value: '45' }"
+    } catch {
+        $out.Add("FAIL countdown setting real input: $_")
+    } finally {
+        try { [void](Invoke-PageOrThrow 'cdTest.end()') } catch { $out.Add("FAIL countdown setting real input: the page put back: $_") }
+    }
+    return $out
+}
+
 # Browse's list in the accessibility tree Edge builds (SELECTION.md 3.13), read over DevTools as a
 # screen reader gets it: a grid named "Files", multiselectable, the cursor row its active
 # descendant, the ticked rows "selected" (a new list's first row, nothing picked, not); the live region a polite
@@ -634,11 +701,12 @@ try {
         } catch { Write-Warning "no screenshots: $_" }
     }
 
-    # Browse's selection with real input, in this Edge (SELECTION.md 3.16).
+    # Browse's selection with real input, in this Edge (SELECTION.md 3.16), then Settings' countdown box.
     $realLines = @()
     if ($result) {
         $realStart = $clock.Elapsed.TotalSeconds
         try { $realLines = @(Invoke-RealPass) } catch { $realLines = @("FAIL selection real input: $_") }
+        try { $realLines += @(Invoke-CountdownSetting) } catch { $realLines += "FAIL countdown setting real input: $_" }
         $realLines += 'INFO selection real input: {0:0.0} s' -f ($clock.Elapsed.TotalSeconds - $realStart)
     }
 

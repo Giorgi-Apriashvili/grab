@@ -6,10 +6,12 @@
 #include "auto_retry.hpp"
 #include "conn_budget.hpp"
 #include "json.hpp"
+#include "queue_end.hpp"
 #include "schedule.hpp"
 #include "util.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -62,6 +64,10 @@ inline constexpr double split_max = 0.85;
 inline constexpr double split_default = 0.45; // the page's, while gui.json has none
 // A share as kept: a number, clamped to split_min..split_max; nullopt for anything else.
 [[nodiscard]] std::optional<double> split_from_json(const json::Value& v);
+
+// The countdown before grab acts when the queue ends as Settings takes it: a whole number of
+// seconds from queue_end::countdown_least to countdown_most (10 to 3600); nullopt for anything else.
+[[nodiscard]] std::optional<std::chrono::seconds> countdown_from_json(const json::Value& v);
 
 // The Downloads table's columns, as the page names them (DOWNLOADS-UI.md 5.1): the ones that
 // sort, and whose width can be dragged; the ≡ handle and the two action slots do neither.
@@ -142,6 +148,11 @@ struct GuiState {
     // on by default). gui.json's "keepAwake", written only when off, as the theme: an older grab
     // ignores it, and saving its settings drops it.
     bool keep_awake = true;
+    // Settings → Transfers → When the queue ends: the countdown before Close grab, Sleep, Hibernate or
+    // Shut down (queue_end::State::length), which the grab command's --then follows too. gui.json's
+    // "queueEndCountdown" in seconds, written only when not 60, as the theme: an older grab ignores
+    // it, and saving its settings drops it. One absent, not a whole number, or outside 10 to 3600 is 60.
+    std::chrono::seconds queue_end_countdown = queue_end::countdown_default;
     bool operator==(const GuiState&) const = default;
 };
 

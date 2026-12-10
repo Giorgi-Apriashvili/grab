@@ -6,10 +6,12 @@
 #include "conn_budget.hpp"
 #include "json.hpp"
 #include "local_name.hpp"
+#include "queue_end.hpp"
 #include "upload_existing.hpp"
 #include "util.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -107,6 +109,15 @@ json::Value sort_to_json(const SortOrder& s) {
 std::optional<double> split_from_json(const json::Value& v) {
     if (v.kind != json::Value::Kind::number) return std::nullopt;
     return std::clamp(v.number, split_min, split_max);
+}
+
+std::optional<std::chrono::seconds> countdown_from_json(const json::Value& v) {
+    if (v.kind != json::Value::Kind::number || v.number != std::floor(v.number)) return std::nullopt;
+    if (v.number < static_cast<double>(queue_end::countdown_least.count()) ||
+        v.number > static_cast<double>(queue_end::countdown_most.count())) {
+        return std::nullopt;
+    }
+    return std::chrono::seconds(static_cast<std::int64_t>(v.number));
 }
 
 DownloadsView downloads_view_from_json(const json::Value& v) {
@@ -270,6 +281,10 @@ GuiState gui_state_from(const json::Value* doc) {
     if (const auto f = doc->string_of("sizeFormat"); f && is_size_format(*f)) s.size_format = *f;
     // Keep-awake: on unless gui.json says off (decision 8).
     if (const auto* on = doc->find("keepAwake"); on != nullptr && on->kind == json::Value::Kind::boolean) s.keep_awake = on->boolean;
+    // The countdown: 60 s unless gui.json has one Settings would take.
+    if (const auto* c = doc->find("queueEndCountdown")) {
+        s.queue_end_countdown = countdown_from_json(*c).value_or(queue_end::countdown_default);
+    }
     return s;
 }
 
@@ -484,6 +499,11 @@ std::string gui_state_to_json(const GuiState& state) {
     }
     // Keep-awake: not the default only, as the theme.
     if (!state.keep_awake) root.set("keepAwake", Value::make_bool(false));
+    // The countdown: not the default only, as the theme (one Settings wouldn't take isn't written).
+    if (const auto c = state.queue_end_countdown;
+        c != queue_end::countdown_default && c >= queue_end::countdown_least && c <= queue_end::countdown_most) {
+        root.set("queueEndCountdown", Value::make_number(static_cast<double>(c.count())));
+    }
     return json::stringify(root);
 }
 

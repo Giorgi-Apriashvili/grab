@@ -9684,6 +9684,7 @@ function onInit(msg) {
   if (typeof msg.updateCheck === 'boolean') $('#update-auto').checked = msg.updateCheck;
   if (typeof msg.verifyDownloads === 'boolean') $('#verify-on').checked = msg.verifyDownloads;
   takeKeepAwake(msg); // Settings → Transfers → Sleep
+  takeQueueEnd(msg); // Settings → Transfers → When the queue ends
   // The queue's end as the whenDone message has it: a page loaded again during a countdown shows it.
   if (msg.whenDone && typeof msg.whenDone === 'object') onWhenDone(msg.whenDone);
   if (msg.uploadExisting) setUploadExisting(msg.uploadExisting, false);
@@ -10403,6 +10404,9 @@ const SETTINGS_FIND = [
     words: 'checksum md5 md5sum integrity hash corrupt check' },
   { page: 'transfers', id: 'keep-awake-panel', label: 'Keep the PC awake',
     words: 'sleep sleeping idle awake wake power standby suspend hibernate laptop battery prevent stops cut keepawake' },
+  { page: 'transfers', id: 'queue-end-panel', label: 'Countdown before grab acts',
+    words: 'countdown count down timer wait delay seconds minutes hour cancel then queue ends end finished done close ' +
+      'quit sleep hibernate shut down shutdown power off --then queueendcountdown' },
   { page: 'transfers', id: 'uploads-panel', label: 'When a file is already on the server',
     words: 'uploads existing overwrite replace skip keep both ask conflict duplicate same name' },
   { page: 'transfers', id: 'names-panel', label: 'Names Windows can\'t use',
@@ -10624,14 +10628,18 @@ const conn = {
   builtin: { connectTimeout: 30, ioTimeout: 30, retries: 6, maxRetries: 30, proxyConnect: 120, logKeep: 1 },
   autoRetry: { on: false, times: 3, minutes: 5 },
   ssh: null, // the lists grab's logins offer: { kex, ciphers, macs, hostKeys }
+  // Transfers' countdown before grab acts when the queue ends (gui.json's queueEndCountdown, seconds):
+  // always a number, 60 at first; init's and each "setting" answer's.
+  queueEnd: { queueEndCountdown: 60 },
   token: 0,
 };
 // The waits between a transfer's tries (transfer::backoff, transfer.hpp): the 6th and later 30 s.
 const RETRY_WAITS = [2, 4, 8, 16, 30, 30];
 
-// Each number box: the setting it shows (`key`: a value of conn.values, or one of the auto-retry
-// numbers), its range, the words said when what is typed isn't in it, and its unit for 1 and for
-// any other number ("1 minute apart", "5 minutes apart").
+// Each number box: the setting it shows (`key`: a value of conn.values, one of the auto-retry
+// numbers, or with `queueEnd` Transfers' countdown, conn.queueEnd's), its range, the words said when
+// what is typed isn't in it, and its unit for 1 and for any other number ("1 minute apart", "5
+// minutes apart"). Auto-retry's numbers and the countdown always hold one: no blank, no Default.
 const CONN_NUMS = [
   { key: 'connectTimeout', box: 'conn-connect', least: 0, most: 86400, unit: ['second', 'seconds'],
     why: 'Type a whole number of seconds from 0 (no limit) to 86400 (24 hours).' },
@@ -10645,6 +10653,8 @@ const CONN_NUMS = [
     why: 'Type the minutes apart, from 1 to 60.' },
   { key: 'logKeep', box: 'log-keep', least: -1, most: 99, unit: ['file', 'files'],
     why: 'Type a whole number of older files from -1 (all of them) to 99; 0 keeps none.' },
+  { key: 'queueEndCountdown', box: 'queue-end-countdown', least: 10, most: 3600, queueEnd: true, unit: ['second', 'seconds'],
+    why: 'Type a whole number of seconds from 10 to 3600 (an hour).' },
 ];
 for (const n of CONN_NUMS) Object.assign(n, { edited: false, typed: 0, whyTimer: 0 });
 const connNum = (box) => CONN_NUMS.find((n) => n.box === box);
@@ -10653,17 +10663,17 @@ const whyOf = (n) => $(n.auto ? '#retry-why' : `#${n.box}-why`);
 // What a number box holds now: the value grab keeps (null: not set, the box is blank with the
 // default as its placeholder).
 function heldOf(n) {
-  return n.auto ? conn.autoRetry[n.key] : conn.values[n.key];
+  return n.auto ? conn.autoRetry[n.key] : n.queueEnd ? conn.queueEnd[n.key] : conn.values[n.key];
 }
-// The default a blank box stands for.
+// The default a blank box stands for (none where the box always holds a number).
 function defaultOf(n) {
-  return n.auto ? null : conn.builtin[n.key];
+  return n.auto || n.queueEnd ? null : conn.builtin[n.key];
 }
 
 // The box's text: { value } (null: blank, Default) or { why }.
 function numValue(n, text) {
   const t = text.trim();
-  if (!t) return n.auto ? { why: n.why } : { value: null };
+  if (!t) return n.auto || n.queueEnd ? { why: n.why } : { value: null };
   if (!/^-?\d+$/.test(t)) return { why: n.why }; // a minus only where `least` allows it (-1: all the log files)
   const v = Number(t);
   if (v < n.least || v > n.most) return { why: n.why };
@@ -10738,9 +10748,16 @@ function sendNum(n, value) {
     sendAutoRetry();
     return;
   }
-  conn.values[n.key] = value;
+  (n.queueEnd ? conn.queueEnd : conn.values)[n.key] = value;
   askSaved(`setting:${n.key}`);
   send({ type: 'setSetting', key: n.key, value, token: ++conn.token });
+}
+
+// Settings → Transfers → When the queue ends: init's countdown before grab acts (gui.json's
+// queueEndCountdown, which the host checked: 10 to 3600 s).
+function takeQueueEnd(m) {
+  if (Number.isInteger(m.queueEndCountdown)) conn.queueEnd.queueEndCountdown = m.queueEndCountdown;
+  renderConnection();
 }
 
 function sendAutoRetry() {
@@ -10774,6 +10791,8 @@ function onSetting(msg) {
     takeInterface({ [msg.key]: msg.value });
   } else if (msg.key === 'keepAwake') {
     takeKeepAwake({ [msg.key]: msg.value });
+  } else if (msg.key in conn.queueEnd) {
+    if (Number.isInteger(msg.value)) conn.queueEnd[msg.key] = msg.value;
   } else if (msg.key in conn.values) {
     conn.values[msg.key] = msg.value ?? null;
   }
@@ -10810,7 +10829,7 @@ function renderConnection() {
     }
     const d = defaultOf(n);
     box.placeholder = d === null ? '' : String(d);
-    if (!n.auto) {
+    if (!n.auto && !n.queueEnd) {
       $(`#${n.box}-set .num-default`).hidden = heldOf(n) === null;
       const word = n.key === 'retries' ? `Default: ${d} tries.` : n.key === 'logKeep' ? `Default: ${d} older file.` : `Default: ${d} s.`;
       $(`#${n.box}-default`).textContent = word;

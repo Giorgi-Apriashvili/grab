@@ -1,12 +1,15 @@
 #include "cli_then.hpp"
+#include "gui_state.hpp"
 #include "power.hpp"
 #include "queue_end.hpp"
+#include "util.hpp"
 
 #include <doctest/doctest.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <format>
 #include <functional>
 #include <optional>
@@ -58,6 +61,8 @@ struct Fake {
     std::vector<std::vector<std::string>> logged;
     int pauses = 0;
     seconds length{60};
+    std::function<seconds(Time)> length_at; // the setting at that moment, over `length`
+    int length_reads = 0;
 
     cli_then::World world() {
         return cli_then::World{.now = [this] { return t; },
@@ -79,7 +84,11 @@ struct Fake {
                                .live = [this](const std::string& s) { said.push_back("live: " + s); },
                                .finish = [this](const std::string& s) { said.push_back("finish: " + s); },
                                .log = [this](const std::vector<std::string>& f) { logged.push_back(f); },
-                               .length = length};
+                               .length =
+                                   [this] {
+                                       ++length_reads;
+                                       return length_at ? length_at(t) : length;
+                                   }};
     }
     [[nodiscard]] bool has(std::string_view s) const { return std::ranges::find(said, s) != said.end(); }
     [[nodiscard]] long long count(std::string_view s) const { return std::ranges::count(said, s); }
@@ -172,10 +181,10 @@ TEST_CASE("--then: the run's exit code is logged first, then 60 s by the clock, 
         REQUIRE_FALSE(f.logged.empty());
         CHECK(f.logged.front() == std::vector<std::string>{"run ended", "exit code 6", std::format("then {}", queue_end::name(a))});
         REQUIRE_FALSE(f.said.empty());
-        CHECK(f.said.front() == std::format("line: grab: {} in 60 s; Ctrl+C cancels", doing));
-        CHECK(f.has(std::format("live: {} in 59 s", doing)));
-        CHECK(f.has(std::format("live: {} in 1 s", doing)));
-        CHECK(f.count(std::format("live: {} in 30 s", doing)) == 1);
+        CHECK(f.said.front() == std::format("line: grab: {} in 1:00; Ctrl+C cancels", doing));
+        CHECK(f.has(std::format("live: {} in 0:59", doing)));
+        CHECK(f.has(std::format("live: {} in 0:01", doing)));
+        CHECK(f.count(std::format("live: {} in 0:30", doing)) == 1);
         CHECK(f.said.back() == std::format("finish: {} now", doing));
         CHECK_FALSE(f.has("line: grab: waiting for grab's window to finish"));
         CHECK(f.logged_with("counting down"));
@@ -183,12 +192,53 @@ TEST_CASE("--then: the run's exit code is logged first, then 60 s by the clock, 
     }
 }
 
-TEST_CASE("--then: the countdown's length is the world's (a debug build's GRAB_TEST_COUNTDOWN)") {
+TEST_CASE("--then: the countdown's length is the world's (Settings → Transfers', or a debug build's GRAB_TEST_COUNTDOWN)") {
     Fake f;
     f.length = seconds(5);
     CHECK(cli_then::count_down(Action::sleep, 0, f.world()) == Ended::act);
     CHECK(f.t - t0 == seconds(5));
-    CHECK(f.said.front() == "line: grab: going to sleep in 5 s; Ctrl+C cancels");
+    CHECK(f.said.front() == "line: grab: going to sleep in 0:05; Ctrl+C cancels");
+}
+
+TEST_CASE("--then: the length is read as each countdown starts: a change while grab's window is busy counts") {
+    Fake f;
+    // The window busy for 3 s; the setting changed to 20 s at 2 s.
+    f.other = [](Time t) { return t < t0 + seconds(3); };
+    f.length_at = [](Time t) { return t < t0 + seconds(2) ? seconds(60) : seconds(20); };
+    CHECK(cli_then::count_down(Action::sleep, 0, f.world()) == Ended::act);
+    CHECK(f.has("line: grab: going to sleep in 0:20; Ctrl+C cancels"));
+    CHECK(f.t - t0 == seconds(23));
+    CHECK(f.length_reads == 1);
+
+    // Busy again during a countdown: the next one takes the setting as it is then.
+    Fake g;
+    g.other = [](Time t) { return t >= t0 + seconds(5) && t < t0 + seconds(7); };
+    g.length_at = [](Time t) { return t < t0 + seconds(6) ? seconds(30) : seconds(10); };
+    CHECK(cli_then::count_down(Action::hibernate, 0, g.world()) == Ended::act);
+    CHECK(g.has("line: grab: going to hibernate in 0:30; Ctrl+C cancels"));
+    CHECK(g.has("line: grab: going to hibernate in 0:10; Ctrl+C cancels"));
+    CHECK(g.t - t0 == seconds(17));
+    CHECK(g.length_reads == 2);
+}
+
+TEST_CASE("--then: Settings' least and most countdown, 10 s and an hour, in the window's time style") {
+    Fake least;
+    least.length = queue_end::countdown_least;
+    CHECK(cli_then::count_down(Action::shutdown, 0, least.world()) == Ended::act);
+    CHECK(least.t - t0 == seconds(10));
+    CHECK(least.said.front() == "line: grab: shutting down in 0:10; Ctrl+C cancels");
+    CHECK(least.has("live: shutting down in 0:09"));
+    CHECK(least.logged_with("counting down"));
+    CHECK(std::ranges::contains(least.logged, std::vector<std::string>{"counting down", "10 s", "shutdown"}));
+
+    Fake most;
+    most.length = queue_end::countdown_most;
+    most.ctrl_c_at = t0 + seconds(61);
+    CHECK(cli_then::count_down(Action::hibernate, 0, most.world()) == Ended::cancelled);
+    CHECK(most.said.front() == "line: grab: going to hibernate in 1:00:00; Ctrl+C cancels");
+    CHECK(most.has("live: going to hibernate in 59:59"));
+    CHECK(most.has("live: going to hibernate in 59:00"));
+    CHECK(std::ranges::contains(most.logged, std::vector<std::string>{"counting down", "3600 s", "hibernate"}));
 }
 
 TEST_CASE("--then: Ctrl+C cancels the countdown at any moment; nothing acts, and the run's code stays") {
@@ -237,7 +287,7 @@ TEST_CASE("--then waits while another grab is busy; busy again during the countd
     CHECK(f.t - t0 == seconds(185));
     CHECK(f.count("line: grab: waiting for grab's window to finish") == 2);
     CHECK(f.said.front() == "line: grab: waiting for grab's window to finish");
-    CHECK(f.count("line: grab: going to sleep in 60 s; Ctrl+C cancels") == 2);
+    CHECK(f.count("line: grab: going to sleep in 1:00; Ctrl+C cancels") == 2);
     CHECK(f.has("finish: stopped: another grab is busy again"));
     CHECK(f.logged_with("waiting for another grab"));
     CHECK(f.logged_with("countdown stopped"));
@@ -256,7 +306,7 @@ TEST_CASE("--then shutdown is dropped when someone else is signed in, when it wo
     at_start.others = [](Time) { return true; };
     CHECK(cli_then::count_down(Action::shutdown, 0, at_start.world()) == Ended::someone_else);
     CHECK(at_start.said.back() == "line: grab: someone else is signed in to this PC, so grab won't shut it down");
-    CHECK_FALSE(at_start.has("line: grab: shutting down in 60 s; Ctrl+C cancels"));
+    CHECK_FALSE(at_start.has("line: grab: shutting down in 1:00; Ctrl+C cancels"));
     CHECK(at_start.logged.back() == std::vector<std::string>{"dropped", "someone else is signed in"});
 
     Fake meanwhile;
@@ -389,15 +439,42 @@ TEST_CASE("--then: the clock watched during the run: steps more than 10 s apart,
     CHECK_FALSE(cli_then::SleepWatch{}.slept()); // never stepped
 }
 
-TEST_CASE("--then: GRAB_TEST_COUNTDOWN's length: 1 to 3600 s, else the default 60 s") {
-    CHECK(cli_then::countdown_length(std::nullopt) == seconds(60));
-    CHECK(cli_then::countdown_length("5") == seconds(5));
-    CHECK(cli_then::countdown_length("1") == seconds(1));
-    CHECK(cli_then::countdown_length("3600") == seconds(3600));
-    CHECK(cli_then::countdown_length("3601") == seconds(3600));
-    CHECK(cli_then::countdown_length("99999999999") == seconds(60)); // out of range: not a number it takes
-    for (const char* bad : {"", "0", "-5", "5s", " 5", "five", "5.5"}) {
-        CAPTURE(bad);
-        CHECK(cli_then::countdown_length(std::string(bad)) == seconds(60));
+TEST_CASE("--then: GRAB_TEST_COUNTDOWN's length over the setting: 1 to 3600 s, else the setting's") {
+    for (const auto setting : {seconds(60), seconds(10), seconds(900)}) {
+        CAPTURE(setting.count());
+        CHECK(cli_then::countdown_length(setting, std::nullopt) == setting);
+        CHECK(cli_then::countdown_length(setting, "5") == seconds(5));
+        CHECK(cli_then::countdown_length(setting, "1") == seconds(1));
+        CHECK(cli_then::countdown_length(setting, "3600") == seconds(3600));
+        CHECK(cli_then::countdown_length(setting, "3601") == seconds(3600));
+        CHECK(cli_then::countdown_length(setting, "99999999999") == setting); // out of range: not a number it takes
+        for (const char* bad : {"", "0", "-5", "5s", " 5", "five", "5.5"}) {
+            CAPTURE(bad);
+            CHECK(cli_then::countdown_length(setting, std::string(bad)) == setting);
+        }
     }
+}
+
+TEST_CASE("--then reads Settings → Transfers' countdown from the configuration's gui.json, as Keep the PC awake") {
+    const auto dir = std::filesystem::temp_directory_path() / "grab-test-then-countdown";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto gui = dir / "gui.json";
+    CHECK(cli_then::countdown_setting(gui) == seconds(60)); // no gui.json: the default
+    GuiState s;
+    s.queue_end_countdown = seconds(15);
+    REQUIRE(save_gui_state(gui, s));
+    CHECK(cli_then::countdown_setting(gui) == seconds(15)); // as the window saves it
+    CHECK(cli_then::countdown_length(cli_then::countdown_setting(gui), std::nullopt) == seconds(15));
+    CHECK(cli_then::countdown_length(cli_then::countdown_setting(gui), "3") == seconds(3)); // a debug build's override
+    for (const auto& [text, want] : {std::pair{R"({"queueEndCountdown":3600})", 3600}, std::pair{R"({"queueEndCountdown":10})", 10},
+                                     std::pair{R"({"queueEndCountdown":9})", 60}, std::pair{R"({"queueEndCountdown":3601})", 60},
+                                     std::pair{R"({"queueEndCountdown":"15"})", 60}, std::pair{R"({"queueEndCountdown":15.5})", 60},
+                                     std::pair{R"({"keepAwake":false})", 60}, std::pair{R"({"queueEndCountdown":)", 60},
+                                     std::pair{"[15]", 60}}) {
+        CAPTURE(text);
+        REQUIRE(util::write_file_atomic(gui, text));
+        CHECK(cli_then::countdown_setting(gui) == seconds(want)); // can't be read or used: 60 s, quietly
+    }
+    std::filesystem::remove_all(dir);
 }

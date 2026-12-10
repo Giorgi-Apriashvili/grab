@@ -1,5 +1,7 @@
 #include "queue_end.hpp"
 
+#include "progress_line.hpp"
+
 #include <array>
 #include <chrono>
 #include <format>
@@ -161,8 +163,10 @@ std::optional<int> seconds_left(const State& s, Clock::time_point now) {
     return static_cast<int>(std::chrono::ceil<std::chrono::seconds>(s.countdown->ends - now).count());
 }
 
+std::string time_left(int seconds) { return progress::duration(seconds); }
+
 std::string tip(const std::string& base, Action armed, std::optional<Action> counting, int seconds) {
-    if (counting && *counting != Action::none) return std::format("grab: {} in {} s", going_tip(*counting), seconds);
+    if (counting && *counting != Action::none) return std::format("grab: {} in {}", going_tip(*counting), time_left(seconds));
     if (armed == Action::none) return base;
     if (base == "grab") return std::format("grab: {}", then_words(armed));
     return std::format("{}; {}", base, then_words(armed));
@@ -192,10 +196,10 @@ std::string now_words(Action a) {
 
 std::string going(Action a, int seconds) {
     switch (a) {
-    case Action::close: return std::format("grab closes in {} s", seconds);
-    case Action::sleep: return std::format("the PC goes to sleep in {} s", seconds);
-    case Action::hibernate: return std::format("the PC hibernates in {} s", seconds);
-    case Action::shutdown: return std::format("the PC shuts down in {} s", seconds);
+    case Action::close: return std::format("grab closes in {}", time_left(seconds));
+    case Action::sleep: return std::format("the PC goes to sleep in {}", time_left(seconds));
+    case Action::hibernate: return std::format("the PC hibernates in {}", time_left(seconds));
+    case Action::shutdown: return std::format("the PC shuts down in {}", time_left(seconds));
     case Action::none: break;
     }
     return {};

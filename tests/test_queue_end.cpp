@@ -316,23 +316,62 @@ TEST_CASE("queue end: the countdown's length is the state's (GRAB_TEST_COUNTDOWN
     CHECK(run(s, idle(), t0 + seconds(2), t0 + seconds(6)) == std::vector<Step>{acted(Action::sleep)});
 }
 
+TEST_CASE("queue end: the time left in the window's style, at Settings' least and most countdown too") {
+    CHECK(queue_end::countdown_least == seconds(10));
+    CHECK(queue_end::countdown_most == seconds(3600));
+    CHECK(queue_end::time_left(0) == "0:00");
+    CHECK(queue_end::time_left(9) == "0:09");
+    CHECK(queue_end::time_left(10) == "0:10");
+    CHECK(queue_end::time_left(59) == "0:59");
+    CHECK(queue_end::time_left(60) == "1:00");
+    CHECK(queue_end::time_left(3599) == "59:59");
+    CHECK(queue_end::time_left(3600) == "1:00:00");
+    // The tray tip, the notification and the tray menu at a 10 s countdown and at an hour.
+    CHECK(queue_end::tip("grab", Action::sleep, Action::sleep, 10) == "grab: going to sleep in 0:10");
+    CHECK(queue_end::tip("grab", Action::sleep, Action::sleep, 3600) == "grab: going to sleep in 1:00:00");
+    CHECK(queue_end::tip("grab", Action::close, Action::close, 3600) == "grab: closing in 1:00:00");
+    CHECK(queue_end::going(Action::shutdown, 10) == "the PC shuts down in 0:10");
+    CHECK(queue_end::going(Action::hibernate, 3600) == "the PC hibernates in 1:00:00");
+    CHECK(queue_end::going(Action::close, 3600) == "grab closes in 1:00:00");
+    CHECK(queue_end::cancel_words(Action::sleep) == "Cancel sleep"); // the menu has no time in it
+    CHECK(queue_end::now_words(Action::hibernate) == "Hibernate now");
+}
+
+TEST_CASE("queue end: a countdown going keeps its length when the next one's changes (Settings meanwhile)") {
+    State s;
+    s.length = seconds(3600);
+    queue_end::choose(s, Action::sleep, t0);
+    CHECK(queue_end::step(s, ended(), t0 + seconds(1)) == started(Action::sleep));
+    s.length = seconds(10); // Settings → Transfers changed during it
+    CHECK((s.countdown && s.countdown->length() == seconds(3600))); // the window's "of"
+    CHECK(queue_end::seconds_left(s, t0 + seconds(2)) == 3599);
+    CHECK(run(s, idle(), t0 + seconds(2), t0 + seconds(30)).empty());
+    CHECK(queue_end::seconds_left(s, t0 + seconds(30)) == 3571);
+    // The next countdown is the new length.
+    CHECK(queue_end::cancel(s));
+    queue_end::choose(s, Action::sleep, t0 + seconds(31));
+    CHECK(queue_end::step(s, ended(), t0 + seconds(32)) == started(Action::sleep));
+    CHECK(queue_end::seconds_left(s, t0 + seconds(32)) == 10);
+    CHECK((s.countdown && s.countdown->length() == seconds(10)));
+}
+
 TEST_CASE("queue end: the tray tip, the countdown's words and the summary") {
     CHECK(queue_end::tip("grab: 2 downloading, 43%", Action::sleep, std::nullopt, 0) == "grab: 2 downloading, 43%; then sleep");
     CHECK(queue_end::tip("grab", Action::shutdown, std::nullopt, 0) == "grab: then shut down");
     CHECK(queue_end::tip("grab: 1 moving", Action::none, std::nullopt, 0) == "grab: 1 moving");
     CHECK(queue_end::tip("grab", Action::close, std::nullopt, 0) == "grab: then close");
-    CHECK(queue_end::tip("grab", Action::sleep, Action::sleep, 45) == "grab: going to sleep in 45 s");
-    CHECK(queue_end::tip("grab: 1 paused", Action::hibernate, Action::hibernate, 3) == "grab: going to hibernate in 3 s");
-    CHECK(queue_end::tip("grab", Action::shutdown, Action::shutdown, 60) == "grab: shutting down in 60 s");
-    CHECK(queue_end::tip("grab", Action::close, Action::close, 1) == "grab: closing in 1 s");
+    CHECK(queue_end::tip("grab", Action::sleep, Action::sleep, 45) == "grab: going to sleep in 0:45");
+    CHECK(queue_end::tip("grab: 1 paused", Action::hibernate, Action::hibernate, 3) == "grab: going to hibernate in 0:03");
+    CHECK(queue_end::tip("grab", Action::shutdown, Action::shutdown, 60) == "grab: shutting down in 1:00");
+    CHECK(queue_end::tip("grab", Action::close, Action::close, 1) == "grab: closing in 0:01");
     CHECK(queue_end::cancel_words(Action::sleep) == "Cancel sleep");
     CHECK(queue_end::now_words(Action::sleep) == "Sleep now");
     CHECK(queue_end::now_words(Action::shutdown) == "Shut down now");
     CHECK(queue_end::cancel_words(Action::close) == "Cancel closing");
-    CHECK(queue_end::going(Action::sleep, 60) == "the PC goes to sleep in 60 s");
-    CHECK(queue_end::going(Action::close, 5) == "grab closes in 5 s");
-    CHECK(queue_end::going(Action::hibernate, 60) == "the PC hibernates in 60 s");
-    CHECK(queue_end::going(Action::shutdown, 60) == "the PC shuts down in 60 s");
+    CHECK(queue_end::going(Action::sleep, 60) == "the PC goes to sleep in 1:00");
+    CHECK(queue_end::going(Action::close, 5) == "grab closes in 0:05");
+    CHECK(queue_end::going(Action::hibernate, 60) == "the PC hibernates in 1:00");
+    CHECK(queue_end::going(Action::shutdown, 60) == "the PC shuts down in 1:00");
     CHECK(queue_end::refused_words(Action::sleep, "Access is denied.") == "Windows didn't let grab put the PC to sleep: Access is denied.");
     CHECK(queue_end::refused_words(Action::hibernate, "") == "Windows didn't let grab hibernate the PC.");
     CHECK(queue_end::refused_words(Action::shutdown, "x") == "Windows didn't let grab shut down the PC: x.");
