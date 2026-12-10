@@ -39,10 +39,7 @@ const state = {
   hits: [],
   // Browse's picks, by row key, and the ticking state (SELECTION.md; "selection" below).
   picks: newPicks(),
-  cursor: -1, // the keyboard's place: a row index
-  // Whether the cursor row is the pick while nothing is selected: false after a press on the list's
-  // blank part, as in Explorer (nothing picked; the cursor stays the keyboard's place).
-  cursorPicks: true,
+  cursor: -1, // the keyboard's place: a row index (never a pick by itself: a new list has none)
   // The rows' order: key '' (the default), name, size or modified. A Size sort's `then` is the
   // sort before it, which orders the folders (they have no size); null for their default order.
   sort: { key: '', dir: 'asc', then: null },
@@ -415,7 +412,7 @@ function onSearchResult(msg) {
   if (msg.id !== state.searchId) return;
   if (!state.browse.under) return; // the results were closed
   // An update (the same search after a list refresh) keeps the picks and cursor by path.
-  const cursorKey = msg.update && state.hits[state.cursor] ? rowKey(state.hits[state.cursor]) : null;
+  const cursorKey = msg.update && cursorFollows() && state.hits[state.cursor] ? rowKey(state.hits[state.cursor]) : null;
   const shown = msg.update && cursorShown(); // a sorted update can move the cursor row far away
   msg.hits.forEach((h, i) => { h.ord = i; }); // best match first: the default order
   state.results = msg.hits;
@@ -428,7 +425,6 @@ function onSearchResult(msg) {
     picksFollowList();
   } else {
     state.cursor = state.hits.length ? 0 : -1;
-    state.cursorPicks = true;
     picksNew();
   }
   // The hits' servers' accounts, for the menus' greying (each asked once a session): an All
@@ -550,12 +546,9 @@ function drawRows() {
   setAttr(list, 'aria-multiselectable', String(!servers));
   setAttr(list, 'aria-activedescendant', state.hits[state.cursor] ? `res-r${state.cursor}` : null);
   const now = Date.now() / 1000;
-  // The cursor row while nothing is picked: the keyboard's place only, framed without the bar (both
-  // only while the keys are in use: html.keys).
-  const unpicked = !state.cursorPicks && !state.picks.keys.size ? ' unpicked' : '';
-  // The cursor row as the pick with no tick (a fresh list's first row): what Download takes, so its
-  // bar shows whatever the input (the frame only while the keys are in use).
-  const implied = state.cursorPicks && !state.picks.keys.size ? ' implied' : '';
+  // The cursor row while nothing is picked (a new list's first row, after a press on the blank part):
+  // the keyboard's place only, framed without the bar, and only while the keys are in use (html.keys).
+  const unpicked = !state.picks.keys.size ? ' unpicked' : '';
   // The row a right-click while ticking opened its own menu for: outlined while it shows (3.8).
   const target = state.picks.menu;
   // The rows in view, and the cursor row wherever it is (in its own place, out of view), so
@@ -593,10 +586,10 @@ function drawRows() {
     // The cursor row out of view sits in its own place, apart from the rows in view (placed below:
     // the page's CSP takes no style attribute).
     const away = i < first || i >= last ? ' away' : '';
-    // A grid row (3.13): aria-selected follows the ticks (a fresh list's first row, the pick with no
-    // tick, is not selected); the box is hidden from screen readers, which hear aria-selected. A
-    // server row has no box: nothing ticks it (3.10).
-    html += `<div class="row${sel ? ' sel' : ''}${i === state.cursor ? ` cursor${unpicked}${implied}` : ''}${h.dir ? ' folder' : ''}${cut ? ' cut' : ''}${menuTarget}${away}" data-i="${i}"` +
+    // A grid row (3.13): aria-selected follows the picks (a new list's first row, the cursor's with
+    // nothing picked, is not selected); the box is hidden from screen readers, which hear
+    // aria-selected. A server row has no box: nothing ticks it (3.10).
+    html += `<div class="row${sel ? ' sel' : ''}${i === state.cursor ? ` cursor${unpicked}` : ''}${h.dir ? ' folder' : ''}${cut ? ' cut' : ''}${menuTarget}${away}" data-i="${i}"` +
       ` id="res-r${i}" role="row" aria-rowindex="${i + 1}" aria-selected="${sel}">` +
       `<span class="tick" role="gridcell">${h.server ? '' : `<input type="checkbox" tabindex="-1" aria-hidden="true"${sel ? ' checked' : ''}>`}</span>` +
       `<span class="name" role="gridcell" title="${esc(h.path || h.name)}">${itemIcon(h.name, h.dir)}${esc(h.name)}</span>` +
@@ -660,10 +653,17 @@ function renderEmpty() {
 //   ticking, why }.
 // - `menu`: the key of the row a right-click while ticking opened its menu for, when it isn't ticked
 //   (3.8): the menu acts on that row alone and it is outlined; null once the menu closes.
+// - `fresh`: a new list with nothing picked whose keyboard's place nothing has used or moved yet, as
+//   Explorer's folder just opened: the first ↓ or ↑ lands on the cursor row (the first row) instead
+//   of moving past it, and type-ahead's first letter may match it. Any change of the picks (a click,
+//   a key that picks) or a move of the cursor ends it; a refresh or a search's update with nothing
+//   picked keeps it (the cursor staying on the first row: cursorFollows), and so does a press that
+//   changes nothing (a blank click, Ctrl+ on the blank part, the middle button).
 // - `v`: counts the changes, which the numbers kept below follow.
-// A fresh list has no keys and its first row is the pick with no tick (`state.cursorPicks`).
+// A new list has nothing picked: Download is greyed until a click or a key picks a row (the user's
+// choice, 2026-12-10: no first row picked unseen).
 function newPicks() {
-  return { keys: new Set(), anchor: null, base: new Set(), ticking: false, dropped: null, menu: null, v: 0 };
+  return { keys: new Set(), anchor: null, base: new Set(), ticking: false, dropped: null, menu: null, fresh: true, v: 0 };
 }
 
 // Whether the list is All servers' top: its rows are servers, picked one at a time, never ticked
@@ -723,15 +723,14 @@ function pickedRows() {
   return c;
 }
 
-// The picked rows' indexes in the list's order: the picks, else the cursor row while it is the
-// pick (none after a press on the list's blank part).
+// The picked rows' indexes in the list's order: the picks shown (none in a new list: the cursor row
+// alone is never the pick).
 function pickIndexes() {
-  if (state.picks.keys.size) return pickedRows().idx.slice();
-  return state.cursor >= 0 && state.cursorPicks && state.hits[state.cursor] ? [state.cursor] : [];
+  return state.picks.keys.size ? pickedRows().idx.slice() : [];
 }
 
 function pickCount() {
-  return state.picks.keys.size ? pickedRows().idx.length : pickIndexes().length;
+  return state.picks.keys.size ? pickedRows().idx.length : 0;
 }
 
 function selectedHits() {
@@ -748,8 +747,9 @@ function anchorIndex() {
 // changes its own Set in place, 3.12). `drop`: the step took two or more picks at once (or buried
 // them under Select all), so what was there is kept for Undo and the footer says so; every step that
 // can drop says so here, so the Undo can't be forgotten (3.2). `quiet`: the live region waits (a
-// drag says it once, when it ends).
-function picksSet(keys, { ticking = state.picks.ticking, anchor = state.picks.anchor, base = keys, drop = false, why = '', quiet = false } = {}) {
+// drag says it once, when it ends). `fresh`: the list stays one nothing has been picked in yet (the
+// same list again, a place come back to with nothing picked); any other change ends it.
+function picksSet(keys, { ticking = state.picks.ticking, anchor = state.picks.anchor, base = keys, drop = false, why = '', quiet = false, fresh = false } = {}) {
   const p = state.picks;
   const was = p.ticking;
   if (drop) pickDrop(why);
@@ -757,6 +757,7 @@ function picksSet(keys, { ticking = state.picks.ticking, anchor = state.picks.an
   p.ticking = ticking && keys.size > 0; // the last tick ends it (a hidden pick still counts)
   p.anchor = anchor;
   p.base = base;
+  p.fresh = fresh && !keys.size;
   p.v += 1;
   if (!was && p.ticking) picksSaid.entered = true;
   if (drop) sayDrop();
@@ -880,7 +881,6 @@ function pickUndo() {
   const anchor = anchorKept(d.anchor, d.ticking, there, c >= 0 ? c : state.cursor);
   picksSet(keys, { ticking: d.ticking, anchor, base: inList(d.base), drop: swap, why: 'undo' });
   if (c >= 0) state.cursor = c;
-  state.cursorPicks = true;
   return true;
 }
 
@@ -897,20 +897,17 @@ function pickOnly(i) {
   const keys = new Set([k]);
   picksSet(keys, { ticking: false, anchor: k, drop: picksGone(keys) >= 2, why: 'click' });
   state.cursor = i;
-  state.cursorPicks = true;
 }
 
 // Row i added or removed: a tick (`tick`: a press on its box or strip, which starts the ticking
-// state), a Ctrl+click, or any click while ticking. A fresh list's first-row pick (the pick with no
-// tick) goes with the first one. The last one removed leaves nothing picked, as Explorer's blank
-// click does. The anchor moves there, with the row's new state.
+// state), a Ctrl+click, or any click while ticking. The last one removed leaves nothing picked, as
+// Explorer's blank click does. The anchor moves there, with the row's new state.
 function pickToggle(i, { tick = false } = {}) {
   const k = keyOf(i);
   const keys = new Set(state.picks.keys);
   if (keys.has(k)) keys.delete(k); else keys.add(k);
   picksSet(keys, { ticking: state.picks.ticking || tick, anchor: k });
   state.cursor = i;
-  state.cursorPicks = keys.size > 0;
 }
 
 // A Shift range from the anchor to row i, laid over the picks as they were when the anchor was set:
@@ -938,20 +935,18 @@ function pickRange(i, { tick = false, add = false } = {}) {
   }
   picksSet(keys, { ticking: over, base: over ? base : keys, drop: picksGone(keys) >= 2, why: 'range' });
   state.cursor = i;
-  state.cursorPicks = keys.size > 0;
   return true;
 }
 
 // Ctrl+Space and Insert on row i: a tick, which starts the ticking state. Before it, one row picked
-// by a click on the cursor row is where the ticks start, as a fresh list's first-row pick is (K7): it
-// is ticked, not taken away, so a click, then Insert three times, ticks three rows.
+// by a click on the cursor row is where the ticks start (K7c): it is ticked, not taken away, so a
+// click, then Insert three times, ticks three rows.
 function pickTick(i) {
   const p = state.picks;
   const k = keyOf(i);
   if (!p.ticking && p.keys.size === 1 && p.keys.has(k)) {
     picksSet(new Set(p.keys), { ticking: true, anchor: k });
     state.cursor = i;
-    state.cursorPicks = true;
     return;
   }
   pickToggle(i, { tick: true });
@@ -967,31 +962,31 @@ function pickAll() {
   const keys = new Set(p.keys);
   for (const h of shown) keys.add(rowKey(h));
   picksSet(keys, { ticking: true, drop: p.keys.size >= 2 && keys.size > p.keys.size, why: 'all' });
-  state.cursorPicks = true;
 }
 
 // Nothing picked, as after a click on Explorer's blank part or Select all unticked: the cursor
-// row stays the keyboard's place, no longer the pick (the arrows go on from it).
+// row stays the keyboard's place (the arrows go on from it: ↓ picks the row after it). In a list
+// nothing was picked in yet (`fresh`) nothing changes: it stays new, the first ↓ picking the cursor
+// row (Explorer, a blank click in a folder just opened).
 function pickClear(why) {
-  picksSet(new Set(), { ticking: false, drop: state.picks.keys.size >= 2, why });
-  state.cursorPicks = false;
+  picksSet(new Set(), { ticking: false, drop: state.picks.keys.size >= 2, why, fresh: state.picks.fresh });
 }
 
-// The picks as a snapshot (picksNow) had them: a double-click's first press put back.
+// The picks as a snapshot (picksNow) had them: a double-click's first press put back, a drag's Esc.
 function pickRestore(s) {
-  Object.assign(state.picks, { keys: s.keys, anchor: s.anchor, base: s.base, ticking: s.ticking, dropped: s.dropped });
+  Object.assign(state.picks, { keys: s.keys, anchor: s.anchor, base: s.base, ticking: s.ticking, dropped: s.dropped, fresh: s.fresh });
   state.picks.v += 1;
-  state.cursorPicks = s.cursorPicks;
   picksQuiet(); // nothing changed in the end: the first press's words go unsaid
 }
 
 function picksNow() {
   const p = state.picks;
-  return { keys: p.keys, anchor: p.anchor, base: p.base, ticking: p.ticking, dropped: p.dropped, cursorPicks: state.cursorPicks };
+  return { keys: p.keys, anchor: p.anchor, base: p.base, ticking: p.ticking, dropped: p.dropped, fresh: p.fresh };
 }
 
-// A new list (a folder, a search or a server opened): nothing ticked, Explorer's state, nothing to
-// undo (the footer's Undo line goes); the cursor row is the anchor.
+// A new list (a folder, a search or a server opened): nothing picked (Download greyed until a click or
+// a key picks), Explorer's state, nothing to undo (the footer's Undo line goes); the cursor row is
+// the anchor, and the first ↓ or ↑ lands on it (`fresh`).
 function picksNew() {
   state.picks = { ...newPicks(), anchor: keyOf(state.cursor), v: state.picks.v + 1 };
   dropLineGone();
@@ -1009,13 +1004,22 @@ function anchorKept(anchor, ticking, there, cursor = state.cursor) {
 // The same list again (sorted, filtered, listed again, a search's update): the picks stay on their
 // rows by key, those the search box's words or the filters hide too (3.9: they show again when the
 // words or filters go); a pick whose row has gone from the list (a refresh, a delete) goes, as does
-// the ticking state with the last of them. The anchor as anchorKept says.
+// the ticking state with the last of them. The anchor as anchorKept says. A list nothing was picked in
+// yet stays so (`fresh`), its anchor on the cursor's row.
 function picksFollowList() {
   const p = state.picks;
   const there = new Set(listRows().map(rowKey));
   const keys = new Set();
   for (const k of p.keys) if (there.has(k)) keys.add(k);
-  picksSet(keys, { anchor: anchorKept(p.anchor, p.ticking && keys.size > 0, there) });
+  picksSet(keys, { anchor: p.fresh ? keyOf(state.cursor) : anchorKept(p.anchor, p.ticking && keys.size > 0, there), fresh: p.fresh });
+}
+
+// Whether the cursor follows its row by key when the same list comes again (a refresh, a search's
+// update, a filter, the search box's words): not in a new list whose cursor waits on its first row
+// (`fresh`), which has no row of its own to follow there; the cursor stays on the first row of the
+// list as it is now (as resort does). A place come back to with its cursor further down follows it.
+function cursorFollows() {
+  return !(state.picks.fresh && state.cursor <= 0);
 }
 
 // A place's picks as navNote keeps them for Back and Forward (and a search's folder for Esc): the
@@ -1031,12 +1035,13 @@ function picksNote() {
 }
 
 // The picks a place had (picksNote), on its list as it is now: the rows still there, hidden ones
-// too; nothing to undo.
+// too; nothing to undo. With none it is a new list again (`fresh`: the first ↓ lands on its cursor
+// row, where it was left).
 function picksBack(note) {
   const rows = listRows();
   const there = new Set(rows.map(rowKey));
   const keys = note.all ? new Set(rows.filter((h) => !h.server).map(rowKey)) : new Set([...note.keys].filter((k) => there.has(k)));
-  picksSet(keys, { ticking: note.ticking, anchor: anchorKept(note.anchor, note.ticking && keys.size > 0, there) });
+  picksSet(keys, { ticking: note.ticking, anchor: anchorKept(note.anchor, note.ticking && keys.size > 0, there), fresh: true });
 }
 
 // A row renamed on the server, in search results or the open folder: its pick follows it to its new
@@ -1104,10 +1109,12 @@ function renderSummary() {
 
 // The keys' moves and picks: `extend` a Shift range from the anchor (`add`: Ctrl+Shift adds it in
 // Explorer's state), `toggle` the row added or removed, `keep` the cursor moved alone (Ctrl, and
-// every move while ticking); else the row alone.
+// every move while ticking); else the row alone. The keyboard's place is in use from now on (a new
+// list's `fresh` ends).
 function setCursor(i, { extend = false, add = false, toggle = false, keep = false } = {}) {
   const n = state.hits.length;
   if (!n) return;
+  state.picks.fresh = false;
   i = Math.max(0, Math.min(n - 1, i));
   if (!(extend && pickRange(i, { add }))) {
     if (toggle) pickToggle(i);
@@ -1268,12 +1275,20 @@ function renderSortHead() {
 }
 
 // The rows in the current order: the picks and anchor (by key) and the cursor stay on the same
-// rows, and the cursor row in view.
+// rows, and the cursor row in view. In a new list nothing was picked or moved in yet (`fresh`) the
+// cursor goes to the new first row and the list to its top: no row of its own to follow there.
 function resort() {
   const cursorKey = keyOf(state.cursor);
   state.hits = sortRows(state.hits);
-  state.cursor = cursorKey === null ? -1 : state.hits.findIndex((h) => rowKey(h) === cursorKey);
-  if (state.cursor >= 0) keepInView(state.cursor);
+  const fresh = state.picks.fresh;
+  if (fresh) {
+    state.cursor = state.hits.length ? 0 : -1;
+    state.picks.anchor = keyOf(state.cursor);
+    $('#results').scrollTop = 0;
+  } else {
+    state.cursor = cursorKey === null ? -1 : state.hits.findIndex((h) => rowKey(h) === cursorKey);
+  }
+  if (state.cursor >= 0 && !fresh) keepInView(state.cursor);
   renderSortHead();
   renderRows();
 }
@@ -1777,7 +1792,7 @@ function refilter() {
   if (!state.browse.under) {
     showFolder({ keep: true });
   } else {
-    const cursorKey = state.hits[state.cursor] ? rowKey(state.hits[state.cursor]) : null;
+    const cursorKey = cursorFollows() && state.hits[state.cursor] ? rowKey(state.hits[state.cursor]) : null;
     state.hits = sortRows(applyFilters(state.results, false));
     const c = cursorKey ? state.hits.findIndex((h) => rowKey(h) === cursorKey) : -1;
     state.cursor = c >= 0 ? c : (state.hits.length ? 0 : -1);
@@ -1983,23 +1998,19 @@ function filteredItems() {
 // again after New folder or Rename) is picked alone only with one pick or none; while ticking, or
 // with two or more picked, it only gets the cursor (3.9; 3.15 item 14).
 function showFolder({ keep = false, select = null, unpicked = false, picks = null } = {}) {
-  const cursorKey = keep && state.hits[state.cursor] ? rowKey(state.hits[state.cursor]) : null;
+  const cursorKey = keep && cursorFollows() && state.hits[state.cursor] ? rowKey(state.hits[state.cursor]) : null;
   const shown = keep && select === null && cursorShown();
   state.hits = sortRows(filteredItems());
   let cursor = cursorKey ? state.hits.findIndex((h) => rowKey(h) === cursorKey) : -1;
-  if (!keep) state.cursorPicks = true; // nothing picked stays so only in the same list
   let selected = -1; // the row asked for, found
   if (select !== null) {
     selected = state.hits.findIndex((h) => (h.server ? h.server === select : h.path === select));
-    if (selected >= 0) {
-      cursor = selected;
-      if (unpicked) state.cursorPicks = false;
-    }
+    if (selected >= 0) cursor = selected;
   }
   state.cursor = cursor >= 0 ? cursor : (state.hits.length ? 0 : -1);
   if (keep) picksFollowList(); else picksNew();
   if (picks) picksBack(picks);
-  else if (selected >= 0 && !(keep && escUnselects())) picksSet(new Set(unpicked ? [] : [keyOf(selected)]), { ticking: false, anchor: keyOf(selected) });
+  else if (selected >= 0 && !(keep && escUnselects())) picksSet(new Set(unpicked ? [] : [keyOf(selected)]), { ticking: false, anchor: keyOf(selected), fresh: unpicked });
   if (!keep) picksQuiet(); // a new list, or a place come back to with its picks: nothing said
   const folders = state.hits.filter((h) => h.dir).length;
   const files = state.hits.length - folders;
@@ -4500,7 +4511,7 @@ function copyText(lines) {
   send({ type: 'copyText', text: lines.join('\n') });
 }
 
-// The rows a menu acts on: the selection, or the row under the cursor while it is the pick; while a
+// The rows a menu acts on: the selection (none in a new list: the cursor row alone never is); while a
 // right-click's menu for a row outside the ticks shows (3.8), that row alone.
 function menuRows() {
   const m = state.picks.menu;
@@ -12636,7 +12647,6 @@ function tickDragTo() {
   picksSet(keys, { ticking: true, anchor: d.key0, base: d.base, quiet: true });
   // Emptied and filled again on the way, the drag hasn't entered the ticking state: only the press can.
   picksSaid.entered = d.entered;
-  state.cursorPicks = keys.size > 0;
   drawRows(); // the cursor stays on the row pressed until the release: a screen reader isn't told every row passed
   tickDragFooter();
 }
@@ -12913,7 +12923,9 @@ function typeAheadKey(ev) {
   const want = cycling ? typed[0] : typed;
   const n = state.hits.length;
   let hit = -1;
-  const from = fresh || cycling ? state.cursor + 1 : Math.max(0, state.cursor);
+  // A new list nothing was picked or moved in yet (`fresh`): its cursor row (the first) can match too,
+  // as the first ↓ lands on it.
+  const from = state.picks.fresh ? Math.max(0, state.cursor) : fresh || cycling ? state.cursor + 1 : Math.max(0, state.cursor);
   for (let k = 0; k < n && hit < 0; ++k) {
     const i = (from + k) % n;
     if (state.hits[i].name.toLowerCase().startsWith(want)) hit = i;
@@ -12993,7 +13005,12 @@ $('#results').addEventListener('keydown', (ev) => {
   const how = { extend: ev.shiftKey, add: ev.shiftKey && ev.ctrlKey, keep: ev.ctrlKey || ticking };
   if (move !== undefined) {
     ev.preventDefault();
-    setCursor(Math.max(0, c) + move, how);
+    // In a new list nothing was picked or moved in yet, the first ↓ or ↑ lands on the cursor row (its
+    // first row, or where a place come back to had it) instead of moving past it, as in Explorer: a
+    // plain one picks it, with Shift the range from the anchor (the same row), with Ctrl it only shows
+    // the keyboard's place there. PageDown and PageUp move from it as usual.
+    const land = state.picks.fresh && (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') && c >= 0;
+    setCursor(Math.max(0, c) + (land ? 0 : move), how);
   } else if (ev.key === 'Home' || ev.key === 'End') {
     ev.preventDefault();
     setCursor(ev.key === 'Home' ? 0 : state.hits.length - 1, how);
@@ -13036,6 +13053,7 @@ $('#results').addEventListener('keydown', (ev) => {
     const h = state.hits[c];
     if (!h) return;
     if (!h.server) pickTick(c);
+    state.picks.fresh = false; // a server row isn't ticked, but the cursor moves on
     state.cursor = Math.min(state.hits.length - 1, c + 1);
     keepInView(state.cursor);
     renderRows();

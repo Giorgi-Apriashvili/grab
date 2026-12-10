@@ -338,7 +338,7 @@ function Invoke-RealPass {
 
 # Browse's list in the accessibility tree Edge builds (SELECTION.md 3.13), read over DevTools as a
 # screen reader gets it: a grid named "Files", multiselectable, the cursor row its active
-# descendant, the ticked rows "selected" (a fresh list's first row not); the live region a polite
+# descendant, the ticked rows "selected" (a new list's first row, nothing picked, not); the live region a polite
 # status saying the picks; an empty folder's words the grid's description. PASS/FAIL lines.
 function Invoke-AxCheck {
     $out = [Collections.Generic.List[string]]::new()
@@ -362,10 +362,13 @@ function Invoke-AxCheck {
         & $report 'the list is a grid named Files, multiselectable, the cursor row its active descendant; its rows selected as ticked' `
             @($grid.role.value, $grid.name.value, [bool](& $prop $grid 'multiselectable').value, @($active.relatedNodes)[0].idref, $selected) `
             @('grid', 'Files', $true, 'res-r5', @($false, $true, $false, $true, $false, $true, $false, $false, $false, $false))
-        # A fresh list: its first row is the pick with no tick, not selected.
+        # A new list: nothing picked; its first row the active descendant, not selected.
         [void](Invoke-PageOrThrow "selTest.setup('M7')")
+        $grid = & $node 'results'
+        $active = & $prop $grid 'activedescendant'
         $rows = @((Invoke-Cdp 'Accessibility.queryAXTree' @{ objectId = (& $object 'results'); role = 'row' }).nodes)
-        & $report 'a fresh list''s first row (the pick with no tick) is not selected' @([bool](& $prop $rows[0] 'selected').value) @($false)
+        & $report 'a new list''s first row (the cursor''s, nothing picked) is the active descendant, not selected' `
+            @(@($active.relatedNodes)[0].idref, [bool](& $prop $rows[0] 'selected').value) @('res-r0', $false)
         # The live region after a tick: a polite status with the words.
         [void](Invoke-PageOrThrow "selTest.setup('M10')")
         Send-Press (Invoke-PageOrThrow "JSON.stringify(selTest.step('M10', 0))" | ConvertFrom-Json)

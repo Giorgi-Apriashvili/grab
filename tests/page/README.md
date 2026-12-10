@@ -98,8 +98,12 @@ press (never a drag), and a drag over 10,000 rows within half a frame a step), t
 (the cursor row's bar and frame) in both lists shown only while the keys are in use (an arrow, a Tab
 into the list or a key in the search box shows it; a press on a row, the blank part, the header or
 the search box hides it; Ctrl or Shift held for a click, Esc, a volume key and a Win+ key don't show
-it), a list opened with the mouse keeping the bar on its first row (the pick with no tick that
-Download takes) until a blank press, and
+it), a new list with nothing picked (the same table's N rows: a folder opened by a double-click,
+Enter, a crumb, an address, Back, a search or All servers' top has nothing picked and Download
+greyed; Up and a result's folder still pick the row they name; the first ↓ or ↑ picks the cursor row
+itself, after a blank click the row past it; Enter does nothing; no mark on the first row until a
+key, a Tab into the list frames it; type-ahead's first letter can match the first row; a sort puts
+the cursor on the new first row), and
 timing budgets for 10,000 and 177,191 files. It stubs what the host would send and records what the
 page sends back.
 

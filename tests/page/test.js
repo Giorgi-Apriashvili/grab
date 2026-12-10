@@ -8363,8 +8363,8 @@ try {
   // nothing and opens the folder's menu; the scroll bar and the header keep the selection; search
   // results, All servers' top and an empty folder the same; a row ticked off last and Select all
   // unticked pick nothing; Ctrl+↑ moves the place only; Enter and Space go by the picks, not by a
-  // cursor row ticked off; a refresh, and Back to a folder left so, keep nothing picked, a new
-  // folder or search picks its first row.
+  // cursor row ticked off; a refresh, and Back to a folder left so, keep nothing picked; a new
+  // folder or search has nothing picked either.
   {
     const b = state.browse;
     const browseWas = { ...b };
@@ -8415,7 +8415,7 @@ try {
     };
     const items = [{ name: 'sub', path: '/tmp/grab-deselect-t/sub', dir: true }, { name: 'a.txt', path: '/tmp/grab-deselect-t/a.txt', size: 3 },
       { name: 'b.mkv', path: '/tmp/grab-deselect-t/b.mkv', size: 5 }, { name: 'c.bin', path: '/tmp/grab-deselect-t/c.bin', size: 7 }];
-    // A folder opening, as onBrowseResult shows it: its first row the cursor, picked.
+    // A folder opening, as onBrowseResult shows it: its first row the cursor, nothing picked.
     const open = (path, its) => {
       Object.assign(b, { inited: true, server: 'Main', path, top: false, under: null, loading: false, error: '', uploadable: true,
         severalRoots: false, typed: null, crumbs: path.split('/').filter(Boolean).map((n, i, a) => ({ name: n, path: `/${a.slice(0, i + 1).join('/')}` })),
@@ -8445,9 +8445,9 @@ try {
     list.blur();
     blank();
     const after = now();
-    check('blank: a left click below the rows picks nothing: no selection, no "selected", Download greyed, the Save to field as with nothing picked (the open folder\'s, not the cursor folder\'s rule); the cursor stays',
+    check('blank: a left click below the rows picks nothing: no selection, no "selected", Download greyed, the Save to field as with nothing picked (the open folder\'s, not the cursor folder\'s rule); the cursor stays (a folder just opened has nothing picked either)',
       [opened.picks, two.sel, two.cursor, two.selected, landed, after, document.activeElement === list],
-      [['sub'], [0, 2], 0, true, true,
+      [[], [0, 2], 0, true, true,
         { sel: [], cursor: 0, picks: [], selected: false, download: [true, 'Download'], dest: 'C:\\Downloads', rule: false }, true]);
     // The keyboard's place shows only while the keys are in use: none after the press; a key (a
     // synthetic Tab leaves the focus on the list) frames the cursor row.
@@ -8609,14 +8609,15 @@ try {
       quiet();
     }
 
-    // The same folder listed again keeps nothing picked; another folder picks its first row.
+    // The same folder listed again keeps nothing picked; another folder has nothing picked either.
     blank();
     showFolder({ keep: true });
     const refreshed = selectedHits().length;
     open('/tmp/grab-deselect-t', items);
-    check('blank: a refresh keeps nothing picked; a folder opening picks its first row again', [refreshed, selectedHits().map((h) => h.name)], [0, ['sub']]);
+    check('blank: a refresh keeps nothing picked; a folder opening has nothing picked either (Download greyed, no count)',
+      [refreshed, selectedHits().map((h) => h.name), $('#download').disabled, $('#summary').textContent.includes('selected')], [0, [], true, false]);
 
-    // Search results: the same; an update of them keeps nothing picked, a new search picks.
+    // Search results: the same; an update of them keeps nothing picked, a new search has none either.
     b.under = { query: 'b', path: '/tmp/grab-deselect-t', all: false, whole: false, name: 'grab-deselect-t' };
     const found = [{ name: 'b.mkv', path: '/tmp/grab-deselect-t/b.mkv', size: 5, remote: 'Main' },
       { name: 'b.txt', path: '/tmp/grab-deselect-t/sub/b.txt', size: 2, remote: 'Main' }];
@@ -8632,9 +8633,9 @@ try {
     onSearchResult({ type: 'searchResult', id: state.searchId, update: true, hits: found.map((h) => ({ ...h })), lists: [], elapsedMs: 5 });
     const updated = selectedHits().length;
     onSearchResult({ type: 'searchResult', id: state.searchId, hits: found.map((h) => ({ ...h })), lists: [], elapsedMs: 5 });
-    check('blank: in search results the same (Save to in the field); an update keeps nothing picked; a new search picks its first row',
-      [inResults, resultsEnter, updated, selectedHits().map((h) => h.name)],
-      [{ sel: [], cursor: 0, picks: [], selected: false, download: [true, 'Download'], dest: 'C:\\Downloads', rule: false }, 0, 0, ['b.mkv']]);
+    check('blank: in search results the same (Save to in the field); an update keeps nothing picked; a new search has nothing picked either',
+      [inResults, resultsEnter, updated, selectedHits().map((h) => h.name), $('#download').disabled],
+      [{ sel: [], cursor: 0, picks: [], selected: false, download: [true, 'Download'], dest: 'C:\\Downloads', rule: false }, 0, 0, [], true]);
     b.under = null;
 
     // All servers' top: Enter opens no server after the click.
@@ -8670,7 +8671,6 @@ try {
     takeSaveTo({ servers: saveToWas });
     setPicks([]);
     state.cursor = -1;
-    state.cursorPicks = true;
     renderRows();
     renderBrowseBar();
     sent.length = 0;
@@ -8739,6 +8739,12 @@ try {
         return [s.left + 5, s.top + s.height / 2];
       }
       if (BUTTONS[a.at]) return mid(rect($(BUTTONS[a.at])));
+      // The path bar's step with that name (one that opens: not the folder shown).
+      if (a.at === 'crumb') {
+        const step = [...$('#crumbs').querySelectorAll('.crumb[data-step]')].find((x) => x.textContent === a.label);
+        if (!step) throw new Error(`no crumb "${a.label}"`);
+        return mid(rect(step));
+      }
       // The open menu's entry with that label.
       if (a.at === 'menu') {
         const entry = [...$('#menu').querySelectorAll('button')].find((x) => x.querySelector('.text') && x.querySelector('.text').textContent === a.label);
@@ -9035,8 +9041,9 @@ try {
       return { got, want };
     };
     // The folders a change step opens (selection-cases.json's "about"): the fixture's folder, its
-    // parent (/tmp, holding it) and any other (two files).
-    const itemsAt = (path) => (path === dir ? listOf('folder') : [
+    // parent (/tmp, holding it), the search results' folder (sub, holding them) and any other (two
+    // files).
+    const itemsAt = (path) => (path === dir ? listOf('folder') : path === `${dir}/sub` ? listOf('results') : [
       ...(path === '/tmp' ? [{ name: 'grab-sel-t', path: dir, dir: true }] : []),
       { name: 'x.bin', path: `${path}/x.bin`, size: 1 }, { name: 'y.bin', path: `${path}/y.bin`, size: 2 }]);
     const crumbsAt = (path) => path.split('/').filter(Boolean).map((name, k, all) => ({ name, path: `/${all.slice(0, k + 1).join('/')}` }));
@@ -9060,13 +9067,16 @@ try {
         case 'sort':
           clickSort(a.key);
           break;
-        case 'relist':
+        case 'relist': {
+          // `first`: with a row of that name added on top (a folder sorting first, the best hit).
+          const top = (at) => (a.first ? [{ name: a.first, path: `${at}/${a.first}`, dir: true, remote: 'Main', ord: -1 }] : []);
           if (b.under) {
-            onSearchResult({ type: 'searchResult', id: state.searchId, update: true, hits: listOf('results').filter((h, i) => !without.has(i)), lists: [], elapsedMs: 5 });
+            onSearchResult({ type: 'searchResult', id: state.searchId, update: true, hits: [...top(`${dir}/sub`), ...listOf('results').filter((h, i) => !without.has(i))], lists: [], elapsedMs: 5 });
           } else {
-            answer(listOf('folder').filter((h, i) => !without.has(i)), true);
+            answer([...top(dir), ...listOf('folder').filter((h, i) => !without.has(i))], true);
           }
           break;
+        }
         case 'search':
           query.value = 'x';
           searchBelow('x');
@@ -9092,6 +9102,25 @@ try {
         case 'go':
           browseTo('Main', a.path, false);
           answer();
+          break;
+        case 'address': {
+          // A path typed in the path bar and Enter; the answer as the backend gives it (typed), with the
+          // file it names picked (`select`).
+          startEdit();
+          $('#address').value = a.path;
+          goAddress();
+          onBrowseResult({ type: 'browseResult', id: b.id, remote: 'Main', path: a.path, top: false, crumbs: crumbsAt(a.path), uploadable: true,
+            typed: true, ...(a.select ? { select: a.select } : {}), items: itemsAt(a.path).map((it) => ({ ...it })) });
+          break;
+        }
+        case 'back':
+          // Back by its key (Alt+←, the mouse's side button): the focus stays where it was.
+          navGo(-1);
+          break;
+        case 'allServers':
+          // All servers picked in the server picker: its top, with no server it had open.
+          delete state.browsePaths[ALL];
+          pickRemote(ALL);
           break;
         case 'view':
           openViewer(state.hits[a.row]);
@@ -9191,7 +9220,7 @@ try {
         return p;
       }
       const el = document.elementFromPoint(p.x, p.y);
-      landed[k] = !!el && !!el.closest(BUTTONS[a.at] || (a.at === 'menu' ? '#menu' : '#results, .results-head'));
+      landed[k] = !!el && !!el.closest(BUTTONS[a.at] || (a.at === 'menu' ? '#menu' : a.at === 'crumb' ? '#crumbs .crumb[data-step]' : '#results, .results-head'));
       return p;
     };
     const runStep = (c, k) => {
@@ -9252,7 +9281,6 @@ try {
         setPicks(picks, !!be.ticking);
         if (be.anchor != null) state.picks.anchor = rowKey(state.hits[be.anchor]);
         state.cursor = be.cursor ?? (picks.length ? picks[picks.length - 1] : 0);
-        state.cursorPicks = true;
       }
       state.picks.dropped = null;
       pressBefore = null;
@@ -9310,12 +9338,12 @@ try {
       const opened = sent.filter((m) => opening.includes(m.type));
       const dropped = state.picks.dropped;
       const n = a.picks.filter((i) => !state.hits[i].server).length;
-      // A fresh list's first row is the pick with no tick; of a long list only the rows in view (10 more
-      // above and below) and the cursor's are drawn (drawRows).
+      // Of a long list only the rows in view (10 more above and below) and the cursor's are drawn
+      // (drawRows).
       const first = Math.max(0, Math.floor(L.scrollTop / ROW) - 10);
       const last = Math.min(state.hits.length, Math.ceil((L.scrollTop + L.clientHeight) / ROW) + 10);
-      const drawn = a.fresh ? [] : a.picks.filter((i) => (i >= first && i < last) || i === state.cursor);
-      const ticked = a.fresh ? 0 : a.picks.length;
+      const drawn = a.picks.filter((i) => (i >= first && i < last) || i === state.cursor);
+      const ticked = a.picks.length;
       const gone = (a.undo || []).filter((i) => !a.picks.includes(i)).length;
       const got = {
         picks: pickIndexes(), ticking: state.picks.ticking,
@@ -9325,6 +9353,8 @@ try {
         aria: sel.filter((r) => r.getAttribute('aria-selected') === 'true').map((r) => Number(r.dataset.i)),
         cue: L.classList.contains('ticking'), tag: $('#sel-count').classList.contains('ticking'),
         count: $('#sel-count').textContent.split(' ')[0], download: $('#download').textContent,
+        // Download lit only with a file or folder picked and shown: greyed in a new list (nothing picked).
+        lit: !$('#download').disabled,
         hidden: $('#sel-hidden').hidden ? '' : $('#sel-hidden').textContent,
         // Every key kept is a row shown picked or a hidden pick: none of a row gone from the list.
         keys: state.picks.keys.size,
@@ -9339,6 +9369,7 @@ try {
       const want = {
         picks: a.picks, ticking: a.ticking, rows: drawn, boxes: drawn.filter((i) => !state.hits[i].server), aria: drawn, cue: a.ticking, tag: a.ticking,
         count: ticked || a.hidden ? String(ticked) : '', download: n > 1 ? `Download ${n}` : 'Download',
+        lit: n > 0,
         hidden: a.hidden ? ` · ${a.hidden} more hidden` : '',
         keys: ticked + (a.hidden || 0),
         undo: a.undo || null,
@@ -9360,6 +9391,11 @@ try {
       if ('anchor' in a) {
         got.anchor = anchorIndex();
         want.anchor = a.anchor;
+      }
+      // A new list nothing was picked or moved in yet: its first ↓ or ↑ lands on the cursor row.
+      if ('fresh' in a) {
+        got.fresh = state.picks.fresh;
+        want.fresh = a.fresh;
       }
       // Whether the search results closed (Esc).
       if ('closed' in a) {
@@ -9396,9 +9432,10 @@ try {
     // row's or the blank part's point as the cases name them, or `el`: an element's middle; `focus`:
     // the element a real press gives the focus, given by hand in this pass) or a key (`to`: where a
     // real Tab moves the focus, moved by hand in this pass); `want`: the cursor row's marks after it
-    // (`dl`: and whether Download is lit). Keys that are not use of the page (a volume key, a Win+
-    // combination) don't show it either. `opened`: a list opened with the mouse has its first row as
-    // the pick with no tick, what Download takes: its bar shows whatever the input.
+    // (`dl`: and Download, lit or greyed). Keys that are not use of the page (a volume key, a Win+
+    // combination) don't show it either. `opened`: a list opened with the mouse has nothing picked:
+    // no mark on its first row and Download greyed whatever the input; a Tab into the list frames it
+    // (still nothing picked), and the first ↓ picks it (the bar, Download lit).
     const MARKS = {
       browse: { setup: 'K2', steps: [
         { key: 'ArrowDown', want: 'bar+frame' },
@@ -9438,9 +9475,10 @@ try {
         { key: 'ArrowUp', want: 'bar+frame' },
       ] },
       opened: { setup: 'M7', steps: [
-        { el: '#dir-head', want: 'bar', dl: true },
-        { key: 'AudioVolumeUp', want: 'bar', dl: true },
-        { at: 'blank+40', want: 'none', dl: true },
+        { el: '#dir-head', want: 'none', dl: 'greyed' },
+        { key: 'AudioVolumeUp', want: 'none', dl: 'greyed' },
+        { key: 'Tab', to: '#results', want: 'frame', dl: 'greyed' },
+        { key: 'ArrowDown', want: 'bar+frame', dl: 'lit' },
       ] },
     };
     // Ctrl, Shift and Tab as the keyboard sends them (the others: keyStepOf).
@@ -9484,13 +9522,15 @@ try {
       const a = MARKS[seq].steps[k];
       const to = a.to || a.focus;
       if (to && document.activeElement !== $(to)) marksMiss[seq].push(`${marksLabel(a)}: the focus on ${document.activeElement ? document.activeElement.id || document.activeElement.className : 'nothing'}`);
-      if (a.want) marksGot[seq].push(`${marksLabel(a)} ${marksNow(seq)}${a.dl ? `, Download ${$('#download').disabled ? 'greyed' : 'lit'}` : ''}`);
+      if (a.want) marksGot[seq].push(`${marksLabel(a)} ${marksNow(seq)}${a.dl ? `, Download ${$('#download').disabled ? 'greyed' : 'lit'}` : ''}` +
+        `${a.dl && seq === 'opened' ? `, ${state.cursor === 0 ? 'the first row' : `row ${state.cursor}`} ${pickIndexes().length ? `picked ${pickIndexes()}` : 'nothing picked'}` : ''}`);
       return true;
     };
     const marksResult = (seq) => ({ got: [...marksGot[seq], ...marksMiss[seq]],
-      want: MARKS[seq].steps.filter((a) => a.want).map((a) => `${marksLabel(a)} ${a.want}${a.dl ? `, Download ${a.want === 'none' ? 'greyed' : 'lit'}` : ''}`) });
-    const marksName = (seq, how) => seq === 'opened' ? `selection${how ? ` ${how}` : ''}: a list opened with the mouse: its first row, ` +
-      'the pick with no tick that Download takes, keeps its bar after a press elsewhere and a volume key; none after a blank press (Download greyed)' :
+      want: MARKS[seq].steps.filter((a) => a.want).map((a) => `${marksLabel(a)} ${a.want}${a.dl ? `, Download ${a.dl}` : ''}` +
+        `${a.dl && seq === 'opened' ? `, the first row ${a.dl === 'lit' ? 'picked 0' : 'nothing picked'}` : ''}`) });
+    const marksName = (seq, how) => seq === 'opened' ? `selection${how ? ` ${how}` : ''}: a list opened with the mouse has nothing picked: ` +
+      'no mark and Download greyed after a press elsewhere and a volume key; a Tab into the list frames its first row (nothing picked); the first ↓ picks that row (the bar, Download lit)' :
       `selection${how ? ` ${how}` : ''}: the keyboard's place in ${seq === 'browse' ? 'Browse' : 'the Downloads table'} ` +
       'shows only while the keys are in use: a key shows it, a mouse press (a row, the blank part, a Ctrl+ or Shift+click' +
       `${seq === 'browse' ? ', the header, the search box' : ', a row\'s ≡'}) hides it; Ctrl, Shift alone and Esc don't show it` +
@@ -9599,7 +9639,7 @@ try {
           }
         };
         switch (name) {
-          case 'none': setPicks([]); state.cursorPicks = false; break;
+          case 'none': setPicks([]); break;
           case 'one': setPicks([4]); break;
           case 'five': setPicks(ticks(5), true); break;
           case 'five-hidden': setPicks([...ticks(5), 8, 9], true); hide(); break;
@@ -9928,7 +9968,7 @@ try {
     check('selection: a press on Select all\'s box ticks all, the next unticks all (never twice at once); a server row\'s strip picks the server alone, no ticking',
       [headBox, serverStrip], [[[10, true, true], [0, false, false]], [[2], false]]);
     // Picks by key: a sort, a search's update and a rename in the results keep the same rows ticked
-    // (and the ticking state); a new list starts in Explorer's state with its first row the pick.
+    // (and the ticking state); a new list starts in Explorer's state with nothing picked.
     setup('M1', 'results');
     const names = () => pickIndexes().map((i) => state.hits[i].name);
     clickSort('size');
@@ -9945,9 +9985,9 @@ try {
       items: [{ name: 'x.bin', path: `${dir}/alpha/x.bin`, size: 1 }, { name: 'y.bin', path: `${dir}/alpha/y.bin`, size: 1 }] });
     const opened = [pickIndexes(), state.picks.keys.size, state.picks.ticking, state.picks.dropped];
     state.sort = { key: '', dir: 'asc', then: null };
-    check('selection: the picks are kept by row key: a sort, a search\'s update and a rename in the results keep the same rows ticked and the ticking state; a folder opened starts over in Explorer\'s state, its first row the pick',
+    check('selection: the picks are kept by row key: a sort, a search\'s update and a rename in the results keep the same rows ticked and the ticking state; a folder opened starts over in Explorer\'s state with nothing picked',
       [sorted, updated, renamed, opened],
-      [[['f.bin', 'd.bin', 'beta'], true], [['f.bin', 'd.bin', 'beta'], true], [['f.bin', 'd2.bin', 'beta'], true], [[0], 0, false, null]]);
+      [[['f.bin', 'd.bin', 'beta'], true], [['f.bin', 'd.bin', 'beta'], true], [['f.bin', 'd2.bin', 'beta'], true], [[], 0, false, null]]);
 
     // The 8 px under the last row: a press there is the last row's, with the same x rules (on the
     // strip a tick; elsewhere a click, which ticks while ticking); 9 px under, the blank part; none
@@ -9998,6 +10038,36 @@ try {
     const clearTick = clearNow();
     check('selection: the footer\'s Clear shows while anything is selected, titled "Unselect" for one row picked by a click (Esc leaves it), "Unselect all (Esc)" for two or more or while ticking; none on a fresh list',
       [clearFresh, clearOne, clearTwo, clearTick], [true, [false, 'Unselect'], [false, 'Unselect all (Esc)'], [false, 'Unselect all (Esc)']]);
+
+    // A new list nothing was picked or moved in yet (the user's choice, 2026-12-10: nothing picked until
+    // a click or a key): type-ahead's first letter may match its first row, as the first ↓ lands there;
+    // after a blank click it looks past the cursor row, as before. A sort puts the cursor on the new
+    // first row and the list at its top (no row of its own to follow); a picked row keeps the cursor
+    // and is scrolled to, as before.
+    {
+      setup('M7');
+      b.items = ['ab.txt', 'ac.txt', 'b.txt'].map((name, i) => ({ name, path: `${dir}/${name}`, size: i + 1, remote: 'Main', ord: i }));
+      showFolder();
+      L.focus();
+      keyIn('a');
+      endTypeAhead();
+      const typedNew = [pickIndexes(), state.cursor];
+      press(pressOf({ at: 'blank+40' }));
+      keyIn('a');
+      endTypeAhead();
+      const typedBlank = [pickIndexes(), state.cursor];
+      setup('G4'); // 60 rows, nothing picked: by size the folders alpha and beta go last
+      clickSort('size');
+      const sortedNew = [state.cursor, state.hits[0].name, L.scrollTop, pickIndexes(), L.getAttribute('aria-activedescendant')];
+      setup('G4');
+      setPicks([0]); // alpha picked
+      renderRows();
+      clickSort('size');
+      const sortedPicked = [state.cursor, state.hits[state.cursor].name, L.scrollTop > 0];
+      state.sort = { key: '', dir: 'asc', then: null };
+      check('selection: a new list (nothing picked yet): type-ahead\'s first letter matches its first row, as the first ↓ lands there; after a blank click the row after the cursor, as before; a sort puts the cursor on the new first row and the list at its top, a picked row keeps the cursor and is scrolled to, as before',
+        [typedNew, typedBlank, sortedNew, sortedPicked], [[[0], 0], [[1], 1], [0, 'j.png', 0, [], 'res-r0'], [58, 'alpha', true]]);
+    }
     setup('M1');
     state.resultNote = '3 folders, 33 files, listed from the server';
     renderSummary();
@@ -10044,7 +10114,7 @@ try {
     L.focus();
     keyIn('z', ['ctrl']);
     check('selection: Undo brings back the rows still in the list (a refresh dropped one); another folder opened ends it: the line goes, Ctrl+Z brings nothing',
-      [refreshed, [lineGone, pickIndexes(), state.picks.ticking, state.picks.dropped]], [[['beta', 'f.bin'], true], ['', [0], false, null]]);
+      [refreshed, [lineGone, pickIndexes(), state.picks.ticking, state.picks.dropped]], [[['beta', 'f.bin'], true], ['', [], false, null]]);
     // A second Ctrl+Z swaps back: Select all over two ticks, then Ctrl+Z, Ctrl+Z.
     run('M34');
     keyIn('z', ['ctrl']);
@@ -10315,15 +10385,15 @@ try {
         [row(2).id, row(2).getAttribute('role'), row(2).getAttribute('aria-rowindex'), row(7).getAttribute('aria-selected'), row(2).getAttribute('aria-selected'),
           cellRoles, row(2).querySelector('.tick input').getAttribute('aria-hidden'), L.getAttribute('aria-activedescendant'), state.cursor],
         ['res-r2', 'row', '3', 'true', 'false', ['gridcell', 'gridcell', 'gridcell', 'gridcell', 'gridcell'], 'true', 'res-r7', 7]);
-      // A fresh list: its first row is the pick with no tick, so not "selected".
+      // A new list: nothing picked, its first row the active descendant and not "selected".
       setup('M7');
-      const fresh = [pickIndexes(), row(0).getAttribute('aria-selected')];
+      const fresh = [pickIndexes(), row(0).getAttribute('aria-selected'), L.getAttribute('aria-activedescendant')];
       setup('M29');
       const inResults = L.getAttribute('aria-label');
       setup('M38');
-      check('selection: a fresh list\'s first row (the pick with no tick) is not aria-selected; search results are named "Search results"; All servers\' top "Servers", one at a time (not multiselectable), its rows without a box',
+      check('selection: a new list\'s first row (the cursor\'s, nothing picked) is the active descendant, not aria-selected; search results are named "Search results"; All servers\' top "Servers", one at a time (not multiselectable), its rows without a box',
         [fresh, inResults, L.getAttribute('aria-label'), L.getAttribute('aria-multiselectable'), row(1).querySelector('.tick').children.length, row(1).querySelector('input')],
-        [[[0], 'false'], 'Search results', 'Servers', 'false', 0, null]);
+        [[[], 'false', 'res-r0'], 'Search results', 'Servers', 'false', 0, null]);
       // An empty folder: its words describe the grid; with rows, nothing does.
       const emptyWords = selTest.empty();
       const describedEmpty = [L.getAttribute('aria-describedby'), emptyWords, L.getAttribute('aria-rowcount'), L.getAttribute('aria-activedescendant')];
@@ -11128,7 +11198,6 @@ try {
     L.scrollTop = 0;
     setPicks([]);
     state.cursor = -1;
-    state.cursorPicks = true;
     pressBefore = null;
     renderRows();
     renderBrowseBar();

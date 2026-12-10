@@ -312,12 +312,12 @@ them.
       pin as it was pinned). Tab completes the one picked, or else the first folder, and adds `/`
       to go on into it. The suggestions come from the file list and from folders already opened,
       so they never wait on the server.
-- **Selecting rows:** a click selects a row, Ctrl+click adds one and Shift+click a range, as in
-  Explorer. To pick several, click their boxes (anywhere in a row's left part counts, or drag
-  along them): from then on a click anywhere on a row adds it or takes it out, so a click that
-  misses a box never drops the others. Two or more rows unselected at once, by a click, a key or
-  Esc, come back with the footer's Undo or Ctrl+Z. All of it is in
-  [Selecting rows](#selecting-rows).
+- **Selecting rows:** a folder opens with nothing selected (Download greyed) until you click a row
+  or press ↓; a click selects a row, Ctrl+click adds one and Shift+click a range, as in Explorer. To
+  pick several, click their boxes (anywhere in a row's left part counts, or drag along them): from
+  then on a click anywhere on a row adds it or takes it out, so a click that misses a box never
+  drops the others. Two or more rows unselected at once, by a click, a key or Esc, come back with
+  the footer's Undo or Ctrl+Z. All of it is in [Selecting rows](#selecting-rows).
 - **Quick access** (pinned folders): the folders you go back to, kept for each server across
   restarts. The button between ↑ and the address bar lists the server's pins; Ctrl+D pins the
   open folder, Alt+1 to Alt+9 open the first nine, and the right-click menus of folders and
@@ -1043,18 +1043,22 @@ The GUI is built with the rest (`GRAB_BUILD_GUI=ON` by default); in a source bui
 Browse's list, whether it shows a folder, search results or All servers, selects rows as Explorer
 does, and also by the box at each row's left, for picking several without a slip dropping them.
 Download, the Save to field, the right-click menu and the keys act on what is selected, and the
-footer counts it ("3 selected (4.1 GiB)"). The keyboard's place is the cursor, a bar on its row
-(and a thin frame while the list has the focus) that shows while you use the keys, as Windows
-shows focus only to keyboard users: a click hides it, and the next key (Tab into the list, an
-arrow) shows it again, the arrows going on from where it was; Ctrl or Shift held for a click, Esc,
-and the volume and media keys don't show it. A folder, search or server opens with the cursor on
-its first row, which Enter, Space and Download act on though its box is empty; its bar shows
-whether you use the keys or the mouse, since it is what Download takes (after ↑, the folder you
-came from is selected instead).
+footer counts it ("3 selected (4.1 GiB)"). The keyboard's place is the cursor, a bar on its row (and
+a thin frame while the list has the focus) that shows while you use the keys, as Windows shows focus
+only to keyboard users: a click hides it, and the next key (Tab into the list, an arrow) shows it
+again, the arrows going on from where it was; Ctrl or Shift held for a click, Esc, and the volume
+and media keys don't show it. A folder, search or server opens with nothing selected, as in
+Explorer: Download is greyed, Enter does nothing and the footer shows no count until you click a row
+or select one with the keys. The cursor waits on the first row, unmarked until you use the keys, and
+the first ↓ or ↑ selects that row itself instead of moving past it (Home, End, Page Up and Page Down
+move from it as usual, and typing a name can find the first row too). Some ways in select the row
+they name: going up (the address bar's ↑, Backspace, Alt+↑) selects the folder you came from, a
+search result's folder or Open folder location the result, and a typed file's path that file; Back
+and Forward bring back what you had selected.
 
 - **As in Explorer:** a click on a row selects it alone, Ctrl+click adds or removes it, Shift+click
-  selects the rows from the last one clicked to it, and Ctrl+Shift+click adds those rows to what is
-  selected.
+  selects the rows from the last one clicked to it (in a list just opened, from the first row), and
+  Ctrl+Shift+click adds those rows to what is selected.
 - **By the boxes:** a click on a row's box, or anywhere in the row's left part up to its icon,
   selects or unselects that row; the box gets a ring while the pointer is on that part, except while
   you select several. Shift+click on a box selects the rows from the last one clicked and keeps the
@@ -1101,17 +1105,17 @@ came from is selected instead).
   everything and does nothing more (a search still running goes on); else it closes search
   results. One row selected by a click stays, so a search, a click on a result and Esc still close
   the results at once.
-- **Space** plays or previews a selected file. On a row that isn't selected, Space selects it first
-  (alone, or added while you select several), and the next Space plays or previews it. On a
-  selected row that can't be played or previewed, such as a folder, Space unselects it, or checks
-  its box when it is a new list's first row. Plain Space never starts selecting several. Enter
-  goes by what is selected too, not by the cursor's row: one folder selected opens, anything else
-  selected downloads.
+- **Space** plays or previews a selected file. On a row that isn't selected (in a list just opened
+  none is), Space selects it first (alone, or added while you select several), and the next Space
+  plays or previews it. On a selected row that can't be played or previewed, such as a folder,
+  Space unselects it. Plain Space never starts selecting several. Enter goes by what is selected
+  too, not by the cursor's row: one folder selected opens, anything else selected downloads, and
+  with nothing selected it does nothing.
 - **Keys** in the list:
 
   | Key | What it does |
   |-----|--------------|
-  | ↑ ↓, Page Up, Page Down, Home, End | move the cursor and select that row alone; while you select several, only move |
+  | ↑ ↓, Page Up, Page Down, Home, End | move the cursor and select that row alone; while you select several, only move. In a list just opened the first ↑ or ↓ stays on the cursor's row (the first; after Back, the row it was on) instead of moving: plain or with Shift it selects that row, with Ctrl it only shows the cursor there |
   | Ctrl with those | move the cursor only (Ctrl+Home and Ctrl+End too) |
   | Shift with those | select from the last row clicked to the cursor; while you select several, those rows take that row's state and the rest stay |
   | Ctrl+Shift with those | as Shift, adding to what is selected |
@@ -1123,7 +1127,7 @@ came from is selected instead).
   | Ctrl+A | Select all |
   | Ctrl+Z | Undo |
   | Esc | let go of Cut or Copy, else unselect, else close search results |
-  | Enter | open the one folder selected, else download what is selected |
+  | Enter | open the one folder selected, else download what is selected; nothing when nothing is |
   | Shift+F10, the menu key | the menu for what is selected |
 
   Ctrl+A and Ctrl+Z take Ctrl alone (no Shift or Alt); they work with Caps Lock on, and with a
@@ -1131,10 +1135,11 @@ came from is selected instead).
 - **A click on the list's blank part** (below the rows) unselects everything, as in Explorer, also
   while you select several (Undo brings back two or more): Download is greyed and Enter does
   nothing, while the cursor stays where it was (unmarked until you press a key), so ↓ selects the
-  row after it and Space selects that row. A click in the first 8 pixels under the last row counts
-  as a click on that row, so a slight miss below its box still lands on it. Ctrl+click or
-  Shift+click there, or the middle button, changes nothing. A right-click there opens the open
-  folder's menu and unselects too, except while you select several: then the selection stays.
+  row after it and Space selects that row; in a list just opened, with nothing selected yet, the
+  click changes nothing and the first ↓ still selects the cursor's row. A click in the first 8 pixels under the last row counts as a click on that row,
+  so a slight miss below its box still lands on it. Ctrl+click or Shift+click there, or the middle
+  button, changes nothing. A right-click there opens the open folder's menu and unselects too,
+  except while you select several: then the selection stays.
 - **The search box's words and the filters hide selected rows; they don't unselect them.** The
   footer adds "· 2 more hidden" ("1 selected (1.2 GiB) · 2 more hidden"), its tooltip "Selected
   rows that the search words or the filters hide. Download takes only the rows shown." Download
