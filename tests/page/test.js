@@ -8449,8 +8449,12 @@ try {
       [opened.picks, two.sel, two.cursor, two.selected, landed, after, document.activeElement === list],
       [['sub'], [0, 2], 0, true, true,
         { sel: [], cursor: 0, picks: [], selected: false, download: [true, 'Download'], dest: 'C:\\Downloads', rule: false }, true]);
-    check('blank: ... the cursor row framed only (no bar) while the list has the focus; the menus and keys find no row', [unpicked(),
-      bar(cursorRow()), framed(cursorRow()), menuRows().length], [true, false, true, 0]);
+    // The keyboard's place shows only while the keys are in use: none after the press; a key (a
+    // synthetic Tab leaves the focus on the list) frames the cursor row.
+    const pressedLook = [bar(cursorRow()), framed(cursorRow())];
+    key('Tab');
+    check('blank: ... the cursor row unmarked after the press (the keys not in use), then after a key framed only (no bar) while the list has the focus; the menus and keys find no row',
+      [unpicked(), pressedLook, bar(cursorRow()), framed(cursorRow()), menuRows().length], [true, [false, false], false, true, 0]);
 
     // Enter, Download, Shift+F10 and the keys that act on picks: nothing on the cursor row.
     quiet();
@@ -8804,14 +8808,14 @@ try {
       const vk = letter ? k.toUpperCase().charCodeAt(0) : KEY_CODES[k];
       if (!vk) throw new Error(`no key "${k}"`);
       const mods = a.mods || [];
-      const text = mods.includes('ctrl') ? '' : letter || k === ' ' ? k : k === 'Enter' ? '\r' : '';
+      const text = mods.includes('ctrl') || mods.includes('meta') ? '' : letter || k === ' ' ? k : k === 'Enter' ? '\r' : '';
       return { key: k, code: letter ? `Key${k.toUpperCase()}` : k === ' ' ? 'Space' : k, vk, text, mods, count: a.count || 1 };
     };
     // A key as the keyboard sends it: to the focused element (the list, or a menu it opened).
     const sendKey = ({ key, code, mods, count }) => {
       for (let n = 0; n < count; ++n) {
         (document.activeElement || document.body).dispatchEvent(new KeyboardEvent('keydown',
-          { key, code, bubbles: true, cancelable: true, ctrlKey: mods.includes('ctrl'), shiftKey: mods.includes('shift') }));
+          { key, code, bubbles: true, cancelable: true, ctrlKey: mods.includes('ctrl'), shiftKey: mods.includes('shift'), metaKey: mods.includes('meta') }));
       }
     };
     // A press as the mouse makes it, on whatever is at that point (the rows are drawn anew on each).
@@ -9383,6 +9387,116 @@ try {
       return { got, want };
     };
     const nameOf = (c, how) => `selection${how ? ` ${how}` : ''}: ${c.id}${c.note ? ` (${c.note})` : ''}`;
+    // The keyboard's place (the cursor row's bar, and its frame while the list has the focus) shows
+    // only while the keys are in use (app.js keysInUse, html.keys), in Browse's list and the Downloads
+    // table, whether or not rows are picked: a key shows it (an arrow, a Tab into the list, a key in
+    // the search box), any press of the mouse hides it (on a row, the blank part, the header, the
+    // search box), and the next key shows it on the same row; Ctrl or Shift alone (a Ctrl+click or
+    // Shift+click holds one, which Windows repeats while held) and Esc don't. Each step: a press (a
+    // row's or the blank part's point as the cases name them, or `el`: an element's middle; `focus`:
+    // the element a real press gives the focus, given by hand in this pass) or a key (`to`: where a
+    // real Tab moves the focus, moved by hand in this pass); `want`: the cursor row's marks after it
+    // (`dl`: and whether Download is lit). Keys that are not use of the page (a volume key, a Win+
+    // combination) don't show it either. `opened`: a list opened with the mouse has its first row as
+    // the pick with no tick, what Download takes: its bar shows whatever the input.
+    const MARKS = {
+      browse: { setup: 'K2', steps: [
+        { key: 'ArrowDown', want: 'bar+frame' },
+        { at: 'blank+40', want: 'none' }, // the report: nothing picked, the frame stayed
+        { key: 'AudioVolumeUp', want: 'none' },
+        { key: 'e', mods: ['meta'], want: 'none' },
+        { key: 'Shift', want: 'none' },
+        { key: 'Control', want: 'none' },
+        { key: 'Escape', want: 'none' },
+        { key: 'ArrowDown', want: 'bar+frame' },
+        { row: 7, at: 'name', want: 'none' },
+        { key: 'Control', mods: ['ctrl'] }, { row: 2, at: 'name', mods: ['ctrl'] }, { key: 'Control', mods: ['ctrl'], want: 'none' },
+        { key: 'Shift', mods: ['shift'] }, { row: 4, at: 'name', mods: ['shift'] }, { key: 'Shift', mods: ['shift'], want: 'none' },
+        { key: 'Tab', mods: ['shift'], to: '.results-head .sort.modified', want: 'bar' },
+        { el: '#dir-head', want: 'none' },
+        { key: 'Tab', to: '#results', want: 'bar+frame' },
+        { el: '#query', focus: '#query', want: 'none' },
+        { key: 'End', want: 'bar' },
+        { row: 6, at: 'name', want: 'none' },
+        { key: 'ArrowUp', want: 'bar+frame' },
+      ] },
+      downloads: { setup: 'D5', steps: [
+        { key: 'ArrowDown', want: 'bar+frame' },
+        { row: 3, at: 'name', want: 'none' },
+        { key: 'Escape', want: 'none' },
+        { key: 'ArrowDown', want: 'bar+frame' },
+        { at: 'blank+40', want: 'none' },
+        { key: 'Control', want: 'none' },
+        { key: 'ArrowDown', want: 'bar+frame' },
+        // A press on a row's ≡ (its drag) changes nothing and takes no focus; its pointerdown
+        // stops the mousedown.
+        { row: 6, at: 'grip', want: 'none' },
+        { key: 'ArrowDown', want: 'bar+frame' },
+        { key: 'Control', mods: ['ctrl'] }, { row: 8, at: 'name', mods: ['ctrl'] }, { key: 'Control', mods: ['ctrl'], want: 'none' },
+        { key: 'Shift', mods: ['shift'] }, { row: 1, at: 'name', mods: ['shift'] }, { key: 'Shift', mods: ['shift'], want: 'none' },
+        { key: 'Escape', want: 'none' },
+        { key: 'ArrowUp', want: 'bar+frame' },
+      ] },
+      opened: { setup: 'M7', steps: [
+        { el: '#dir-head', want: 'bar', dl: true },
+        { key: 'AudioVolumeUp', want: 'bar', dl: true },
+        { at: 'blank+40', want: 'none', dl: true },
+      ] },
+    };
+    // Ctrl, Shift and Tab as the keyboard sends them (the others: keyStepOf).
+    const OTHER_KEYS = { Control: ['ControlLeft', 17], Shift: ['ShiftLeft', 16], Tab: ['Tab', 9], AudioVolumeUp: ['AudioVolumeUp', 175] };
+    // The cursor row's marks now: bar, frame, bar+frame or none.
+    const marksNow = (seq) => {
+      const el = seq === 'downloads' ? dlBody.querySelector('.dl-row.cursor') : document.querySelector('#rows .row.cursor');
+      if (!el) return 'no cursor row';
+      const s = getComputedStyle(el).boxShadow;
+      return [s.includes('2px 0px 0px') && 'bar', s.includes('1px inset') && 'frame'].filter(Boolean).join('+') || 'none';
+    };
+    const marksLabel = (a) => [...(a.mods || []), a.key || (a.el ? `press ${a.el}` : `press ${a.row != null ? `row ${a.row} ` : ''}${a.at}`)].join('+');
+    // A sequence's readings: after each step with a `want`, its label and the marks (with a press
+    // that missed its target or a Tab that took the focus elsewhere said).
+    const marksGot = { browse: [], downloads: [], opened: [] };
+    const marksMiss = { browse: [], downloads: [], opened: [] };
+    const marksSetup = (seq) => {
+      setup(MARKS[seq].setup);
+      state.recent = []; // a press into the empty search box opens no Recent searches over the list
+      marksGot[seq] = [];
+      marksMiss[seq] = [];
+      return MARKS[seq].steps.length;
+    };
+    // The k-th step, worked out when its turn comes: a key { key, code, vk, text, mods, count } or a
+    // press { x, y, button, mods, count } as stepOf gives them.
+    const marksStep = (seq, k) => {
+      const a = MARKS[seq].steps[k];
+      if (a.key !== undefined) {
+        const other = OTHER_KEYS[a.key];
+        return { ...(other ? { key: a.key, code: other[0], vk: other[1], text: '', mods: a.mods || [], count: 1 } : keyStepOf(a)), ...(a.to ? { to: a.to } : {}) };
+      }
+      const [x, y] = a.el ? mid(rect($(a.el))) : a.at === 'grip' ? mid(rect(dlRowEl(a.row).querySelector('.dl-grip'))) : pointOf(a);
+      const at = document.elementFromPoint(x, y);
+      const target = a.el || (a.at === 'blank+40' ? (seq === 'downloads' ? '#dl-body' : '#results')
+        : seq === 'downloads' ? `.dl-row[data-key="${CSS.escape(dlRow(a.row).key)}"]${a.at === 'grip' ? ' .dl-grip' : ''}` : `#rows .row[data-i="${a.row}"]`);
+      if (!at || !at.closest(target) || (a.at === 'blank+40' && at.closest('.row, .dl-row'))) marksMiss[seq].push(`${marksLabel(a)} missed`);
+      return { x, y, button: 'left', mods: a.mods || [], count: 1, ...(a.focus ? { focus: a.focus } : {}) };
+    };
+    // After the k-th step: its reading, if it has a `want`.
+    const marksRead = (seq, k) => {
+      const a = MARKS[seq].steps[k];
+      const to = a.to || a.focus;
+      if (to && document.activeElement !== $(to)) marksMiss[seq].push(`${marksLabel(a)}: the focus on ${document.activeElement ? document.activeElement.id || document.activeElement.className : 'nothing'}`);
+      if (a.want) marksGot[seq].push(`${marksLabel(a)} ${marksNow(seq)}${a.dl ? `, Download ${$('#download').disabled ? 'greyed' : 'lit'}` : ''}`);
+      return true;
+    };
+    const marksResult = (seq) => ({ got: [...marksGot[seq], ...marksMiss[seq]],
+      want: MARKS[seq].steps.filter((a) => a.want).map((a) => `${marksLabel(a)} ${a.want}${a.dl ? `, Download ${a.want === 'none' ? 'greyed' : 'lit'}` : ''}`) });
+    const marksName = (seq, how) => seq === 'opened' ? `selection${how ? ` ${how}` : ''}: a list opened with the mouse: its first row, ` +
+      'the pick with no tick that Download takes, keeps its bar after a press elsewhere and a volume key; none after a blank press (Download greyed)' :
+      `selection${how ? ` ${how}` : ''}: the keyboard's place in ${seq === 'browse' ? 'Browse' : 'the Downloads table'} ` +
+      'shows only while the keys are in use: a key shows it, a mouse press (a row, the blank part, a Ctrl+ or Shift+click' +
+      `${seq === 'browse' ? ', the header, the search box' : ', a row\'s ≡'}) hides it; Ctrl, Shift alone and Esc don't show it` +
+      `${seq === 'browse' ? ', nor a volume key or a Win+ key' : ''}` +
+      `${seq === 'browse' ? '; a Tab into the list and a key in the search box do' : ''}`;
+
     // For run_page_test.ps1's real-input pass, once this file is done (SELECTION.md 3.16).
     window.selTest = {
       // The rows with input in them (a press or a key): a row of changes only is this file's alone.
@@ -9667,6 +9781,16 @@ try {
         return s.outlineStyle === 'none' ? 'none' : `${s.outlineStyle} ${s.outlineWidth}`;
       },
       cursor: () => state.cursor,
+      // The keyboard's place with real input: a sequence (MARKS) set up, each step worked out and
+      // read after it is sent, then its PASS/FAIL line.
+      marksSetup: (seq) => marksSetup(seq),
+      marksStep: (seq, k) => marksStep(seq, k),
+      marksRead: (seq, k) => marksRead(seq, k),
+      marksVerdict(seq, how) {
+        const { got, want } = marksResult(seq);
+        const ok = JSON.stringify(got) === JSON.stringify(want);
+        return `${ok ? 'PASS' : 'FAIL'} ${marksName(seq, how)}${ok ? '' : `: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`}`;
+      },
     };
 
     check('selection: the case table is loaded, with the rows the chunks build (1c: the L rows of the list\'s changes, M43, M45)',
@@ -9687,6 +9811,28 @@ try {
         check(nameOf(c, kind === c.list ? '' : 'in search results'), got, want);
       }
     }
+    // The keyboard's place, with synthetic events (a real Tab or a press into the search box moves
+    // the focus: moved here by hand).
+    const recentHad = state.recent;
+    for (const seq of Object.keys(MARKS)) {
+      let got;
+      let want;
+      try {
+        const steps = marksSetup(seq);
+        for (let k = 0; k < steps; ++k) {
+          const s = marksStep(seq, k);
+          if (s.vk) sendKey(s); else press(s);
+          if (s.to || s.focus) $(s.to || s.focus).focus();
+          marksRead(seq, k);
+        }
+        ({ got, want } = marksResult(seq));
+      } catch (e) {
+        got = String(e);
+        want = 'no error';
+      }
+      check(marksName(seq, ''), got, want);
+    }
+    state.recent = recentHad;
 
     // The strip: the row's left 44 x 32 px, from its edge to the name's icon; the box 16 px in it,
     // where the 22 px column had it; the header's the same. A point 1 px inside each edge is on it;

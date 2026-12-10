@@ -94,7 +94,12 @@ region's one message after a drag and the footer catching up while it pauses, th
 list while dragging (the same folder listed again keeps an unticking drag's drop and Esc; a new folder
 has nothing to undo), a release the page never saw, the pointer taken (pointercancel, the capture
 lost, the window left), keys and a right press while dragging or while a press is only held, a pen's
-press (never a drag), and a drag over 10,000 rows within half a frame a step), and
+press (never a drag), and a drag over 10,000 rows within half a frame a step), the keyboard's place
+(the cursor row's bar and frame) in both lists shown only while the keys are in use (an arrow, a Tab
+into the list or a key in the search box shows it; a press on a row, the blank part, the header or
+the search box hides it; Ctrl or Shift held for a click, Esc, a volume key and a Win+ key don't show
+it), a list opened with the mouse keeping the bar on its first row (the pick with no tick that
+Download takes) until a blank press, and
 timing budgets for 10,000 and 177,191 files. It stubs what the host would send and records what the
 page sends back.
 
@@ -111,9 +116,10 @@ input (`Input.dispatchMouseEvent`: Chromium's own hit testing, focus and click c
 focused element; a drag's moves with the left button held in 4 px steps, sent at once, as Chromium
 hands a quick hand's moves to the page a frame at a time, and its auto-scroll waited for; a change
 of the list is the page's own call) through test.js's `selTest` (set a
-row up, work out each step when its turn comes, read the result), checks the hover ring and a key
-after Select all's strip the same way, that a real drag holds the pointer on the list while it goes
-on above the window and ends with the release there (no browser drag, no text selected, no drop
+row up, work out each step when its turn comes, read the result), checks the hover ring, a key
+after Select all's strip and the keyboard's place in both lists (real presses and keys, a real Tab
+moving the focus, Ctrl or Shift held around a click) the same way, that a real drag holds the
+pointer on the list while it goes on above the window and ends with the release there (no browser drag, no text selected, no drop
 overlay in the whole pass), reads Browse's list from the accessibility tree Edge builds
 (`Accessibility.getPartialAXTree`, `Accessibility.queryAXTree`: the grid, its selected rows, the
 live region's words, an empty folder's description), checks the footer at 744 px with picks hidden

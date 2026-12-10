@@ -495,6 +495,25 @@ function fitDateColumn() {
   document.documentElement.style.setProperty('--date-col', `${px}px`);
 }
 
+// The keyboard's place (the cursor row's bar and frame, in Browse's list and the Downloads table)
+// shows only while the keys are in use, as Windows shows focus rings to keyboard users: html.keys,
+// set by a key anywhere (a Tab into a list, an arrow, a word typed in the search box) and cleared by
+// any press of the mouse or a pen. The cursor stays where it is, so the next key shows it again on
+// the same row and the arrows go on from it. Ctrl, Shift and the like alone don't count (a
+// Ctrl+click or Shift+click holds one, and Windows repeats it while held), nor does Esc, which
+// unselects and closes: the frame it left would be the one a click took away. :focus-visible won't
+// do (Edge 158): a click on a list that already has the focus leaves it on, Shift alone turns it on
+// and Ctrl+↓ (the cursor moved alone) doesn't; and the bar shows with the focus elsewhere too (in
+// the search box). Nor do the keys that are not use of the page: volume and media keys (Chromium
+// sends them to the focused page), the launch keys, Print Screen, and a Win+ combination whose key
+// reaches the page; the Browser Back and Forward keys do count (they move in Browse).
+const NOT_KEYS = new Set(['Shift', 'Control', 'Alt', 'AltGraph', 'Meta', 'CapsLock', 'NumLock', 'ScrollLock', 'Escape', 'PrintScreen']);
+function keysInUse(on) { document.documentElement.classList.toggle('keys', on); }
+window.addEventListener('keydown', (ev) => {
+  if (!NOT_KEYS.has(ev.key) && !ev.metaKey && !/^(Audio|Media|Launch)/.test(ev.key)) keysInUse(true);
+}, true);
+for (const type of ['pointerdown', 'mousedown']) window.addEventListener(type, () => keysInUse(false), true);
+
 // The list after a change of its rows or picks: the rows in view, the empty list's words, the footer.
 function renderRows() {
   drawRows();
@@ -530,8 +549,12 @@ function drawRows() {
   setAttr(list, 'aria-multiselectable', String(!servers));
   setAttr(list, 'aria-activedescendant', state.hits[state.cursor] ? `res-r${state.cursor}` : null);
   const now = Date.now() / 1000;
-  // The cursor row while nothing is picked: the keyboard's place only, framed without the bar.
+  // The cursor row while nothing is picked: the keyboard's place only, framed without the bar (both
+  // only while the keys are in use: html.keys).
   const unpicked = !state.cursorPicks && !state.picks.keys.size ? ' unpicked' : '';
+  // The cursor row as the pick with no tick (a fresh list's first row): what Download takes, so its
+  // bar shows whatever the input (the frame only while the keys are in use).
+  const implied = state.cursorPicks && !state.picks.keys.size ? ' implied' : '';
   // The row a right-click while ticking opened its own menu for: outlined while it shows (3.8).
   const target = state.picks.menu;
   // The rows in view, and the cursor row wherever it is (in its own place, out of view), so
@@ -572,7 +595,7 @@ function drawRows() {
     // A grid row (3.13): aria-selected follows the ticks (a fresh list's first row, the pick with no
     // tick, is not selected); the box is hidden from screen readers, which hear aria-selected. A
     // server row has no box: nothing ticks it (3.10).
-    html += `<div class="row${sel ? ' sel' : ''}${i === state.cursor ? ` cursor${unpicked}` : ''}${h.dir ? ' folder' : ''}${cut ? ' cut' : ''}${menuTarget}${away}" data-i="${i}"` +
+    html += `<div class="row${sel ? ' sel' : ''}${i === state.cursor ? ` cursor${unpicked}${implied}` : ''}${h.dir ? ' folder' : ''}${cut ? ' cut' : ''}${menuTarget}${away}" data-i="${i}"` +
       ` id="res-r${i}" role="row" aria-rowindex="${i + 1}" aria-selected="${sel}">` +
       `<span class="tick" role="gridcell">${h.server ? '' : `<input type="checkbox" tabindex="-1" aria-hidden="true"${sel ? ' checked' : ''}>`}</span>` +
       `<span class="name" role="gridcell" title="${esc(h.path || h.name)}">${itemIcon(h.name, h.dir)}${esc(h.name)}</span>` +

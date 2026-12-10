@@ -177,6 +177,7 @@ function Send-Release($m) {
 function Send-KeyPress($k) {
     $mods = 0
     if ($k.mods -contains 'ctrl') { $mods += 2 }
+    if ($k.mods -contains 'meta') { $mods += 4 }
     if ($k.mods -contains 'shift') { $mods += 8 }
     for ($n = 0; $n -lt $k.count; $n++) {
         $down = @{ type = 'rawKeyDown'; key = $k.key; code = $k.code; windowsVirtualKeyCode = $k.vk; nativeVirtualKeyCode = $k.vk; modifiers = $mods }
@@ -228,6 +229,23 @@ function Invoke-RealPass {
             $lines.Add((Invoke-PageOrThrow "selTest.verdict('$id', 'real input')"))
         } catch {
             $lines.Add("FAIL selection real input: ${id}: $_")
+        }
+    }
+    # The keyboard's place (the cursor row's bar and frame) only while the keys are in use, in Browse
+    # and the Downloads table: real presses hide it, real keys (an arrow, a Tab into the list, a key in
+    # the search box) show it; Ctrl or Shift held for a click (repeated as Windows repeats them) and
+    # Esc don't. test.js's MARKS steps, each read after it is sent.
+    foreach ($seq in 'browse', 'downloads', 'opened') {
+        try {
+            $steps = [int](Invoke-PageOrThrow "selTest.marksSetup('$seq')")
+            for ($k = 0; $k -lt $steps; $k++) {
+                $s = Invoke-PageOrThrow "JSON.stringify(selTest.marksStep('$seq', $k))" | ConvertFrom-Json
+                if ($s.vk) { Send-KeyPress $s } else { Send-Press $s }
+                [void](Invoke-PageOrThrow "selTest.marksRead('$seq', $k)")
+            }
+            $lines.Add((Invoke-PageOrThrow "selTest.marksVerdict('$seq', 'real input')"))
+        } catch {
+            $lines.Add("FAIL selection real input: the keyboard's place ($seq): $_")
         }
     }
     $point = { param($json) $xy = Invoke-PageOrThrow "JSON.stringify(selTest.point($json))" | ConvertFrom-Json; Send-Move $xy[0] $xy[1] }
@@ -302,7 +320,7 @@ function Invoke-RealPass {
         $lines.Add("FAIL selection footer at 744 px: $_")
     }
     foreach ($line in Invoke-FooterCuts) { $lines.Add($line) }
-    $lines.Add("INFO selection real input: $($ids.Count) rows and 3 more with Input.dispatchMouseEvent and Input.dispatchKeyEvent, the list $room px tall")
+    $lines.Add("INFO selection real input: $($ids.Count) rows and 6 more with Input.dispatchMouseEvent and Input.dispatchKeyEvent, the list $room px tall")
     return $lines
 }
 
