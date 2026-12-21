@@ -27,6 +27,7 @@
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
@@ -240,6 +241,90 @@ TEST_CASE("ssh: a scan of a port nobody listens on fails without waiting for its
     REQUIRE_FALSE(keys);
     CHECK(keys.error().starts_with("can't read the host keys of 127.0.0.1:1: can't reach 127.0.0.1:1"));
     CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(8));
+}
+
+TEST_CASE("ssh login: the password goes once: by \"password\" when listed, else keyboard-interactive, else not at all (ADD-SERVER.md 5.9)") {
+    using W = ssh::PasswordWay;
+    CHECK(ssh::password_way("publickey,password,keyboard-interactive") == W::password);
+    CHECK(ssh::password_way("keyboard-interactive,password") == W::password);
+    CHECK(ssh::password_way("password") == W::password);
+    CHECK(ssh::password_way("publickey,keyboard-interactive") == W::keyboard_interactive);
+    CHECK(ssh::password_way("keyboard-interactive") == W::keyboard_interactive);
+    CHECK(ssh::password_way("publickey") == W::none);
+    CHECK(ssh::password_way("") == W::none); // none listed (a server that let grab in, or a lost link)
+    // Whole names only.
+    CHECK(ssh::password_way("publickey,passwordless") == W::none);
+    CHECK(ssh::password_way("x-keyboard-interactive") == W::none);
+}
+
+TEST_CASE("ssh login: keyboard-interactive answers only the first round's one hidden prompt with the password (ADD-SERVER.md 5.9)") {
+    const std::array password{ssh::Prompt{.text = "Password: ", .echo = false}};
+    const std::array shown{ssh::Prompt{.text = "User name: ", .echo = true}};
+    const std::array two{ssh::Prompt{.text = "Password: ", .echo = false}, ssh::Prompt{.text = "Code: ", .echo = false}};
+    const std::array code{ssh::Prompt{.text = "Verification code: ", .echo = false}};
+    CHECK(ssh::password_answers(1, password));
+    CHECK_FALSE(ssh::password_answers(1, shown)); // what is typed shows: not a password prompt
+    CHECK_FALSE(ssh::password_answers(1, two));
+    CHECK_FALSE(ssh::password_answers(1, std::span<const ssh::Prompt>{}));
+    // A later round: a one-time code, a new password, a second step: never the password.
+    CHECK_FALSE(ssh::password_answers(2, code));
+    CHECK_FALSE(ssh::password_answers(2, password));
+}
+
+TEST_CASE("ssh login: what a pool holds: what the server counted and a changed host key, never a failure on this PC (ADD-SERVER.md 5.9)") {
+    using K = ssh::Kind;
+    using S = ssh::Stage;
+    for (const K k : {K::password_refused, K::more_than_password, K::key_refused, K::agent_keys_refused, K::too_many_tries}) {
+        CAPTURE(static_cast<int>(k));
+        CHECK(ssh::server_counted(k));
+        CHECK(ssh::held({.stage = S::login, .kind = k}));
+    }
+    CHECK(ssh::held({.stage = S::reach, .kind = K::host_key_changed}));
+    for (const K k : {K::no_secret, K::agent_unreachable, K::agent_empty, K::agent_wont_sign, K::key_unreadable,
+                      K::key_unusable}) {
+        CAPTURE(static_cast<int>(k));
+        CHECK_FALSE(ssh::server_counted(k));
+        CHECK_FALSE(ssh::held({.stage = S::this_pc, .kind = k}));
+    }
+    for (const K k : {K::other, K::no_password_method, K::host_key_untrusted, K::host_key_unsupported}) {
+        CAPTURE(static_cast<int>(k));
+        CHECK_FALSE(ssh::server_counted(k));
+        CHECK_FALSE(ssh::held({.stage = S::reach, .kind = k}));
+        CHECK_FALSE(ssh::held({.stage = S::login, .kind = k}));
+    }
+    CHECK_FALSE(ssh::held({})); // an error nothing classified (a network failure, a jump host's)
+}
+
+TEST_CASE("ssh login: a failed try's kind from libssh2's code and words: the server's no, this PC's signing or key, or the link (ADD-SERVER.md 5.9)") {
+    using K = ssh::Kind;
+    // The server's no to the key offered, or to the signed request.
+    CHECK(ssh::key_failure(LIBSSH2_ERROR_AUTHENTICATION_FAILED, "Username/PublicKey combination invalid", false) == K::key_refused);
+    CHECK(ssh::key_failure(LIBSSH2_ERROR_AUTHENTICATION_FAILED, "Username/PublicKey combination invalid", true) ==
+          K::agent_keys_refused);
+    const std::string_view bad_sig = "Invalid signature for supplied public key, or bad username/public key combination";
+    CHECK(ssh::key_failure(LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED, bad_sig, false) == K::key_refused);
+    CHECK(ssh::key_failure(LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED, bad_sig, true) == K::agent_keys_refused);
+    // The signature this PC didn't make: the agent declined, or the key's private half didn't open.
+    CHECK(ssh::key_failure(LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED, "Callback returned error", true) == K::agent_wont_sign);
+    CHECK(ssh::key_failure(LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED, "Callback did not return signature", true) == K::agent_wont_sign);
+    CHECK(ssh::key_failure(LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED, "Callback returned error", false) == K::key_unusable);
+    CHECK(ssh::key_failure(LIBSSH2_ERROR_FILE, "Unable to extract public key from private key", false) == K::key_unusable);
+    CHECK(ssh::key_failure(LIBSSH2_ERROR_KEYFILE_AUTH_FAILED, "Wrong passphrase for private key", false) == K::key_unusable);
+    // The link lost meanwhile: not the server's no.
+    CHECK(ssh::key_failure(LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED, "Waiting for USERAUTH response", true) == K::other);
+    CHECK(ssh::key_failure(LIBSSH2_ERROR_SOCKET_DISCONNECT, "socket disconnect", false) == K::other);
+    // Passwords.
+    CHECK(ssh::password_failure(LIBSSH2_ERROR_AUTHENTICATION_FAILED, "Authentication failed (username/password)", false,
+                                false) == K::password_refused);
+    CHECK(ssh::password_failure(LIBSSH2_ERROR_PASSWORD_EXPIRED, "Password Expired, and no callback specified", false,
+                                false) == K::password_refused);
+    CHECK(ssh::password_failure(LIBSSH2_ERROR_SOCKET_DISCONNECT, "Waiting for password response", false, false) == K::other);
+    CHECK(ssh::password_failure(LIBSSH2_ERROR_AUTHENTICATION_FAILED, "Authentication failed (keyboard-interactive)", true,
+                                false) == K::password_refused);
+    CHECK(ssh::password_failure(LIBSSH2_ERROR_AUTHENTICATION_FAILED, "Authentication failed (keyboard-interactive)", true,
+                                true) == K::more_than_password);
+    CHECK(ssh::password_failure(LIBSSH2_ERROR_AUTHENTICATION_FAILED, "Waiting for keyboard USERAUTH response", true,
+                                false) == K::other);
 }
 
 TEST_CASE("ssh: times as rclone wrote them, which grab.conf and --timeout take (G189)") {

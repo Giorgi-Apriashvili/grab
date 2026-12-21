@@ -969,9 +969,12 @@ void Bastion::run() {
                 continue;
             }
             failure = login_failed(jump_, e);
+            failure->problem = e.problem; // its stage and kind (ADD-SERVER.md 5.6), for the words
             // A refused login is kept: several servers' downloads must not each try it again on a
-            // bastion with fail2ban (3.3), until a Test, Trust or save (forget_failure).
-            keep = failure->kind == budget::Failure::fatal && std::string_view(failure->what()) != ssh::closing_text;
+            // bastion with fail2ban (3.3), until a Test, Trust or save (forget_failure). Never one on
+            // this PC (the agent, a key file, a passphrase): the next request logs in (5.9).
+            keep = failure->kind == budget::Failure::fatal && std::string_view(failure->what()) != ssh::closing_text &&
+                   e.problem.stage != ssh::Stage::this_pc;
             break;
         } catch (const std::exception& e) {
             failure = ssh::Error(budget::Failure::other, std::format("the jump host {}: {}", jump_.name, e.what()));

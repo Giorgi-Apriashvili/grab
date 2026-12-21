@@ -96,6 +96,7 @@ add_executable(grab_tests
     test_guard.cpp
     test_notices.cpp
     test_ssh_keys.cpp
+    test_ssh_login.cpp
     test_after_done.cpp
     test_move_to.cpp
     test_queue_end.cpp
@@ -145,7 +146,7 @@ endif()
 
 # rclone for the tests only (Windows): what grab is compared with, the rclone 1.75.1 grab 0.20 and
 # earlier bundled (the same zip and SHA-256). The import's reader and reveal (test_rclone_env.cpp),
-# the key logins against `rclone serve sftp` (test_ssh_keys.cpp) and the live
+# the logins against `rclone serve sftp` (test_ssh_keys.cpp, test_ssh_login.cpp) and the live
 # `rclone hashsum` comparison (test_ssh_hash.cpp) run it from <build>/test-tools/rclone.exe, which
 # is never staged, installed or zipped. To bump: take the zip's line from
 # https://downloads.rclone.org/<version>/SHA256SUMS (PGP-signed). OFF for an offline build: those

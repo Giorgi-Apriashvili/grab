@@ -2434,6 +2434,26 @@ TEST_CASE("the window's Test logs in anew on a seat of the server's pool, beside
     CHECK(t.pool->open() <= 2);
 }
 
+TEST_CASE("the window's Test logs in past a refusal the server's pool remembers, and one that works ends it (ADD-SERVER.md 5.9)") {
+    Seated t;
+    const auto env = t.s.env();
+    t.fake.login_fails = budget::Failure::fatal;
+    t.fake.login_problem = ssh::Problem{.stage = ssh::Stage::login, .kind = ssh::Kind::key_refused};
+    CHECK_THROWS_AS((void)t.pool->acquire(), ssh::Error);
+    REQUIRE(t.pool->remembered());
+    // The key put on the server meanwhile: downloads and Browse still don't try (no login).
+    t.fake.login_fails.reset();
+    CHECK_THROWS_AS((void)t.pool->acquire(), ssh::Error);
+    CHECK(t.fake.logins == 1);
+    const auto tested = server_ops::test_connection(env, "m", {}, t.on());
+    REQUIRE_MESSAGE(tested.has_value(), tested.error_or(""));
+    CHECK(tested->grab_ok == std::optional<bool>(true));
+    CHECK(t.fake.logins == 2);
+    CHECK_FALSE(t.pool->remembered());
+    CHECK(t.pool->acquire().has_value()); // the Test's connection, left for the next user
+    CHECK(t.fake.logins == 2);
+}
+
 TEST_CASE("the window's Test pressed while transfers hold every seat waits for one, and logs in only then") {
     Seated t;
     const auto env = t.s.env();

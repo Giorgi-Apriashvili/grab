@@ -1447,3 +1447,422 @@ TEST_CASE("ssh pool: every refusal is reported once, for acquire, acquire_new, a
     now("srv", ssh::Report{});
     CHECK(heard_by == std::vector<std::string>{"run srv", "program srv"});
 }
+
+// ---- a failed login, once (ADD-SERVER.md 5.9) ---------------------------------------------------
+
+namespace {
+
+// Logins that fail with a given stage and kind (`fail` set) or work, counted; each can be held at
+// its start (Hold), and the logins under way at once are counted.
+struct Failing {
+    std::mutex mutex;
+    std::optional<ssh::Problem> fail;
+    budget::Failure failure = budget::Failure::fatal; // a failing login's kind
+    std::string what = "127.0.0.1 refused the login: it refused the password";
+    std::atomic<int> made{0}, now{0}, most_at_once{0};
+    std::function<void(int)> starting; // set before the logins start
+    Logins sessions;                   // for the sessions that work
+
+    void failing(std::optional<ssh::Problem> p) {
+        std::scoped_lock lock(mutex);
+        fail = p;
+    }
+    ssh::Pool::Connect connect() {
+        return [this]() -> std::unique_ptr<ssh::Session> {
+            const int id = ++made;
+            const int at_once = ++now;
+            int seen = most_at_once.load();
+            while (at_once > seen && !most_at_once.compare_exchange_weak(seen, at_once)) {
+            }
+            if (starting) starting(id);
+            --now;
+            std::optional<ssh::Problem> p;
+            {
+                std::scoped_lock lock(mutex);
+                p = fail;
+            }
+            if (p) {
+                ssh::Error e(failure, what, std::nullopt,
+                             p->kind == ssh::Kind::host_key_changed ? ssh::LoginStep::host_key : ssh::LoginStep::login);
+                e.problem = *p;
+                throw e;
+            }
+            return std::make_unique<Logins::Fake>(sessions, id);
+        };
+    }
+};
+
+// A program's pool's options (one login at a time until one works), without its timer.
+ssh::Pool::Options program_options(int limit) {
+    auto o = ssh::Pools::download_options(limit);
+    o.idle_timer = false;
+    return o;
+}
+
+constexpr ssh::Problem refused_password{.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused};
+
+// What an acquire threw, or nullopt when it gave a connection.
+template <class Acquire>
+std::optional<ssh::Error> error_of(Acquire&& acquire) {
+    try {
+        const auto lease = std::forward<Acquire>(acquire)();
+        return std::nullopt;
+    } catch (const ssh::Error& e) {
+        return e;
+    }
+}
+
+// What an acquire threw; the case fails when it gave a connection.
+template <class Acquire>
+ssh::Error refusal_of(Acquire&& acquire) {
+    auto e = error_of(std::forward<Acquire>(acquire));
+    REQUIRE(e.has_value());
+    if (!e) throw std::logic_error("no error"); // REQUIRE ended the case already
+    return *e;
+}
+
+// The refusal `pool` remembers; the case fails without one.
+ssh::Pool::Remembered kept_by(const ssh::Pool& pool) {
+    auto kept = pool.remembered();
+    REQUIRE(kept.has_value());
+    if (!kept) throw std::logic_error("nothing remembered"); // REQUIRE ended the case already
+    return *kept;
+}
+
+// Waits until `ready` holds, 10 s at most (a test that fails leaves nothing waiting for good).
+template <class Ready>
+bool eventually(Ready&& ready) {
+    const auto end = std::chrono::steady_clock::now() + 10s;
+    while (!ready()) {
+        if (std::chrono::steady_clock::now() >= end) return false;
+        std::this_thread::sleep_for(1ms);
+    }
+    return true;
+}
+
+} // namespace
+
+TEST_CASE("ssh pool: a cold pool's burst with a wrong password makes one login: every waiting caller gets its refusal") {
+    Failing logins;
+    logins.failing(refused_password);
+    Hold first;
+    logins.starting = [&first](int id) {
+        if (id == 1) first.here();
+    };
+    ssh::Pool pool(logins.connect(), program_options(12));
+    std::atomic<int> asking{0};
+    std::vector<std::optional<ssh::Error>> errors(8);
+    {
+        std::vector<std::jthread> callers;
+        for (auto& e : errors) {
+            callers.emplace_back([&] {
+                ++asking;
+                e = error_of([&] { return pool.acquire(); });
+            });
+        }
+        REQUIRE(first.reached());
+        REQUIRE(eventually([&] { return asking == 8; }));
+        first.let_go();
+    }
+    for (const auto& e : errors) {
+        REQUIRE(e.has_value());
+        if (e) CHECK(e->problem == refused_password);
+    }
+    CHECK(logins.made == 1);
+    CHECK(logins.most_at_once == 1);
+}
+
+TEST_CASE("ssh pool: until a login works its logins go one at a time, then the pool's own logins at once") {
+    Failing logins;
+    Hold first;
+    Hold second;
+    std::atomic<int> made_while_first{0}; // logins started by the time the first ended
+    logins.starting = [&](int id) {
+        if (id == 1) {
+            first.here();
+            made_while_first = logins.made.load();
+        }
+        if (id == 2) second.here();
+    };
+    ssh::Pool pool(logins.connect(), program_options(8));
+    std::atomic<int> asking{0};
+    std::vector<std::optional<ssh::Pool::Lease>> leases(4);
+    {
+        std::vector<std::jthread> callers;
+        for (auto& l : leases) {
+            callers.emplace_back([&] {
+                ++asking;
+                l = pool.acquire();
+            });
+        }
+        REQUIRE(first.reached());
+        REQUIRE(eventually([&] { return asking == 4; }));
+        // The others wait for the first's outcome: none starts meanwhile.
+        CHECK(pool.open() == 1);
+        first.let_go();
+        // It worked: the other three log in together, the second held until they all have started.
+        REQUIRE(second.reached());
+        CHECK(eventually([&] { return logins.made == 4; }));
+        CHECK(logins.most_at_once >= 2);
+        second.let_go();
+    }
+    CHECK(std::ranges::all_of(leases, [](const auto& l) { return l.has_value(); }));
+    CHECK(made_while_first == 1);
+    CHECK(logins.made == 4);
+}
+
+TEST_CASE("ssh pool: a refusal the server counted is remembered for every caller with its time, until a Test logs in, Trust or a save") {
+    Failing logins;
+    logins.failing(refused_password);
+    ssh::Pool pool(logins.connect(), program_options(4));
+    CHECK_FALSE(pool.remembered());
+    const auto before = std::chrono::system_clock::now();
+    const auto first = refusal_of([&] { return pool.acquire(); });
+    CHECK_FALSE(first.remembered);
+    CHECK(logins.made == 1);
+    const auto kept = kept_by(pool);
+    CHECK(kept.error.problem == refused_password);
+    CHECK(std::string(kept.error.what()) == logins.what);
+    CHECK(kept.at >= before);
+    CHECK(kept.at <= std::chrono::system_clock::now());
+    // Every caller, without a login: downloads and Browse, previews and Play, a command's own login.
+    const std::array waits{1ms, 1ms};
+    for (const auto& e : {refusal_of([&] { return pool.acquire(); }), refusal_of([&] { return pool.acquire({}, waits); }),
+                          refusal_of([&] { return pool.acquire_remembered(); }), refusal_of([&] { return pool.acquire_new(); })}) {
+        CHECK(e.remembered);
+        CHECK(e.kind == budget::Failure::fatal);
+        CHECK(e.problem == refused_password);
+        CHECK(e.step == ssh::LoginStep::login);
+        CHECK(std::string(e.what()) == logins.what);
+    }
+    CHECK(logins.made == 1);
+    // The server's password fixed meanwhile: still nothing tried until someone acts.
+    logins.failing(std::nullopt);
+    CHECK(error_of([&] { return pool.acquire(); }));
+    CHECK(logins.made == 1);
+    // A Test logs in past it; one that works ends it for everyone.
+    {
+        auto tested = pool.acquire_new({}, std::nullopt, true);
+        REQUIRE(tested);
+        CHECK(logins.made == 2);
+    }
+    CHECK_FALSE(pool.remembered());
+    CHECK_FALSE(error_of([&] { return pool.acquire(); })); // the Test's connection, idle now
+    // Refused again by a Test: kept with the new time. Trust or a save (forget_login_failure) ends it.
+    logins.failing(refused_password);
+    pool.trim_idle(0);
+    CHECK(error_of([&] { return pool.acquire_new({}, std::nullopt, true); }));
+    CHECK(logins.made == 3);
+    CHECK(kept_by(pool).at >= kept.at);
+    pool.forget_login_failure();
+    CHECK_FALSE(pool.remembered());
+    CHECK(error_of([&] { return pool.acquire(); }));
+    CHECK(logins.made == 4);
+}
+
+TEST_CASE("ssh pool: a Test that fails on this PC keeps the refusal remembered, and its time") {
+    Failing logins;
+    logins.failing(refused_password);
+    ssh::Pool pool(logins.connect(), program_options(4));
+    CHECK(error_of([&] { return pool.acquire(); }));
+    const auto kept = kept_by(pool);
+    logins.failing(ssh::Problem{.stage = ssh::Stage::this_pc, .kind = ssh::Kind::agent_unreachable});
+    const auto tested = refusal_of([&] { return pool.acquire_new({}, std::nullopt, true); });
+    CHECK(tested.problem.kind == ssh::Kind::agent_unreachable);
+    CHECK(logins.made == 2);
+    const auto still = kept_by(pool);
+    CHECK(still.at == kept.at);
+    CHECK(still.error.problem == refused_password);
+}
+
+TEST_CASE("ssh pool: a changed host key is remembered too; a failure on this PC never is, for any caller: the next one logs in") {
+    {
+        Failing logins;
+        logins.failing(ssh::Problem{.stage = ssh::Stage::reach, .kind = ssh::Kind::host_key_changed});
+        ssh::Pool pool(logins.connect(), program_options(4));
+        CHECK(error_of([&] { return pool.acquire(); }));
+        const auto again = refusal_of([&] { return pool.acquire(); });
+        CHECK(again.remembered);
+        CHECK(again.step == ssh::LoginStep::host_key);
+        CHECK(logins.made == 1);
+    }
+    using K = ssh::Kind;
+    for (const K kind : {K::agent_unreachable, K::agent_empty, K::agent_wont_sign, K::key_unreadable, K::key_unusable, K::no_secret}) {
+        CAPTURE(static_cast<int>(kind));
+        for (const bool previews : {false, true}) {
+            CAPTURE(previews);
+            Failing logins;
+            logins.failing(ssh::Problem{.stage = ssh::Stage::this_pc, .kind = kind});
+            ssh::Pool pool(logins.connect(), program_options(4));
+            const auto acquire = [&] { return previews ? pool.acquire_remembered() : pool.acquire(); };
+            const auto e = refusal_of(acquire);
+            CHECK_FALSE(e.remembered);
+            CHECK_FALSE(pool.remembered());
+            // Still failing: each caller tries (the agent may hold keys by then), one at a time.
+            CHECK(error_of(acquire));
+            CHECK(logins.made == 2);
+            // Put right on this PC: the next caller logs in.
+            logins.failing(std::nullopt);
+            CHECK_FALSE(error_of(acquire));
+            CHECK(logins.made == 3);
+        }
+    }
+}
+
+TEST_CASE("ssh pool: callers that waited behind a cold login that failed unheld take its outcome; the next one logs in") {
+    struct Case {
+        budget::Failure failure;
+        ssh::Problem problem;
+    };
+    // A server that doesn't answer (5 s, 30 s through a proxy), and the agent unreachable on this PC.
+    for (const Case c :
+         {Case{.failure = budget::Failure::other, .problem = {.stage = ssh::Stage::reach, .kind = ssh::Kind::other}},
+          Case{.failure = budget::Failure::fatal,
+               .problem = {.stage = ssh::Stage::this_pc, .kind = ssh::Kind::agent_unreachable}}}) {
+        CAPTURE(static_cast<int>(c.problem.kind));
+        Failing logins;
+        logins.failure = c.failure;
+        logins.what = "127.0.0.1 didn't answer within 5 s";
+        logins.failing(c.problem);
+        Hold first;
+        logins.starting = [&first](int id) {
+            if (id == 1) first.here();
+        };
+        ssh::Pool pool(logins.connect(), program_options(12));
+        std::vector<std::optional<ssh::Error>> errors(8);
+        {
+            std::vector<std::jthread> callers;
+            for (std::size_t i = 0; i < errors.size(); ++i) {
+                callers.emplace_back([&, i] {
+                    // A Test pressed meanwhile waits behind it too, and takes its outcome.
+                    errors[i] = error_of([&] { return i == 7 ? pool.acquire_new({}, std::nullopt, true) : pool.acquire(); });
+                });
+            }
+            REQUIRE(first.reached());
+            REQUIRE(eventually([&] { return pool.waiting() == 7; })); // all behind the first
+            first.let_go();
+        }
+        for (const auto& e : errors) {
+            REQUIRE(e.has_value());
+            if (!e) continue;
+            CHECK(e->kind == c.failure);
+            CHECK(e->problem == c.problem);
+            CHECK_FALSE(e->remembered);
+        }
+        CHECK(logins.made == 1);
+        CHECK_FALSE(pool.remembered());
+        // Never held: the next caller logs in, and one that works ends it.
+        CHECK(error_of([&] { return pool.acquire(); }));
+        CHECK(logins.made == 2);
+        logins.failing(std::nullopt);
+        CHECK_FALSE(error_of([&] { return pool.acquire(); }));
+        CHECK(logins.made == 3);
+    }
+}
+
+TEST_CASE("ssh pool: a Test logs in past only the refusal it found; one kept while it waits is its answer, without a login") {
+    Failing logins;
+    logins.failing(refused_password);
+    Hold first;
+    logins.starting = [&first](int id) {
+        if (id == 1) first.here();
+    };
+    ssh::Pool pool(logins.connect(), program_options(4));
+    std::optional<ssh::Error> browse;
+    std::optional<ssh::Error> tested;
+    {
+        // Browse's login goes first on the cold pool; the Test of the save waits for room behind it.
+        std::jthread browsing([&] { browse = error_of([&] { return pool.acquire(); }); });
+        REQUIRE(first.reached());
+        std::jthread testing([&] {
+            tested = error_of([&] { return pool.acquire_new({}, std::nullopt, true); });
+        });
+        REQUIRE(eventually([&] { return pool.waiting() == 1; })); // the Test, behind it
+        first.let_go();
+    }
+    REQUIRE(browse.has_value());
+    REQUIRE(tested.has_value());
+    if (browse) CHECK_FALSE(browse->remembered);
+    if (tested) {
+        CHECK(tested->remembered);
+        CHECK(tested->problem == refused_password);
+    }
+    CHECK(logins.made == 1);
+    // A refusal there when it starts: the Test logs in past it.
+    CHECK(error_of([&] { return pool.acquire_new({}, std::nullopt, true); }));
+    CHECK(logins.made == 2);
+}
+
+TEST_CASE("ssh pool: a refusal from a login begun before Trust or a save isn't kept after it") {
+    Failing logins;
+    logins.failing(refused_password);
+    Hold first;
+    logins.starting = [&first](int id) {
+        if (id == 1) first.here();
+    };
+    ssh::Pool pool(logins.connect(), program_options(4));
+    std::optional<ssh::Error> old;
+    {
+        std::jthread before([&] { old = error_of([&] { return pool.acquire(); }); });
+        REQUIRE(first.reached());
+        pool.forget_login_failure(); // a save while that login is under way
+        first.let_go();
+    }
+    REQUIRE(old.has_value());
+    CHECK_FALSE(pool.remembered());
+    CHECK(error_of([&] { return pool.acquire(); })); // made with what the save gave: tried
+    CHECK(logins.made == 2);
+    CHECK(pool.remembered());
+}
+
+TEST_CASE("ssh pool: a program's pool learns as before: the first login alone, then a crowd's refusal teaches one at a time once") {
+    Logins logins;
+    logins.takes = 60ms;
+    logins.gate = 1; // a login that starts while another logs in is turned away
+    Hold first;
+    logins.starting = [&first](int id) {
+        if (id == 1) first.here();
+    };
+    ssh::Pool pool(logins.connect(), program_options(8));
+    Heard heard;
+    pool.on_refusal(heard.hook());
+    std::vector<Outcome> outcomes(3);
+    std::vector<std::optional<ssh::Pool::Lease>> leases(3);
+    {
+        std::vector<std::jthread> callers;
+        for (std::size_t i = 0; i < outcomes.size(); ++i) {
+            callers.emplace_back([&, i] {
+                outcomes[i] = outcome_of([&] {
+                    leases[i] = pool.acquire();
+                    return leases[i].has_value() ? std::optional<int>(1) : std::nullopt;
+                });
+            });
+        }
+        REQUIRE(first.reached());
+        REQUIRE(eventually([&] { return pool.waiting() == 2; }));
+        CHECK(logins.made == 1); // alone until it works
+        first.let_go();
+    }
+    // Then the other two at once: the gate turns one away, a crowd (no retries in a program's pool).
+    CHECK(std::ranges::count_if(outcomes, [](const Outcome& o) { return o.leased; }) == 2);
+    CHECK(std::ranges::count_if(outcomes, [](const Outcome& o) { return o.thrown && !o.not_now; }) == 1);
+    REQUIRE(heard.count() == 1);
+    CHECK(heard.last().verdict.lesson == budget::Lesson::crowd);
+    CHECK(heard.last().verdict.one_at_a_time);
+    CHECK(logins.made == 3);
+    CHECK_FALSE(pool.remembered());
+
+    // Turned away alone with nothing open: it teaches nothing, and nothing is remembered.
+    Logins full;
+    full.refuse_first = 1;
+    ssh::Pool cold(full.connect(), program_options(8));
+    Heard cold_heard;
+    cold.on_refusal(cold_heard.hook());
+    const auto turned = outcome_of([&] { return cold.acquire(); });
+    CHECK(turned.thrown);
+    REQUIRE(cold_heard.count() == 1);
+    CHECK(cold_heard.last().verdict.lesson == budget::Lesson::nothing_open);
+    CHECK_FALSE(cold_heard.last().verdict.lowered);
+    CHECK_FALSE(cold.remembered());
+    CHECK(outcome_of([&] { return cold.acquire(); }).leased); // the next caller logs in
+}

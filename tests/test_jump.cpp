@@ -774,6 +774,50 @@ TEST_CASE("jump: requests during the login wait for that one login; a refused lo
     close_end(after);
 }
 
+TEST_CASE("jump: a jump host's login failing on this PC is never kept: the next request logs in (ADD-SERVER.md 5.9)") {
+    auto host = std::make_shared<test::FakeJumpHost>();
+    JumpOptions o(fake_options(host));
+    const auto j = fake_jump();
+    auto failing = [](ssh::Stage stage, ssh::Kind kind) {
+        ssh::Error e(budget::Failure::fatal, "jump.invalid refused the login: no SSH agent answered", std::nullopt,
+                     ssh::LoginStep::login);
+        e.problem = {.stage = stage, .kind = kind};
+        return e;
+    };
+    // The agent unreachable: said with its kind, not kept.
+    host->with([&](test::FakeJumpHost& h) {
+        h.login_errors = {failing(ssh::Stage::this_pc, ssh::Kind::agent_unreachable)};
+    });
+    try {
+        (void)jump::tunnel(j, "server.invalid", 22, 5s);
+        FAIL("logged in");
+    } catch (const ssh::Error& e) {
+        CHECK(e.problem == ssh::Problem{.stage = ssh::Stage::this_pc, .kind = ssh::Kind::agent_unreachable});
+    }
+    CHECK(jump::logins() == 0); // nothing kept
+    const auto ok = jump::tunnel(j, "server.invalid", 22, 5s); // the agent back: it logs in
+    host->with([](test::FakeJumpHost& h) { CHECK(h.logins == 2); });
+    close_end(ok);
+    jump::stop_all();
+
+    // The server's no is still kept, with its kind.
+    host->with([&](test::FakeJumpHost& h) {
+        h.login_errors = {failing(ssh::Stage::login, ssh::Kind::password_refused)};
+    });
+    for (int i = 0; i < 2; ++i) {
+        try {
+            (void)jump::tunnel(j, "server.invalid", 22, 5s);
+            FAIL("logged in");
+        } catch (const ssh::Error& e) {
+            CHECK(e.problem == ssh::Problem{.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused});
+        }
+    }
+    host->with([](test::FakeJumpHost& h) { CHECK(h.logins == 3); });
+    CHECK(jump::logins() == 1); // the refusal, kept
+    jump::forget_failure(j.target);
+    jump::stop_all();
+}
+
 TEST_CASE("jump: one login per server behind the jump host; an open that never answers holds up no other server's") {
     auto host = std::make_shared<test::FakeJumpHost>();
     host->open_never_port = 22; // 192.0.2.1:22, a filtered address: the jump host's TCP tries for minutes

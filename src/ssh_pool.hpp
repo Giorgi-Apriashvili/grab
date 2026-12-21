@@ -181,6 +181,10 @@ public:
     struct Options {
         int limit = 4;
         int logins_at_once = 4;
+        // Until one of its logins has worked, one logs in at a time (ADD-SERVER.md 5.9): a wrong
+        // password costs one failed login, not one per caller. The program's pools do
+        // (Pools::download_options); without it the first logins go at once, as later ones.
+        bool one_until_worked = false;
         std::chrono::milliseconds idle_close{60'000};
         // The most recently used idle connection stays this long instead, when that is longer: a
         // Browse click a minute later needs no new login.
@@ -250,9 +254,25 @@ public:
         bool reused_ = false;
     };
 
+    // A login the pool remembers for every caller (ADD-SERVER.md 5.9): one the server refused (the
+    // password, a key, the agent's keys, too many tries: what it may count toward a ban) or a changed
+    // host key (ssh::held), and when that was, for the words that say so. While it is kept no login is
+    // made: every acquire throws it at once (Error::remembered), an idle connection is still handed
+    // out. A Test that logs in (acquire_new's `past_refusal`), Trust or a save ends it
+    // (forget_login_failure), as does any login of the pool that works; another login is another
+    // pool (Pools::get), which starts without one. A failure on this PC (the agent, a key file, a
+    // passphrase) is never kept: the next acquire logs in.
+    struct Remembered {
+        Error error;
+        std::chrono::system_clock::time_point at;
+    };
+    [[nodiscard]] std::optional<Remembered> remembered() const;
+
     // A session: an idle one, else a new login once there is room under the limit and among the
     // logins at once, else waiting for one to come back. nullopt once `stop` is requested. Throws
-    // Error: a fatal one at once, a refusal after the retries (`retry_refused`, else the pool's).
+    // Error: a fatal one at once, a refusal after the retries (`retry_refused`, else the pool's),
+    // the login remembered as refused (Remembered) without one. With Options::one_until_worked, one
+    // login at a time until one of the pool's has worked.
     // A refusal through a proxy (Error::proxied) is one only beside a working connection: another
     // of the pool's open (in use or idle), or another login under way that works (it waits for
     // those); with none it is its proxied kind at once (PROXIES.md 3.4).
@@ -271,21 +291,26 @@ public:
                                                int logins_at_once = 0,
                                                std::optional<std::uint64_t> seated = std::nullopt);
     // A new login, never an idle connection, for a command the server refused beside the SFTP
-    // session of a reused one (MaxSessions 1): nothing else runs on it. When the pool is full, its
-    // oldest idle connection is closed to make room (idle ones count toward the limit); else as
-    // acquire.
-    [[nodiscard]] std::optional<Lease> acquire_new(std::stop_token stop = {}, Retry retry_refused = std::nullopt);
+    // session of a reused one (MaxSessions 1), or a server's Test: nothing else runs on it. When the
+    // pool is full, its oldest idle connection is closed to make room (idle ones count toward the
+    // limit); else as acquire. `past_refusal`: a Test the person asked for (5.9), which logs in past
+    // a refusal the pool remembers (Remembered): one that works ends it, another refusal is kept
+    // with its new time.
+    [[nodiscard]] std::optional<Lease> acquire_new(std::stop_token stop = {}, Retry retry_refused = std::nullopt,
+                                                   bool past_refusal = false);
     // As acquire, for the window's previews and Play (ssh_read.hpp), which must not log in again
     // and again where logins fail: flipping through 10 images would make 20-30 failed logins in
     // seconds, a fail2ban ban on Main that stops rclone and the downloads too. A login that failed
-    // here is thrown again without logging in: one that can't pass by itself (Failure::fatal: a
-    // host key not trusted, a login refused) until forget_login_failure, another for
-    // Options::login_failure_holds. An idle connection is still handed out, and any caller's login
-    // that works (downloads, Browse) clears it. Until a login worked, these log in one at a time,
-    // the others waiting for its outcome. `logins_at_once` as acquire's.
+    // is thrown again without logging in: one the pool remembers for every caller (Remembered)
+    // until forget_login_failure; here also another that can't pass by itself (Failure::fatal: a
+    // host key not trusted) until then, and one that may (no answer in time, turned away after the
+    // retries) for Options::login_failure_holds. A failure on this PC (the agent, a key file) is
+    // never kept. An idle connection is still handed out, and any caller's login that works
+    // (downloads, Browse) clears it. Until a login worked, these log in one at a time, the others
+    // waiting for its outcome. `logins_at_once` as acquire's.
     [[nodiscard]] std::optional<Lease> acquire_remembered(std::stop_token stop = {},
                                                           Retry retry_refused = std::nullopt, int logins_at_once = 0);
-    // The next acquire_remembered logs in again: a Test that worked, Trust, a server saved.
+    // Every acquire logs in again: a Test that worked, Trust, a server saved.
     void forget_login_failure();
     // The pool's hook (any thread); empty: none.
     void on_refusal(OnRefusal hook);
@@ -351,6 +376,8 @@ public:
     // Connections open: idle, borrowed and logging in.
     [[nodiscard]] int open() const;
     [[nodiscard]] int idle() const;
+    // Callers of acquire and acquire_new waiting for room for a login or a connection back.
+    [[nodiscard]] int waiting() const;
     // Closes connections idle longer than idle_close at `now` (the most recently used one: longer
     // than keep_newest, when that is longer).
     void close_idle(Clock::time_point now);
@@ -419,8 +446,16 @@ private:
         if (logged_in_locked() >= options_.limit) ++usage_.full;
     }
     [[nodiscard]] Clock::time_point now() const { return options_.clock ? options_.clock() : Clock::now(); }
-    // A caller's logins at once now: 1 while the rule has the pool log in one at a time. Under the lock.
-    [[nodiscard]] int at_once(int caller) const { return rule_.one_at_a_time(now()) ? 1 : caller; }
+    // A caller's logins at once now: 1 until one of the pool's logins has worked (one_until_worked),
+    // and while the rule has the pool log in one at a time. Under the lock.
+    [[nodiscard]] int at_once(int caller) const {
+        return (options_.one_until_worked && logins_worked_ == 0) || rule_.one_at_a_time(now()) ? 1 : caller;
+    }
+    // The login remembered as refused, to throw (Remembered).
+    [[nodiscard]] static Error remembered_error(const Remembered& kept);
+    // The cold pool's failed login a caller waited behind (`waited`: cold_failures_ when it began
+    // waiting), while none of the pool's has worked: it takes that outcome. Under the lock.
+    [[nodiscard]] const Error* cold_failed(std::optional<std::uint64_t> waited) const;
     // Why a caller that needs a new login is told "not now", if it is (acquire): the pool holds its
     // logins back after a refusal while connections are open, or its limit dropped below what is
     // open since the caller started waiting (`drops`: drops_ then, or what drops() said before it
@@ -478,11 +513,22 @@ private:
     bool busy_said_ = false;    // what on_busy was last told
     Asked<FindCheck> find_asked_;
     Asked<HashCheck> hash_asked_;
+    // Every acquire's: the login remembered as refused (Remembered); how many times one was kept
+    // (acquire_new's `past_refusal` passes only the one it saw on entry); forget_login_failure's
+    // count (a login begun before Trust or a save keeps no refusal after it).
+    std::optional<Remembered> refused_;
+    std::uint64_t refusals_kept_ = 0;
+    std::uint64_t forgets_ = 0;
+    // A cold pool's failed login that isn't held (one_until_worked): the callers that waited behind
+    // it take it instead of each dialing in turn (a server that doesn't answer, a failure on this PC);
+    // how many there were. Callers that come after it log in.
+    std::optional<Error> cold_failure_;
+    std::uint64_t cold_failures_ = 0;
+    int waiting_ = 0; // waiting()
     // acquire_remembered's: the login that failed, whether one of its logins worked since, and
     // whether one is logging in while none has.
     struct LoginFailure {
-        budget::Failure kind = budget::Failure::other;
-        std::string what;
+        Error error;
         Clock::time_point since;
     };
     std::optional<LoginFailure> login_failure_;
@@ -508,6 +554,7 @@ public:
     // rule learns the server's limit; idle connections close after 15 s, as rclone's own folder
     // copies and listings still open theirs beside them (phase 2), but the most recently used one
     // stays for 60 s, so a Browse click or a search a minute later doesn't pay a login (phase 4).
+    // Until a login works, one at a time (ADD-SERVER.md 5.9).
     [[nodiscard]] static Pool::Options download_options(int limit);
 
     // A login turned away at the pool of `server` (Pool::OnRefusal).
@@ -551,8 +598,9 @@ public:
     // again: a login that failed for good (a host key not trusted yet, an agent without the key)
     // may work after Trust or a server Test.
     void forget_hash_check(const std::string& server);
-    // The server's pool (if any) forgets the login that failed for previews and Play
-    // (Pool::acquire_remembered): after a Test that logged in, Trust, or the server saved.
+    // The server's pool (if any) forgets the login it remembers as refused (Pool::Remembered) and the
+    // one previews and Play keep (Pool::acquire_remembered): after a Test that logged in, Trust, or
+    // the server saved.
     void forget_login_failure(const std::string& server);
     // A server removed (or changed to another address): its pool's idle connections close, its
     // find and hash answers and a failed login go, and it leaves the program's pools, so that a

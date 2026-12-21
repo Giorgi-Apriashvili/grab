@@ -1,11 +1,13 @@
 #pragma once
 
 // A real SSH server on this PC for the tests: the test rclone's `serve sftp` (test_ssh_keys.cpp,
-// test_jump.cpp), with throwaway keys made by Windows' ssh-keygen. Nothing leaves 127.0.0.1.
+// test_ssh_login.cpp, test_jump.cpp), with throwaway keys made by Windows' ssh-keygen. Nothing leaves 127.0.0.1.
 
 #ifdef _WIN32
 #include "process.hpp"
 #include "quote.hpp"
+#include "ssh.hpp"
+#include "test_tools.hpp"
 #include "util.hpp"
 
 #include <doctest/doctest.h>
@@ -16,7 +18,10 @@
 
 #include <charconv>
 #include <chrono>
+#include <cstddef>
+#include <cstdio>
 #include <filesystem>
+#include <format>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -129,6 +134,90 @@ inline void make_key(const std::filesystem::path& keygen, const std::filesystem:
     REQUIRE_MESSAGE(ran, ran.error_or(""));
     REQUIRE_MESSAGE(ran->exit_code == 0, ran->err);
 }
+
+// How often rclone's log names `line` (each of its debug lines once).
+inline int count_lines(const std::filesystem::path& log, std::string_view line) {
+    const std::string text = util::read_file(log).value_or("");
+    int n = 0;
+    for (std::size_t at = text.find(line); at != std::string::npos; at = text.find(line, at + line.size())) ++n;
+    return n;
+}
+
+// `rclone serve sftp` on 127.0.0.1 with a throwaway host key, pinned as Trust would pin it, and a
+// login (ADD-SERVER.md 9): a user with a password, and user keys (authorized_keys text; an empty file
+// for none, so rclone never reads this PC's own ~/.ssh one). With -vv: its debug lines name every
+// login attempt ("Password login attempt for tester"), where -v names none, only each connection's
+// end. here() is false without the test rclone or ssh-keygen (the case says so and skips).
+class SftpServe {
+public:
+    struct Login {
+        std::string user = "tester";
+        std::string password;   // "": no password login
+        std::string authorized; // authorized_keys text
+    };
+    SftpServe(const std::string& name, const Login& login) : user_(login.user) {
+        const auto rclone = test_rclone();
+        const auto keygen = ssh_keygen();
+        if (!rclone || !keygen) return;
+        dir_ = std::filesystem::temp_directory_path() / name;
+        std::error_code ec;
+        std::filesystem::remove_all(dir_, ec);
+        std::filesystem::create_directories(dir_ / "served");
+        make_key(*keygen, dir_ / "host", {"-t", "ed25519"}, "");
+        REQUIRE(util::write_file_atomic(dir_ / "authorized_keys", login.authorized));
+        std::vector<std::string> args{"serve", "sftp", util::path_to_utf8(dir_ / "served"), "--addr", "127.0.0.1:0",
+                                      "--key", util::path_to_utf8(dir_ / "host"), "--authorized-keys",
+                                      util::path_to_utf8(dir_ / "authorized_keys"), "--config", "NUL", "-vv"};
+        if (!login.password.empty()) args.insert(args.end(), {"--user", login.user, "--pass", login.password});
+        server_.emplace(*rclone, args, dir_);
+        REQUIRE(server_->started());
+        port_ = listening_port(log_path());
+        REQUIRE_MESSAGE(port_ > 0, log());
+        REQUIRE_MESSAGE(answers(port_), log());
+        const auto pub = util::split(util::trim(util::read_file(dir_ / "host.pub").value_or("")), ' ');
+        REQUIRE(pub.size() >= 2);
+        REQUIRE(util::write_file_atomic(dir_ / "known_hosts", std::format("[127.0.0.1]:{} {} {}\n", port_, pub[0], pub[1])));
+    }
+    ~SftpServe() {
+        try {
+            server_.reset(); // before the folder: it holds its log open
+            std::error_code ec;
+            if (!dir_.empty()) std::filesystem::remove_all(dir_, ec);
+        } catch (...) {
+            std::fputs("rclone serve sftp's folder wasn't removed\n", stderr);
+        }
+    }
+    SftpServe(const SftpServe&) = delete;
+    SftpServe& operator=(const SftpServe&) = delete;
+    SftpServe(SftpServe&&) = delete;
+    SftpServe& operator=(SftpServe&&) = delete;
+
+    [[nodiscard]] bool here() const { return server_.has_value(); }
+    [[nodiscard]] std::filesystem::path dir() const { return dir_; }
+    [[nodiscard]] std::filesystem::path served() const { return dir_ / "served"; }
+    [[nodiscard]] std::string log() const { return util::read_file(log_path()).value_or(""); }
+    // The password logins it was asked for so far, and the public keys offered to it.
+    [[nodiscard]] int password_attempts() const { return count_lines(log_path(), "Password login attempt for "); }
+    [[nodiscard]] int key_attempts() const { return count_lines(log_path(), "Public key login attempt for "); }
+    // Its address, user and pinned key, with short waits; no way to log in yet.
+    [[nodiscard]] ssh::Target target() const {
+        ssh::Target t;
+        t.host = "127.0.0.1";
+        t.port = port_;
+        t.user = user_;
+        t.known_hosts = dir_ / "known_hosts";
+        t.connect_timeout = std::chrono::seconds(10);
+        t.timeout = std::chrono::seconds(10);
+        return t;
+    }
+
+private:
+    [[nodiscard]] std::filesystem::path log_path() const { return dir_ / "serve.log"; }
+    std::string user_;
+    std::filesystem::path dir_;
+    int port_ = 0;
+    std::optional<RcloneServe> server_;
+};
 
 } // namespace grab::test
 #endif

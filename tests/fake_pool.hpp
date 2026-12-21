@@ -45,6 +45,7 @@ struct FakePool {
     std::atomic<std::size_t> slice_from_now{0};    // > 0: every session's `slice` from its next use on
     std::map<int, int> breaks;                     // login -> the read on which its stream breaks
     std::optional<budget::Failure> login_fails;    // every login fails so
+    ssh::Problem login_problem;                    // ...with this stage and kind (ADD-SERVER.md 5.6)
     std::atomic<int> drop_logins{0};               // the next this many logins fail as a network's would (other)
     // A server that takes this many connections at once (0: any): a login past them is turned
     // away, saying `turned_away_said` first when it isn't empty (OpenSSH's login gate) (LIMITS.md 3.3).
@@ -226,7 +227,11 @@ struct FakePool {
         o.clock = std::move(clock);
         return std::make_shared<ssh::Pool>([this]() -> std::unique_ptr<ssh::Session> {
             const int login = ++logins;
-            if (login_fails) throw ssh::Error(*login_fails, "Fake refused the login: the key was refused");
+            if (login_fails) {
+                ssh::Error e(*login_fails, "Fake refused the login: the key was refused");
+                e.problem = login_problem;
+                throw e;
+            }
             if (drop_logins-- > 0) throw ssh::Error(budget::Failure::other, "Fake didn't answer within 5 s");
             {
                 std::scoped_lock lock(open_mutex);

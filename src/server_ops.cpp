@@ -2057,8 +2057,10 @@ void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path
     ssh::Pool& pool = *seated.pool;
     try {
         // A new login, never one the window's pool kept: the Test proves the login works now (at
-        // the limit, the oldest idle connection is closed to make room).
-        auto lease = on ? pool.acquire_new(stop, ssh::interactive_retry) : pool.acquire(stop, ssh::interactive_retry);
+        // the limit, the oldest idle connection is closed to make room), also past a refusal the
+        // pool remembers (ADD-SERVER.md 5.9), which ends once it works.
+        auto lease =
+            on ? pool.acquire_new(stop, ssh::interactive_retry, true) : pool.acquire(stop, ssh::interactive_retry);
         if (!lease) return;
         // What it agreed to (decision 3), for the window's line.
         if (const auto* c = (*lease)->connection()) result.agreed = c->agreed();

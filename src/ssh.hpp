@@ -140,6 +140,74 @@ struct Agreed {
 // key (not pinned, changed, of a kind grab can't check), the login itself, or anything else.
 enum class LoginStep { other, host_key, login };
 
+// Where a failure is (ADD-SERVER.md 5.6): on this PC (nothing reached the server's login: the agent,
+// a key file), reaching the server (the connection, its hello, its host key), or the login itself.
+enum class Stage { this_pc, reach, login };
+
+// What failed, as far as grab tells it apart (5.6's rows; their words come in later chunks). A pool
+// reads it (5.9): what the server counted, and a changed host key, are remembered for every caller
+// (held); a failure on this PC never is, so the next try works once the agent holds keys or the key
+// file is there.
+enum class Kind {
+    other, // not told apart
+    // On this PC: nothing was offered to the server's login.
+    no_secret,         // no agent, key or password to log in with
+    agent_unreachable, // no SSH agent answered (Pageant, the pipe SSH_AUTH_SOCK names, OpenSSH's own)
+    agent_empty,       // the agent holds no keys
+    agent_wont_sign,   // the server took one of the agent's keys, but the agent didn't sign (locked, denied)
+    key_unreadable,    // the key file can't be read
+    key_unusable,      // libssh2 can't use the key: not a private key it reads, or its passphrase missing or wrong
+    // The login: the server said no, and may count it toward a ban (fail2ban, MaxAuthTries).
+    password_refused,   // also an expired one, for now
+    more_than_password, // keyboard-interactive asked more than one hidden prompt: those got empty answers
+    key_refused,        // the key file's or the stored key's
+    agent_keys_refused,
+    too_many_tries, // the server ended the login after too many tries (its words: chunk 3)
+    // The login, with nothing the server counts.
+    no_password_method, // the server lists neither "password" nor keyboard-interactive: none was sent
+    // Reaching the server.
+    host_key_untrusted,
+    host_key_changed,
+    host_key_unsupported,
+};
+
+// A failure's stage and kind (5.6), carried in an Error.
+struct Problem {
+    Stage stage = Stage::reach;
+    Kind kind = Kind::other;
+    bool operator==(const Problem&) const = default;
+};
+
+// Whether the server saw a failed login it may count toward a ban: a refused password, key or agent
+// keys, too many tries, or prompts answered empty.
+[[nodiscard]] bool server_counted(Kind kind);
+// Whether a pool remembers it for every caller until a Test logs in, Trust or a save (5.9): what the
+// server counted, and a changed host key. Never a failure on this PC.
+[[nodiscard]] bool held(const Problem& problem);
+
+// How the login sends a password (5.9: once): by "password" when the server lists it, else by
+// keyboard-interactive when it lists that, else not at all. `methods`: the server's list, comma-separated.
+enum class PasswordWay { none, password, keyboard_interactive };
+[[nodiscard]] PasswordWay password_way(std::string_view methods);
+// A keyboard-interactive prompt as the server sent it (echo: what is typed shows).
+struct Prompt {
+    std::string_view text;
+    bool echo = false;
+};
+// Whether a keyboard-interactive round's prompts get the password: only the first round that asks
+// anything (`round` counts those from 1), asking one thing that hides what is typed. Any other gets
+// empty answers: a one-time code, a new password or a second step is never answered with it. A round
+// with no prompts asks nothing.
+[[nodiscard]] bool password_answers(int round, std::span<const Prompt> prompts);
+// The kind of a failed public-key try (an agent's key, a key file, the stored key), from libssh2's
+// code and words: the server's no (key_refused, or agent_keys_refused for the agent's), the agent not
+// signing a key the server took (agent_wont_sign), the key file's private half not readable with
+// its passphrase (key_unusable), else other (the link failed).
+[[nodiscard]] Kind key_failure(int rc, std::string_view message, bool agent);
+// The kind of a failed password try (`keyboard_interactive`: that way; `asked_more`: a prompt got an
+// empty answer), from libssh2's code and words: the server's no, else other (the link failed).
+[[nodiscard]] Kind password_failure(int rc, std::string_view message, bool keyboard_interactive, bool asked_more);
+
 // Why a connection failed, in the terms conn_budget uses: refused (the server turned it away
 // before the login: MaxStartups, a full Storage Box; try again later), fatal (trying again can't
 // help: unknown or changed host key, login refused), other (network, timeouts).
@@ -159,7 +227,8 @@ struct Error : std::runtime_error {
     std::optional<budget::Failure> proxied;
     LoginStep step; // which step of the login failed, for the jump host's messages
     // On a `refused`, what a pool's rule needs of it (LIMITS.md 3.3): who turned grab away, whether
-    // the server's hello hadn't come yet, and the server's words before it closed (plain text).
+    // the server's hello hadn't come yet, and the server's words before it closed (plain text). Any
+    // failure of a jump host's is From::jump_host (a pool doesn't remember what jump.cpp does).
     budget::From from = budget::From::server;
     bool before_hello = false;
     std::string said;
@@ -171,6 +240,11 @@ struct Error : std::runtime_error {
     // was connected to the server (Pool::others_connected; its words say so): it may pass once that
     // grab is done, so it isn't kept for the next callers (Pool::acquire_remembered).
     bool beside_others = false;
+    // Its stage and kind (ADD-SERVER.md 5.6), where grab tells them apart: a pool remembers what
+    // held() says (Pool::Remembered).
+    Problem problem;
+    // Thrown by a pool from its memory (Pool::Remembered): no login was made for it.
+    bool remembered = false;
 };
 
 // A command's result: what it wrote to stdout and stderr (each cut at the limit given, `cut`
@@ -285,6 +359,10 @@ private:
     std::uintptr_t socket_ = ~std::uintptr_t{0};
     _LIBSSH2_SESSION* session_ = nullptr;
     std::string password_; // the session's abstract points here (keyboard-interactive)
+    // Keyboard-interactive's rounds that asked something, and whether one got empty answers
+    // (password_answers).
+    int kbdint_rounds_ = 0;
+    bool kbdint_more_ = false;
     std::atomic<std::uint64_t> received_{0};
     std::chrono::milliseconds login_time_{0};
     // What came before the server's hello was whole, taken in reads of up to head_read bytes rather
