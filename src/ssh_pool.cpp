@@ -1,6 +1,7 @@
 #include "ssh_pool.hpp"
 
 #include "conn_budget.hpp"
+#include "jump.hpp"
 #include "limit_mark.hpp"
 #include "log.hpp"
 #include "ssh.hpp"
@@ -189,7 +190,7 @@ std::optional<Pool::Lease> Pool::acquire(std::stop_token stop, Retry retry_refus
     // isn't held here waiting for room above the new limit.
     const std::uint64_t drops = seated.value_or(drops_);
     std::size_t waited = 0; // the caller's pauses spent while the pool held its logins back
-    std::optional<std::uint64_t> cold; // cold_failures_ when it last waited for room
+    std::optional<std::uint64_t> behind; // lone_failures_ when it last waited for room
     for (;;) {
         if (stop.stop_requested()) return std::nullopt;
         if (!idle_.empty()) {
@@ -201,8 +202,8 @@ std::optional<Pool::Lease> Pool::acquire(std::stop_token stop, Retry retry_refus
         }
         // A login remembered as refused: no other is made (5.9), whoever asks.
         if (refused_) throw remembered_error(*refused_);
-        // A cold pool's login it waited behind failed: its outcome, not another login.
-        if (const Error* e = cold_failed(cold)) throw Error(*e);
+        // The lone login it waited behind failed: its outcome, not another login.
+        if (const Error* e = lone_failed(behind)) throw Error(*e);
         // Nobody waits here holding a seat (fetch::Connections) while the pool holds its logins
         // back: a waiter's seat would keep others out or make working streams step aside for it.
         if (const auto why = held_back(drops)) {
@@ -217,7 +218,7 @@ std::optional<Pool::Lease> Pool::acquire(std::stop_token stop, Retry retry_refus
             if (!over) return lease;
             continue; // the limit dropped while it waited its turn: an idle connection, or "not now"
         }
-        cold = cold_failures_;
+        behind = lone_failures_;
         ++waiting_;
         changed_.wait(lock, stop, [&] {
             return !idle_.empty() || room() || refused_.has_value() || held_back(drops).has_value();
@@ -241,11 +242,11 @@ std::optional<Pool::Lease> Pool::acquire_new(std::stop_token stop, Retry retry_r
     const std::uint64_t seen = refusals_kept_;
     auto stopped_by_refusal = [&] { return refused_.has_value() && !(past_refusal && seen == refusals_kept_); };
     std::size_t waited = 0; // as acquire's
-    std::optional<std::uint64_t> cold; // as acquire's
+    std::optional<std::uint64_t> behind; // as acquire's
     for (;;) {
         if (stop.stop_requested()) return std::nullopt;
         if (stopped_by_refusal()) throw remembered_error(*refused_);
-        if (const Error* e = cold_failed(cold)) throw Error(*e);
+        if (const Error* e = lone_failed(behind)) throw Error(*e);
         if (const auto why = held_back(drops)) {
             if (waited >= pauses.size()) throw not_now(*why);
             changed_.wait_for(lock, stop, pauses[waited++], [&] { return stopped_by_refusal() || !held_back(drops); });
@@ -266,7 +267,7 @@ std::optional<Pool::Lease> Pool::acquire_new(std::stop_token stop, Retry retry_r
             lock.lock();
             continue;
         }
-        cold = cold_failures_;
+        behind = lone_failures_;
         ++waiting_;
         changed_.wait(lock, stop,
                       [&] { return room() || closable() || stopped_by_refusal() || held_back(drops).has_value(); });
@@ -324,8 +325,10 @@ std::optional<Pool::Lease> Pool::acquire_remembered(std::stop_token stop, Retry 
         // "Not now" made no login: nothing failed to keep. Nor does a failure beside another grab's
         // connections: it may pass once that one is done. Nor one on this PC (the agent, a key
         // file): the next try works once that is put right. One the pool remembers for every
-        // caller is kept there already.
-        const bool keep = !e.not_now && !e.beside_others && !e.remembered && e.problem.stage != Stage::this_pc;
+        // caller is kept there already, and a jump host's refused login by jump.cpp, where the jump
+        // host's own Test, Trust or save ends it.
+        const bool jumps = e.from == budget::From::jump_host && held(e.problem);
+        const bool keep = !e.not_now && !e.beside_others && !e.remembered && !jumps && e.problem.stage != Stage::this_pc;
         outcome(keep ? std::optional(LoginFailure{.error = e, .since = Clock::now()}) : std::nullopt, false);
         throw;
     } catch (...) {
@@ -346,14 +349,28 @@ void Pool::forget_login_failure() {
     changed_.notify_all();
 }
 
+void Pool::try_again() {
+    {
+        std::scoped_lock lock(mutex_);
+        refused_.reset();
+        login_failure_.reset();
+        // What a refused login left as the answer to "can files be checked here" goes with it, or
+        // Verify would stay off after the login works. One the server gave stays.
+        if (hash_asked_.answer && !hash_asked_.answer->works && hash_asked_.answer->failure == HashFailure::login) {
+            hash_asked_.answer.reset();
+        }
+    }
+    changed_.notify_all();
+}
+
 std::optional<Pool::Remembered> Pool::remembered() const {
     std::scoped_lock lock(mutex_);
     return refused_;
 }
 
-const Error* Pool::cold_failed(std::optional<std::uint64_t> waited) const {
-    if (!waited || *waited == cold_failures_ || logins_worked_ > 0 || !cold_failure_) return nullptr;
-    return &*cold_failure_;
+const Error* Pool::lone_failed(std::optional<std::uint64_t> waited) const {
+    if (!waited || *waited == lone_failures_ || !lone_failure_) return nullptr;
+    return &*lone_failure_;
 }
 
 Error Pool::remembered_error(const Remembered& kept) {
@@ -486,6 +503,7 @@ std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, cons
     // A new login, outside the lock: it takes a second or more.
     ++logging_in_;
     const std::uint64_t forgets = forgets_; // a refusal after Trust or a save began isn't kept
+    const std::uint64_t met = refusals_met_; // working after a refusal that came meanwhile proves nothing
     lock.unlock();
     announce();
     if (options_.before_login) options_.before_login();
@@ -513,14 +531,18 @@ std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, cons
                 session = connect_();
                 failed = nullptr;
                 break; // its try ends below, with its outcome
-            } catch (const Error& e) {
-                failed = std::current_exception();
+            } catch (Error& e) {
                 if (e.kind != budget::Failure::refused) {
                     try_open = true;
                     // Not the jump host's own: jump.cpp remembers that, and its Trust or save ends it.
-                    if (held(e.problem) && e.from != budget::From::jump_host) refused.emplace(e);
+                    if (held(e.problem) && e.from != budget::From::jump_host) {
+                        e.refused_at = std::chrono::system_clock::now();
+                        refused.emplace(e);
+                    }
+                    failed = std::current_exception();
                     break;
                 }
+                failed = std::current_exception();
                 // Turned away through a proxy (PROXIES.md 3.4): a cap only beside a working
                 // connection to the server, else what it is alone (a proxy that doesn't allow the
                 // server, a server that is down: ssh -D closes without a word for a closed port or
@@ -572,6 +594,8 @@ std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, cons
     if (session) {
         ++leased_;
         ++logins_worked_;
+        if (met == refusals_met_) worked_at_ = now();
+        lone_failure_.reset();
         // Any caller's login that works (a download's, Browse's, a Test's) ends what failed before:
         // same pool, same target.
         refused_.reset();
@@ -584,19 +608,25 @@ std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, cons
     // Remembered under the lock its login ends under: the callers waiting for room see it as they
     // wake, and none of them logs in. Not one from a login begun before Trust or a save: it was
     // made with what they replaced.
+    if (refused) {
+        // Kept or not, it ends the proof: what follows goes one login at a time, whatever is open.
+        worked_at_.reset();
+        ++refusals_met_;
+    }
     if (refused && forgets == forgets_) {
-        refused_ = Remembered{.error = std::move(*refused), .at = std::chrono::system_clock::now()};
+        const auto at = refused->refused_at.value_or(std::chrono::system_clock::now());
+        refused_ = Remembered{.error = std::move(*refused), .at = at};
         ++refusals_kept_;
-    } else if (failed && !session && !refused && options_.one_until_worked && logins_worked_ == 0) {
-        // A cold pool's login that failed and isn't held: the callers that waited behind it take
-        // its outcome (a server that doesn't answer costs one connect timeout, not one per caller).
+    } else if (failed && !session && !refused && unproven()) {
+        // A lone login that failed and isn't held: the callers that waited behind it take its
+        // outcome (a server that doesn't answer costs one connect timeout, not one per caller).
         // Turned away (LIMITS.md) and "not now" stay as they are.
         try {
             std::rethrow_exception(failed);
         } catch (const Error& e) {
             if (e.kind != budget::Failure::refused && !e.not_now) {
-                cold_failure_ = e;
-                ++cold_failures_;
+                lone_failure_ = e;
+                ++lone_failures_;
             }
         } catch (...) { // NOLINT(bugprone-empty-catch): not an ssh::Error, the next caller logs in
         }
@@ -968,6 +998,39 @@ void Pools::forget_hash_check(const std::string& server) {
 void Pools::forget_login_failure(const std::string& server) {
     std::scoped_lock lock(mutex_);
     if (const auto it = pools_.find(server); it != pools_.end() && it->second.pool) it->second.pool->forget_login_failure();
+}
+
+void Pools::try_again(const std::string& server) {
+    std::shared_ptr<Pool> pool;
+    JumpRef jump;
+    {
+        std::scoped_lock lock(mutex_);
+        const auto it = pools_.find(server);
+        if (it == pools_.end()) return;
+        pool = it->second.pool;
+        jump = it->second.target.jump;
+    }
+    if (jump) jump::forget_failure(jump->target);
+    if (pool) pool->try_again();
+}
+
+std::optional<Refused> Pools::refused(const std::string& server) {
+    std::shared_ptr<Pool> pool;
+    JumpRef jump;
+    {
+        std::scoped_lock lock(mutex_);
+        const auto it = pools_.find(server);
+        if (it == pools_.end()) return std::nullopt;
+        pool = it->second.pool;
+        jump = it->second.target.jump;
+    }
+    if (pool) {
+        if (const auto kept = pool->remembered()) return refused_login(kept->error);
+    }
+    if (jump) {
+        if (const auto kept = jump::kept_failure(jump->target)) return refused_login(*kept);
+    }
+    return std::nullopt;
 }
 
 void Pools::forget(const std::string& server) {

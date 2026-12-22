@@ -1,0 +1,70 @@
+#include "refusal.hpp"
+
+#include "conn_budget.hpp"
+#include "ssh.hpp"
+#include "ssh_pool.hpp"
+
+#include <chrono>
+#include <cstddef>
+#include <ctime>
+#include <format>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace grab::refusal {
+
+namespace {
+
+} // namespace
+
+std::string clock_time(std::chrono::system_clock::time_point at) {
+    const std::time_t t = std::chrono::system_clock::to_time_t(at);
+    std::tm tm{};
+#ifdef _WIN32
+    if (localtime_s(&tm, &t) != 0) return {};
+#else
+    if (localtime_r(&t, &tm) == nullptr) return {};
+#endif
+    return std::format("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+}
+
+std::string not_tried(std::string_view server, const ssh::Refused& r) {
+    if (r.problem.stage != ssh::Stage::login) return "not tried: " + r.what;
+    if (r.from == budget::From::jump_host) return std::format("not tried: {}: Edit the jump host, then Retry", r.what);
+    return std::format("not tried: {}'s login was refused at {}: Edit the server, then Retry", server, clock_time(r.at));
+}
+
+bool ends_run(const std::optional<ssh::Refused>& r, const ssh::Pool& pool) { return r.has_value() && pool.logged_in() == 0; }
+
+std::string others_not_tried(std::size_t left, std::string_view noun) {
+    if (left == 0) return {};
+    if (left == 1) return std::format("; the other {} was not tried", noun);
+    return std::format("; the other {} {}s were not tried", left, noun);
+}
+
+std::string_view cause(const ssh::Refused& r) {
+    if (r.from == budget::From::jump_host) return "jump";
+    if (r.problem.kind == ssh::Kind::host_key_changed) return "hostKeyChanged";
+    if (r.problem.stage != ssh::Stage::login) return "hostKey";
+    return "login";
+}
+
+std::string_view advice(std::string_view message, budget::Failure kind, const ssh::Problem& problem,
+                        budget::From from) {
+    if (message.find("host key") != std::string_view::npos) return ". If the key is right, use Trust… in Settings";
+    if (problem.stage == ssh::Stage::login && ssh::held(problem)) {
+        return from == budget::From::jump_host ? ". Edit the jump host in Settings to try again"
+                                               : ". Edit the server in Settings to try again";
+    }
+    if (kind == budget::Failure::fatal) return ". Test the server in Settings to try again";
+    return {};
+}
+
+Said::End Said::ended(const std::string& server, const ssh::Refused& r, bool moved) {
+    if (said_.emplace(server, r.at).second) return End{.words = std::nullopt, .notify = true};
+    if (moved) return End{.words = std::nullopt, .notify = false};
+    return End{.words = not_tried(server, r), .notify = false};
+}
+
+} // namespace grab::refusal

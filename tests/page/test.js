@@ -230,6 +230,21 @@ try {
   check('sel class', [el('d5').classList.contains('sel'), el('m5:error').classList.contains('sel'), el('d1').classList.contains('sel')], [true, true, false]);
   const menu = downloadsMenu(selectedDl().map((r) => dl.byId.get(r.id)));
   check('multi menu labels', menu.filter((m) => m.label).map((m) => m.label), ['Resume 1', 'Retry 1', 'Cancel 2', 'When done', 'High', 'Normal', 'Low', 'Show in folder', 'Copy 2 paths', 'Copy error']);
+  // Retry on several rows is one click: one message with all their ids, so one more login where the
+  // server refused one (ADD-SERVER.md 5.9); one row's as before.
+  {
+    const failedRow = (id) => ({ ...dl.byId.get(6), id, status: 'failed', error: 'x' });
+    const retries = (qs) => {
+      sent.length = 0;
+      downloadsMenu(qs).find((m) => m.label && m.label.startsWith('Retry')).act();
+      return sent.filter((m) => m.type === 'retryItem');
+    };
+    const many = retries([failedRow(41), failedRow(42), { ...failedRow(43), status: 'running' }, failedRow(44)]);
+    const single = retries([{ ...failedRow(41), bytes: 0 }]);
+    check('refused: Retry on several rows sends one message for them all; on one row its id', [many, single],
+      [[{ type: 'retryItem', ids: [41, 42, 44] }], [{ type: 'retryItem', id: 41 }]]);
+    sent.length = 0;
+  }
   menu.find((m) => m.label === 'Cancel 2').act();
   check('multi cancel asks', [$('#modal').hidden, sent.length], [false, 0]);
   closeModal(true);
@@ -4596,6 +4611,49 @@ try {
     onBrowseResult({ type: 'browseResult', id: b.id, remote: 'Main', path: '/srv/tv', top: false, items: [], source: 'live', age: 0 });
     check('interface: a folder the server couldn\'t list says where it came from and why; a fresh one as before',
       [unreached, $('#browse-status').textContent], [['from the file list, 5 min old: Main can’t be reached', 'Main can’t be reached'], 'listed from the server']);
+    // The server refused the login (ADD-SERVER.md 5.9): it is there, so the words name that; and the
+    // list's own refresh that failed for it.
+    const refusedSays = (more) => {
+      b.loading = true;
+      onBrowseResult({ type: 'browseResult', id: b.id, remote: 'Main', path: '/srv/tv', top: false, items: [], source: 'list', age: 300, ...more });
+      return $('#browse-status').textContent;
+    };
+    const no = '127.0.0.1 refused the login: it refused the password';
+    check('refused: a folder that couldn\'t be listed for a refused login says so, not that the server can\'t be reached; a changed key, a jump host by their own words',
+      [refusedSays({ unreached: true, refused: 'login' }), refusedSays({ unreached: true, refused: 'hostKeyChanged' }),
+        refusedSays({ unreached: true, refused: 'hostKey' }), refusedSays({ unreached: true, refused: 'jump' })],
+      ['from the file list, 5 min old: Main’s login was refused', 'from the file list, 5 min old: Main’s host key has changed',
+        'from the file list, 5 min old: grab can’t check Main’s host key', 'from the file list, 5 min old: the login of Main’s jump host was refused']);
+    const failedList = [refusedSays({ listError: no, listRefused: 'login' }), $('#browse-status .bad').title];
+    check('refused: a list refresh that failed for it names the cause, the error in its tooltip; once beside the folder\'s own; any other failure as before',
+      [failedList, refusedSays({ unreached: true, refused: 'login', listError: no, listRefused: 'login' }), refusedSays({ listError: 'no answer' })],
+      [['from the file list, 5 min old · list refresh failed: Main’s login was refused', no],
+        'from the file list, 5 min old: Main’s login was refused · list refresh failed', 'from the file list, 5 min old · list refresh failed']);
+    // A refresh that ends on it: the spinner goes, with why; nothing is asked again; another server's
+    // changes nothing here.
+    refusedSays({ refreshing: true });
+    const wheel = !!$('#browse-status .spinner');
+    sent.length = 0;
+    onListFailed({ type: 'listFailed', remote: 'Box', error: no, refused: 'login' });
+    const others = !!$('#browse-status .spinner');
+    onListFailed({ type: 'listFailed', remote: 'Main', error: no, refused: 'login' });
+    check('refused: a list refresh ended by it stops "refreshing" and says why, without asking for the folder or the search again',
+      [wheel, others, !!$('#browse-status .spinner'), $('#browse-status').textContent, sent.map((m) => m.type)],
+      [true, true, false, 'from the file list, 5 min old · list refresh failed: Main’s login was refused', []]);
+    const listsWere = [state.lists, state.remote];
+    state.remote = 'Main';
+    state.lists = [{ remote: 'Main', age: 300, refreshing: true }];
+    renderListStatus();
+    const searching = $('#list-status').textContent;
+    onListFailed({ type: 'listFailed', remote: 'Main', error: no, refused: 'login' });
+    check('refused: ... nor do a search\'s results wait for it: they say why the list wasn\'t refreshed',
+      [searching, $('#list-status').textContent, !!$('#list-status .spinner')],
+      ['from the file list, 5 min old · refreshing', `from the file list, 5 min old · list refresh failed: ${no}`, false]);
+    [state.lists, state.remote] = listsWere;
+    renderListStatus();
+    // The folder as the checks below find it.
+    b.loading = true;
+    onBrowseResult({ type: 'browseResult', id: b.id, remote: 'Main', path: '/srv/tv', top: false, items: [], source: 'live', age: 0 });
 
     // F5: the open folder from the server again, as ⟳; never the page's reload; not in a field, a
     // dialog or Settings; only F5 itself.
@@ -4622,6 +4680,29 @@ try {
     closeModal(false);
     check('interface: F5 lists the open folder again (from the list, the page, Downloads); not in a field, while one opens, at All servers\' top, in Settings or a dialog; not Ctrl or Shift+F5',
       keysF5, ['true:live', 'true:live', 'true:live', 'false:none', 'false:none', 'false:none', 'true:none', 'true:none', 'false:none', 'false:none']);
+    // Each F5 or ⟳ may cost a login at a server that refused the last: a held key is one, not one per
+    // repeat (a refused listing answers at once), and the listing comes before the account check, as
+    // it is what drops the refusal for both.
+    const pressed = (key, repeat, target) => {
+      b.loading = false;
+      renderBrowseBar();
+      ops.asking.clear(); // the account check of the press before it is answered
+      sent.length = 0;
+      const taken = press(key, { repeat }, target);
+      return [taken, sent.map((m) => m.type).filter((t) => t === 'browse' || t === 'filesAccount')];
+    };
+    check('refused: F5 held asks once, the listing before the account check; its repeats are taken and ask nothing',
+      [pressed('F5', false, $('#results')), pressed('F5', true, $('#results'))], [[true, ['browse', 'filesAccount']], [true, []]]);
+    check('refused: ... and Enter held on ⟳ presses it once',
+      [pressed('Enter', false, $('#browse-refresh'))[0], pressed('Enter', true, $('#browse-refresh'))[0]], [false, true]);
+    sent.length = 0;
+    b.loading = false;
+    renderBrowseBar();
+    ops.asking.clear();
+    $('#browse-refresh').click();
+    ops.asking.clear();
+    check('refused: ⟳ asks for the listing before the account check too',
+      sent.map((m) => m.type).filter((t) => t === 'browse' || t === 'filesAccount'), ['browse', 'filesAccount']);
     check('interface: ⟳ names its key', [$('#browse-refresh').title, $('#browse-refresh').getAttribute('aria-keyshortcuts')],
       ['List this folder from the server again (F5)', 'F5']);
 

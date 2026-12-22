@@ -1431,7 +1431,8 @@ TEST_CASE("folder uploads: a small-file turn a new limit cut keeps its connectio
         return run;
     };
     const auto started = std::chrono::steady_clock::now();
-    folder::sched::run_small(job, tree, m, 1, std::stop_token{}, small_on);
+    fetch::Reached reached;
+    folder::sched::run_small(job, tree, m, 1, std::stop_token{}, small_on, reached);
     const auto took = std::chrono::steady_clock::now() - started;
     connections.release("Fake", 7);
     other_stop.request_stop();
@@ -2079,3 +2080,39 @@ TEST_CASE("local walk: a name ending in a dot or a space is said and left out, n
     fs::remove_all(extended, ec);
 }
 #endif
+
+TEST_CASE("folder uploads: with the login refused for its other connections a running folder goes on over the one it has; one that never had any fails by it") {
+    Server server;
+    Dir dir("refused-goes-on");
+    const fs::path src = dir.path / "src";
+    for (int i = 0; i < 10; ++i) put_local(src, std::format("s{}.bin", i), content_of(20'000, static_cast<std::size_t>(i)));
+    put_local(src, "big.bin", content_of(3u << 20, 7));
+    server.fake.refuse_login_from = 2;
+    // Its first WRITE handle waits until another worker has asked for a login.
+    server.fake.on_open = [&](test::FakeFiles&, const std::string&) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (server.fake.logins < 2 && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    {
+        Up up(server, src);
+        up.job.pool = up.pool = server.fake.pool(4, std::chrono::seconds(30), test::quiet_clock());
+        up.walk();
+        up.run();
+        for (const auto& f : up.tree.files) CHECK_MESSAGE(f.status == folder::State::done, f.path, ": ", f.error);
+        CHECK_FALSE(up.tree.login_refused);
+        CHECK(server.fake.logins == 2); // the one it has, and one refused
+    }
+    // Another folder upload, no connection left: one refusal, or none once it is remembered.
+    Up next(server, src, "/up/again");
+    next.job.pool = next.pool = server.fake.pool(4, std::chrono::seconds(30), test::quiet_clock());
+    next.walk();
+    next.run();
+    CHECK(folder::outcome(next.tree).failed == 11);
+    REQUIRE(next.tree.login_refused.has_value());
+    const int made = server.fake.logins;
+    CHECK(made == 3);
+    folder::retry_files(next.tree, false);
+    next.run();
+    CHECK(folder::outcome(next.tree).failed == 11);
+    CHECK(server.fake.logins == made);
+}

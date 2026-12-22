@@ -7,6 +7,7 @@
 // on servers without find (RCLONE-REPLACEMENT.md, phases 3 and 4).
 
 #include "sftp.hpp"
+#include "ssh.hpp"
 #include "ssh_pool.hpp"
 
 #include <cstddef>
@@ -69,9 +70,11 @@ struct WalkOptions {
 // rather than ending the walk (review G55); the root's own failure is the error, as is a login
 // that fails for good. Empty with no error when `stop` was requested. `by_connection`, when
 // given, says whether it failed only by its connections (logins that didn't get through, links
-// that kept breaking; none refused for good): a later walk may get through.
+// that kept breaking; none refused for good): a later walk may get through. `login_refused`, when
+// given, gets the login the server refused that ended it, at the first one, if one did.
 [[nodiscard]] std::expected<Walk, std::string> walk(Pool& pool, std::string_view root, const WalkOptions& options,
-                                                    std::stop_token stop, bool* by_connection = nullptr);
+                                                    std::stop_token stop, bool* by_connection = nullptr,
+                                                    std::optional<Refused>* login_refused = nullptr);
 
 // The same for several roots at once (a search's or a file list's), on the same connections:
 // a root that can't be read is a note in `unreadable`, and only every root failing is an error.

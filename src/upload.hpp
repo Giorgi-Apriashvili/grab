@@ -21,6 +21,7 @@
 #include "fetch.hpp"
 #include "rate.hpp"
 #include "sftp.hpp"
+#include "ssh.hpp"
 #include "upload_existing.hpp"
 
 #include <atomic>
@@ -245,8 +246,9 @@ struct Upload {
     // Names a Keep-both copy must not take (PlaceRequest::reserved).
     std::function<bool(std::string_view)> reserved;
     // As fetch::Download's: how many times in a row a login or a range is tried again after its
-    // connection failed ([grab] retries).
+    // connection failed ([grab] retries); whether the folder it is part of had a connection.
     int retries = default_retries;
+    fetch::Reached* reached = nullptr;
 };
 
 struct Result {
@@ -262,6 +264,7 @@ struct Result {
     std::string temp = {};
     // Failed by its connection to the server, as fetch::Result's: a later try may get through.
     bool connection = false;
+    std::optional<ssh::Refused> login_refused = {}; // as fetch::Result's
 };
 
 // Uploads `u.local` to `u.remote_path` on `u.pool`'s server, going on from a partial upload's

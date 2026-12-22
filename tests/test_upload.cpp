@@ -1662,3 +1662,37 @@ TEST_CASE("upload: the fake's store: sessions share it, and an open handle keeps
     REQUIRE(sftp::close_file(cb, *hb));
     CHECK(store.used() == 0);
 }
+
+TEST_CASE("upload: a running upload whose extra connections' login is refused goes on over the one it has; one that never had any fails at once") {
+    Server server;
+    server.fake.refuse_login_from = 2;
+    // From its ranges on, no OPEN is answered until another stream has asked for a login (its temp's
+    // own OPEN comes before any stream).
+    std::atomic<int> opens{0};
+    server.fake.on_open = [&](test::FakeFiles&, const std::string&) {
+        if (++opens == 1) return;
+        const auto until = std::chrono::steady_clock::now() + 20s;
+        while (server.fake.logins < 2 && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(1ms);
+    };
+    Dir dir("extra-refused");
+    const std::string content = test::pattern(12u << 20);
+    const auto local = local_file(dir, content);
+    const auto pool = server.fake.pool(4, 30s, test::quiet_clock());
+    fetch::Connections connections;
+    connections.configure("Fake", 4);
+    const auto r = upload::run(upload_of(local, pool, dir), connections, {}, {});
+    REQUIRE_MESSAGE(r.outcome == upload::Outcome::done, r.error);
+    CHECK_FALSE(r.login_refused);
+    CHECK(server.file("/up/f.bin") == content);
+    CHECK(server.fake.logins == 2);
+    CHECK(pool->remembered());
+    // The queue's next upload once that connection is gone: at once, without a login; also beside
+    // another transfer's open connection (none is open here to wait for it).
+    pool->trim_idle(0);
+    const auto next = upload::run(upload_of(local, pool, dir, "/up/g.bin"), connections, {}, {});
+    CHECK(next.outcome == upload::Outcome::failed);
+    CHECK_FALSE(next.connection);
+    REQUIRE(next.login_refused.has_value());
+    if (next.login_refused) CHECK(next.login_refused->remembered);
+    CHECK(server.fake.logins == 2);
+}

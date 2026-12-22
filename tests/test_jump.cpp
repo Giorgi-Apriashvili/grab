@@ -299,7 +299,7 @@ TEST_CASE("jump: a jump host that refuses the connection says so in words, a dir
     jt.host = "127.0.0.1";
     jt.port = 1;
     jt.user = "u";
-    jt.agent = true;
+    jt.password = "fake-pw"; // a login way that can work here: else nothing is dialled at all
     jt.known_hosts = known_hosts;
     jt.connect_timeout = 5s;
     std::string what;
@@ -1044,7 +1044,7 @@ TEST_CASE("jump: the server's pin is checked before anything is dialled, the jum
     t.host = "10.0.0.5";
     t.port = 22;
     t.user = "u";
-    t.agent = true;
+    t.password = "fake-pw";
     t.known_hosts = std::filesystem::temp_directory_path() / "grab-test-jump-no-known_hosts";
     t.jump = ssh::JumpRef(fake_jump());
     try {
@@ -1121,7 +1121,7 @@ TEST_CASE("jump: through the pump, the closed-before-the-banner rule names the j
         t.host = "127.0.0.1";
         t.port = port;
         t.user = "u";
-        t.agent = true;
+        t.password = "fake-pw"; // a login way that can work here: else nothing is dialled at all
         t.known_hosts = known_hosts;
         t.connect_timeout = 5s;
         t.timeout = 10s;

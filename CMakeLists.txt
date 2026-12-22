@@ -98,6 +98,7 @@ add_library(grab_core STATIC
     src/jump.cpp
     src/ssh.cpp
     src/ssh_pool.cpp
+    src/refusal.cpp
     src/ssh_find.cpp
     src/ssh_hash.cpp
     src/ssh_read.cpp

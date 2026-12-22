@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include "conn_budget.hpp"
+#include "fake_pool.hpp"
 #include "fake_sftp.hpp"
 #include "fetch.hpp"
 #include "late_hook.hpp"
@@ -61,6 +62,12 @@ struct Fake {
     int most_open = 0;   // the most alive at once
     int logins_worked = 0;
     bool fatal_login = false;          // every login refused for good (a wrong password)
+    // > 0: no READ is answered until this many logins were asked for (every stream or worker finds
+    // work left as it asks for its own, however late its thread runs on a busy machine); 20 s at most.
+    std::atomic<int> reads_wait_for_logins{0};
+    // > 0: logins from this one on are refused for good (the password changed on the server), those
+    // before it still open.
+    std::atomic<int> refuse_login_from{0};
     std::set<int> sftp_fails;          // the logins (from 1) that can't start SFTP
     int no_sftp_from = 0;              // from this login on, the server refuses SFTP (0: never)
     std::atomic<int> closed{0};        // logins up to this one the server has closed: their reads break
@@ -79,6 +86,10 @@ struct Fake {
             server.delay = f.delay;
             server.latency = f.latency;
             server.on_read = [&f](const std::string&, std::uint32_t n) {
+                if (const int asked = f.reads_wait_for_logins; asked > 0) {
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+                    while (f.logins < asked && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
                 std::lock_guard lock(f.mutex);
                 f.asks.emplace_back(std::chrono::steady_clock::now(), n);
             };
@@ -123,6 +134,12 @@ struct Fake {
             const int login = ++logins;
             std::this_thread::sleep_for(login_takes);
             if (fatal_login) throw ssh::Error(budget::Failure::fatal, "Fake refused the login: it refused the password");
+            if (const int from = refuse_login_from; from > 0 && login >= from) {
+                ssh::Error e(budget::Failure::fatal, "Fake refused the login: it refused the password", std::nullopt,
+                             ssh::LoginStep::login);
+                e.problem = {.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused};
+                throw e;
+            }
             if (refuse_logins-- > 0) throw ssh::Error(budget::Failure::refused, "SSH handshake with Fake failed");
             {
                 std::scoped_lock lock(open_mutex);
@@ -1063,4 +1080,172 @@ TEST_CASE("grab engine: a download turned away beside its working connections ke
     MESSAGE("at the limit ", std::chrono::duration_cast<std::chrono::milliseconds>(at_limit).count(), " ms; from 12 ",
             std::chrono::duration_cast<std::chrono::milliseconds>(above).count(), " ms");
     CHECK(above < 2 * at_limit + 1s);
+}
+
+// ---- a login refused while downloads run (ADD-SERVER.md 5.9, chunk 1b) ------------------------------
+
+namespace {
+
+// Waits until `ready` holds, 20 s at most.
+template <class Ready>
+bool eventually(Ready&& ready) {
+    const auto end = std::chrono::steady_clock::now() + 20s;
+    while (!ready()) {
+        if (std::chrono::steady_clock::now() >= end) return false;
+        std::this_thread::sleep_for(1ms);
+    }
+    return true;
+}
+
+} // namespace
+
+TEST_CASE("grab engine: a running download whose extra connections' login is refused goes on over the one it has") {
+    Fake fake;
+    const std::string content = test::pattern(16u << 20);
+    fake.files["/data/f.bin"] = content;
+    fake.slice = 256u << 10;
+    fake.refuse_login_from = 2;
+    fake.reads_wait_for_logins = 2; // another stream asks for a login while the first reads
+    Dir dir("extra-refused");
+    auto pool = fake.pool(4, nullptr, test::quiet_clock());
+    fetch::Connections connections;
+    connections.configure("Fake", 4);
+    const auto r = fetch::run(download(dir.path / "f.bin", pool), connections, {}, {});
+    REQUIRE_MESSAGE(r.outcome == fetch::Outcome::done, r.error);
+    CHECK_FALSE(r.login_refused);
+    CHECK(util::read_file(dir.path / "f.bin") == content);
+    CHECK(fake.logins == 2); // the one it has, and one refused
+    CHECK(pool->remembered());
+    // The next item of the queue takes the connection it left, too.
+    fake.files["/data/g.bin"] = content;
+    CHECK(fetch::run(download(dir.path / "g.bin", pool, "/data/g.bin"), connections, {}, {}).outcome == fetch::Outcome::done);
+    CHECK(fake.logins == 2);
+}
+
+TEST_CASE("grab engine: a download that lost its connection while the login is refused waits for another of the program's, and goes on with it") {
+    Fake fake;
+    const std::string content = test::pattern(4u << 20);
+    fake.files["/data/f.bin"] = content;
+    fake.refuse_login_from = 3;
+    std::atomic<int> opens{0};
+    // Its size check works; its first OPEN breaks its connection.
+    fake.break_at = [&](const std::string&) { return ++opens == 2; };
+    Dir dir("waits-for-another");
+    auto pool = fake.pool(4, nullptr, test::quiet_clock());
+    std::optional<ssh::Pool::Lease> other = pool->acquire(); // another transfer's, login 1
+    REQUIRE(other);
+    fetch::Connections connections;
+    connections.configure("Fake", 4);
+    auto d = download(dir.path / "f.bin", pool);
+    std::atomic<int> asked{0}; // its streams' turns at a range
+    d.on_command = [&](const std::vector<std::string>& argv) {
+        if (argv.size() > 1 && argv[1] == "read") ++asked;
+    };
+    fetch::Result r;
+    {
+        std::jthread running([&] { r = fetch::run(d, connections, {}, {}); });
+        // Each of its 4 streams asked once and the one whose connection broke again: a sixth time is
+        // that last one, refused, asking again while the other transfer still holds its connection.
+        const bool waited = eventually([&] { return asked >= 6; });
+        other.reset(); // the other one is done
+        CHECK(waited);
+    }
+    REQUIRE_MESSAGE(r.outcome == fetch::Outcome::done, r.error);
+    CHECK(util::read_file(dir.path / "f.bin") == content);
+    CHECK(fake.logins == 3); // both that worked, and the one refused
+}
+
+TEST_CASE("grab engine: with no connection left a refused login ends the download, saying whose login; the queue's next item isn't tried at all") {
+    Fake fake;
+    fake.files["/data/f.bin"] = test::pattern(4u << 20);
+    fake.files["/data/g.bin"] = "x";
+    fake.refuse_login_from = 2;
+    std::atomic<int> opens{0};
+    fake.break_at = [&](const std::string&) { return ++opens == 2; };
+    Dir dir("none-left");
+    auto pool = fake.pool(4, nullptr, test::quiet_clock());
+    fetch::Connections connections;
+    connections.configure("Fake", 4);
+    const auto r = fetch::run(download(dir.path / "f.bin", pool), connections, {}, {});
+    CHECK(r.outcome == fetch::Outcome::failed);
+    CHECK(r.error == "Fake refused the login: it refused the password");
+    CHECK_FALSE(r.connection); // the auto-retry never takes it
+    REQUIRE(r.login_refused.has_value());
+    if (r.login_refused) CHECK(r.login_refused->problem.kind == ssh::Kind::password_refused);
+    CHECK(fake.logins == 2);
+    // The next item, also beside a connection of another transfer's still open: it ends (waiting for
+    // that one, held to the end here, it never would), with no login.
+    for (const bool other_open : {false, true}) {
+        CAPTURE(other_open);
+        std::optional<ssh::Pool::Lease> other;
+        if (other_open) {
+            fake.refuse_login_from = 0;
+            pool->try_again();
+            other = pool->acquire();
+            REQUIRE(other);
+            fake.refuse_login_from = 1;
+            CHECK_THROWS_AS((void)pool->acquire(), ssh::Error);
+        }
+        const int before = fake.logins;
+        const auto next = fetch::run(download(dir.path / "g.bin", pool, "/data/g.bin"), connections, {}, {});
+        CHECK(next.outcome == fetch::Outcome::failed);
+        REQUIRE(next.login_refused.has_value());
+        if (next.login_refused) CHECK(next.login_refused->remembered);
+        CHECK(fake.logins == before);
+    }
+}
+
+TEST_CASE("grab engine: a new speed limit drops no connection while the login is refused: none could take its place") {
+    Fake fake;
+    const std::string content = test::pattern(24u << 20);
+    fake.files["/data/f.bin"] = content;
+    fake.slice = 64u << 10;
+    fake.delay = 4ms; // about 16 MiB/s a connection, 16 MiB on its way
+    fake.refuse_login_from = 2;
+    fake.reads_wait_for_logins = 2;
+    Dir dir("limit-refused");
+    auto pool = fake.pool(2, nullptr, test::quiet_clock());
+    fetch::Connections connections;
+    connections.configure("Fake", 2);
+    rate::RateLimiter limiter; // unlimited at the start
+    auto d = download(dir.path / "f.bin", pool);
+    d.limiter = &limiter;
+    std::atomic<std::uint64_t> came{0};
+    d.on_received = [&](std::uint64_t n) { came += n; };
+    fetch::Result r;
+    {
+        std::jthread running([&] { r = fetch::run(d, connections, {}, {}); });
+        REQUIRE(eventually([&] { return came > (2u << 20) && pool->remembered().has_value(); }));
+        limiter.set_rate(8u << 20);
+        const std::uint64_t then = came;
+        REQUIRE(eventually([&] { return came > then + (1u << 20) || pool->logged_in() == 0; }));
+        limiter.set_rate(0); // the rest at full speed
+    }
+    REQUIRE_MESSAGE(r.outcome == fetch::Outcome::done, r.error);
+    CHECK(util::read_file(dir.path / "f.bin") == content);
+    CHECK(fake.logins == 2);
+}
+
+TEST_CASE("grab engine: whether a transfer had a connection is known once its requests under way have ended, whichever ends first") {
+    fetch::Reached none;
+    CHECK_FALSE(none.had()); // never asked
+    { const fetch::Reached::Ask refused(none); }
+    CHECK_FALSE(none.had());
+    fetch::Reached one;
+    std::optional<bool> had;
+    {
+        std::atomic<bool> asked{false};
+        std::optional<fetch::Reached::Ask> slow; // it has the connection there was, and hasn't said so yet
+        slow.emplace(one);
+        std::jthread refused([&] { // its login was refused meanwhile
+            { const fetch::Reached::Ask ask(one); }
+            asked = true;
+            had = one.had();
+        });
+        REQUIRE(eventually([&] { return asked.load(); }));
+        slow->got();
+        slow.reset();
+    }
+    CHECK(had == true);
+    CHECK(one.had());
 }

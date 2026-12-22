@@ -1,6 +1,7 @@
 #include "upload_folder.hpp"
 
 #include "existing.hpp"
+#include "fetch.hpp"
 #include "folder_sched.hpp"
 #include "local_walk.hpp"
 #include "log.hpp"
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <expected>
 #include <format>
 #include <iterator>
 #include <limits>
@@ -24,6 +26,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <stop_token>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -171,9 +174,10 @@ Told refused_in(const FolderJob& job, Tree& tree, std::mutex& m, Refused& refuse
 }
 
 // Runs `step(client)` on a connection of the pool, a broken reused one tried once more. Without a
-// seat of the budget's: the caller holds one.
+// seat of the budget's: the caller holds one. `login_refused`: told of a login the server refuses.
 template <class T, class Step>
-std::expected<T, std::string> on_lease(const FolderJob& job, const std::stop_token& stop, Step&& step) {
+std::expected<T, std::string> on_lease(const FolderJob& job, const std::stop_token& stop, Step&& step,
+                                       std::optional<ssh::Refused>* login_refused = nullptr) {
     for (bool retried = false;;) {
         std::optional<ssh::Pool::Lease> lease;
         try {
@@ -181,6 +185,7 @@ std::expected<T, std::string> on_lease(const FolderJob& job, const std::stop_tok
             if (!lease) return util::fail("stopped");
             return step((*lease)->sftp());
         } catch (const ssh::Error& e) {
+            if (login_refused != nullptr) *login_refused = ssh::refused_login(e);
             return util::fail(e.what());
         } catch (const sftp::Unavailable& e) {
             if (lease) lease->broken();
@@ -314,16 +319,18 @@ bool make_folders(const FolderJob& job, Tree& tree, std::mutex& m, sftp::Client&
 bool prepare(const FolderJob& job, Tree& tree, std::mutex& m, const std::stop_token& stop, Caps& caps, Refused& refused) {
     const transfer::Seat seat(*job.connections, job.server, job.id, false, job.weight != nullptr ? job.weight->load() : 2);
     if (!job.connections->acquire(job.server, job.id, stop, false)) return false;
+    std::optional<ssh::Refused> login_refused;
     auto ready = on_lease<bool>(job, stop, [&](sftp::Client& c) {
         caps = caps_of(c);
         remove_temps(job, tree, m, c);
         return make_folders(job, tree, m, c, caps, refused);
-    });
+    }, &login_refused);
     job.connections->release(job.server, job.id);
     if (stop.stop_requested()) return false;
     if (!ready) {
         {
             std::lock_guard lock(m);
+            tree.login_refused = std::move(login_refused);
             for (auto& f : tree.files) {
                 if (f.status != State::queued) continue;
                 f.status = State::failed;
@@ -368,6 +375,7 @@ sched::BigEnd send_big(const FolderJob& job, Tree& tree, std::mutex& m, const Ow
     u.records_dir = job.records_dir;
     u.reserved = own;
     u.retries = job.retries;
+    u.reached = b.reached;
     const Result r = run(u, *job.connections, b.on_progress, b.stop);
 
     sched::BigEnd end;
@@ -388,6 +396,7 @@ sched::BigEnd send_big(const FolderJob& job, Tree& tree, std::mutex& m, const Ow
         end.kind = sched::BigEnd::Kind::failed;
         end.error = r.error;
         end.connection = r.connection;
+        end.login_refused = r.login_refused;
         break;
     case Outcome::exists: // a file appeared at its name meanwhile, and the choice is to ask
         end.kind = sched::BigEnd::Kind::failed;
@@ -969,7 +978,7 @@ sched::SmallRun send_small(const FolderJob& job, Tree& tree, std::mutex& m, cons
                     turn.drop(); // asked for at the old rate
                     const bool tighter = now.rate > 0 && (seen.rate == 0 || now.rate < seen.rate);
                     seen = now;
-                    if (tighter && bytes_in_flight > fetch::limited_keep(seen.rate, 1)) {
+                    if (tighter && bytes_in_flight > fetch::limited_keep(seen.rate, 1) && fetch::replaceable(*job.pool)) {
                         carry();
                         run.cut = true;
                         return run;
@@ -1096,6 +1105,11 @@ std::expected<void, std::string> look(const FolderJob& job, Tree& tree, std::mut
     if (stop.stop_requested()) return {};
     const std::string into = split_remote(job.remote_path).first;
     if (job.on_command) job.on_command({"sftp", "stat", job.remote_path});
+    std::optional<ssh::Refused> login_refused;
+    const auto note_refused = [&] {
+        std::scoped_lock lock(m);
+        tree.login_refused = login_refused;
+    };
     auto at = on_lease<std::optional<sftp::Attrs>>(job, stop, [&](sftp::Client& c) -> std::expected<std::optional<sftp::Attrs>, std::string> {
         auto a = look_at(c, rclone_enc::raw_path(job.remote_path));
         if (!a) return util::failf("cannot look at {}:{}: {}", job.server, job.remote_path, sftp::describe(a.error()));
@@ -1104,7 +1118,8 @@ std::expected<void, std::string> look(const FolderJob& job, Tree& tree, std::mut
             if (!parent || !parent->is_dir()) return util::failf("there is no folder {} on {}", shown_dir(into), job.server);
         }
         return *a;
-    });
+    }, &login_refused);
+    note_refused();
     if (stop.stop_requested()) return {};
     if (!at) return std::unexpected(at.error());
     if (*at && !(*at)->is_dir()) return util::failf("{}:{} is a file, so the folder can't go there", job.server, job.remote_path);
@@ -1116,7 +1131,8 @@ std::expected<void, std::string> look(const FolderJob& job, Tree& tree, std::mut
         ssh::WalkOptions o;
         o.connections = std::max(1, seat.connections());
         o.folders = true;
-        auto walked = ssh::walk(*job.pool, job.remote_path, o, stop);
+        auto walked = ssh::walk(*job.pool, job.remote_path, o, stop, nullptr, &login_refused);
+        note_refused();
         if (stop.stop_requested()) return {};
         if (!walked) return util::fail("cannot list the folder on the server: " + walked.error());
         entries = std::move(walked->entries);

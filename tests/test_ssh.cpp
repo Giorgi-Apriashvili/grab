@@ -271,7 +271,7 @@ TEST_CASE("ssh login: keyboard-interactive answers only the first round's one hi
     CHECK_FALSE(ssh::password_answers(2, password));
 }
 
-TEST_CASE("ssh login: what a pool holds: what the server counted and a changed host key, never a failure on this PC (ADD-SERVER.md 5.9)") {
+TEST_CASE("ssh login: what a pool holds: what the server counted or answers every try with, never a failure on this PC (ADD-SERVER.md 5.9)") {
     using K = ssh::Kind;
     using S = ssh::Stage;
     for (const K k : {K::password_refused, K::more_than_password, K::key_refused, K::agent_keys_refused, K::too_many_tries}) {
@@ -279,14 +279,21 @@ TEST_CASE("ssh login: what a pool holds: what the server counted and a changed h
         CHECK(ssh::server_counted(k));
         CHECK(ssh::held({.stage = S::login, .kind = k}));
     }
-    CHECK(ssh::held({.stage = S::reach, .kind = K::host_key_changed}));
+    // The same answer to every try, and each try a connection: held, though nothing counts it.
+    for (const auto& p : {ssh::Problem{.stage = S::login, .kind = K::no_password_method},
+                          ssh::Problem{.stage = S::reach, .kind = K::host_key_changed},
+                          ssh::Problem{.stage = S::reach, .kind = K::host_key_unsupported}}) {
+        CAPTURE(static_cast<int>(p.kind));
+        CHECK_FALSE(ssh::server_counted(p.kind));
+        CHECK(ssh::held(p));
+    }
     for (const K k : {K::no_secret, K::agent_unreachable, K::agent_empty, K::agent_wont_sign, K::key_unreadable,
                       K::key_unusable}) {
         CAPTURE(static_cast<int>(k));
         CHECK_FALSE(ssh::server_counted(k));
         CHECK_FALSE(ssh::held({.stage = S::this_pc, .kind = k}));
     }
-    for (const K k : {K::other, K::no_password_method, K::host_key_untrusted, K::host_key_unsupported}) {
+    for (const K k : {K::other, K::host_key_untrusted}) {
         CAPTURE(static_cast<int>(k));
         CHECK_FALSE(ssh::server_counted(k));
         CHECK_FALSE(ssh::held({.stage = S::reach, .kind = k}));
@@ -352,6 +359,7 @@ TEST_CASE("ssh: --bind connects from that address, and one this machine can't us
     ssh::Target t;
     t.host = "127.0.0.1";
     t.port = 1; // nothing listens
+    t.password = "fake-pw"; // a login way that can work here: else nothing is dialled at all
     t.connect_timeout = std::chrono::seconds(5);
     // Pinned, so that each gets as far as the dial (an unpinned server isn't dialled at all).
     t.known_hosts = std::filesystem::temp_directory_path() / "grab-test-bind-known_hosts";
@@ -402,7 +410,7 @@ TEST_CASE("ssh: a handshake the two sides can't agree on is fatal with its own t
         t.host = "127.0.0.1";
         t.port = server.port;
         t.user = "u";
-        t.agent = true;
+        t.password = "fake-pw"; // a login way that can work here: else nothing is dialled at all
         t.known_hosts = known_hosts;
         t.connect_timeout = std::chrono::seconds(5);
         t.timeout = std::chrono::seconds(5);
@@ -454,7 +462,7 @@ TEST_CASE("ssh: a server's words before it turns grab away are kept, also when i
         t.host = "127.0.0.1";
         t.port = server.port;
         t.user = "u";
-        t.agent = true;
+        t.password = "fake-pw"; // a login way that can work here: else nothing is dialled at all
         t.known_hosts = known_hosts;
         t.connect_timeout = std::chrono::seconds(5);
         t.timeout = std::chrono::seconds(5);
@@ -534,7 +542,7 @@ TEST_CASE("ssh pools: a refusal at a pool Pools made reaches the program's hook 
     t.host = "127.0.0.1";
     t.port = gate.port;
     t.user = "u";
-    t.agent = true;
+    t.password = "fake-pw"; // a login way that can work here: else nothing is dialled at all
     t.known_hosts = known_hosts;
     t.connect_timeout = std::chrono::seconds(5);
     t.timeout = std::chrono::seconds(5);
@@ -567,7 +575,7 @@ TEST_CASE("ssh: closing grab ends a login stuck in the handshake at once, and ev
     t.host = "127.0.0.1";
     t.port = silent.port;
     t.user = "u";
-    t.agent = true;
+    t.password = "fake-pw"; // a login way that can work here: else nothing is dialled at all
     t.known_hosts = known_hosts;
     // A server that says nothing: the login would wait out the whole minute.
     t.connect_timeout = std::chrono::seconds(60);

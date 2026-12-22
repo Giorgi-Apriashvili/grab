@@ -3,6 +3,7 @@
 #include "conn_budget.hpp"
 #include "log.hpp"
 #include "preview.hpp"
+#include "refusal.hpp"
 #include "sftp.hpp"
 #include "ssh.hpp"
 #include "ssh_read.hpp"
@@ -85,13 +86,8 @@ bool token_char(char c) {
 std::string why(const ssh::ReadError& e, std::string_view server) {
     switch (e.kind) {
     case ssh::ReadFailure::stopped: return "stopped";
-    case ssh::ReadFailure::login: {
-        std::string text = std::format("can't log in to {}: {}", server, e.message);
-        // A failure that can't pass by itself is kept until Test, Trust or a save (acquire_remembered).
-        if (e.message.find("host key") != std::string::npos) text += ". If the key is right, use Trust… in Settings";
-        else if (e.login == budget::Failure::fatal) text += ". Test the server in Settings to try again";
-        return text;
-    }
+    case ssh::ReadFailure::login:
+        return std::format("can't log in to {}: {}{}", server, e.message, refusal::advice(e.message, e.login, e.problem, e.from));
     case ssh::ReadFailure::status:
         if (e.code == sftp::Code::no_such_file) return std::format("not found on {}", server);
         return std::format("{} answered: {}", server, e.message);
@@ -846,7 +842,9 @@ bool Server::Stream::Lane::connect(const std::stop_token& stop) {
             retry_after = Clock::now() + s.server.options_.stalled_after;
             // Fatal for the stream only while no connection reads for it.
             if (std::ranges::none_of(s.lanes, [](const auto& l) { return l->connected; })) {
-                s.fail(why(ssh::ReadError{.kind = ssh::ReadFailure::login, .message = e.what(), .login = e.kind}, s.file.server));
+                s.fail(why(ssh::ReadError{.kind = ssh::ReadFailure::login, .message = e.what(), .login = e.kind,
+                                          .problem = e.problem, .from = e.from},
+                           s.file.server));
             } else {
                 s.note({}, std::format("a connection couldn't log in: {}", e.what()),
                        std::format("tries again in {} s; {}", seconds_text(s.server.options_.stalled_after), s.lanes_said()));

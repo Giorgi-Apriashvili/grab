@@ -1,7 +1,7 @@
 'use strict';
 // grab-gui front end. Talks to the C++ backend (src/gui/app.cpp) with JSON messages:
 //   to backend:   init, prefs, search, cancelSearch, refreshLists, browse, suggest, pickFolder, enqueue, cancelItem,
-//                 pauseItem, resumeItem, retryItem, pauseAll, resumeAll, cancelAll,
+//                 pauseItem, resumeItem, retryItem {id} (or {ids}: several rows, one click), pauseAll, resumeAll, cancelAll,
 //                 setParallel, setLimit, setSchedule, setVerify, moveItem, setPriority, clearFinished, openFolder, copyText,
 //                 watchFiles, unwatchFiles, fileAction, setFilePriority, showFile, openFile, openDir, setExpanded,
 //                 resolveExisting (a When done Move's: {move: true}), play, previewCancel, uploadPick, uploadDrop,
@@ -16,7 +16,8 @@
 //                 serverTest, serverForgetLimit, serverRemove, serverDefault, pickFile, openConfig, setSetting,
 //                 logging: pickSaveFile, openFolder {which: 'log'}, clearLogs,
 //                 about and What's new: openLink {which}, licence {which}, copyVersionInfo, openFolder {which: 'settings'}
-//   from backend: init, searchResult, searchError, browseResult, suggestions, activity, folderPicked, queue, queueDelta,
+//   from backend: init, searchResult, searchError, browseResult, listFailed (a file list's refresh that a refused
+//                 login ended: nothing runs again), suggestions, activity, folderPicked, queue, queueDelta,
 //                 files, fileDelta, speed, openAsk, downloadsNote, error, update, spaceShort, existing,
 //                 updateChecked, limit, played, uploadCheck, uploadExisting, theme, pageRestored (from the window itself),
 //                 afterSet (the answer to setAfter),
@@ -79,10 +80,12 @@ const state = {
   // Browse mode: the folder shown, and what it holds. `server` '' is All servers' own top (the
   // servers themselves); `top` a server's top; `under` a search below the folder, while its
   // results show; `typed` the server of an address typed in the path bar, until its answer;
-  // `wordsFrom` the folder's place before the search box's words filtered it (placeNow).
+  // `wordsFrom` the folder's place before the search box's words filtered it (placeNow); `refused`
+  // why the server couldn't be asked for the folder, and `listRefused` why its list's refresh failed,
+  // when that was a refused login (refusedWords).
   browse: {
     id: 0, server: '', path: '', top: true, crumbs: [], items: [], severalRoots: false,
-    source: '', age: 0, unreached: false, refreshing: false, listError: '', error: '', loading: false,
+    source: '', age: 0, unreached: false, refused: '', refreshing: false, listError: '', listRefused: '', error: '', loading: false,
     under: null, pendingSelect: null, pendingUnpicked: false, pendingPicks: null, keepSelection: false, typed: null, wordsFrom: null,
     uploadable: false, // the backend's word: the folder shown takes uploads (not the made-up top of several roots)
   },
@@ -2138,7 +2141,8 @@ function onBrowseResult(msg) {
   }
   Object.assign(b, {
     loading: false, error: msg.error || '', path: msg.path, top: msg.top, crumbs: msg.crumbs || [],
-    source: msg.source || '', age: msg.age || 0, unreached: !!msg.unreached, refreshing: !!msg.refreshing, listError: msg.listError || '',
+    source: msg.source || '', age: msg.age || 0, unreached: !!msg.unreached, refused: msg.refused || '',
+    refreshing: !!msg.refreshing, listError: msg.listError || '', listRefused: msg.listRefused || '',
     severalRoots: !!msg.severalRoots, uploadable: !!msg.uploadable && !msg.error,
   });
   // `ord`: the backend's order (folders first, A to Z), the default one.
@@ -2156,6 +2160,30 @@ function onBrowseResult(msg) {
   b.pendingPicks = null;
   b.keepSelection = false;
   renderBrowseBar();
+}
+
+// A server that refuses grab, in a few words; `why` as the backend names it (refusal::cause).
+function refusedWords(server, why) {
+  switch (why) {
+    case 'hostKeyChanged': return `${server}’s host key has changed`;
+    case 'hostKey': return `grab can’t check ${server}’s host key`;
+    case 'jump': return `the login of ${server}’s jump host was refused`;
+    default: return `${server}’s login was refused`;
+  }
+}
+
+// A file list's refresh ended on a refused login: neither the folder nor the search is asked again
+// (nothing on that server gets in until someone acts), so what says "refreshing" ends here, with why.
+function onListFailed(msg) {
+  const b = state.browse;
+  if (b.server === msg.remote) {
+    Object.assign(b, { refreshing: false, listError: msg.error || '', listRefused: msg.refused || '' });
+    renderBrowseBar();
+  }
+  const waiting = state.lists.filter((l) => l.remote === msg.remote);
+  if (!waiting.length) return;
+  for (const l of waiting) Object.assign(l, { refreshing: false, error: msg.error || '' });
+  renderListStatus();
 }
 
 // ---- back and forward: the places Browse opened -------------------------------------------
@@ -2417,12 +2445,16 @@ function renderBrowseBar() {
     if (b.source === 'list') parts.push(`from the file list, ${fmtAge(b.age)} old`);
     else if (b.source === 'live') parts.push(b.age < 5 ? 'listed from the server' : `listed from the server ${fmtAge(b.age)} ago`);
     // Settings → Interface lists each folder from the server: this one couldn't be, so it shows what
-    // grab had ("from the file list, 5 min old: Main can't be reached").
-    const unreached = b.unreached && parts.length ? `: <span class="bad">${esc(`${b.server} can’t be reached`)}</span>` : '';
+    // grab had ("from the file list, 5 min old: Main can't be reached", or "... Main's login was
+    // refused": the server is there then).
+    const unreached = b.unreached && parts.length
+      ? `: <span class="bad">${esc(b.refused ? refusedWords(b.server, b.refused) : `${b.server} can’t be reached`)}</span>` : '';
+    // The list's own failure, with its cause when the login was refused (once, if said already).
+    const listWhy = b.listRefused && !(unreached && b.refused) ? `: ${refusedWords(b.server, b.listRefused)}` : '';
     if (b.refreshing) parts.push('refreshing the list');
     status.innerHTML = (b.refreshing ? '<span class="spinner"></span>' : '') + esc(parts[0] || '') + unreached +
       esc(parts.slice(1).map((p) => ` · ${p}`).join('')) +
-      (b.listError ? ` · <span class="bad" title="${esc(b.listError)}">list refresh failed</span>` : '');
+      (b.listError ? ` · <span class="bad" title="${esc(b.listError)}">${esc(`list refresh failed${listWhy}`)}</span>` : '');
   }
   status.title = status.textContent; // in full, when a narrow window cuts it short
 }
@@ -4123,11 +4155,16 @@ document.addEventListener('mouseup', (ev) => {
 // ⟳ and F5: the open folder listed from the server again.
 function refreshFolder() {
   const b = state.browse;
-  if (b.server) askAccount(b.server, true); // read-only or not, asked again too
-  if (b.server) browseTo(b.server, b.path, b.top, { live: true });
-  else enterBrowse(); // the list of servers: built again
+  if (!b.server) return enterBrowse(); // the list of servers: built again
+  const server = b.server;
+  // The listing first: it ends a login refused before, for both, so one login decides for the two.
+  browseTo(server, b.path, b.top, { live: true });
+  askAccount(server, true); // read-only or not, asked again too
 }
 $('#browse-refresh').addEventListener('click', refreshFolder);
+// Each press of it is one click, so one login at a server that refused the last: not one for each
+// repeat of a held Enter.
+$('#browse-refresh').addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && ev.repeat) ev.preventDefault(); });
 $('#query').addEventListener('input', () => {
   showRecent(false);
   const b = state.browse;
@@ -8214,7 +8251,8 @@ function downloadsMenu(qs) {
   if (resuming.length) items.push({ label: move ? 'Resume move' : counted('Resume', resuming), act: () => resuming.forEach(resumeItem) });
   if (retrying.length) {
     items.push({ label: one ? (one.status === 'failed' && one.bytes > 0 ? 'Resume' : 'Retry') : `Retry ${fmtNum(retrying.length)}`,
-      act: () => retrying.forEach((q) => send({ type: 'retryItem', id: q.id })) });
+      // One message for them all: one click, so one more login where the server refused one.
+      act: () => send(one ? { type: 'retryItem', id: one.id } : { type: 'retryItem', ids: retrying.map((q) => q.id) }) });
   }
   if (stopping.length) {
     items.push({ label: move ? 'Cancel move' : counted('Cancel', stopping), key: 'Delete', act: () => cancelDownloads(stopping, n > 1) });
@@ -11966,6 +12004,7 @@ if (webview) {
       case 'searchResult': onSearchResult(msg); break;
       case 'searchError': onSearchError(msg); break;
       case 'browseResult': onBrowseResult(msg); break;
+      case 'listFailed': onListFailed(msg); break;
       case 'spaceShort': onSpaceShort(msg); break;
       case 'existing': onExisting(msg); break;
       case 'uploadCheck': onUploadCheck(msg); break;
@@ -13338,10 +13377,10 @@ document.addEventListener('keydown', (ev) => {
     !(ev.target instanceof Element && ev.target.closest('select'))) {
     // Explorer's Refresh (SETTINGS.md 3.6): the open folder listed from the server again, as ⟳
     // does while it shows; not in a field, a dialog or Settings. Never the page reloading (a debug
-    // build's F5), which would lose what the window shows.
+    // build's F5), which would lose what the window shows. Held, it counts once: each one may log in.
     ev.preventDefault();
     const refresh = $('#browse-refresh');
-    if (!refresh.hidden && !refresh.disabled) refreshFolder();
+    if (!ev.repeat && !refresh.hidden && !refresh.disabled) refreshFolder();
   } else if ((ev.key === 'f' && ev.ctrlKey) || (ev.key === '/' && document.activeElement.tagName !== 'INPUT')) {
     ev.preventDefault();
     $('#query').focus();

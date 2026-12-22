@@ -35,6 +35,7 @@
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <ios>
 #include <iterator>
 #include <limits>
 #include <mutex>
@@ -43,6 +44,7 @@
 #include <span>
 #include <sstream>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace grab::ssh {
@@ -451,6 +453,38 @@ Error with_problem(Error e, Stage stage, Kind kind) {
     e.problem = Problem{.stage = stage, .kind = kind};
     return e;
 }
+
+constexpr std::string_view agent_unreachable =
+    "ssh-agent can't be reached (is the OpenSSH Authentication Agent running?)";
+constexpr std::string_view agent_none_accepted = "it accepted none of ssh-agent's keys";
+std::string key_file_unreadable(const Target& t) {
+    return "the key file can't be read: " + util::path_to_utf8(t.key_file);
+}
+
+// The login ways that failed, in the order tried, and the one error they make.
+class Tried {
+public:
+    void failed(std::string_view why, Kind kind) {
+        why_ += (why_.empty() ? "" : "; ") + std::string(why);
+        const Problem p{.stage = login_stage(kind), .kind = kind};
+        if (!first_) first_ = p;
+        if (!counted_ && server_counted(kind)) counted_ = p;
+    }
+    // Its Problem: the first way the server counted when there is one (holding it keeps the next
+    // callers from trying that way again), else the first way that failed.
+    [[nodiscard]] Error error(const Target& target) {
+        if (!first_) failed("there is no agent, key or password to log in with", Kind::no_secret);
+        Error e(budget::Failure::fatal, std::format("{} refused the login: {}", target.host, why_), std::nullopt,
+                LoginStep::login);
+        e.problem = counted_.value_or(first_.value_or(Problem{}));
+        return e;
+    }
+
+private:
+    std::string why_;
+    std::optional<Problem> counted_;
+    std::optional<Problem> first_;
+};
 
 // Waits at most `most` (at most 1 s) for the socket to bring something, or to take what libssh2
 // is blocked on sending (non-blocking mode).
@@ -979,6 +1013,77 @@ private:
 };
 #endif
 
+// The SSH agent's keys for one connection, listed once (ADD-SERVER.md 5.9): a key manager may raise
+// its unlock prompt each time its keys are listed. Asked before the connection when nothing else can
+// log in, else at the login; the list is kept from one to the other, the agent let go of meanwhile
+// (a connect can take 30 s) and opened again to sign.
+struct AgentKeys {
+    explicit AgentKeys(LIBSSH2_SESSION* session) : session_(session) {}
+    ~AgentKeys() {
+        if (agent_) libssh2_agent_free(agent_); // it lets go of the agent first
+    }
+    AgentKeys(const AgentKeys&) = delete;
+    AgentKeys& operator=(const AgentKeys&) = delete;
+
+    // Whether it answers and holds a key: asked on the first call, the same answer after.
+    [[nodiscard]] bool look() {
+        if (!asked_) {
+            asked_ = true;
+            ask();
+        }
+        return !why_;
+    }
+    // Why not, once look() said so: a failure on this PC.
+    [[nodiscard]] std::string_view why() const { return why_ ? why_->first : std::string_view(); }
+    [[nodiscard]] Kind kind() const { return why_ ? why_->second : Kind::other; }
+    // Opens it for its signatures; false when it can't be reached any more.
+    [[nodiscard]] bool open() { return agent_ && libssh2_agent_connect(agent_) == 0; }
+    void close() {
+        if (agent_) libssh2_agent_disconnect(agent_);
+    }
+    [[nodiscard]] LIBSSH2_AGENT* get() const { return agent_; }
+
+private:
+    void ask() {
+        agent_ = libssh2_agent_init(session_);
+        if (!open()) {
+            why_.emplace(agent_unreachable, Kind::agent_unreachable);
+            return;
+        }
+        libssh2_agent_publickey* first = nullptr;
+        if (libssh2_agent_list_identities(agent_) != 0) {
+            why_.emplace(agent_none_accepted, Kind::agent_unreachable);
+        } else if (libssh2_agent_get_identity(agent_, &first, nullptr) != 0) {
+            why_.emplace(agent_none_accepted, Kind::agent_empty);
+        }
+        close();
+    }
+    LIBSSH2_SESSION* session_;
+    LIBSSH2_AGENT* agent_ = nullptr;
+    bool asked_ = false;
+    std::optional<std::pair<std::string_view, Kind>> why_;
+};
+
+namespace {
+
+// Why `target`'s login can't work on this PC, whatever the server answers (5.9): no agent that holds
+// a key, no key file that can be read, no password; nothing when one of its ways can (its cheap ones
+// first: the agent is asked only when no other can). The error is the one the login itself would
+// end with, its words and its Problem.
+std::optional<Error> no_way_in(const Target& target, AgentKeys& agent) {
+    const auto readable = [&] { return std::ifstream(target.key_file, std::ios::binary).good(); };
+    if (!target.key_pem.empty() || !target.password.empty() || (!target.key_file.empty() && readable()) ||
+        (target.agent && agent.look())) {
+        return std::nullopt;
+    }
+    Tried tried;
+    if (target.agent) tried.failed(agent.why(), agent.kind());
+    if (!target.key_file.empty()) tried.failed(key_file_unreadable(target), Kind::key_unreadable);
+    return tried.error(target);
+}
+
+} // namespace
+
 // libssh2 callbacks reach the Connection through the session's abstract pointer.
 struct SessionAccess {
     static LIBSSH2_RECV_FUNC(recv) {
@@ -1091,7 +1196,8 @@ Connection::~Connection() { close(); }
 
 void Connection::close() {
     if (session_) {
-        libssh2_session_disconnect(session_, "grab is done");
+        // Made before the connection (open): one that never came has nobody to say it to.
+        if (socket_ != ~std::uintptr_t{0}) libssh2_session_disconnect(session_, "grab is done");
         libssh2_session_free(session_);
         session_ = nullptr;
     }
@@ -1126,12 +1232,18 @@ void Connection::open(const Target& target) {
                                  std::nullopt, LoginStep::host_key),
                            Stage::reach, Kind::host_key_untrusted);
     }
-    jumped_ = static_cast<bool>(target.jump);
-    if (target.jump) jump_lost_ = jump::lost_text(*target.jump);
-    socket_ = static_cast<std::uintptr_t>(connect_tcp(target));
     password_ = target.password;
     session_ = libssh2_session_init_ex(nullptr, nullptr, nullptr, this);
     if (!session_) fail(budget::Failure::other, "can't start an SSH session");
+    // Beside the pin, whether a login way can work on this PC at all (ADD-SERVER.md 5.9): one that
+    // can't would cost the server a connection that never logs in, each time it is asked. Through a
+    // jump host nothing is dialled for it there either; the jump host's own login, a Connection too,
+    // is checked the same way.
+    AgentKeys agent(session_);
+    if (const auto why = no_way_in(target, agent)) throw Error(*why);
+    jumped_ = static_cast<bool>(target.jump);
+    if (target.jump) jump_lost_ = jump::lost_text(*target.jump);
+    socket_ = static_cast<std::uintptr_t>(connect_tcp(target));
     libssh2_session_callback_set2(session_, LIBSSH2_CALLBACK_RECV,
                                   reinterpret_cast<libssh2_cb_generic*>(&SessionAccess::recv));
     libssh2_session_callback_set2(session_, LIBSSH2_CALLBACK_SEND,
@@ -1201,7 +1313,7 @@ void Connection::open(const Target& target) {
     }
     try {
         check_host_key(target, text);
-        log_in(target);
+        log_in(target, agent);
     } catch (const Error&) {
         // Through a jump host whose login went meanwhile: that loss, never a login refused (which
         // previews would keep).
@@ -1267,7 +1379,22 @@ bool server_counted(Kind kind) {
 }
 
 bool held(const Problem& problem) {
-    return problem.stage != Stage::this_pc && (server_counted(problem.kind) || problem.kind == Kind::host_key_changed);
+    if (problem.stage == Stage::this_pc) return false;
+    switch (problem.kind) {
+    case Kind::no_password_method:
+    case Kind::host_key_changed:
+    case Kind::host_key_unsupported: return true;
+    default: return server_counted(problem.kind);
+    }
+}
+
+std::optional<Refused> refused_login(const Error& e) {
+    if (!held(e.problem)) return std::nullopt;
+    return Refused{.problem = e.problem,
+                   .from = e.from,
+                   .at = e.refused_at.value_or(std::chrono::system_clock::now()),
+                   .what = e.what(),
+                   .remembered = e.remembered};
 }
 
 PasswordWay password_way(std::string_view methods) {
@@ -1313,56 +1440,37 @@ Kind password_failure(int rc, std::string_view message, bool keyboard_interactiv
 }
 
 // Tries what the target has, in rclone's order: ssh-agent's keys, the key file, the password.
-void Connection::log_in(const Target& target) {
+void Connection::log_in(const Target& target, AgentKeys& agent) {
     const char* user = target.user.c_str();
     auto ulen = static_cast<unsigned>(target.user.size());
-    std::vector<std::string> tried; // why each way failed, for the message
-    // The login's Problem: the first way the server counted when there is one (holding it keeps
-    // the next callers from trying that way again), else the first way that failed.
-    std::optional<Problem> counted;
-    std::optional<Problem> first;
-    auto failed = [&](std::string why, Kind kind) {
-        tried.push_back(std::move(why));
-        const Problem p{.stage = login_stage(kind), .kind = kind};
-        if (!first) first = p;
-        if (!counted && server_counted(kind)) counted = p;
-    };
+    Tried tried;
     if (target.agent) {
-        LIBSSH2_AGENT* agent = libssh2_agent_init(session_);
-        if (agent && libssh2_agent_connect(agent) == 0) {
+        if (!agent.look()) {
+            tried.failed(agent.why(), agent.kind());
+        } else if (!agent.open()) { // it went between the look and now
+            tried.failed(agent_unreachable, Kind::agent_unreachable);
+        } else {
             bool ok = false;
-            int offered = 0;
             bool refused = false;    // the server said no to one of its keys
             bool not_signed = false; // the agent didn't sign one the server took
-            const bool listed = libssh2_agent_list_identities(agent) == 0;
-            if (listed) {
-                libssh2_agent_publickey* identity = nullptr;
-                libssh2_agent_publickey* previous = nullptr;
-                while (!ok && libssh2_agent_get_identity(agent, &identity, previous) == 0) {
-                    ++offered;
-                    const int rc = libssh2_agent_userauth(agent, user, identity);
-                    ok = rc == 0;
-                    if (!ok) {
-                        const Kind k = key_failure(rc, last_message(session_), true);
-                        refused = refused || k == Kind::agent_keys_refused;
-                        not_signed = not_signed || k == Kind::agent_wont_sign;
-                    }
-                    previous = identity;
+            libssh2_agent_publickey* identity = nullptr;
+            libssh2_agent_publickey* previous = nullptr;
+            while (!ok && libssh2_agent_get_identity(agent.get(), &identity, previous) == 0) {
+                const int rc = libssh2_agent_userauth(agent.get(), user, identity);
+                ok = rc == 0;
+                if (!ok) {
+                    const Kind k = key_failure(rc, last_message(session_), true);
+                    refused = refused || k == Kind::agent_keys_refused;
+                    not_signed = not_signed || k == Kind::agent_wont_sign;
                 }
+                previous = identity;
             }
-            libssh2_agent_disconnect(agent);
-            libssh2_agent_free(agent);
+            agent.close();
             if (ok) return;
             // A key the server took and the agent didn't sign is this PC's: once it signs, it works.
-            failed("it accepted none of ssh-agent's keys", !listed       ? Kind::agent_unreachable
-                                                          : not_signed   ? Kind::agent_wont_sign
-                                                          : refused      ? Kind::agent_keys_refused
-                                                          : offered == 0 ? Kind::agent_empty
-                                                                         : Kind::other);
-        } else {
-            if (agent) libssh2_agent_free(agent);
-            failed("ssh-agent can't be reached (is the OpenSSH Authentication Agent running?)",
-                   Kind::agent_unreachable);
+            tried.failed(agent_none_accepted, not_signed ? Kind::agent_wont_sign
+                                              : refused  ? Kind::agent_keys_refused
+                                                         : Kind::other);
         }
     }
     if (!target.key_file.empty()) {
@@ -1375,10 +1483,10 @@ void Connection::log_in(const Target& target) {
                                                            key.data(), key.size(), passphrase);
             std::ranges::fill(key, '\0');
             if (rc == 0) return;
-            failed("it refused the key file (" + last_error(session_) + ")",
-                   key_failure(rc, last_message(session_), false));
+            tried.failed("it refused the key file (" + last_error(session_) + ")",
+                         key_failure(rc, last_message(session_), false));
         } else {
-            failed("the key file can't be read: " + util::path_to_utf8(target.key_file), Kind::key_unreadable);
+            tried.failed(key_file_unreadable(target), Kind::key_unreadable);
         }
     }
     if (!target.key_pem.empty()) {
@@ -1387,8 +1495,8 @@ void Connection::log_in(const Target& target) {
         const int rc = libssh2_userauth_publickey_frommemory(session_, user, target.user.size(), nullptr, 0,
                                                              target.key_pem.data(), target.key_pem.size(), passphrase);
         if (rc == 0) return;
-        failed("it refused the key kept in grab's store (" + last_error(session_) + ")",
-               key_failure(rc, last_message(session_), false));
+        tried.failed("it refused the key kept in grab's store (" + last_error(session_) + ")",
+                     key_failure(rc, last_message(session_), false));
     }
     if (!password_.empty()) {
         // Sent once (5.9): keyboard-interactive only where "password" isn't listed, not again after it.
@@ -1405,17 +1513,11 @@ void Connection::log_in(const Target& target) {
         }
         if (rc == 0) return;
         const bool interactive = way == PasswordWay::keyboard_interactive;
-        failed("it refused the password",
-               way == PasswordWay::none ? Kind::no_password_method
-                                        : password_failure(rc, last_message(session_), interactive, kbdint_more_));
+        tried.failed("it refused the password",
+                     way == PasswordWay::none ? Kind::no_password_method
+                                              : password_failure(rc, last_message(session_), interactive, kbdint_more_));
     }
-    if (tried.empty()) failed("there is no agent, key or password to log in with", Kind::no_secret);
-    std::string why;
-    for (const auto& t : tried) why += (why.empty() ? "" : "; ") + t;
-    Error e(budget::Failure::fatal, std::format("{} refused the login: {}", target.host, why), std::nullopt,
-            LoginStep::login);
-    e.problem = counted.value_or(first.value_or(Problem{}));
-    throw e;
+    throw tried.error(target);
 }
 
 std::unique_ptr<sftp::Channel> Connection::open_sftp() {

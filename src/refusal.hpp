@@ -1,0 +1,73 @@
+#pragma once
+
+// What grab says once a server refused its login (ADD-SERVER.md 5.9, decision 2). The refusal is
+// remembered for every caller (ssh::Pool::Remembered), so the rest of the queue, and the command's
+// other picks, make no login of their own: they say they weren't tried, and what to do. The window
+// tells one item's end from another's here (Said), so a queue of 20 gives one real error and one
+// notification.
+
+#include "conn_budget.hpp"
+#include "ssh.hpp"
+
+#include <chrono>
+#include <cstddef>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace grab::ssh {
+class Pool;
+} // namespace grab::ssh
+
+namespace grab::refusal {
+
+// "19:37": this PC's time.
+[[nodiscard]] std::string clock_time(std::chrono::system_clock::time_point at);
+
+// An item of `server` that wasn't tried because of `r`: "not tried: Box's login was refused at 19:37:
+// Edit the server, then Retry". The refused login of the server's jump host is said in its own words,
+// which name it: "not tried: the jump host Main refused the login (dragon): it refused the password:
+// Edit the jump host, then Retry". A changed host key, or one grab can't check, keeps the failure's
+// words alone: "not tried: box.example's host key has changed: grab won't log in until you trust it
+// again".
+[[nodiscard]] std::string not_tried(std::string_view server, const ssh::Refused& r);
+
+// Whether a command's item that failed ends its run: by a login the server refused (`r`), with no
+// connection of `pool` open that another item could still go over. Its other items are then not tried.
+[[nodiscard]] bool ends_run(const std::optional<ssh::Refused>& r, const ssh::Pool& pool);
+// What the command adds to the error that ends its run: "; the other 7 files were not tried", "" with
+// none left. `noun`: "file" or "folder".
+[[nodiscard]] std::string others_not_tried(std::size_t left, std::string_view noun);
+
+// Why Browse can't list from the server, as its messages name it for the page (app.js puts it in
+// words): "login" (its login was refused), "hostKeyChanged", "hostKey" (one grab can't check), "jump"
+// (its jump host's login).
+[[nodiscard]] std::string_view cause(const ssh::Refused& r);
+
+// What to do about a login that failed for a preview or Play, after its words `message` (". Edit the
+// server in Settings to try again"): "" for one that may pass by itself. A refused login is Edit's to
+// put right; Test would only be one more failed login. One that failed on this PC (the agent, a key
+// file) was never refused: Test tries it again. `kind`, `problem` and `from`: the login's (ssh::Error);
+// a jump host's is put right by editing that server, not the one behind it.
+[[nodiscard]] std::string_view advice(std::string_view message, budget::Failure kind, const ssh::Problem& problem,
+                                      budget::From from);
+
+// The refusals the window's queue has said already.
+class Said {
+public:
+    struct End {
+        std::optional<std::string> words; // instead of the item's own error; nullopt: its own stay
+        bool notify = true;               // its end is told in a notification
+    };
+    // An item of `server` failed by `r`. The first one of each refusal keeps its own error and is
+    // told; the others say they weren't tried, unless they `moved` something in this run (a transfer
+    // cut off by it keeps its own words), and aren't told one by one.
+    [[nodiscard]] End ended(const std::string& server, const ssh::Refused& r, bool moved);
+
+private:
+    std::set<std::pair<std::string, std::chrono::system_clock::time_point>> said_; // server, when: a few
+};
+
+} // namespace grab::refusal

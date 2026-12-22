@@ -1,11 +1,13 @@
 #include "folder_job.hpp"
 
 #include "existing.hpp"
+#include "fetch.hpp"
 #include "folder_sched.hpp"
 #include "local_name.hpp"
 #include "rclone_encoding.hpp"
 #include "remote.hpp"
 #include "sftp.hpp"
+#include "ssh.hpp"
 #include "ssh_walk.hpp"
 #include "util.hpp"
 #include "verify.hpp"
@@ -22,6 +24,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -274,7 +277,7 @@ SmallRun small_on(const Job& job, Tree& tree, std::mutex& m, std::uint32_t membe
                     place.drop(); // asked for at the old rate
                     const bool tighter = now.rate > 0 && (seen.rate == 0 || now.rate < seen.rate);
                     seen = now;
-                    if (tighter && bytes_in_flight > fetch::limited_keep(seen.rate, 1)) {
+                    if (tighter && bytes_in_flight > fetch::limited_keep(seen.rate, 1) && fetch::replaceable(*job.pool)) {
                         carry();
                         run.cut = true;
                         return run;
@@ -378,6 +381,7 @@ sched::BigEnd fetch_big(const Job& job, Tree& tree, std::mutex& m, const fs::pat
     d.on_command = job.on_command;
     d.pool = job.pool;
     d.retries = job.retries;
+    d.reached = b.reached;
     std::error_code ec;
     fs::create_directories(d.target.parent_path(), ec);
     const auto result = fetch::run(d, *job.connections, b.on_progress, b.stop);
@@ -396,6 +400,7 @@ sched::BigEnd fetch_big(const Job& job, Tree& tree, std::mutex& m, const fs::pat
         end.kind = sched::BigEnd::Kind::failed;
         end.error = result.error;
         end.connection = result.connection;
+        end.login_refused = result.login_refused;
         break;
     case fetch::Outcome::stopped:
         end.kind = sched::BigEnd::Kind::stopped;
@@ -760,8 +765,13 @@ std::expected<void, std::string> list(const Job& job, Tree& tree, std::mutex& m,
     fetch::Listing seat(*job.connections, job.server, stop);
     if (stop.stop_requested()) return {};
     if (job.on_command) job.on_command({"sftp", "walk", job.remote_path});
+    std::optional<ssh::Refused> login_refused;
     auto walked = ssh::walk(*job.pool, job.remote_path, ssh::WalkOptions{.connections = std::max(1, seat.connections())},
-                            stop, by_connection);
+                            stop, by_connection, &login_refused);
+    {
+        std::scoped_lock lock(m);
+        tree.login_refused = std::move(login_refused);
+    }
     if (stop.stop_requested()) return {};
     if (!walked) return util::fail("cannot list the folder: " + walked.error());
     std::vector<FolderFile> listing;

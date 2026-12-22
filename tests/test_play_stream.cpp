@@ -7,6 +7,7 @@
 #include "log.hpp"
 #include "play_stream.hpp"
 #include "sftp.hpp"
+#include "ssh.hpp"
 #include "ssh_pool.hpp"
 #include "util.hpp"
 
@@ -755,6 +756,24 @@ TEST_CASE("play: a failed login is tried once for several Plays, and a stopped P
         CHECK(t.server->stats().seats == 0);
     }
     {
+        // A refused password is Edit's to put right: Test would be one more failed login.
+        Played t(10 * mib);
+        t.fake.login_fails = budget::Failure::fatal;
+        t.fake.login_problem = {.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused};
+        const auto refused = t.start(t.file(2));
+        REQUIRE_FALSE(refused);
+        CHECK(refused.error() ==
+              "can't log in to Main: Fake refused the login: the key was refused. Edit the server in Settings to try again");
+        // Its jump host's: that one is edited.
+        Played behind(10 * mib);
+        behind.fake.login_fails = budget::Failure::fatal;
+        behind.fake.login_problem = t.fake.login_problem;
+        behind.fake.login_from = budget::From::jump_host;
+        const auto jump = behind.start(behind.file(2));
+        REQUIRE_FALSE(jump);
+        CHECK(jump.error().ends_with(". Edit the jump host in Settings to try again"));
+    }
+    {
         Played t(10 * mib);
         const auto missing = t.start(t.file(2, "/v/none.mp4", "none.mp4"));
         REQUIRE_FALSE(missing);
@@ -1326,6 +1345,29 @@ TEST_CASE("play: kept idle connections get keepalives; one whose link failed is 
     INFO(util::join(lines, "\n"));
     REQUIRE(lines.size() == 1);
     CHECK(lines[0].contains("\tplay\tMain\ta.mp4\t\ta connection kept through a pause was gone (its keepalive failed)\t"));
+}
+
+TEST_CASE("play: a stream whose jump host's login is refused once it runs says which server to edit, in grab.log") {
+    play::Server::Options o;
+    o.keepalive = 100ms;
+    const Scratch dir("refused-later");
+    const LogOn log(dir.path);
+    Played t(40 * mib, o, 4);
+    const auto address = t.start(t.file(1));
+    REQUIRE_MESSAGE(address, address.error());
+    const auto u = url_of(*address);
+    REQUIRE(u);
+    t.fake.closed = t.fake.logins.load(); // the link died
+    CHECK(within(20s, [&] { return t.srv().stats().connected == 0; }));
+    t.fake.login_fails = budget::Failure::fatal; // nothing logs in meanwhile: no request is open
+    t.fake.login_problem = {.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused};
+    t.fake.login_from = budget::From::jump_host;
+    CHECK(ask(*u, "Range: bytes=30000000-30999999\r\n").body.empty());
+    CHECK(within(20s, [&] {
+        return std::ranges::any_of(log.play_lines(), [](const std::string& line) {
+            return line.contains("reads stopped: can't log in to Main: ") && line.contains("Edit the jump host in Settings to try again");
+        });
+    }));
 }
 
 TEST_CASE("play: kept connections the server closed during a pause are replaced, and the request after it is served") {

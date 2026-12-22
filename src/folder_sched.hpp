@@ -110,6 +110,7 @@ struct BigFile {
     std::function<double()> flow_part;
     std::function<void(const fetch::Progress&)> on_progress;
     std::stop_token stop;
+    fetch::Reached* reached = nullptr; // whether the folder had a connection in this run
 };
 
 // What a big file came to.
@@ -118,6 +119,7 @@ struct BigEnd {
     Kind kind = Kind::failed;
     std::string error;    // failed; skipped: why it was kept as it was, when not the user's choice
     bool connection = false; // failed by its connection (File::connection)
+    std::optional<ssh::Refused> login_refused = {}; // failed by a login refused (Tree::login_refused)
     bool moved = false;   // done: by this transfer (not found there already)
     std::uint64_t size = 0; // done: the file as moved, which verification proves against
     std::string modtime;
@@ -135,9 +137,11 @@ struct BigEnd {
 // small file left, so however late this thread runs, the big files wait while the small files
 // claim them all (the window says "Waiting" while the claim lasts), and take them as the workers
 // end. `small_on(member, client, stop, carried)` is one worker's turn on a connection (SmallRun),
-// called from every worker's thread.
+// called from every worker's thread. `reached`: whether the folder had a connection in this run; the
+// login refused after that, the workers go on over the connections there are (fetch::goes_on).
 template <class Job, class SmallOn>
-void run_small(const Job& job, Tree& tree, std::mutex& m, int workers, const std::stop_token& stop, SmallOn& small_on) {
+void run_small(const Job& job, Tree& tree, std::mutex& m, int workers, const std::stop_token& stop, SmallOn& small_on,
+               fetch::Reached& reached) {
     auto any_queued = [&] {
         std::lock_guard lock(m);
         return next_queued(tree, false).has_value();
@@ -222,11 +226,15 @@ void run_small(const Job& job, Tree& tree, std::mutex& m, int workers, const std
             std::optional<ssh::Pool::Lease> lease;
             std::string why;
             auto kind = budget::Failure::other;
+            std::optional<ssh::Refused> login_refused;
             try {
+                fetch::Reached::Ask ask(reached);
                 lease = job.pool->acquire(stop, std::nullopt, 0, drops_seen);
+                if (lease) ask.got();
             } catch (const ssh::Error& e) {
                 why = e.what();
                 kind = e.kind;
+                login_refused = ssh::refused_login(e);
             }
             if (!lease) {
                 requeue_carried(); // another worker may take them meanwhile
@@ -234,7 +242,17 @@ void run_small(const Job& job, Tree& tree, std::mutex& m, int workers, const std
                 // The pool reports what was turned away (fetch::Connections::refused); the wait is ours.
                 job.connections->release(job.server, job.id);
                 if (why.empty()) return; // stopped
-                if (kind == budget::Failure::fatal) return fail_queued(why, false);
+                if (login_refused && fetch::goes_on(*job.pool, reached)) {
+                    pause_for(fetch::refused_login_rest, stop); // one of the connections there are, then
+                    continue;
+                }
+                if (kind == budget::Failure::fatal) {
+                    if (login_refused) {
+                        std::scoped_lock lock(m);
+                        tree.login_refused = std::move(login_refused);
+                    }
+                    return fail_queued(why, false);
+                }
                 if (kind == budget::Failure::refused) {
                     // A full server is asked again 1, 2, 4, 8, then 15 s apart up to
                     // fetch::refused_give_up (as fetch and upload do, G9); it isn't one of the tries.
@@ -292,7 +310,8 @@ void run_small(const Job& job, Tree& tree, std::mutex& m, int workers, const std
 // priorities and split ranges to keep them busy. `big_file(BigFile)` moves one (BigEnd), called
 // from several threads.
 template <class Job, class BigOne>
-void run_big(const Job& job, Tree& tree, std::mutex& m, Members& members, const std::stop_token& stop, BigOne& big_file) {
+void run_big(const Job& job, Tree& tree, std::mutex& m, Members& members, const std::stop_token& stop, BigOne& big_file,
+             fetch::Reached& reached) {
     constexpr int most = 8; // "At once" goes up to 8
     auto worker = [&] {
         for (;;) {
@@ -375,6 +394,7 @@ void run_big(const Job& job, Tree& tree, std::mutex& m, Members& members, const 
                 notify(job, Event::progress);
             };
             b.stop = file_stop.get_token();
+            b.reached = &reached;
             const BigEnd end = big_file(b);
 
             bool discard = false;
@@ -399,6 +419,7 @@ void run_big(const Job& job, Tree& tree, std::mutex& m, Members& members, const 
                     f.status = State::failed;
                     f.error = end.error;
                     f.connection = end.connection;
+                    if (end.login_refused) tree.login_refused = end.login_refused;
                     break;
                 case BigEnd::Kind::skipped: // the choice kept what was there
                     f.status = State::skipped;
@@ -429,9 +450,11 @@ void run_big(const Job& job, Tree& tree, std::mutex& m, Members& members, const 
 // (never set up) nothing moves.
 template <class Job, class SmallOn, class BigPass>
 void run(const Job& job, Tree& tree, std::mutex& m, const std::stop_token& stop, SmallOn& small_on, BigPass& big_pass) {
+    fetch::Reached reached; // whether it had a connection in this run (fetch::goes_on)
     {
         std::lock_guard lock(m);
         set_big(tree.files);
+        tree.login_refused.reset();
     }
     job.connections->join(job.server, job.id, job.weight != nullptr ? job.weight->load() : 2);
     while (job.pool && !stop.stop_requested()) {
@@ -459,11 +482,11 @@ void run(const Job& job, Tree& tree, std::mutex& m, const std::stop_token& stop,
                     std::lock_guard lock(m);
                     tree.small_claim = workers;
                 }
-                small_files = std::jthread([&, workers] { run_small(job, tree, m, workers, stop, small_on); });
+                small_files = std::jthread([&, workers] { run_small(job, tree, m, workers, stop, small_on, reached); });
             }
             if (big_left) {
                 auto big_file = big_pass();
-                run_big(job, tree, m, members, stop, big_file);
+                run_big(job, tree, m, members, stop, big_file, reached);
             }
         }
         notify(job, Event::checkpoint);

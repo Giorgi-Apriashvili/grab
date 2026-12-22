@@ -503,6 +503,7 @@ struct Trouble {
     budget::Failure kind = budget::Failure::other;
     std::string why;
     bool connection = false; // the connection's: a login that didn't get through, a link that broke (Result::connection)
+    std::optional<ssh::Refused> login_refused = {}; // the server refused the login (Result::login_refused)
 };
 
 std::unexpected<Trouble> trouble(budget::Failure kind, std::string why) {
@@ -514,10 +515,12 @@ std::unexpected<Trouble> trouble(budget::Failure kind, std::string why) {
 // to fetch::refused_give_up, and a login that failed otherwise (the network, a timeout, a proxy:
 // the step never ran) u.retries times with the growing waits (transfer::backoff, SETTINGS.md 3.4).
 // A reused session the server closed while it sat idle is dropped and, with `again` (a step whose
-// first request changes nothing), the step tried once more on another.
+// first request changes nothing), the step tried once more on another. `reached`: whether the upload
+// (or its folder) has had a connection: it then waits for one when the server refuses another login
+// (fetch::goes_on).
 template <class T, class Step>
-std::expected<T, Trouble> on_connection(const Upload& u, fetch::Connections& connections, const std::stop_token& stop,
-                                        bool again, Step&& step) {
+std::expected<T, Trouble> on_connection(const Upload& u, fetch::Connections& connections, fetch::Reached& reached,
+                                        const std::stop_token& stop, bool again, Step&& step) {
     std::optional<Clock::time_point> refused_from; // fetch::refused_too_long's
     int tries = 0; // logins failed in a row, not refused
     for (int attempt = 0;; ++attempt) {
@@ -527,10 +530,17 @@ std::expected<T, Trouble> on_connection(const Upload& u, fetch::Connections& con
         for (bool retried = false;;) {
             std::optional<ssh::Pool::Lease> lease;
             try {
-                lease = u.pool->acquire(stop);
+                {
+                    fetch::Reached::Ask ask(reached);
+                    lease = u.pool->acquire(stop);
+                    if (lease) ask.got();
+                }
                 if (lease) r = step((*lease)->sftp());
             } catch (const ssh::Error& e) {
-                r = std::unexpected(Trouble{.kind = e.kind, .why = e.what(), .connection = e.kind != budget::Failure::fatal});
+                r = std::unexpected(Trouble{.kind = e.kind,
+                                            .why = e.what(),
+                                            .connection = e.kind != budget::Failure::fatal,
+                                            .login_refused = ssh::refused_login(e)});
                 login_failed = !lease;
             } catch (const sftp::Unavailable& e) { // the server refuses SFTP: the same on every login
                 if (lease) lease->broken();
@@ -551,6 +561,8 @@ std::expected<T, Trouble> on_connection(const Upload& u, fetch::Connections& con
             if (fetch::refused_too_long(*u.pool, refused_from)) return r;
         } else if (login_failed && r.error().kind == budget::Failure::other && ++tries <= u.retries) {
             pause = transfer::backoff(tries);
+        } else if (r.error().login_refused && fetch::goes_on(*u.pool, reached)) {
+            pause = fetch::refused_login_rest;
         } else {
             return r;
         }
@@ -697,6 +709,7 @@ namespace {
 struct Sent {
     std::string error;       // a failure that ends the upload
     bool connection = false; // `error` is the connection's (Result::connection)
+    std::optional<ssh::Refused> login_refused; // `error` is a refused login's (Result::login_refused)
     bool changed = false;    // the local file got shorter while it was read
     bool gone = false;       // the temp file is no longer on the server
 };
@@ -726,7 +739,7 @@ struct Job {
 // since is counted as any refusal (u.retries' tries with their waits, then the server's words);
 // a range whose try began before the retry was taken goes on once too, the log saying so as well.
 Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch::Progress&)>& on_progress,
-              const std::stop_token& stop, bool& tried_again) {
+              const std::stop_token& stop, bool& tried_again, fetch::Reached& reached) {
     const Upload& u = job.u;
     fetch::Connections& connections = job.connections;
     fetch::State& state = rec.state;
@@ -753,6 +766,7 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
     int refused_streak = 0;
     Clock::time_point hold_until{};
     Sent out;
+    std::size_t alive = 0; // streams that still take ranges, as a download's (fetch.cpp)
     std::stop_source inner; // ends all streams: a stop from outside, or a failure that ends the upload
     std::stop_callback forward(stop, [&] { inner.request_stop(); });
     const std::stop_token token = inner.get_token();
@@ -805,6 +819,7 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
         std::optional<budget::Failure> failure;
         std::string error;
         bool connection = false;    // the error was its connection's: a login that didn't get through, a link that broke
+        std::optional<ssh::Refused> login_refused = {}; // the server refused the login
         bool room = false;          // a WRITE refused with room free (Refusal::room)
         bool after_retry = false;   // begun after the upload's one retry for such a refusal was taken
     };
@@ -862,6 +877,7 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
             a.failure = e.kind;
             a.error = e.what();
             a.connection = e.kind != budget::Failure::fatal;
+            a.login_refused = ssh::refused_login(e);
             return;
         }
         if (!lease) return; // stopped
@@ -951,7 +967,8 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
                         place.drop(); // asked for at the old rate
                         const bool tighter = now.rate > 0 && (seen.rate == 0 || now.rate < seen.rate);
                         seen = now;
-                        if (tighter && bytes_in_flight > fetch::limited_keep(seen.rate, holding.load())) {
+                        if (tighter && bytes_in_flight > fetch::limited_keep(seen.rate, holding.load()) &&
+                            fetch::replaceable(*u.pool)) {
                             a.cut = true;
                             sending = false;
                             break;
@@ -1023,7 +1040,7 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
                     }
                 }
                 if (token.stop_requested() || (in_flight == 0 && !sending) ||
-                    (stepped_aside && bytes_in_flight > fetch::hand_over_max))
+                    (stepped_aside && bytes_in_flight > fetch::hand_over_max && fetch::replaceable(*u.pool)))
                     break;
                 if (new_limit) continue;
                 if (in_flight > 0) c.pump();
@@ -1064,6 +1081,18 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
             decltype(uncarry)& f;
             ~Uncarry() { f(); }
         } uncarry_at_end{uncarry};
+        // Whether it still counts among `alive`, as a download's stream does.
+        bool counted = true;
+        struct Uncount {
+            bool& counted;
+            std::mutex& m;
+            std::size_t& alive;
+            ~Uncount() {
+                if (!counted) return;
+                std::scoped_lock lock(m);
+                --alive;
+            }
+        } uncount_at_end{.counted = counted, .m = m, .alive = alive};
         // Turned away (or "not now"): the stream waits a second before it asks again, as a
         // download's does.
         Clock::time_point rest_until{};
@@ -1104,6 +1133,10 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
                 std::optional<Clock::time_point> retry_at;
                 auto pick = token.stop_requested() ? std::nullopt : next_range(retry_at);
                 if (!pick) {
+                    if (!retry_at) {
+                        counted = false;
+                        --alive;
+                    }
                     lock.unlock();
                     uncarry();
                     connections.release(u.server, u.id);
@@ -1165,8 +1198,24 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
             }
             if (a.got > 0) tries[i] = 0;
             if (a.yielded || a.gave_way || a.cut) continue;
+            if (a.login_refused) {
+                // As a download's: an extra stream ends, the last one waits for a connection to come
+                // free while the program has any there.
+                if (alive > 1) {
+                    counted = false;
+                    --alive;
+                    return;
+                }
+                if (fetch::goes_on(*u.pool, reached)) {
+                    rest_until = Clock::now() + fetch::refused_login_rest;
+                    continue;
+                }
+            }
             if (a.failure == budget::Failure::fatal) {
-                if (out.error.empty()) out.error = a.error;
+                if (out.error.empty()) {
+                    out.error = a.error;
+                    out.login_refused = a.login_refused;
+                }
                 inner.request_stop();
                 return;
             }
@@ -1224,6 +1273,7 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
     if (!u.joined && stream_count > 0) {
         connections.wants(u.server, u.id, fetch::streams_wanted(state.size - state.bytes_done()));
     }
+    alive = stream_count; // before any starts
     std::atomic<std::size_t> running{stream_count};
     std::vector<std::jthread> streams;
     streams.reserve(stream_count);
@@ -1293,11 +1343,10 @@ Sent send_all(const Job& job, Record& rec, const std::function<void(const fetch:
 
 Result run(const Upload& u, fetch::Connections& connections, const std::function<void(const fetch::Progress&)>& on_progress,
            std::stop_token stop) {
-    auto failed = [](std::string why, std::string note = {}, bool connection = false) {
+    auto failed = [](std::string why, std::string note = {}) {
         Result r;
         r.error = std::move(why);
         r.note = std::move(note);
-        r.connection = connection;
         return r;
     };
     if (!u.pool) return failed("no connection to the server was set up for this upload");
@@ -1312,6 +1361,14 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
     const std::string raw_name = rclone_enc::raw_path(name);
     const std::string raw_target = rclone_enc::raw_path(u.remote_path);
     auto weight = [&] { return u.weight != nullptr ? u.weight->load() : 2; };
+    fetch::Reached own_reached;
+    fetch::Reached& reached = u.reached != nullptr ? *u.reached : own_reached;
+    // A step on a connection failed: `r` says so.
+    auto by = [](Result r, const Trouble& t) {
+        r.connection = t.connection;
+        r.login_refused = t.login_refused;
+        return r;
+    };
     // The upload's place in its server's pool, from its first look on.
     transfer::Seat seat(connections, u.server, u.id, u.joined, weight());
 
@@ -1357,7 +1414,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
             std::optional<sftp::Attrs> temp;
         };
         if (u.on_command) u.on_command({"sftp", "stat", u.remote_path});
-        auto start = on_connection<Start>(u, connections, stop, true, [&](sftp::Client& c) -> std::expected<Start, Trouble> {
+        auto start = on_connection<Start>(u, connections, reached, stop, true, [&](sftp::Client& c) -> std::expected<Start, Trouble> {
             Start s;
             s.caps = caps_of(c);
             auto there = look_at(c, raw_target);
@@ -1372,7 +1429,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
             return s;
         });
         if (stop.stop_requested()) return stopped();
-        if (!start) return failed(start.error().why, note, start.error().connection);
+        if (!start) return by(failed(start.error().why, note), start.error());
         const Caps caps = start->caps;
 
         // A file there: the choice decides, before anything is sent.
@@ -1419,7 +1476,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
             // `creating`: the temp an OPEN was last sent for; a link that broke before its answer
             // leaves it made, which the step, tried again on another login, finds (empty) and keeps.
             std::string creating;
-            auto made = on_connection<bool>(u, connections, stop, true, [&](sftp::Client& c) -> std::expected<bool, Trouble> {
+            auto made = on_connection<bool>(u, connections, reached, stop, true, [&](sftp::Client& c) -> std::expected<bool, Trouble> {
                 if (!creating.empty()) {
                     if (auto a = sftp::lstat(c, creating); a && a->is_file() && a->size.value_or(1) == 0) return true;
                     creating.clear();
@@ -1463,7 +1520,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
                 if (made && !recorded) r.temp = joined(dir, rec.temp);
                 return r;
             }
-            if (!made) return failed(made.error().why, note, made.error().connection);
+            if (!made) return by(failed(made.error().why, note), made.error());
         }
         const Job job{.u = u,
                       .connections = connections,
@@ -1476,7 +1533,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
                       .record_file = record_file};
         // What a stopped or failed upload leaves on the server for the caller, without a record.
         const std::string left = recorded ? std::string() : job.temp;
-        auto ended = [&](Outcome outcome, std::string error, bool connection = false) {
+        auto ended = [&](Outcome outcome, std::string error) {
             Result r;
             r.outcome = outcome;
             r.error = std::move(error);
@@ -1484,11 +1541,10 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
             r.size = file.size();
             r.mtime_ns = file.mtime_ns();
             r.temp = left;
-            r.connection = connection;
             return r;
         };
 
-        const Sent sent = send_all(job, rec, on_progress, stop, tried_again);
+        const Sent sent = send_all(job, rec, on_progress, stop, tried_again, reached);
         if (stop.stop_requested()) return ended(Outcome::stopped, {});
         // Started over once when the local file changed, or the server lost the temp or its bytes.
         bool changed = sent.changed;
@@ -1496,7 +1552,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
         if (!sent.changed && !sent.gone && sent.error.empty() && rec.state.complete()) {
             // Complete: the server's copy as long as the file, which hasn't changed meanwhile.
             if (u.on_command) u.on_command({"sftp", "stat", job.temp});
-            auto size = on_connection<std::uint64_t>(u, connections, stop, true, [&](sftp::Client& c) -> std::expected<std::uint64_t, Trouble> {
+            auto size = on_connection<std::uint64_t>(u, connections, reached, stop, true, [&](sftp::Client& c) -> std::expected<std::uint64_t, Trouble> {
                 auto a = sftp::stat(c, job.raw_temp);
                 if (!a) {
                     if (a.error().code == sftp::Code::no_such_file) return std::numeric_limits<std::uint64_t>::max();
@@ -1505,7 +1561,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
                 return a->size.value_or(0);
             });
             if (stop.stop_requested()) return ended(Outcome::stopped, {});
-            if (!size) return ended(Outcome::failed, size.error().why, size.error().connection);
+            if (!size) return by(ended(Outcome::failed, size.error().why), size.error());
             changed = file.changed();
             wrong_size = *size != file.size();
         }
@@ -1514,7 +1570,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
                                     : changed ? std::format("{} changed while uploading", util::path_to_utf8(u.local))
                                               : "the server's copy came out the wrong size";
             // The temp goes (ours, by its token), and the record: nothing of them is any use.
-            auto removed = on_connection<bool>(u, connections, stop, true, [&](sftp::Client& c) -> std::expected<bool, Trouble> {
+            auto removed = on_connection<bool>(u, connections, reached, stop, true, [&](sftp::Client& c) -> std::expected<bool, Trouble> {
                 if (auto r = sftp::remove(c, job.raw_temp); !r && r.error().code != sftp::Code::no_such_file) {
                     return trouble(budget::Failure::other, sftp::describe(r.error()));
                 }
@@ -1535,7 +1591,10 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
             file = std::move(*reopened);
             continue;
         }
-        if (!sent.error.empty()) return ended(Outcome::failed, sent.error, sent.connection);
+        if (!sent.error.empty()) {
+            return by(ended(Outcome::failed, sent.error),
+                      Trouble{.why = sent.error, .connection = sent.connection, .login_refused = sent.login_refused});
+        }
         if (!rec.state.complete()) return ended(Outcome::failed, "the upload ended incomplete");
 
         // In place: the file's time first, then its name by the rules (UPLOADS.md 5.3), the name
@@ -1552,7 +1611,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
         std::string renaming;
         // The server refused to set the time (some gateways do): the file goes in place all the same.
         std::string time_kept;
-        auto placed = on_connection<Placed>(u, connections, stop, true, [&](sftp::Client& c) -> std::expected<Placed, Trouble> {
+        auto placed = on_connection<Placed>(u, connections, reached, stop, true, [&](sftp::Client& c) -> std::expected<Placed, Trouble> {
             const sftp::Attrs times{.size = {}, .permissions = {}, .mtime = mtime, .uid = {}, .gid = {}, .atime = {}};
             if (auto timed = sftp::setstat(c, job.raw_temp, times); !timed) {
                 switch (timed.error().code) {
@@ -1587,7 +1646,7 @@ Result run(const Upload& u, fetch::Connections& connections, const std::function
             return Placed{.outcome = p->outcome, .placed = p->placed, .clash = p->clash, .note = p->note};
         });
         if (stop.stop_requested() && !placed) return ended(Outcome::stopped, {});
-        if (!placed) return ended(Outcome::failed, placed.error().why, placed.error().connection);
+        if (!placed) return by(ended(Outcome::failed, placed.error().why), placed.error());
         result.outcome = placed->outcome;
         result.placed = placed->placed;
         result.clash = placed->clash;

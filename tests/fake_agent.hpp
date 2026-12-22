@@ -146,6 +146,8 @@ public:
     [[nodiscard]] const std::string& pipe() const { return pipe_; }
     [[nodiscard]] int lists() const { return lists_.load(); }
     [[nodiscard]] int signatures() const { return signatures_.load(); }
+    // How often it was connected to.
+    [[nodiscard]] int clients() const { return clients_.load(); }
 
 private:
     [[nodiscard]] HANDLE make_instance() const {
@@ -243,6 +245,7 @@ private:
                 CloseHandle(pipe);
                 return; // stopped
             }
+            ++clients_;
             // The next one listens before this one closes: the name never goes away between two
             // clients (a client finding none would take the agent for not running).
             listening_ = make_instance();
@@ -269,6 +272,7 @@ private:
     HANDLE listening_ = INVALID_HANDLE_VALUE;
     std::atomic<int> lists_{0};
     std::atomic<int> signatures_{0};
+    std::atomic<int> clients_{0};
     std::thread thread_;
 };
 

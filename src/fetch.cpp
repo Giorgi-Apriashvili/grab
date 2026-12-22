@@ -461,6 +461,30 @@ bool refused_too_long(const ssh::Pool& pool, std::optional<std::chrono::steady_c
     return now - *since >= refused_give_up;
 }
 
+void Reached::begin() {
+    std::scoped_lock lock(mutex_);
+    ++asking_;
+}
+
+void Reached::end(bool got) {
+    {
+        std::scoped_lock lock(mutex_);
+        --asking_;
+        had_ = had_ || got;
+    }
+    changed_.notify_all();
+}
+
+bool Reached::had() {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock, [this] { return had_ || asking_ == 0; });
+    return had_;
+}
+
+bool goes_on(const ssh::Pool& pool, Reached& reached) { return pool.logged_in() > 0 && reached.had(); }
+
+bool replaceable(const ssh::Pool& pool) { return !pool.remembered(); }
+
 std::uint64_t Connections::refusals(const std::string& server) {
     std::lock_guard lock(mutex_);
     const auto it = refusals_.find(server);
@@ -643,6 +667,7 @@ struct Look {
     std::optional<RemoteStat> stat;
     budget::Failure failure = budget::Failure::other;
     std::string error;
+    std::optional<ssh::Refused> login_refused = {};
 };
 
 // "2023-05-06T11:18:12Z": SFTP gives whole seconds since 1970, in UTC.
@@ -653,13 +678,17 @@ std::string utc_rfc3339(std::uint32_t seconds) {
 // The server's file by one SFTP STAT. A STAT is safe to repeat: a reused connection the server
 // closed while it sat idle is dropped and the next one tried, once; a new login's failure, or a
 // server that refuses SFTP, is the answer.
-Look look_sftp(const Download& d, const std::stop_token& stop) {
+Look look_sftp(const Download& d, Reached& reached, const std::stop_token& stop) {
     if (d.on_command) d.on_command({"sftp", "stat", d.source.path});
     Look look;
     for (bool retried = false;;) {
         std::optional<ssh::Pool::Lease> lease;
         try {
-            lease = d.pool->acquire(stop);
+            {
+                Reached::Ask ask(reached);
+                lease = d.pool->acquire(stop);
+                if (lease) ask.got();
+            }
             if (!lease) return look; // stopped
             auto a = sftp::stat((*lease)->sftp(), rclone_enc::raw_path(d.source.path));
             if (!a) {
@@ -671,6 +700,7 @@ Look look_sftp(const Download& d, const std::stop_token& stop) {
         } catch (const ssh::Error& e) {
             look.failure = e.kind;
             look.error = e.what();
+            look.login_refused = ssh::refused_login(e);
         } catch (const sftp::Unavailable& e) {
             // The server refuses SFTP: the same on every login.
             if (lease) lease->broken();
@@ -707,6 +737,8 @@ Result run(const Download& d, Connections& connections, const std::function<void
     // Past what Windows takes here, the partial download's record could never be written (G19).
     if (auto why = util::too_long(d.target, std::string_view(".2.grabpart.json").size())) return failed(std::move(*why));
     auto weight = [&] { return d.weight != nullptr ? d.weight->load() : 2; };
+    Reached own_reached;
+    Reached& reached = d.reached != nullptr ? *d.reached : own_reached;
     // The download's place in its server's pool, from the size check on.
     transfer::Seat seat(connections, d.server, d.id, d.joined, weight());
 
@@ -715,13 +747,14 @@ Result run(const Download& d, Connections& connections, const std::function<void
     // A connection that failed otherwise (the network, a timeout, a proxy) is tried again as a
     // range is, d.retries times with the growing waits (SETTINGS.md 3.4); a login, a host key, the
     // file or SFTP refused for good never is. Not staggered: the server's ssh::Pool paces its own
-    // logins, and reports what it was turned away (Connections::refused).
+    // logins, and reports what it was turned away (Connections::refused). A folder's file whose
+    // folder had a connection waits for one of those there are when the login is refused (goes_on).
     std::optional<RemoteStat> remote;
     std::optional<Clock::time_point> refused_from; // refused_too_long's
     int failed_looks = 0; // connections that failed in a row
     for (int attempt = 0;; ++attempt) {
         if (!connections.acquire(d.server, d.id, stop, false)) return Result{Outcome::stopped, {}, {}};
-        Look look = look_sftp(d, stop);
+        Look look = look_sftp(d, reached, stop);
         const bool refused = !look.stat && !stop.stop_requested() && look.failure == budget::Failure::refused;
         connections.release(d.server, d.id);
         if (stop.stop_requested()) return Result{Outcome::stopped, {}, {}};
@@ -729,9 +762,14 @@ Result run(const Download& d, Connections& connections, const std::function<void
             remote = std::move(look.stat);
             break;
         }
-        if (look.failure == budget::Failure::fatal) return failed(look.error);
         auto pause = std::min(std::chrono::seconds(1 << std::min(attempt, 4)), std::chrono::seconds(15));
-        if (refused) {
+        if (look.login_refused && goes_on(*d.pool, reached)) {
+            pause = refused_login_rest;
+        } else if (look.failure == budget::Failure::fatal) {
+            Result no = failed(look.error);
+            no.login_refused = std::move(look.login_refused);
+            return no;
+        } else if (refused) {
             if (refused_too_long(*d.pool, refused_from)) return lost(look.error);
         } else {
             if (++failed_looks > d.retries) return lost(look.error);
@@ -826,6 +864,8 @@ Result run(const Download& d, Connections& connections, const std::function<void
     Clock::time_point hold_until{};
     std::string error;
     bool error_connection = false; // `error` is the connection's (Result::connection)
+    std::optional<ssh::Refused> login_refused; // `error` is a refused login's (Result::login_refused)
+    std::size_t alive = 0; // streams that still take ranges
     std::stop_source inner; // ends all streams: a stop from outside, or a fatal error
     std::stop_callback forward(stop, [&] { inner.request_stop(); });
     const std::stop_token token = inner.get_token();
@@ -882,6 +922,7 @@ Result run(const Download& d, Connections& connections, const std::function<void
         std::optional<budget::Failure> failure; // it ended in an error: refused, fatal or other
         std::string error;
         bool connection = false; // the error was its connection's: a login that didn't get through, a link that broke
+        std::optional<ssh::Refused> login_refused = {}; // the server refused the login
     };
     // Bytes of range `i` that arrived, written where they belong. False: stop, as the range is
     // done (a split may have shortened it meanwhile) or the write failed (`a.write_failed`).
@@ -949,6 +990,7 @@ Result run(const Download& d, Connections& connections, const std::function<void
             a.failure = e.kind;
             a.error = e.what();
             a.connection = e.kind != budget::Failure::fatal;
+            a.login_refused = ssh::refused_login(e);
             return;
         }
         if (!lease) return; // stopped
@@ -975,7 +1017,7 @@ Result run(const Download& d, Connections& connections, const std::function<void
             // (still written) and the connection goes back to the pool for whoever took the seat;
             // with more, the connection is closed rather than drained, as the one waiting for it
             // (its permission just handed over) would wait for that too, the pool being at the
-            // server's budget.
+            // server's budget. Not while a login is refused: a connection dropped then is none.
             bool stepped_aside = false;
             auto hand_over = [&](std::string_view data) {
                 if (!writing) return;
@@ -1035,7 +1077,7 @@ Result run(const Download& d, Connections& connections, const std::function<void
                         place.drop(); // asked for at the old rate
                         const bool tighter = now.rate > 0 && (seen.rate == 0 || now.rate < seen.rate);
                         seen = now;
-                        if (tighter && bytes_in_flight > limited_keep(seen.rate, holding.load())) {
+                        if (tighter && bytes_in_flight > limited_keep(seen.rate, holding.load()) && replaceable(*d.pool)) {
                             a.cut = true;
                             asking = false;
                             break;
@@ -1092,7 +1134,9 @@ Result run(const Download& d, Connections& connections, const std::function<void
                         c.flush(); // on its way at once, right after its tokens
                     }
                 }
-                if (token.stop_requested() || (in_flight == 0 && !asking) || (stepped_aside && bytes_in_flight > hand_over_max)) break;
+                if (token.stop_requested() || (in_flight == 0 && !asking) ||
+                    (stepped_aside && bytes_in_flight > hand_over_max && replaceable(*d.pool)))
+                    break;
                 if (in_flight > 0) c.pump();
                 // else: waiting for its tokens ended with a new rate, looked at on the next pass
             }
@@ -1134,6 +1178,20 @@ Result run(const Download& d, Connections& connections, const std::function<void
             decltype(uncarry)& f;
             ~Uncarry() { f(); }
         } uncarry_at_end{uncarry};
+        // Whether it still counts among `alive`: until it finds nothing left for it, or leaves its
+        // range to the others (below), under the lock that decides it, so no range is left to a
+        // stream that has just gone.
+        bool counted = true;
+        struct Uncount {
+            bool& counted;
+            std::mutex& m;
+            std::size_t& alive;
+            ~Uncount() {
+                if (!counted) return;
+                std::scoped_lock lock(m);
+                --alive;
+            }
+        } uncount_at_end{.counted = counted, .m = m, .alive = alive};
         // Turned away (or told "not now" by the pool, which holds its logins back meanwhile): the
         // stream waits a second before it asks again, whatever range it would take next; the other
         // streams' data goes on.
@@ -1179,6 +1237,10 @@ Result run(const Download& d, Connections& connections, const std::function<void
                 std::optional<Clock::time_point> retry_at;
                 auto pick = token.stop_requested() ? std::nullopt : next_range(retry_at);
                 if (!pick) {
+                    if (!retry_at) {
+                        counted = false;
+                        --alive;
+                    }
                     lock.unlock();
                     uncarry();
                     connections.release(d.server, d.id);
@@ -1241,9 +1303,24 @@ Result run(const Download& d, Connections& connections, const std::function<void
             if (a.got > 0) tries[i] = 0; // it made progress: only repeated failures in a row count
             // Not a failure; the range goes on from its bytes (after a cut, over a new login).
             if (a.yielded || a.gave_way || a.cut) continue;
+            if (a.login_refused) {
+                // The server refuses the login now: this extra stream ends, its range left to the
+                // others, which go on over the connections they have. The last one waits for a
+                // connection to come free while the program has any there (goes_on).
+                if (alive > 1) {
+                    counted = false;
+                    --alive;
+                    return;
+                }
+                if (goes_on(*d.pool, reached)) {
+                    rest_until = Clock::now() + refused_login_rest;
+                    continue;
+                }
+            }
             if (a.failure == budget::Failure::fatal) {
                 error = a.error;
                 error_connection = false;
+                login_refused = a.login_refused;
                 inner.request_stop();
                 return;
             }
@@ -1287,6 +1364,7 @@ Result run(const Download& d, Connections& connections, const std::function<void
     // What more it could use, for full use (LIMITS.md 3.4); a folder's files share the folder's
     // place, whose workers waiting say it.
     if (!d.joined && stream_count > 0) connections.wants(d.server, d.id, streams_wanted(state.size - state.bytes_done()));
+    alive = stream_count; // before any starts
     std::atomic<std::size_t> running{stream_count};
     std::vector<std::jthread> streams;
     streams.reserve(stream_count);
@@ -1364,7 +1442,8 @@ Result run(const Download& d, Connections& connections, const std::function<void
                       .present = false,
                       .size = 0,
                       .modtime = {},
-                      .connection = error_connection};
+                      .connection = error_connection,
+                      .login_refused = login_refused};
     }
     if (!state.complete()) return Result{Outcome::failed, "the download ended incomplete", result.note};
 

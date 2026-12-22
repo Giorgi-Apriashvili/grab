@@ -9,6 +9,7 @@
 #include "cli_dest.hpp"
 #include "engine.hpp"
 #include "existing.hpp"
+#include "power.hpp"
 #include "ssh_pool.hpp"
 
 #include <cstddef>
@@ -55,7 +56,7 @@ struct DownloadTally {
     std::vector<std::string> failed; // remote paths
     bool stopped = false;            // Ctrl+C
     bool quit = false;               // [q]uit at a question
-    std::size_t not_started = 0;     // picks left when it stopped or quit
+    std::size_t not_started = 0;     // picks left when it stopped or quit, or the server refused the login
     // The exit code: 0, else by precedence 130 (Ctrl+C), the first download failure's.
     int code = 0;
     bool reached = false;            // it got to the picks' downloads (-n: it said what they would be)
@@ -68,11 +69,14 @@ struct DownloadTally {
 // `into` (one per path: DEST's, its save-to rule's, or the one asked for; cli_dest.hpp). `sizes`
 // and `modified` (Unix seconds) are the hits', for the checks before fetching and --dry-run.
 // `pools`: the command's grab's own SSH connections (engine = grab), its search's among them, so
-// the download uses the connection the search logged in with.
+// the download uses the connection the search logged in with. A pick whose login the server refuses
+// ends the run, the others not tried (ADD-SERVER.md 5.9). `busy_name`: Local\grab-busy's (the tests use
+// one of their own).
 [[nodiscard]] DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts,
                                                const std::vector<std::string>& paths,
                                                const std::unordered_map<std::string, std::uint64_t>& sizes,
                                                const std::unordered_map<std::string, std::int64_t>& modified,
-                                               const std::vector<PickDest>& into, ssh::Pools& pools);
+                                               const std::vector<PickDest>& into, ssh::Pools& pools,
+                                               const std::wstring& busy_name = std::wstring(power::busy_mark_name));
 
 } // namespace grab

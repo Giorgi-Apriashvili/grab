@@ -495,7 +495,10 @@ int run(const Options& opts, cli_then::RunEnd& ended) {
         if (!tally.failed.empty()) summary += std::format("; failed: {}", util::join(tally.failed, ", "));
         if (tally.stopped) summary += "; stopped after Ctrl+C";
         if (tally.quit) summary += "; quit at the question";
-        if (tally.not_started > 0) summary += std::format(", {} not started", tally.not_started);
+        // After why the run stopped, or the failed names (a refused login ends it too).
+        if (tally.not_started > 0) {
+            summary += std::format("{} {} not started", tally.stopped || tally.quit ? "," : ";", tally.not_started);
+        }
         std::println(stderr, "{}", summary);
     }
     return tally.code;

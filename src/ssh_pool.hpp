@@ -181,10 +181,13 @@ public:
     struct Options {
         int limit = 4;
         int logins_at_once = 4;
-        // Until one of its logins has worked, one logs in at a time (ADD-SERVER.md 5.9): a wrong
-        // password costs one failed login, not one per caller. The program's pools do
-        // (Pools::download_options); without it the first logins go at once, as later ones.
+        // One logs in at a time unless one of its logins worked in the last `login_proof`
+        // (ADD-SERVER.md 5.9): a wrong password, or one changed on the server while the window has
+        // been open for hours, costs one failed login, not one per caller. A login refused (what the
+        // pool remembers, Remembered) ends that proof at once, older connections open or not. The
+        // program's pools do (Pools::download_options); without it logins go at once, always.
         bool one_until_worked = false;
+        std::chrono::milliseconds login_proof{60'000};
         std::chrono::milliseconds idle_close{60'000};
         // The most recently used idle connection stays this long instead, when that is longer: a
         // Browse click a minute later needs no new login.
@@ -202,8 +205,8 @@ public:
         // How long acquire_remembered keeps a login failure that may pass by itself (no answer in
         // time, the server turned it away after the retries).
         std::chrono::milliseconds login_failure_holds{30'000};
-        // The rule's clock (its candidate's minute, the pause, one at a time's 10 minutes); empty:
-        // Clock::now. Tests pass their own.
+        // The rule's clock (its candidate's minute, the pause, one at a time's 10 minutes), and
+        // login_proof's; empty: Clock::now. Tests pass their own.
         std::function<Clock::time_point()> clock;
         // Called as a login starts, outside the lock, before its first try (a test seam: a login
         // held there has passed acquire's look at the limit); empty: none.
@@ -255,13 +258,14 @@ public:
     };
 
     // A login the pool remembers for every caller (ADD-SERVER.md 5.9): one the server refused (the
-    // password, a key, the agent's keys, too many tries: what it may count toward a ban) or a changed
-    // host key (ssh::held), and when that was, for the words that say so. While it is kept no login is
-    // made: every acquire throws it at once (Error::remembered), an idle connection is still handed
-    // out. A Test that logs in (acquire_new's `past_refusal`), Trust or a save ends it
-    // (forget_login_failure), as does any login of the pool that works; another login is another
-    // pool (Pools::get), which starts without one. A failure on this PC (the agent, a key file, a
-    // passphrase) is never kept: the next acquire logs in.
+    // password, a key, the agent's keys, too many tries: what it may count toward a ban; or no way in
+    // that grab has), a changed host key or one grab can't check (ssh::held), and when that was, for
+    // the words that say so. While it is kept no login is made: every acquire throws it at once
+    // (Error::remembered), an idle connection is still handed out. A Test that logs in (acquire_new's
+    // `past_refusal`), a click that asks for one more (try_again), Trust or a save
+    // (forget_login_failure) ends it, as does any login of the pool that works; another login is
+    // another pool (Pools::get), which starts without one. A failure on this PC (the agent, a key
+    // file, a passphrase) is never kept: the next acquire logs in.
     struct Remembered {
         Error error;
         std::chrono::system_clock::time_point at;
@@ -272,7 +276,8 @@ public:
     // logins at once, else waiting for one to come back. nullopt once `stop` is requested. Throws
     // Error: a fatal one at once, a refusal after the retries (`retry_refused`, else the pool's),
     // the login remembered as refused (Remembered) without one. With Options::one_until_worked, one
-    // login at a time until one of the pool's has worked.
+    // login at a time unless one of the pool's worked in the last minute; the callers that waited
+    // behind one that failed take its outcome.
     // A refusal through a proxy (Error::proxied) is one only beside a working connection: another
     // of the pool's open (in use or idle), or another login under way that works (it waits for
     // those); with none it is its proxied kind at once (PROXIES.md 3.4).
@@ -312,6 +317,13 @@ public:
                                                           Retry retry_refused = std::nullopt, int logins_at_once = 0);
     // Every acquire logs in again: a Test that worked, Trust, a server saved.
     void forget_login_failure();
+    // A click that asks for one more login (a Retry in the queue, Browse's refresh): the refusal
+    // remembered goes, and the next login, made alone, decides for every caller the click covers
+    // (20 rows, F5's listing and its account check). One under way already decides for them too: its
+    // refusal is still kept, where after forget_login_failure it isn't. A hash check that failed by
+    // a refused login goes too: Verify asks again. Once per click; no automatic
+    // path calls it.
+    void try_again();
     // The pool's hook (any thread); empty: none.
     void on_refusal(OnRefusal hook);
     // The pool's other hook, set before its first login (Pools::get); empty: none.
@@ -446,16 +458,21 @@ private:
         if (logged_in_locked() >= options_.limit) ++usage_.full;
     }
     [[nodiscard]] Clock::time_point now() const { return options_.clock ? options_.clock() : Clock::now(); }
-    // A caller's logins at once now: 1 until one of the pool's logins has worked (one_until_worked),
-    // and while the rule has the pool log in one at a time. Under the lock.
+    // Nothing says the login works: with one_until_worked, none of the pool's worked in the last
+    // login_proof, or one was refused since. Logins go one at a time then. Under the lock.
+    [[nodiscard]] bool unproven() const {
+        return options_.one_until_worked && !(worked_at_ && now() - *worked_at_ < options_.login_proof);
+    }
+    // A caller's logins at once now: 1 while the login is unproven, and while the rule has the pool
+    // log in one at a time. Under the lock.
     [[nodiscard]] int at_once(int caller) const {
-        return (options_.one_until_worked && logins_worked_ == 0) || rule_.one_at_a_time(now()) ? 1 : caller;
+        return unproven() || rule_.one_at_a_time(now()) ? 1 : caller;
     }
     // The login remembered as refused, to throw (Remembered).
     [[nodiscard]] static Error remembered_error(const Remembered& kept);
-    // The cold pool's failed login a caller waited behind (`waited`: cold_failures_ when it began
-    // waiting), while none of the pool's has worked: it takes that outcome. Under the lock.
-    [[nodiscard]] const Error* cold_failed(std::optional<std::uint64_t> waited) const;
+    // The failed lone login a caller waited behind (`waited`: lone_failures_ when it began waiting),
+    // while none of the pool's has worked since: it takes that outcome. Under the lock.
+    [[nodiscard]] const Error* lone_failed(std::optional<std::uint64_t> waited) const;
     // Why a caller that needs a new login is told "not now", if it is (acquire): the pool holds its
     // logins back after a refusal while connections are open, or its limit dropped below what is
     // open since the caller started waiting (`drops`: drops_ then, or what drops() said before it
@@ -495,6 +512,10 @@ private:
     int leased_ = 0;
     int logging_in_ = 0;
     int logins_worked_ = 0; // logins that worked, ever: beside_working's sign that one did
+    // When the last login worked, unless one was refused since (unproven); a login under way since
+    // before a refusal (refusals_met_ then) proves nothing when it works after it.
+    std::optional<Clock::time_point> worked_at_;
+    std::uint64_t refusals_met_ = 0;
     int deciding_ = 0;      // logins turned away through a proxy waiting in beside_working
     int hashing_ = 0; // hash turns out
     // What refusals taught (LIMITS.md 3.3), the connects under way and started (Try), the limit's
@@ -519,11 +540,11 @@ private:
     std::optional<Remembered> refused_;
     std::uint64_t refusals_kept_ = 0;
     std::uint64_t forgets_ = 0;
-    // A cold pool's failed login that isn't held (one_until_worked): the callers that waited behind
-    // it take it instead of each dialing in turn (a server that doesn't answer, a failure on this PC);
+    // A login made alone (unproven) that failed and isn't held: the callers that waited behind it
+    // take it instead of each dialing in turn (a server that doesn't answer, a failure on this PC);
     // how many there were. Callers that come after it log in.
-    std::optional<Error> cold_failure_;
-    std::uint64_t cold_failures_ = 0;
+    std::optional<Error> lone_failure_;
+    std::uint64_t lone_failures_ = 0;
     int waiting_ = 0; // waiting()
     // acquire_remembered's: the login that failed, whether one of its logins worked since, and
     // whether one is logging in while none has.
@@ -554,7 +575,7 @@ public:
     // rule learns the server's limit; idle connections close after 15 s, as rclone's own folder
     // copies and listings still open theirs beside them (phase 2), but the most recently used one
     // stays for 60 s, so a Browse click or a search a minute later doesn't pay a login (phase 4).
-    // Until a login works, one at a time (ADD-SERVER.md 5.9).
+    // Logins go one at a time unless one worked in the last minute (ADD-SERVER.md 5.9).
     [[nodiscard]] static Pool::Options download_options(int limit);
 
     // A login turned away at the pool of `server` (Pool::OnRefusal).
@@ -602,6 +623,12 @@ public:
     // one previews and Play keep (Pool::acquire_remembered): after a Test that logged in, Trust, or
     // the server saved.
     void forget_login_failure(const std::string& server);
+    // A click that asks for one more login to the server (Pool::try_again): its pool's remembered
+    // refusal goes, and its jump host's kept one (jump::forget_failure).
+    void try_again(const std::string& server);
+    // The refused login remembered for the server's pool now: its own (Pool::remembered), else its
+    // jump host's (jump::kept_failure); nullopt: none.
+    [[nodiscard]] std::optional<Refused> refused(const std::string& server);
     // A server removed (or changed to another address): its pool's idle connections close, its
     // find and hash answers and a failed login go, and it leaves the program's pools, so that a
     // server added under the name later gets a pool of its own. Downloads still on it keep it

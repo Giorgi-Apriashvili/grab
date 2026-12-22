@@ -94,6 +94,13 @@ struct Scratch {
     }
     Scratch(const Scratch&) = delete;
     Scratch& operator=(const Scratch&) = delete;
+    // A login by a key file that is there, as a section has it: a login way that can work on this
+    // PC, without which nothing is dialled at all (ADD-SERVER.md 5.9).
+    [[nodiscard]] std::string key_login() const {
+        const auto file = dir / "id";
+        REQUIRE(util::write_file_atomic(file, "not a key: never read as far as a login\n"));
+        return "auth = key\nkey_file = " + util::path_to_utf8(file) + "\n";
+    }
     void clean() const {
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
@@ -1435,9 +1442,9 @@ TEST_CASE("server ops: Test is grab's login only, whatever `engine` says; a guar
     // this PC hasn't got; the old `rclone =` names a program that isn't there and isn't asked.
     Scratch s;
     s.write("grab.conf", "[grab]\nrclone = " + util::path_to_utf8(s.dir / "no-rclone.exe") +
-                             "\n\n[g]\nhost = 127.0.0.1\nport = 1\nuser = me\nauth = agent\nengine = grab\n"
+                             "\n\n[g]\nhost = 127.0.0.1\nport = 1\nuser = me\n" + s.key_login() + "engine = grab\n"
                              "bind = 192.0.2.1\n"
-                             "\n[r]\nhost = 127.0.0.1\nport = 1\nuser = me\nauth = agent\nengine = rclone\nfind = rclone\n"
+                             "\n[r]\nhost = 127.0.0.1\nport = 1\nuser = me\n" + s.key_login() + "engine = rclone\nfind = rclone\n"
                              "bind = 192.0.2.1\ncommon_flags = --bind 10.0.0.9\n"
                              "\n[b]\nhost = 127.0.0.1\nport = 1\nuser = me\nauth = agent\n"
                              "ssh_options = -o BindAddress=192.0.2.1\n"
@@ -1851,9 +1858,9 @@ TEST_CASE("proxies: every way grab reaches a server dials its proxy: Test, Trust
     test::FakeProxy kept(open_script); // decision 4: a proxy kept from rclone, no login
     Scratch s;
     s.write("grab.conf", std::format("[grab]\ndefault_remote = px\n\n[px]\nhost = x.invalid\nport = 23\nuser = u\n"
-                                     "auth = agent\nproxy = socks5://alice@127.0.0.1:{}\n"
-                                     "\n[kp]\nhost = k.invalid\nport = 23\nuser = u\nauth = agent\n",
-                                     proxied.port));
+                                     "{1}proxy = socks5://alice@127.0.0.1:{0}\n"
+                                     "\n[kp]\nhost = k.invalid\nport = 23\nuser = u\n{1}",
+                                     proxied.port, s.key_login()));
     Scratch::pins("[x.invalid]:23 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n"
                   "[k.invalid]:23 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n");
     REQUIRE(passwords::save(s.store(), {{"px", {{"proxy_password", bound(proxied.proxy("alice"), "fake-proxy-pw")}}},
@@ -1933,9 +1940,9 @@ TEST_CASE("proxies: a wrong proxy password is fatal and tried once; a dead proxy
     {
         test::FakeProxy proxied(script);
         port = proxied.port;
-        s.write("grab.conf", std::format("[px]\nhost = x.invalid\nport = 23\nuser = u\nauth = agent\n"
+        s.write("grab.conf", std::format("[px]\nhost = x.invalid\nport = 23\nuser = u\n{}"
                                          "proxy = socks5://alice@127.0.0.1:{}\n",
-                                         port));
+                                         s.key_login(), port));
         REQUIRE(passwords::save(s.store(), {{"px", {{"proxy_password", bound(proxied.proxy("alice"), "fake-wrong-pw")}}}}));
         const auto tested = server_ops::test_connection(s.env(), "px");
         REQUIRE(tested.has_value());
@@ -1944,9 +1951,9 @@ TEST_CASE("proxies: a wrong proxy password is fatal and tried once; a dead proxy
         CHECK(proxied.connections() == 1);
     }
     // Nothing listening there any more.
-    s.write("grab.conf", std::format("[px]\nhost = x.invalid\nport = 23\nuser = u\nauth = agent\n"
+    s.write("grab.conf", std::format("[px]\nhost = x.invalid\nport = 23\nuser = u\n{}"
                                      "proxy = socks5://127.0.0.1:{}\n",
-                                     port));
+                                     s.key_login(), port));
     const auto dead = server_ops::test_connection(s.env(), "px");
     REQUIRE(dead.has_value());
     CHECK(dead->grab_error.find("can't reach the proxy 127.0.0.1:") != std::string::npos);

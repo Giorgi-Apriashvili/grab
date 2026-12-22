@@ -115,6 +115,9 @@ struct Tree {
     // Folders below the folder that the walk couldn't read ("a/b: permission denied"): the rest is
     // downloaded and these are said (review G55).
     std::vector<std::string> unreadable;
+    // The login the server refused that ended its last listing or run, or some of its files there
+    // (fetch::Result::login_refused): the folder's row and the command go by it (ADD-SERVER.md 5.9).
+    std::optional<ssh::Refused> login_refused;
     // Bumped wherever a file is queued again, or a file's priority or kind (File::big) changes: the
     // next file's cursors (next_queued) then start over from the first file. A file queued again
     // without it could be passed over, and the folder never end.
@@ -274,7 +277,8 @@ struct Job {
 
 // Lists the folder into the tree, unless it is listed already. A stop returns early with the
 // tree still unlisted. `by_connection`, when given, says whether a failure was only the
-// connections' (ssh::walk's): a later try may get through.
+// connections' (ssh::walk's): a later try may get through; a login the server refused is noted in
+// Tree::login_refused.
 [[nodiscard]] std::expected<void, std::string> list(const Job& job, Tree& tree, std::mutex& m, std::stop_token stop,
                                                     bool* by_connection = nullptr);
 // Marks queued files already complete on disk (fetch::up_to_date) as done; big ones with a

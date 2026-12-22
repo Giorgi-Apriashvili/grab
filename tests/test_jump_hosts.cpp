@@ -17,6 +17,7 @@
 #include "passwords.hpp"
 #include "play_stream.hpp"
 #include "proxy.hpp"
+#include "refusal.hpp"
 #include "server_files.hpp"
 #include "server_ops.hpp"
 #include "servers.hpp"
@@ -104,6 +105,13 @@ struct Scratch {
     static void pins(const std::string& text) {
         std::filesystem::create_directories(grab_known_hosts_path().parent_path());
         std::ofstream(grab_known_hosts_path(), std::ios::binary | std::ios::trunc) << text;
+    }
+    // A login by a key file that is there, as a section has it: a login way that can work on this
+    // PC, without which nothing is asked of a jump host at all (ADD-SERVER.md 5.9).
+    [[nodiscard]] std::string key_login() const {
+        const auto file = dir / "id";
+        REQUIRE(util::write_file_atomic(file, "not a key: never read as far as a login\n"));
+        return std::format("auth = key\nkey_file = {}\n", util::path_to_utf8(file));
     }
     [[nodiscard]] std::vector<server_ops::ServerInfo> list() const { return server_ops::list_servers(env()); }
     [[nodiscard]] server_ops::ServerInfo info(const std::string& name) const {
@@ -719,7 +727,7 @@ TEST_CASE("jump hosts: a refused jump-host login kept for its servers is tried a
     host->refuse = "Channel open failure (connect failed)"; // once logged in: Main couldn't reach Box
     const FakeLogins logins(host);
     Scratch s;
-    s.write(std::string(main_conf) + "\n[Box]\nhost = box.invalid\nport = 23\nuser = giorgi\nauth = agent\njump = Main\n");
+    s.write(std::string(main_conf) + "\n[Box]\nhost = box.invalid\nport = 23\nuser = giorgi\n" + s.key_login() + "jump = Main\n");
     Scratch::pins(std::format("jump.invalid {}\n[box.invalid]:23 {}\n", key, key));
     const auto logins_now = [&] {
         int n = 0;
@@ -789,6 +797,67 @@ TEST_CASE("jump hosts: a refused jump-host login kept for its servers is tried a
     }
 }
 
+TEST_CASE("jump hosts: a server's click tries its jump host's refused login once more, and what was refused is said to be the jump host's") {
+    auto host = std::make_shared<test::FakeJumpHost>();
+    host->refuse = "Channel open failure (connect failed)"; // once logged in: Main couldn't reach Box
+    const FakeLogins logins(host);
+    Scratch s;
+    s.write(std::string(main_conf) + "\n[Box]\nhost = box.invalid\nport = 23\nuser = giorgi\n" + s.key_login() + "jump = Main\n");
+    Scratch::pins(std::format("jump.invalid {}\n[box.invalid]:23 {}\n", key, key));
+    const auto logins_now = [&] {
+        int n = 0;
+        host->with([&](test::FakeJumpHost& h) { n = h.logins; });
+        return n;
+    };
+    jump::stop_all();
+    host->with([](test::FakeJumpHost& h) {
+        ssh::Error no(budget::Failure::fatal, "jump.invalid refused the login: it refused the password", std::nullopt,
+                      ssh::LoginStep::login);
+        no.problem = {.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused};
+        h.login_errors = {no};
+    });
+    const auto ctx = engine::load_context(s.conf, std::string("Box"), false);
+    REQUIRE_MESSAGE(ctx.has_value(), ctx.error_or(""));
+    const auto target = engine::ssh_target(*ctx);
+    REQUIRE_MESSAGE(target.has_value(), target.error_or(""));
+    ssh::Pools pools;
+    CHECK_FALSE(pools.refused("Box")); // no pool of it yet
+    const auto pool = pools.get("Box", *target, 4);
+    CHECK_FALSE(pools.refused("Box"));
+    const auto ask = [&]() -> ssh::Error {
+        try {
+            (void)pool->acquire();
+        } catch (const ssh::Error& e) {
+            return e;
+        }
+        return {budget::Failure::other, "connected"};
+    };
+    const int before = logins_now();
+    const auto first = ask();
+    CHECK(std::string(first.what()) == "the jump host Main refused the login (dragon): it refused the password");
+    CHECK_FALSE(first.remembered);
+    // Kept by the jump host, not by the server's pool, and told as the jump host's, with its one time.
+    CHECK_FALSE(pool->remembered());
+    const auto said = pools.refused("Box");
+    REQUIRE(said.has_value());
+    const auto again = ask();
+    CHECK(again.remembered);
+    CHECK(logins_now() == before + 1);
+    if (said) {
+        CHECK(said->from == budget::From::jump_host);
+        CHECK(said->problem.kind == ssh::Kind::password_refused);
+        CHECK(first.refused_at == said->at);
+        CHECK(again.refused_at == said->at);
+        CHECK(refusal::cause(*said) == "jump");
+    }
+    // The click (a Retry, F5): the jump host logs in once more, whatever asks.
+    pools.try_again("Box");
+    CHECK_FALSE(pools.refused("Box"));
+    CHECK(std::string(ask().what()).contains("Main couldn't reach box.invalid:23"));
+    CHECK(logins_now() == before + 2);
+    pools.try_again("Nobody"); // a server without a pool: nothing to do
+}
+
 TEST_CASE("jump hosts: every way grab reaches a server behind a jump host asks the jump host for it, never dials it") {
     // x.invalid exists nowhere: a direct dial would fail looking it up ("can't find the server").
     // The jump host is asked for it by name, and answers "connect failed".
@@ -797,7 +866,7 @@ TEST_CASE("jump hosts: every way grab reaches a server behind a jump host asks t
     const FakeLogins logins(host);
     Scratch s;
     s.write("[grab]\ndefault_remote = bx\n\n[Main]\nhost = jump.invalid\nuser = u\nauth = agent\n\n"
-            "[bx]\nhost = x.invalid\nport = 23\nuser = u\nauth = agent\njump = Main\n");
+            "[bx]\nhost = x.invalid\nport = 23\nuser = u\n" + s.key_login() + "jump = Main\n");
     Scratch::pins(std::format("jump.invalid {}\n[x.invalid]:23 {}\n", key, key));
     std::size_t seen = 0;
     const auto through = [&](std::string_view what, const std::string& error) {

@@ -970,6 +970,7 @@ void Bastion::run() {
             }
             failure = login_failed(jump_, e);
             failure->problem = e.problem; // its stage and kind (ADD-SERVER.md 5.6), for the words
+            if (ssh::held(e.problem)) failure->refused_at = std::chrono::system_clock::now();
             // A refused login is kept: several servers' downloads must not each try it again on a
             // bastion with fail2ban (3.3), until a Test, Trust or save (forget_failure). Never one on
             // this PC (the agent, a key file, a passphrase): the next request logs in (5.9).
@@ -1522,7 +1523,11 @@ std::optional<ssh::Error> kept_for(const ssh::Target& jump) {
     }
     for (const auto& b : all) {
         if (b->jump().target != jump) continue;
-        if (auto kept = b->kept()) return kept;
+        if (auto kept = b->kept()) {
+            kept->remembered = true; // no login is made for whoever gets it
+            kept->from = budget::From::jump_host;
+            return kept;
+        }
     }
     return std::nullopt;
 }
@@ -1687,6 +1692,8 @@ void forget_failure(const ssh::Target& jump) {
     }
     reap();
 }
+
+std::optional<ssh::Error> kept_failure(const ssh::Target& jump) { return kept_for(jump); }
 
 void forget_failures() {
     auto& r = registry();

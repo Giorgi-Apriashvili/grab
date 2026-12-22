@@ -35,6 +35,7 @@
 #include "quote.hpp"
 #include "rclone_encoding.hpp"
 #include "rclone_import.hpp"
+#include "refusal.hpp"
 #include "regional.hpp"
 #include "remote.hpp"
 #include "resources.hpp"
@@ -1096,6 +1097,9 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
     } else if (type == "browse") {
         // live: Refresh or F5; fresh: Settings → Interface lists each folder from the server.
         const Listing listing = bool_of(*msg, "live") ? Listing::live : bool_of(*msg, "fresh") ? Listing::fresh : Listing::newest;
+        // The click asks for one more login where one was refused (ADD-SERVER.md 5.9), here once for
+        // everything F5 asks of the server (this listing and its account check).
+        if (listing == Listing::live) pools_.try_again(msg->string_of("remote").value_or(""));
         run_browse(int_of(*msg, "id"), msg->string_of("remote").value_or(""), msg->string_of("path").value_or(""),
                    bool_of(*msg, "top"), listing, false, bool_of(*msg, "typed"), bool_of(*msg, "pin"));
     } else if (type == "suggest") {
@@ -1105,9 +1109,13 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
         if (remote == "*") {
             // Not one used only as a jump host: nothing is listed there (JUMPHOSTS.md decision 5).
             if (auto cfg = load_grab_config(config_path_)) {
+                // As F5: one more login where one was refused. Every server's first, as two may share a
+                // jump host, whose one login then decides for both.
+                for (const auto* r : cfg->listed()) pools_.try_again(r->name);
                 for (const auto* r : cfg->listed()) start_refresh(r->name, true);
             }
         } else if (!remote.empty()) {
+            pools_.try_again(remote);
             start_refresh(remote, true);
         }
     } else if (type == "cancelSearch") {
@@ -1256,7 +1264,15 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
     } else if (type == "setParallel") {
         set_parallel(int_of(*msg, "value", state_.parallel));
     } else if (type == "retryItem") {
-        retry_item(int_of(*msg, "id"));
+        std::vector<int> ids; // {id}, or {ids}: several rows at once
+        if (const Value* list = msg->find("ids"); list != nullptr && list->kind == Value::Kind::array) {
+            for (const Value& v : list->items) {
+                if (v.kind == Value::Kind::number) ids.push_back(static_cast<int>(v.number));
+            }
+        } else {
+            ids.push_back(int_of(*msg, "id"));
+        }
+        retry_items(ids);
     } else if (type == "stopRetry") {
         stop_auto_retry(int_of(*msg, "id"));
     } else if (type == "setSetting") {
@@ -1996,7 +2012,6 @@ void App::run_search(int id, const std::string& remote, const engine::SearchRequ
             v.set("maxDepth", num(0));
             v.set("roots", Value::make_array());
         }
-        v.set("lists", std::move(lists));
         Value out = Value::make_array();
         for (const auto& [server, h] : hits) {
             Value hit = Value::make_object();
@@ -2012,6 +2027,9 @@ void App::run_search(int id, const std::string& remote, const engine::SearchRequ
         v.set("elapsedMs", num(static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                        std::chrono::steady_clock::now() - t0)
                                                        .count())));
+        std::scoped_lock lock(lists_mutex_);
+        settle_lists(lists);
+        v.set("lists", std::move(lists));
         post(v);
     });
 }
@@ -2034,6 +2052,8 @@ void App::start_refresh(const std::string& server, bool asked) {
     // After a failed one, not again by itself for a while (1, 2, 4... up to 15 minutes): each is
     // a whole walk of the server; Refresh still asks at once (review G196).
     if (!asked && std::chrono::steady_clock::now() < s.retry_after) return;
+    // Nor while the login that ended it is still refused: it would only fail again, without a login.
+    if (!asked && !s.refused.empty() && pools_.refused(server)) return;
     s.refreshing = true;
     // The previous refresh of this server, if any, has finished: replacing it joins it at once.
     const std::size_t before = s.list ? s.list->entries.size() : 0; // the last list's entries
@@ -2081,6 +2101,11 @@ void App::start_refresh(const std::string& server, bool asked) {
         log::write("list", {server, fetched ? std::format("{} entries", fetched->entries.size()) : "failed: " + fetched.error()});
         if (fetched) (void)file_list::save(file_list::path_for(lists_dir_, server), *fetched);
         const bool answered = fetched.has_value();
+        // By a refused login: nothing on that server gets in until someone acts.
+        std::string refused;
+        if (!fetched) {
+            if (const auto why = pools_.refused(server)) refused = refusal::cause(*why);
+        }
         bool again = false; // Browse changed the server meanwhile (files_changed): fetched once more
         {
             std::lock_guard inner(lists_mutex_);
@@ -2092,21 +2117,28 @@ void App::start_refresh(const std::string& server, bool asked) {
                 slot.list = std::make_shared<const file_list::List>(std::move(*fetched));
                 slot.index.reset(); // built again from the new list on the next browse
                 slot.error.clear();
+                slot.refused.clear();
                 slot.failures = 0;
             } else {
                 slot.error = fetched.error();
-                slot.retry_after = std::chrono::steady_clock::now() +
-                                   std::min(std::chrono::minutes(1 << std::min(slot.failures, 4)), std::chrono::minutes(15));
-                ++slot.failures;
+                slot.refused = refused;
+                // After a refused login there is nothing to wait out: asking again makes no login until
+                // someone acts (the pool remembers it), and the first use after that fetches the list.
+                if (refused.empty()) {
+                    slot.retry_after = std::chrono::steady_clock::now() +
+                                       std::min(std::chrono::minutes(1 << std::min(slot.failures, 4)), std::chrono::minutes(15));
+                    ++slot.failures;
+                }
             }
         }
         if (answered) { // the server answered: folders are listed from it again (unreachable_)
             std::scoped_lock inner(browse_mutex_);
             unreachable_.erase(server);
         }
-        host_.defer([this, server, again] {
-            on_list_refreshed(server);
-            if (again) start_refresh(server, true);
+        host_.defer([this, of = std::string(server), again, was_refused = !refused.empty()] {
+            if (was_refused) post_list_failed(of);
+            else on_list_refreshed(of);
+            if (again) start_refresh(of, true);
         });
     });
 }
@@ -2127,6 +2159,31 @@ void App::on_list_refreshed(const std::string& server) {
     }
     if (browsed.id != 0 && browsed.remote == server) {
         run_browse(browsed.id, browsed.remote, browsed.path, browsed.top, Listing::newest, true, browsed.typed, browsed.pin);
+    }
+}
+
+void App::post_list_failed(const std::string& server) {
+    Value v = Value::make_object();
+    v.set("type", str("listFailed"));
+    v.set("remote", str(server));
+    {
+        std::scoped_lock lock(lists_mutex_);
+        const auto& s = list_slot(server);
+        if (s.refreshing || s.error.empty()) return; // another refresh has started, or worked, since
+        v.set("error", str(s.error));
+        v.set("refused", str(s.refused));
+    }
+    post(v);
+}
+
+void App::settle_lists(Value& lists) {
+    for (Value& status : lists.items) {
+        const Value* under_way = status.find("refreshing");
+        if (under_way == nullptr || !under_way->boolean) continue;
+        const auto& s = list_slot(status.string_of("remote").value_or(""));
+        if (s.refreshing) continue;
+        status.set("refreshing", Value::make_bool(false));
+        if (!s.error.empty()) status.set("error", str(s.error));
     }
 }
 
@@ -2274,10 +2331,20 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
         v.set("update", Value::make_bool(update));
         if (typed) v.set("typed", Value::make_bool(true));
         if (pin) v.set("pin", Value::make_bool(true));
+        bool listed_too = false; // the answer says how the server's file list stands (below)
         auto send = [&] {
             v.set("elapsedMs", num(static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                            std::chrono::steady_clock::now() - t0)
                                                            .count())));
+            // The list as it stands now, read and posted under its lock: the "listFailed" of a refresh
+            // ending meanwhile comes after this answer, never before it.
+            std::scoped_lock lock(lists_mutex_);
+            if (listed_too) {
+                const auto& s = list_slot(remote);
+                v.set("refreshing", Value::make_bool(s.refreshing));
+                v.set("listError", str(s.error));
+                v.set("listRefused", str(s.refused));
+            }
             post(v);
         };
         // A typed path or a pin that fails leaves the window where it was, and so does a list
@@ -2309,10 +2376,8 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
         bool list_failed = false; // the list's last refresh failed: the server may be out of reach
         {
             std::lock_guard lock(lists_mutex_);
-            const auto& s = list_slot(remote);
-            v.set("refreshing", Value::make_bool(s.refreshing));
-            if (!s.error.empty()) v.set("listError", str(s.error));
-            list_failed = !s.error.empty();
+            list_failed = !list_slot(remote).error.empty();
+            listed_too = true;
         }
 
         // A typed path as browse uses it, a pin's exactly as saved; a server's one root is its top.
@@ -2332,6 +2397,7 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
             std::int64_t listed = 0;
             bool new_listing = false; // listed live just now, not kept yet
             bool unreached = false;   // a fresh listing's stand-in: the server couldn't be reached
+            std::string refused = {}; // ... as it refused the login (refusal::cause)
         };
         auto rows_of = [&](const std::string& at) -> std::expected<Rows, browse::ListError> {
             const bool live = listing == Listing::live;
@@ -2415,12 +2481,16 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
                 // so do the rows a fresh listing would have replaced; the server counts as out of
                 // reach for a minute.
                 if (browse::empty_stands(got.error()) && (from_list || fresh)) {
-                    if (!stop.stop_requested()) { // a stopped listing says nothing of the server
+                    // A stopped listing says nothing of the server, and a server that refuses the login
+                    // is there: asking it again waits for nothing (the pool remembers).
+                    const auto& refused = got.error().login_refused;
+                    if (!stop.stop_requested() && !refused) {
                         std::lock_guard lock(browse_mutex_);
                         unreachable_[remote] = unix_now();
                     }
                     if (auto rows = newest()) {
                         rows->unreached = fresh;
+                        if (refused) rows->refused = refusal::cause(*refused);
                         return std::move(*rows);
                     }
                 }
@@ -2438,6 +2508,7 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
         std::string source;
         std::int64_t listed = now;
         bool unreached = false;
+        std::string refused;
         if (roots_top) {
             if (view.index) {
                 items = view.index->top();
@@ -2499,6 +2570,7 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
             source = std::move(rows->source);
             listed = rows->listed;
             unreached = rows->unreached;
+            refused = std::move(rows->refused);
             set_crumbs();
         }
         const std::string at = roots_top ? std::string() : folder;
@@ -2513,8 +2585,10 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
         if (!select.empty()) v.set("select", str(select));
         v.set("source", str(source));
         v.set("age", num(static_cast<double>(now - listed)));
-        // Listed from the list (or an earlier listing) because the server couldn't be reached.
+        // Listed from the list (or an earlier listing) because the server couldn't be reached, or
+        // refused the login.
         if (unreached) v.set("unreached", Value::make_bool(true));
+        if (unreached && !refused.empty()) v.set("refused", str(refused));
         v.set("severalRoots", Value::make_bool(roots.size() > 1));
         // Uploads go into a folder: not the made-up top of several roots (UPLOADS.md 5.10).
         v.set("uploadable", Value::make_bool(!roots_top));
@@ -3879,13 +3953,24 @@ void App::cancel_items(int id) {
     flush();
 }
 
-void App::retry_item(int id) {
+void App::retry_items(const std::vector<int>& ids) {
+    const std::set<int> chosen(ids.begin(), ids.end());
+    const auto retried = [&](const Item& item) {
+        return chosen.contains(item.id) && (item.status == Status::failed || item.status == Status::cancelled);
+    };
+    // Before a row is queued: a worker takes it at once, and must find the refusal gone.
+    std::set<std::string> servers;
+    {
+        std::scoped_lock lock(mutex_);
+        for (const auto& item : items_) {
+            if (retried(*item)) servers.insert(item->remote);
+        }
+    }
+    for (const auto& server : servers) pools_.try_again(server);
     {
         std::lock_guard lock(mutex_);
         for (auto& item : items_) {
-            if (item->id == id && (item->status == Status::failed || item->status == Status::cancelled)) {
-                requeue(*item);
-            }
+            if (retried(*item)) requeue(*item);
         }
     }
     wake_.notify_all();
@@ -4421,6 +4506,15 @@ void App::file_action(const Value& msg) {
     std::filesystem::path dir;
     std::string server;
     bool wake = false;
+    if (act == "retry") {
+        // As a row's Retry: one more login where one was refused, however many files (retry_items).
+        {
+            std::scoped_lock lock(mutex_);
+            const auto it = std::ranges::find(items_, id, [](const auto& i) { return i->id; });
+            if (it != items_.end() && (*it)->gen == gen) server = (*it)->remote;
+        }
+        if (!server.empty()) pools_.try_again(server);
+    }
     {
         std::lock_guard lock(mutex_);
         const auto it = std::ranges::find(items_, id, [](const auto& i) { return i->id; });
@@ -4920,6 +5014,7 @@ void App::worker_loop(std::stop_token stop) {
             item->error.clear();
             item->connection_failed = false;
             item->reached = false;
+            item->login_refused.reset();
             item->check = verify::Mark::none;
             item->after_run = AfterRun{}; // what its When done did at its last end (a folder retried)
             item->moved.clear();          // and where its Move put it: it downloads to its own place again
@@ -4934,6 +5029,7 @@ void App::worker_loop(std::stop_token stop) {
         std::string what;
         std::string where;
         std::string rule; // the save-to rule that chose its folder
+        const std::uint64_t moved_before = item->received; // whether this run moves anything of it
         {
             std::lock_guard lock(mutex_);
             kind = is_up(*item) ? "upload" : "download";
@@ -4957,9 +5053,18 @@ void App::worker_loop(std::stop_token stop) {
         bool waits = false; // its notification waits for its Move (AFTER-DOWNLOAD.md section 9)
         bool question = false; // paused by itself with a question for the user
         bool user_files = false; // some of its files paused or skipped by hand just before
+        bool quiet = false; // no notification: another item told of the refused login that ended it
         {
             std::lock_guard lock(mutex_);
             status = item->status;
+            if (status == Status::failed && item->login_refused) {
+                // The server's refused login ended it: the first item keeps the error and is told, the
+                // others weren't tried, and say so (ADD-SERVER.md 5.9).
+                auto end = refusals_said_.ended(item->remote, *item->login_refused, item->received != moved_before);
+                if (end.words) item->error = std::move(*end.words);
+                quiet = !end.notify;
+                dirty_ = true;
+            }
             question = status == Status::paused && !item->asked.empty();
             user_files = item->stopped_files_at && std::chrono::steady_clock::now() - *item->stopped_files_at < std::chrono::seconds(5);
             name = item->name;
@@ -4969,11 +5074,14 @@ void App::worker_loop(std::stop_token stop) {
             // end of a try decides for the others waiting on its server.
             using auto_retry::End;
             // A folder whose files that failed by their connection came, failing only by older ones
-            // (a permission, a file gone), reached its server: as done for the others there.
+            // (a permission, a file gone), reached its server: as done for the others there. One the
+            // server's refused login ended is never tried by itself, some of its files' connections
+            // failing before that or not.
             const End end = status == Status::done     ? End::done
-                            : status == Status::failed ? (item->connection_failed ? End::connection
-                                                          : item->reached         ? End::reached
-                                                                                  : End::other)
+                            : status == Status::failed ? (item->login_refused       ? End::other
+                                                          : item->connection_failed ? End::connection
+                                                          : item->reached           ? End::reached
+                                                                                    : End::other)
                                                        : End::stopped;
             again = auto_retry_.ended(item->id, item->remote, end, auto_retry::Clock::now());
         }
@@ -4999,7 +5107,7 @@ void App::worker_loop(std::stop_token stop) {
         }
         // A failure that waits to be tried again by itself isn't the end of it: its row says so.
         if ((status == Status::done || (status == Status::failed && !again)) && host_.on_finished && !waits) {
-            host_.on_finished(name, status == Status::done, error, is_up(*item));
+            host_.on_finished(name, status == Status::done, error, is_up(*item), quiet);
         }
     }
 }
@@ -5282,6 +5390,7 @@ void App::run_file(const std::shared_ptr<Item>& item, const std::stop_token& ite
         {
             std::lock_guard lock(mutex_);
             item->connection_failed = result.connection;
+            item->login_refused = result.login_refused;
         }
         return set(Status::failed, result.error, result.note);
     }
@@ -5553,6 +5662,7 @@ void App::run_folder(const std::shared_ptr<Item>& item, const std::stop_token& i
         {
             std::lock_guard lock(mutex_);
             item->connection_failed = by_connection;
+            item->login_refused = item->tree.login_refused;
         }
         return fail(listed.error());
     }
@@ -5679,6 +5789,7 @@ void App::run_folder(const std::shared_ptr<Item>& item, const std::stop_token& i
             item->status = Status::failed;
             item->error = folder::failed_text(o, checked_note); // a failed row shows only this
             item->connection_failed = o.by_connection > 0;
+            item->login_refused = item->tree.login_refused;
             item->reached = std::ranges::count(item->tree.files, folder::State::done, &folder::File::status) > done_before;
         } else {
             // Files paused one by one keep the folder paused until they are resumed or skipped.

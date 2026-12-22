@@ -349,7 +349,9 @@ std::expected<std::vector<Item>, ListError> list_live(const engine::Context& ctx
         try {
             lease = (*pool)->acquire(stop, ssh::interactive_retry);
         } catch (const ssh::Error& e) {
-            return std::unexpected(list_error(ListError::Kind::other, e.what()));
+            auto failed = list_error(ListError::Kind::other, e.what());
+            failed.login_refused = ssh::refused_login(e);
+            return std::unexpected(std::move(failed));
         }
         if (!lease) return std::unexpected(list_error(ListError::Kind::other, "stopped"));
         try {

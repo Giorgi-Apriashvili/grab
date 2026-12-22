@@ -128,7 +128,9 @@ bool may_exit_now() {
 // changes and the notifications as lines in that file ("tip<tab>…", "notify<tab>title<tab>text"), and
 // wm_test_tray, posted to the test window: wparam 0 adds the tray menu as it would open ("menu<tab>…",
 // each entry with its id, * checked, ~ greyed), another wparam runs that menu entry as if chosen (not
-// Quit). The real menu would take the foreground from whoever is at the PC.
+// Quit). The real menu would take the foreground from whoever is at the PC. With GRAB_TEST_NO_TOAST=1
+// too, a notification is only its line there: none pops up over whoever is at the PC (a queue of 20
+// failing, ADD-SERVER.md chunk 1b).
 constexpr UINT wm_test_tray = WM_APP + 30;
 const std::optional<std::string>& tray_test_file() {
     static const auto file = util::getenv_utf8("GRAB_TEST_TRAY");
@@ -144,10 +146,12 @@ void tray_test_line(const std::string& line) {
 
 void notify(std::wstring_view title, std::wstring_view text, bool error) {
     g.last_notice = GetTickCount64();
-    g.tray.notify(title, text, error);
 #ifndef NDEBUG
     tray_test_line(std::format("notify\t{}\t{}", log::escape(util::to_utf8(title)), log::escape(util::to_utf8(text))));
+    static const bool silent = tray_test_file() && util::getenv_utf8("GRAB_TEST_NO_TOAST").value_or("") == "1";
+    if (silent) return;
 #endif
+    g.tray.notify(title, text, error);
 }
 
 
@@ -288,10 +292,11 @@ void leave_when_done(HWND hwnd) {
     SetTimer(hwnd, timer_exit, 60'000, nullptr);
 }
 
-// UI thread: a download finished or failed.
-void on_download_finished(HWND hwnd, const std::string& name, bool ok, const std::string& error, bool up) {
+// UI thread: a download finished or failed; `quiet`: told by another's notification already (a refused
+// login ends a server's whole queue, and is told once).
+void on_download_finished(HWND hwnd, const std::string& name, bool ok, const std::string& error, bool up, bool quiet) {
     const bool in_front = IsWindowVisible(hwnd) && !IsIconic(hwnd) && GetForegroundWindow() == hwnd;
-    if (!in_front) {
+    if (!in_front && !quiet) {
         const std::wstring wname = util::to_wide(name);
         const wchar_t* title = up ? (ok ? L"Uploaded" : L"Upload failed") : (ok ? L"Downloaded" : L"Download failed");
         notify(title, ok ? wname : wname + L"\n" + util::to_wide(error), !ok);
@@ -884,9 +889,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int show)
         auto* payload = new std::function<void()>(std::move(fn));
         post_to_ui(wm_run, payload, [payload] { delete payload; });
     };
-    host.on_finished = [defer = host.defer](const std::string& name, bool ok, const std::string& error, bool up) {
-        defer([name, ok, error, up] {
-            if (g.hwnd != nullptr) on_download_finished(g.hwnd, name, ok, error, up);
+    host.on_finished = [defer = host.defer](const std::string& name, bool ok, const std::string& error, bool up, bool quiet) {
+        defer([name = std::string(name), ok, error = std::string(error), up, quiet] {
+            if (g.hwnd != nullptr) on_download_finished(g.hwnd, name, ok, error, up, quiet);
         });
     };
     host.on_move_ended = [defer = host.defer](const std::string& title, const std::string& text, bool ok) {

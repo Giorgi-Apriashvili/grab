@@ -2,6 +2,7 @@
 
 #include "conn_budget.hpp"
 #include "preview.hpp"
+#include "refusal.hpp"
 #include "remote.hpp"
 #include "sftp.hpp"
 #include "ssh_read.hpp"
@@ -34,13 +35,9 @@ std::optional<T> number_in(std::string_view text) {
 Answer read_failed(const ssh::ReadError& e, std::string_view remote, std::string_view name) {
     switch (e.kind) {
     case ssh::ReadFailure::stopped: return cancelled();
-    case ssh::ReadFailure::login: {
-        std::string text = std::format("Can't log in to {}: {}", remote, e.message);
-        // A failure that can't pass by itself is kept until Test, Trust or a save (acquire_remembered).
-        if (e.message.find("host key") != std::string::npos) text += ". If the key is right, use Trust… in Settings";
-        else if (e.login == budget::Failure::fatal) text += ". Test the server in Settings to try again";
-        return failed(502, text + ".");
-    }
+    case ssh::ReadFailure::login:
+        return failed(502, std::format("Can't log in to {}: {}{}.", remote, e.message,
+                                       refusal::advice(e.message, e.login, e.problem, e.from)));
     case ssh::ReadFailure::status:
         if (e.code == sftp::Code::no_such_file) return failed(404, std::format("Not found on {}.", remote));
         return failed(502, std::format("Can't read {} on {}: {}.", name, remote, e.message));

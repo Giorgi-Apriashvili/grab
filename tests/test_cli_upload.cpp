@@ -1034,3 +1034,32 @@ TEST_CASE("grab upload: how the run ended, for --then: -n, a quit, Ctrl+C, and a
         CHECK_FALSE(missing.s.ended.reached);
     }
 }
+
+TEST_CASE("grab upload: a login refused midway ends the run with the item that met it, the picks after it not tried") {
+    Dir d("refused");
+    Server srv;
+    // Each pick alone: from a folder of its own (picked files of one folder go together).
+    std::vector<std::string> argv{"upload"};
+    for (const char* name : {"a", "b", "c", "d"}) argv.push_back(text(put_local(d.path / name, std::string(name) + ".bin", name)));
+    argv.insert(argv.end(), {"-r", "Fake", "/up", "--existing", "skip"});
+    Run run(srv, d, "said.txt", 2);
+    // The look and the first pick go. The password changed on the server meanwhile, and its connection
+    // ends as the second pick looks at its name there (the look before the run asked it once already).
+    std::atomic<int> looks{0};
+    srv.fake.break_at = [&](const std::string& path) {
+        if (!path.ends_with("/b.bin")) return false;
+        if (++looks > 1) return true;
+        srv.fake.refuse_login_from = srv.fake.logins + 1;
+        return false;
+    };
+    const int code = run(argv);
+    const std::string said = run.said();
+    CAPTURE(said);
+    CHECK(code == 6);
+    CHECK(srv.file("/up/a.bin") == "a");
+    CHECK_FALSE(srv.file("/up/c.bin"));
+    CHECK(has(said, "grab: error: Fake refused the login: it refused the password; the other 2 picks were not tried\n"));
+    CHECK_FALSE(has(said, " 3/4 "));
+    CHECK(has(said, "grab: 1 of 4 done; failed: "));
+    CHECK(has(said, "b.bin; 2 not started\n"));
+}

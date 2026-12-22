@@ -265,7 +265,8 @@ std::expected<FileStat, ReadError> Reader::stat() {
             try {
                 lease_ = pool_->acquire_remembered(options_.stop, options_.retry_refused);
             } catch (const Error& e) {
-                return std::unexpected(ReadError{.kind = ReadFailure::login, .message = e.what(), .login = e.kind});
+                return std::unexpected(ReadError{.kind = ReadFailure::login, .message = e.what(), .login = e.kind, .problem = e.problem,
+                                                 .from = e.from});
             }
             if (!lease_) return std::unexpected(stopped());
         }

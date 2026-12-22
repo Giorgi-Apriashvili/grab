@@ -7,6 +7,7 @@
 #include "engine.hpp"
 #include "file_list.hpp"
 #include "process.hpp"
+#include "ssh.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -119,6 +120,9 @@ struct ListError {
     };
     Kind kind = Kind::other;
     std::string message; // ready to show
+    // The server refuses the login (ADD-SERVER.md 5.9): not one that can't be reached, and asking
+    // again costs nothing until someone acts, as the pool remembers it.
+    std::optional<ssh::Refused> login_refused = {};
     bool operator==(const ListError&) const = default;
 };
 // What a folder that can't be listed says, in the window's words, however it was opened (a typed

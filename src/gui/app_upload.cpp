@@ -442,6 +442,7 @@ void App::run_upload_file(const std::shared_ptr<Item>& item, const std::stop_tok
         {
             std::lock_guard lock(mutex_);
             item->connection_failed = r.connection;
+            item->login_refused = r.login_refused;
         }
         return set(Status::failed, r.error, r.note);
     }
@@ -631,6 +632,7 @@ void App::run_upload_folder(const std::shared_ptr<Item>& item, const std::stop_t
         item->status = Status::failed;
         item->error = folder::failed_text(o, checked_note);
         item->connection_failed = o.by_connection > 0;
+        item->login_refused = item->tree.login_refused;
         item->reached = std::ranges::count(item->tree.files, folder::State::done, &folder::File::status) > done_before;
     } else {
         item->status = o.waiting > 0 ? Status::paused : Status::done;

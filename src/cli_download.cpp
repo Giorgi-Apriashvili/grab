@@ -18,10 +18,12 @@
 #include "progress_line.hpp"
 #include "quote.hpp"
 #include "rate.hpp"
+#include "refusal.hpp"
 #include "remote.hpp"
 #include "saveto.hpp"
 #include "schedule.hpp"
 #include "space.hpp"
+#include "ssh.hpp"
 #include "ssh_pool.hpp"
 #include "util.hpp"
 #include "verify.hpp"
@@ -81,7 +83,19 @@ struct Session {
     // Local\grab-busy and keep-awake while the picks transfer (AFTER-DOWNLOAD.md 3.12, 3.16), let go
     // while a question waits.
     cli_then::Busy* busy = nullptr;
+    // The picks after this one, and whether this one's failure ends the run without them: the server
+    // refused the login (ADD-SERVER.md 5.9), so each would only cost a failed login or say the same.
+    std::size_t left = 0;
+    bool* ends_run = nullptr;
 };
+
+// What the error of a pick that failed says besides, when the server refused its login (`r`) and the
+// run ends with it: "; the other 7 files were not tried".
+std::string not_tried(const Session& s, const std::optional<ssh::Refused>& r) {
+    if (!refusal::ends_run(r, *s.pool)) return {};
+    if (s.ends_run != nullptr) *s.ends_run = true;
+    return refusal::others_not_tried(s.left, mode_noun(s.opts.mode));
+}
 
 // Keeps `text` for the log's end line of the pick being fetched.
 void say(const Session& s, std::string text) {
@@ -257,7 +271,7 @@ int fetch_file(const Session& s, const std::string& path, int id, std::filesyste
         break;
     }
     s.line.clear();
-    std::println(stderr, "grab: error: {}", result.error);
+    std::println(stderr, "grab: error: {}{}", result.error, not_tried(s, result.login_refused));
     say(s, result.error);
     if (fetch::saved_progress(target, path, {}, rclone_remote)) {
         std::println(stderr, "grab: what was fetched is kept; run the same command again to continue");
@@ -314,7 +328,7 @@ int fetch_folder(const Session& s, const std::string& path, int id, const PickDe
     s.line.show("listing the folder...", true);
     if (auto listed = folder::list(job, tree, m, s.stop); !listed) {
         s.line.clear();
-        std::println(stderr, "grab: error: {}", listed.error());
+        std::println(stderr, "grab: error: {}{}", listed.error(), not_tried(s, tree.login_refused));
         say(s, listed.error());
         return exit_download_failed;
     }
@@ -409,7 +423,7 @@ int fetch_folder(const Session& s, const std::string& path, int id, const PickDe
     if (o.failed > 0) {
         // What verification found of the files that came, then the failure.
         s.line.clear();
-        std::print(stderr, "{}", progress::folder_failed(folder::failed_text(o), checked_text));
+        std::print(stderr, "{}", progress::folder_failed(folder::failed_text(o) + not_tried(s, tree.login_refused), checked_text));
         std::fflush(stderr);
         say(s, folder::failed_text(o) + (checked_text.empty() ? "" : "; " + checked_text));
         return exit_download_failed;
@@ -525,7 +539,7 @@ std::expected<Answer, int> choose_existing(const Options& opts, const std::vecto
 DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts, const std::vector<std::string>& paths,
                                  const std::unordered_map<std::string, std::uint64_t>& sizes,
                                  const std::unordered_map<std::string, std::int64_t>& modified,
-                                 const std::vector<PickDest>& into, ssh::Pools& pools) {
+                                 const std::vector<PickDest>& into, ssh::Pools& pools, const std::wstring& busy_name) {
     LiveLine line;
     const std::string& server = ctx.settings.name;
     const auto config = opts.config.value_or(default_grab_config_path());
@@ -605,7 +619,7 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
     // Local\grab-busy while the picks download (AFTER-DOWNLOAD.md 3.12), held from the loop below: the
     // window's queue end waits for this run, as this run's --then waits for the window's. With the
     // window's Keep awake, the PC doesn't sleep for being idle meanwhile (3.16).
-    cli_then::Busy busy(gui.keep_awake);
+    cli_then::Busy busy(gui.keep_awake, busy_name);
     Session s{.ctx = ctx,
               .opts = opts,
               .line = line,
@@ -621,7 +635,11 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
               .pool = nullptr,
               .mapping = engine::mapping(ctx),
               .said = &logged,
-              .busy = &busy};
+              .busy = &busy,
+              .left = 0,
+              .ends_run = nullptr};
+    bool ends_run = false; // a pick met a refused login: those after it aren't tried
+    s.ends_run = &ends_run;
     if (opts.verbose) {
         s.trace = [&line](const std::vector<std::string>& argv) { line.message("+ " + quote::display_cmdline(argv)); };
         std::println(stderr, "grab: {}", run.start_text());
@@ -744,6 +762,7 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
         if (d.rule.empty()) log::write("download", {"start", server, path, util::path_to_utf8(targets[i])});
         else log::write("download", {"start", server, path, util::path_to_utf8(targets[i]), "rule=" + d.rule});
         logged.clear();
+        s.left = total - i - 1;
         const auto started = std::chrono::steady_clock::now();
         const int code = opts.mode == Mode::file
                              ? fetch_file(s, path, id, targets[i])
@@ -762,8 +781,9 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
         }
         if (tally.code == 0) tally.code = code;
         tally.failed.push_back(path);
-        // Ctrl+C, or [q]uit at a question: the picks after it don't start (review G106).
-        if (code == proc::exit_stopped || code == exit_aborted) {
+        // Ctrl+C, or [q]uit at a question: the picks after it don't start (review G106). Nor after a
+        // refused login (said with the error).
+        if (code == proc::exit_stopped || code == exit_aborted || ends_run) {
             tally.stopped = code == proc::exit_stopped;
             tally.quit = code == exit_aborted;
             tally.not_started = total - i - 1;

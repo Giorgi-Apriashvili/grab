@@ -34,6 +34,8 @@ struct Server {
     std::set<std::string> fifos, no_size;
     std::optional<budget::Failure> login_fails;
     std::string login_error = "Fake refused the login: the key was refused";
+    ssh::Problem login_problem;
+    budget::From login_from = budget::From::server;
     std::atomic<int> logins{0};
     std::atomic<std::uint64_t> asked{0}; // bytes READs asked for, as sessions close
 
@@ -62,7 +64,12 @@ struct Server {
         o.idle_timer = false;
         return std::make_shared<ssh::Pool>([this]() -> std::unique_ptr<ssh::Session> {
             ++logins;
-            if (login_fails) throw ssh::Error(*login_fails, login_error);
+            if (login_fails) {
+                ssh::Error e(*login_fails, login_error);
+                e.problem = login_problem;
+                e.from = login_from;
+                throw e;
+            }
             return std::make_unique<Session>(*this);
         }, o);
     }
@@ -181,6 +188,17 @@ TEST_CASE("preview fetch: failures in the window's words, never kept") {
     auto agent = s.fetch("/f/a.png");
     CHECK(text(agent.answer) ==
           "Can't log in to Main: Fake refused the login: ssh-agent can't be reached. Test the server in Settings to try again.");
+    // A refused login is Edit's to put right, of the server whose login it is.
+    s.login_error = "Fake refused the login: it refused the password";
+    s.login_problem = {.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused};
+    CHECK(text(s.fetch("/f/a.png").answer) ==
+          "Can't log in to Main: Fake refused the login: it refused the password. Edit the server in Settings to try again.");
+    s.login_error = "the jump host Gate refused the login (u): it refused the password";
+    s.login_from = budget::From::jump_host;
+    CHECK(text(s.fetch("/f/a.png").answer) == "Can't log in to Main: the jump host Gate refused the login (u): it refused the "
+                                              "password. Edit the jump host in Settings to try again.");
+    s.login_problem = {};
+    s.login_from = budget::From::server;
     s.login_fails = budget::Failure::other;
     s.login_error = "Fake: the connection timed out";
     auto refused = s.fetch("/f/a.png");

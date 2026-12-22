@@ -20,6 +20,8 @@ add_executable(grab_tests
     test_cli.cpp
     test_cli_dest.cpp
     test_cli_upload.cpp
+    test_cli_download.cpp
+    ../src/cli_download.cpp
     test_cli_then.cpp
     test_config.cpp
     test_log.cpp
@@ -71,6 +73,7 @@ add_executable(grab_tests
     test_proxy.cpp
     test_sftp.cpp
     test_ssh_pool.cpp
+    test_refusal.cpp
     test_ssh_find.cpp
     test_ssh_hash.cpp
     test_ssh_read.cpp

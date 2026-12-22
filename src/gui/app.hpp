@@ -21,6 +21,7 @@
 #include "queue_row.hpp"
 #include "queue_view.hpp"
 #include "rate.hpp"
+#include "refusal.hpp"
 #include "saveto.hpp"
 #include "schedule.hpp"
 #include "server_files.hpp"
@@ -28,6 +29,7 @@
 #include "servers.hpp"
 #include "space.hpp"
 #include "speed.hpp"
+#include "ssh.hpp"
 #include "ssh_pool.hpp"
 #include "ssh_read.hpp"
 #include "update.hpp"
@@ -83,8 +85,9 @@ public:
         std::function<void(std::string)> post;             // any thread: JSON to the page
         std::function<void(std::function<void()>)> defer;  // any thread: run on the UI thread
         // Worker thread: a download (or an upload: `up`) finished (ok) or failed (error says why);
-        // not called for cancelled ones.
-        std::function<void(const std::string& name, bool ok, const std::string& error, bool up)> on_finished;
+        // not called for cancelled ones. `quiet`: no notification for it, as another item's told of
+        // the refused login that ended this one too (ADD-SERVER.md 5.9); the tray still follows.
+        std::function<void(const std::string& name, bool ok, const std::string& error, bool up, bool quiet)> on_finished;
         std::function<void()> quit; // UI thread: close the window and exit, even with downloads running
         // UI thread: Settings → Appearance changed (state().theme): the window follows at once.
         std::function<void()> theme_changed;
@@ -489,6 +492,10 @@ private:
         // Its last run failed, but not by its connection, and moved some files: the server
         // answered (auto_retry::End::reached). Set by a folder's run, read when it ends.
         bool reached = false;
+        // Its last run failed by a login the server refused (fetch::Result::login_refused). Set by
+        // the run, read when it ends: the first such item keeps its error, the others say they
+        // weren't tried (refusals_said_).
+        std::optional<ssh::Refused> login_refused;
         // When the user last paused or skipped some of a folder's files (fileAction), under mutex_:
         // the row's end soon after is the user's, not one by itself (AFTER-DOWNLOAD.md 3.12).
         std::optional<std::chrono::steady_clock::time_point> stopped_files_at;
@@ -584,6 +591,7 @@ private:
         // A change on the server came while it was being fetched: fetched again once it ends.
         bool again = false;
         std::string error; // why the last refresh failed
+        std::string refused; // ... by a refused login: refusal::cause
         int failures = 0;  // refreshes failed in a row
         std::chrono::steady_clock::time_point retry_after{}; // no automatic refresh before
     };
@@ -598,6 +606,13 @@ private:
     // ahead even while a failed one waits to be tried again.
     void start_refresh(const std::string& server, bool asked = false);
     void on_list_refreshed(const std::string& server); // UI thread: shows the last search again
+    // UI thread, instead, for a refresh that failed on a refused login: neither Browse nor the last
+    // search runs again (ADD-SERVER.md 5.9: no other way in would work either). The page is told why
+    // and that it ended: "listFailed" {remote, error, refused}.
+    void post_list_failed(const std::string& server);
+    // The refreshes a search's answer (its "lists") calls under way that have ended since, with how.
+    // Caller holds lists_mutex_ until the answer is posted, so a "listFailed" comes after it.
+    void settle_lists(json::Value& lists);
     void prune_lists();                                // drops lists of servers no longer configured
     // Download (or Download to…): {dest, once, rememberAs, groups: [{remote, mode, items}], existing,
     // force} (SAVETO.md 3.7). Each pick goes to its own folder (saveto::plan): with `once`
@@ -666,7 +681,10 @@ private:
     void pause_items(int id);
     void resume_items(int id);
     void cancel_items(int id);
-    void retry_item(int id);
+    // Retry on one row, or on several at once ("retryItem" {id} or {ids}): one click, so each server of
+    // theirs whose login was refused gets one more login, whatever the number of rows
+    // (ssh::Pools::try_again). The queue's own retries (auto_retry_tick) never ask for one.
+    void retry_items(const std::vector<int>& ids);
     // Files of a folder download by their index (the page's rows): "fileAction" {id, gen, act:
     // pause|resume|retry|skip, ranges: [[from, to], ...]}, one lock, one save and one flush for
     // all of them. Rows of another generation change nothing.
@@ -1335,12 +1353,13 @@ private:
     std::atomic<bool> settings_busy_{false};
     std::jthread settings_thread_;
 
-    // Guards items_, next_id_, next_gen_, parallel_, leftovers_, copy_undo_, auto_retry_.
+    // Guards items_, next_id_, next_gen_, parallel_, leftovers_, copy_undo_, auto_retry_, refusals_said_.
     // Worker threads read parallel_ here rather than state_, which belongs to the UI thread.
     mutable std::mutex mutex_;
     std::condition_variable_any wake_;
     std::vector<std::shared_ptr<Item>> items_;
     auto_retry::Schedule auto_retry_; // the failed transfers that wait to be tried again by themselves
+    refusal::Said refusals_said_;     // the refused logins an item has told of: the others say "not tried"
     int next_id_ = 1;
     int next_gen_ = 1;
     int parallel_ = 4;

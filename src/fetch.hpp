@@ -14,6 +14,7 @@
 #include "config.hpp"
 #include "conn_budget.hpp"
 #include "rate.hpp"
+#include "ssh.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -77,6 +78,45 @@ inline constexpr std::chrono::minutes refused_give_up{5};
 // connections of its own logged in to the server: those work, so it is a cap or a login gate
 // holding new ones back, not a server full of others', and the caller waits on (LIMITS.md 3.10).
 [[nodiscard]] bool refused_too_long(const ssh::Pool& pool, std::optional<std::chrono::steady_clock::time_point>& since);
+// Whether a transfer has had a connection in this run. A folder's files share the folder's: they ask
+// for one several at a time, and the server may refuse one's login before another has said that it
+// got the connection there was. Thread-safe.
+class Reached {
+public:
+    // One request of the server's pool for a connection, while it lives; got(): it came.
+    class Ask {
+    public:
+        explicit Ask(Reached& reached) : reached_(reached) { reached_.begin(); }
+        ~Ask() { reached_.end(got_); }
+        Ask(const Ask&) = delete;
+        Ask& operator=(const Ask&) = delete;
+        void got() { got_ = true; }
+
+    private:
+        Reached& reached_;
+        bool got_ = false;
+    };
+    // Whether one came, once the requests under way have ended (a refused login ends them at once).
+    [[nodiscard]] bool had();
+
+private:
+    void begin();
+    void end(bool got);
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    int asking_ = 0;
+    bool had_ = false;
+};
+// A transfer under way when the server refuses another login of it (ADD-SERVER.md 5.9: the password
+// changed meanwhile, say) goes on over the connections there are: whether it does, for one that had
+// a connection in this run, while the program has any open there. The pool makes no login meanwhile
+// (Pool::Remembered), so asking it again each refused_login_rest costs the server nothing. One that
+// never had a connection, a queue's next item, fails at once instead.
+[[nodiscard]] bool goes_on(const ssh::Pool& pool, Reached& reached);
+inline constexpr std::chrono::seconds refused_login_rest{1};
+// Whether a connection dropped now (for a new speed limit, or for the one waiting for it) could be
+// made again: not while the pool remembers a refused login.
+[[nodiscard]] bool replaceable(const ssh::Pool& pool);
 
 // Chunk size for a file of `size` bytes fetched over up to `streams` connections: enough chunks
 // to keep every stream busy, within [floor, max_chunk]. A download passes min_split_grab (a chunk
@@ -325,6 +365,9 @@ struct Result {
     // it off or kept refusing it), never by the login, the host key, the file or the disk: a later
     // try may get through (the window's auto-retry, auto_retry.hpp).
     bool connection = false;
+    // Failed because the server refuses the login (ssh::held), here or for another caller before:
+    // nothing else of that server gets through either until someone acts (ADD-SERVER.md 5.9).
+    std::optional<ssh::Refused> login_refused = {};
 };
 
 struct Download {
@@ -374,6 +417,10 @@ struct Download {
     // ([grab] retries), the waits between growing (transfer::backoff); data coming starts a range's
     // count again. 0: the first such failure fails the download.
     int retries = default_retries;
+    // Whether the folder it is part of had a connection in this run (its files share this): then it
+    // waits for one to come free rather than fail when the server refuses another login (goes_on).
+    // nullptr: a download of its own.
+    Reached* reached = nullptr;
 };
 
 // Fetches `d.source` into `d.target`, continuing a partial download. A target that is already

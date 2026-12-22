@@ -1,0 +1,212 @@
+// What grab says once a server refused its login (ADD-SERVER.md 5.9, chunk 1b): the queue's rows and
+// its one notification, the command's other picks, Browse's cause; and the transfers that meet a
+// refusal: a queue's items end at once, one under way goes on over the connections it has.
+
+#include "refusal.hpp"
+
+#include "conn_budget.hpp"
+#include "fake_pool.hpp"
+#include "fetch.hpp"
+#include "ssh.hpp"
+#include "ssh_pool.hpp"
+
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <ctime>
+#include <filesystem>
+#include <format>
+#include <mutex>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <vector>
+
+using namespace grab;
+using namespace std::chrono_literals;
+
+namespace {
+
+// 19:37 today, on this PC's clock.
+std::chrono::system_clock::time_point at_19_37() {
+    const std::time_t now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm tm{};
+#ifdef _WIN32
+    REQUIRE(localtime_s(&tm, &now) == 0);
+#else
+    REQUIRE(localtime_r(&now, &tm) != nullptr);
+#endif
+    tm.tm_hour = 19;
+    tm.tm_min = 37;
+    tm.tm_sec = 12;
+    tm.tm_isdst = -1;
+    return std::chrono::system_clock::from_time_t(std::mktime(&tm));
+}
+
+ssh::Refused refused_password(std::chrono::system_clock::time_point at) {
+    return ssh::Refused{.problem = {.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused},
+                        .from = budget::From::server,
+                        .at = at,
+                        .what = "box.example refused the login: it refused the password",
+                        .remembered = true};
+}
+
+} // namespace
+
+TEST_CASE("refusal: a queue's other items say they weren't tried, when the login was refused and what to do") {
+    const auto at = at_19_37();
+    CHECK(refusal::clock_time(at) == "19:37");
+    CHECK(refusal::not_tried("Box", refused_password(at)) ==
+          "not tried: Box's login was refused at 19:37: Edit the server, then Retry");
+    auto no_way = refused_password(at);
+    no_way.problem.kind = ssh::Kind::no_password_method;
+    CHECK(refusal::not_tried("Box", no_way) == "not tried: Box's login was refused at 19:37: Edit the server, then Retry");
+    // Not the server's login: the failure's own words, which name what is at fault.
+    auto key = refused_password(at);
+    key.problem = {.stage = ssh::Stage::reach, .kind = ssh::Kind::host_key_changed};
+    key.what = "box.example's host key has changed: grab won't log in until you trust it again";
+    CHECK(refusal::not_tried("Box", key) == "not tried: " + key.what);
+    auto jump = refused_password(at);
+    jump.from = budget::From::jump_host;
+    jump.what = "the jump host Main refused the login (dragon): it refused the password";
+    CHECK(refusal::not_tried("Box", jump) ==
+          "not tried: the jump host Main refused the login (dragon): it refused the password: Edit the jump host, then Retry");
+    auto jump_key = key;
+    jump_key.from = budget::From::jump_host;
+    CHECK(refusal::not_tried("Box", jump_key) == "not tried: " + jump_key.what);
+    CHECK(refusal::cause(refused_password(at)) == "login");
+    CHECK(refusal::cause(no_way) == "login");
+    CHECK(refusal::cause(key) == "hostKeyChanged");
+    key.problem.kind = ssh::Kind::host_key_unsupported;
+    CHECK(refusal::cause(key) == "hostKey");
+    CHECK(refusal::cause(jump) == "jump");
+}
+
+TEST_CASE("refusal: previews and Play say which server to edit: the one whose login was refused, or its jump host") {
+    constexpr auto fatal = budget::Failure::fatal;
+    const ssh::Problem refused{.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused};
+    const ssh::Problem agent{.stage = ssh::Stage::this_pc, .kind = ssh::Kind::agent_unreachable};
+    using From = budget::From;
+    CHECK(refusal::advice("no", fatal, refused, From::server) == ". Edit the server in Settings to try again");
+    CHECK(refusal::advice("no", fatal, refused, From::jump_host) == ". Edit the jump host in Settings to try again");
+    CHECK(refusal::advice("no", fatal, agent, From::server) == ". Test the server in Settings to try again");
+    CHECK(refusal::advice("no", budget::Failure::other, {}, From::server).empty());
+    CHECK(refusal::advice("its host key has changed", fatal, refused, From::jump_host) ==
+          ". If the key is right, use Trust… in Settings");
+}
+
+TEST_CASE("refusal: the command says how many of its picks were not tried") {
+    CHECK(refusal::others_not_tried(7, "file") == "; the other 7 files were not tried");
+    CHECK(refusal::others_not_tried(2, "folder") == "; the other 2 folders were not tried");
+    CHECK(refusal::others_not_tried(1, "file") == "; the other file was not tried");
+    CHECK(refusal::others_not_tried(0, "file").empty());
+}
+
+TEST_CASE("refusal: one item of each refusal keeps its own error and is notified; a new refusal, or another server's, is told again") {
+    refusal::Said said;
+    const auto first = refused_password(at_19_37());
+    const auto keeps = said.ended("Box", first, false);
+    CHECK_FALSE(keeps.words);
+    CHECK(keeps.notify);
+    for (int i = 0; i < 4; ++i) {
+        const auto other = said.ended("Box", first, false);
+        CHECK(other.words == refusal::not_tried("Box", first));
+        CHECK_FALSE(other.notify);
+    }
+    // A transfer it cut off keeps its own words (it was tried), without a notification of its own.
+    const auto cut = said.ended("Box", first, true);
+    CHECK_FALSE(cut.words);
+    CHECK_FALSE(cut.notify);
+    // Another server refused at the very same moment is its own.
+    CHECK(said.ended("Main", first, false).notify);
+    // After a Retry, refused again: one more real error, one more notification.
+    auto again = first;
+    again.at += 5min;
+    const auto retried = said.ended("Box", again, false);
+    CHECK_FALSE(retried.words);
+    CHECK(retried.notify);
+    CHECK_FALSE(said.ended("Box", again, false).notify);
+    // One that ended late, still by the first, isn't told again.
+    CHECK_FALSE(said.ended("Box", first, false).notify);
+}
+
+TEST_CASE("refusal: a queue of 5 on a refused server is one login, one real error, four 'not tried', one notification; Retry on all five one login more") {
+    test::FakePool fake;
+    fake.files["/f.bin"] = "x";
+    fake.refuse_login_from = 1;
+    const auto pool = fake.pool(4);
+    fetch::Connections connections;
+    connections.configure("Box", 4);
+    const auto dir = std::filesystem::temp_directory_path() / "grab-test-refusal-queue";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    refusal::Said said;
+    // The window's queue: as many at once as "At once" says, the next as one ends (App::worker_loop).
+    const auto run_all = [&] {
+        std::mutex m;
+        int next = 0;
+        std::vector<std::string> rows(5);
+        int notified = 0;
+        {
+            std::vector<std::jthread> workers;
+            for (int w = 0; w < 4; ++w) {
+                workers.emplace_back([&] {
+                    for (;;) {
+                        std::size_t i = 0;
+                        {
+                            std::scoped_lock lock(m);
+                            if (next == 5) return;
+                            i = static_cast<std::size_t>(next++);
+                        }
+                        fetch::Download d;
+                        d.source = fetch::Source{.rclone_remote = "Box", .path = "/f.bin"};
+                        d.server = "Box";
+                        d.id = static_cast<int>(i) + 1;
+                        d.target = dir / std::format("f{}.bin", i);
+                        d.pool = pool;
+                        const auto r = fetch::run(d, connections, {}, {});
+                        std::scoped_lock lock(m);
+                        REQUIRE(r.login_refused.has_value());
+                        if (!r.login_refused) return; // REQUIRE ended the case already
+                        const auto end = said.ended("Box", *r.login_refused, false);
+                        rows[i] = end.words.value_or(r.error);
+                        if (end.notify) ++notified;
+                    }
+                });
+            }
+        }
+        CHECK(notified == 1);
+        return rows;
+    };
+    const auto check = [&](const std::vector<std::string>& rows) {
+        CHECK(std::ranges::count(rows, "Fake refused the login: it refused the password") == 1);
+        CHECK(std::ranges::count_if(rows, [](const std::string& r) {
+                  return r.starts_with("not tried: Box's login was refused at ") && r.ends_with(": Edit the server, then Retry");
+              }) == 4);
+    };
+    check(run_all());
+    CHECK(fake.logins == 1);
+    // Nothing the queue does by itself tries again...
+    CHECK_THROWS_AS((void)pool->acquire(), ssh::Error);
+    CHECK(fake.logins == 1);
+    // ... a click does, once for the five rows it covers.
+    pool->try_again();
+    check(run_all());
+    CHECK(fake.logins == 2);
+    // The password put right on the server: a click, and all five come.
+    fake.refuse_login_from = 0;
+    pool->try_again();
+    for (int i = 0; i < 5; ++i) {
+        fetch::Download d;
+        d.source = fetch::Source{.rclone_remote = "Box", .path = "/f.bin"};
+        d.server = "Box";
+        d.id = i + 1;
+        d.target = dir / std::format("f{}.bin", i);
+        d.pool = pool;
+        CHECK(fetch::run(d, connections, {}, {}).outcome == fetch::Outcome::done);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

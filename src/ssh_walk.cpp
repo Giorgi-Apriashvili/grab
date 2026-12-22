@@ -118,6 +118,8 @@ public:
 
     // run() failed only by its connections: a later walk may get through.
     [[nodiscard]] bool by_connection() const { return by_connection_; }
+    // The login the server refused that ended run(), if one did.
+    [[nodiscard]] const std::optional<Refused>& login_refused() const { return login_refused_; }
 
 private:
     [[nodiscard]] std::string root_path(std::size_t root) const {
@@ -166,6 +168,7 @@ private:
     std::string last_failure_;                          // why the last worker gave up, if the folders outlast them all
     std::size_t failed_roots_ = 0;
     bool by_connection_ = false;
+    std::optional<Refused> login_refused_;
     std::vector<std::optional<std::string>> root_real_; // each root's REALPATH, once known
     std::vector<std::set<std::string>> outside_;        // per root: REALPATHs of linked folders walked already
 };
@@ -210,7 +213,10 @@ void Walker::work() {
                 // leaves the folders to the others.
                 std::scoped_lock lock(m_);
                 last_failure_ = e.what();
-                if (e.kind == budget::Failure::fatal && !error_) error_ = e.what();
+                if (e.kind == budget::Failure::fatal && !error_) {
+                    error_ = e.what();
+                    login_refused_ = refused_login(e);
+                }
                 changed_.notify_all();
                 return;
             }
@@ -414,11 +420,13 @@ void Walker::finish(Reading& r) {
 } // namespace
 
 std::expected<Walk, std::string> walk(Pool& pool, std::string_view root, const WalkOptions& options,
-                                      std::stop_token stop, bool* by_connection) {
+                                      std::stop_token stop, bool* by_connection,
+                                      std::optional<Refused>* login_refused) {
     const std::string one(root);
     Walker walker(pool, std::span(&one, 1), options, false, std::move(stop));
     auto walked = walker.run();
     if (by_connection != nullptr) *by_connection = !walked && walker.by_connection();
+    if (login_refused != nullptr) *login_refused = walked ? std::nullopt : walker.login_refused();
     return walked;
 }
 

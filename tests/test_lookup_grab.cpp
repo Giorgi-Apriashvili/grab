@@ -13,6 +13,7 @@
 #include "file_list.hpp"
 #include "gui_state.hpp"
 #include "process.hpp"
+#include "refusal.hpp"
 #include "sftp.hpp"
 #include "ssh.hpp"
 #include "ssh_find.hpp"
@@ -59,6 +60,7 @@ struct Server {
     bool one_channel = false; // MaxSessions 1: a command's channel is refused on a login whose SFTP runs
     std::mutex mutex;
     std::vector<std::string> commands;
+    std::optional<ssh::Error> login_error; // every login fails so
     std::atomic<int> logins{0};
     std::atomic<int> dropped{0}; // the server has closed the connections of logins up to this one
 
@@ -102,6 +104,7 @@ struct Server {
         o.idle_timer = false;
         return std::make_shared<ssh::Pool>([this] {
             ++logins;
+            if (login_error) throw ssh::Error(*login_error);
             return std::make_unique<Session>(*this);
         }, o);
     }
@@ -471,6 +474,26 @@ TEST_CASE("grab engine Browse: links followed, dot-names left out, odd names in 
     CHECK(pool->idle() == 1); // every reply in: the connection is used again
     CHECK(s.logins == 1);
     CHECK(s.ran().empty());
+}
+
+TEST_CASE("grab engine Browse: a folder that can't be listed for a refused login says so; one the network failed doesn't") {
+    Server s;
+    fill(s);
+    ssh::Error no(budget::Failure::fatal, "Main refused the login: it refused the password");
+    no.problem = {.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused};
+    s.login_error = no;
+    engine::GrabSide side;
+    side.pool = s.pool(1);
+    const auto refused = browse::list_live(grab_context(), "/data", {}, {}, side);
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error().message == no.what());
+    REQUIRE(refused.error().login_refused.has_value());
+    if (refused.error().login_refused) CHECK(refusal::cause(*refused.error().login_refused) == "login");
+    s.login_error = ssh::Error(budget::Failure::other, "Main: no answer");
+    side.pool = s.pool(1);
+    const auto unreached = browse::list_live(grab_context(), "/data", {}, {}, side);
+    REQUIRE_FALSE(unreached);
+    CHECK_FALSE(unreached.error().login_refused);
 }
 
 TEST_CASE("grab engine Browse: errors by kind; a file path is told by one STAT") {

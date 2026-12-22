@@ -17,6 +17,7 @@
 #include "progress_line.hpp"
 #include "quote.hpp"
 #include "rclone_encoding.hpp"
+#include "refusal.hpp"
 #include "schedule.hpp"
 #include "sftp.hpp"
 #include "ssh.hpp"
@@ -431,7 +432,19 @@ struct RunState {
     std::size_t sent = 0; // files sent by the items before this one
     // Local\grab-busy and keep-awake while the items upload, let go while a question waits.
     cli_then::Busy* busy = nullptr;
+    // The picks after the ones going now, and whether their failure ends the run without them: the
+    // server refused the login (as cli_download.cpp's Session).
+    std::size_t left = 0;
+    bool login_refused = false;
 };
+
+// What the error of an item that failed says besides, when the server refused its login (`r`) and the
+// run ends with it: "; the other 3 picks were not tried".
+std::string not_tried(const UploadSetup& s, RunState& run, const std::optional<ssh::Refused>& r) {
+    if (!refusal::ends_run(r, *s.pool)) return {};
+    run.login_refused = true;
+    return refusal::others_not_tried(run.left, "pick");
+}
 
 // The places of the picks other than `own`.
 std::function<bool(std::string_view)> others(const RunState& run, std::string own) {
@@ -582,7 +595,7 @@ int send_file(UploadSetup& s, const upload::Check& check, std::size_t k, upload:
         break;
     }
     line.clear();
-    line.message("grab: error: " + r.error);
+    line.message("grab: error: " + r.error + not_tried(s, run, r.login_refused));
     if (upload::saved_progress(s.records_dir, s.server, p.target)) {
         line.message(std::format("grab: what was sent is kept on {}; {}", s.server, go_on(run, 0)));
     } else if (run.sent > 0) {
@@ -778,7 +791,7 @@ int send_tree(UploadSetup& s, upload::Tree& tree, const Bundle& b, upload::Exist
     if (o.failed > 0) {
         line.clear();
         if (!checked_text.empty()) line.finish(checked_text);
-        line.message("grab: error: " + folder::failed_text(o));
+        line.message("grab: error: " + folder::failed_text(o) + not_tried(s, run, tree.login_refused));
         if (unanswered) line.message("grab: " + std::string(existing_hint));
         if (!differs.empty()) say_differs(s, differs);
         line.message(static_cast<std::size_t>(o.failed) > differs.size()
@@ -1053,6 +1066,7 @@ int run_upload(const Options& opts, const std::vector<fs::path>& locals, UploadS
         }
         const int id = static_cast<int>(k) + 1;
         const std::size_t to = batch_end(check, k);
+        run.left = total - to;
         int c = 0;
         if (to - k > 1) {
             // Picked files of one folder, together.
@@ -1086,8 +1100,9 @@ int run_upload(const Options& opts, const std::vector<fs::path>& locals, UploadS
         k = to;
         if (c == 0) continue;
         if (code == 0) code = c;
-        // Ctrl+C, or [q]uit at a question: the picks after it don't start.
-        if (c == proc::exit_stopped || c == exit_upload_not_found) {
+        // Ctrl+C, or [q]uit at a question: the picks after it don't start. Nor after a refused login
+        // (said with the error).
+        if (c == proc::exit_stopped || c == exit_upload_not_found || run.login_refused) {
             stopped = c == proc::exit_stopped;
             quit = c == exit_upload_not_found;
             not_started += total - to;
@@ -1102,7 +1117,8 @@ int run_upload(const Options& opts, const std::vector<fs::path>& locals, UploadS
         if (!failed.empty()) summary += std::format("; failed: {}", util::join(failed, ", "));
         if (stopped) summary += "; stopped after Ctrl+C";
         if (quit) summary += "; quit at the question";
-        if (not_started > 0) summary += std::format(", {} not started", not_started);
+        // After why the run stopped, or the failed names (a refused login ends it too).
+        if (not_started > 0) summary += std::format("{} {} not started", stopped || quit ? "," : ";", not_started);
         line.message(summary);
     }
     return code;

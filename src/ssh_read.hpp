@@ -50,6 +50,8 @@ struct ReadError {
     std::string message;                            // the login's error, sftp::describe's words, ...
     sftp::Code code = sftp::Code::failure;          // ReadFailure::status: the server's
     budget::Failure login = budget::Failure::other; // ReadFailure::login: what kind of failure
+    Problem problem = {};                           // ... what failed (Error::problem)
+    budget::From from = budget::From::server;       // ... and whose login: the server's, its jump host's
 };
 
 inline constexpr std::uint64_t read_piece = std::uint64_t{2} << 20;

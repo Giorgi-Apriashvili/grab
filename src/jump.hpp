@@ -183,10 +183,14 @@ enum class Ended { open, closed, lost, quit };
 // The Connection closes `conn_end`: what was kept for it goes.
 void forget(std::uintptr_t conn_end);
 
-// A Test, Trust or save of the jump host or of a server through it: a login of `jump` refused
+// A Test, Trust or save of the jump host or of a server through it, or a click (a Retry, Browse's
+// refresh) on such a server: a login of `jump` refused
 // before (kept, see tunnel) is tried again by the next request. forget_failures: every one.
 void forget_failure(const ssh::Target& jump);
 void forget_failures();
+// The refused login of `jump` kept now (see tunnel), as a request gets it (Error::remembered);
+// nullopt: none.
+[[nodiscard]] std::optional<ssh::Error> kept_failure(const ssh::Target& jump);
 
 // Stops every jump-host login now and joins its thread: tunnels end, nothing lingers (a command's
 // end never waits for the linger). One that doesn't end within 3 s (a login stuck in a blocking

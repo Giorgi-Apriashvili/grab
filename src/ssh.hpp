@@ -39,6 +39,7 @@ namespace grab::ssh {
 
 struct Jump;
 struct HeadRead;
+struct AgentKeys;
 
 // A Target's jump host (JUMPHOSTS.md): held through a pointer, as a Target holds it and a jump host
 // is a Target itself, and compared by value, so two Targets are equal only when their jump hosts
@@ -145,9 +146,9 @@ enum class LoginStep { other, host_key, login };
 enum class Stage { this_pc, reach, login };
 
 // What failed, as far as grab tells it apart (5.6's rows; their words come in later chunks). A pool
-// reads it (5.9): what the server counted, and a changed host key, are remembered for every caller
-// (held); a failure on this PC never is, so the next try works once the agent holds keys or the key
-// file is there.
+// reads it (5.9): what the server counted, and what it answers every try with, are remembered for
+// every caller (held); a failure on this PC never is, so the next try works once the agent holds keys
+// or the key file is there.
 enum class Kind {
     other, // not told apart
     // On this PC: nothing was offered to the server's login.
@@ -181,8 +182,10 @@ struct Problem {
 // Whether the server saw a failed login it may count toward a ban: a refused password, key or agent
 // keys, too many tries, or prompts answered empty.
 [[nodiscard]] bool server_counted(Kind kind);
-// Whether a pool remembers it for every caller until a Test logs in, Trust or a save (5.9): what the
-// server counted, and a changed host key. Never a failure on this PC.
+// Whether a pool remembers it for every caller until a Test logs in, a click asks for one more login
+// (Pool::try_again), Trust or a save (5.9): what the server counted, and what it answers every try
+// with (no password method, a host key that changed or that grab can't check), as each try is a
+// connection. Never a failure on this PC, nor a host key not trusted yet, which never connects.
 [[nodiscard]] bool held(const Problem& problem);
 
 // How the login sends a password (5.9: once): by "password" when the server lists it, else by
@@ -243,9 +246,27 @@ struct Error : std::runtime_error {
     // Its stage and kind (ADD-SERVER.md 5.6), where grab tells them apart: a pool remembers what
     // held() says (Pool::Remembered).
     Problem problem;
-    // Thrown by a pool from its memory (Pool::Remembered): no login was made for it.
+    // Thrown by a pool from its memory (Pool::Remembered), or by a jump host's kept refusal
+    // (jump::tunnel): no login was made for it.
     bool remembered = false;
+    // When the login was refused, on a failure that is remembered (held): the login's own error and
+    // each one thrown from memory say the same time, which tells one refusal from the next.
+    std::optional<std::chrono::system_clock::time_point> refused_at;
 };
+
+// A login refused in a way that is remembered for every caller (held), as it goes from the
+// connection that met it to who says it: the queue's rows and its one notification, the command,
+// Browse, previews and Play.
+struct Refused {
+    Problem problem;
+    budget::From from = budget::From::server; // jump_host: the login of the server's jump host
+    std::chrono::system_clock::time_point at; // Error::refused_at
+    std::string what;                         // the error's words
+    bool remembered = false;                  // thrown from memory: no login was made for it
+    bool operator==(const Refused&) const = default;
+};
+// `e` as one; nullopt for any other failure.
+[[nodiscard]] std::optional<Refused> refused_login(const Error& e);
 
 // A command's result: what it wrote to stdout and stderr (each cut at the limit given, `cut`
 // then set) and its exit status (-1 when the server didn't say).
@@ -354,7 +375,7 @@ private:
     // Error: `what`, then libssh2's last error.
     [[nodiscard]] Error failure(budget::Failure kind, std::string_view what) const;
     void check_host_key(const Target& target, std::string_view known_hosts_text);
-    void log_in(const Target& target);
+    void log_in(const Target& target, AgentKeys& agent);
 
     std::uintptr_t socket_ = ~std::uintptr_t{0};
     _LIBSSH2_SESSION* session_ = nullptr;

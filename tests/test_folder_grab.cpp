@@ -3,6 +3,7 @@
 #include "config.hpp"
 #include "conn_budget.hpp"
 #include "engine.hpp"
+#include "fake_pool.hpp"
 #include "fake_sftp.hpp"
 #include "fetch.hpp"
 #include "folder.hpp"
@@ -61,6 +62,12 @@ struct Tree {
     std::atomic<int> sftp_fails{0};         // the next this many logins can't start SFTP
     std::atomic<bool> no_sftp_server{false}; // the server refuses SFTP on every login
     std::atomic<int> refuse_logins{0};       // the next this many logins are turned away (a full server)
+    // > 0: no READ is answered until this many logins were asked for (every stream or worker finds
+    // work left as it asks for its own, however late its thread runs on a busy machine); 20 s at most.
+    std::atomic<int> reads_wait_for_logins{0};
+    // > 0: logins from this one on are refused for good (the password changed on the server), those
+    // before it still open.
+    std::atomic<int> refuse_login_from{0};
     std::chrono::milliseconds delay{0};     // every session's pause before each read, as a network's
     std::size_t slice = 0;                  // every session's most bytes per read (0: all there are)
     std::chrono::milliseconds login_delay{0}; // each login takes this long
@@ -103,6 +110,10 @@ struct Tree {
                 t.closes.emplace_back(path, Clock::now());
             };
             server.on_read = [&t](const std::string& path, std::uint32_t length) {
+                if (const int n = t.reads_wait_for_logins; n > 0) {
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+                    while (t.logins < n && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
                 std::lock_guard lock(t.mutex);
                 t.asks.push_back(Asked{path, length, Clock::now()});
             };
@@ -146,7 +157,13 @@ struct Tree {
         o.idle_timer = false;
         o.clock = std::move(clock);
         return std::make_shared<ssh::Pool>([this]() -> std::unique_ptr<ssh::Session> {
-            ++logins;
+            const int login = ++logins;
+            if (const int from = refuse_login_from; from > 0 && login >= from) {
+                ssh::Error e(budget::Failure::fatal, "Fake refused the login: it refused the password", std::nullopt,
+                             ssh::LoginStep::login);
+                e.problem = {.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused};
+                throw e;
+            }
             if (login_delay.count() > 0) std::this_thread::sleep_for(login_delay);
             if (refuse_logins-- > 0) throw ssh::Error(budget::Failure::refused, "SSH handshake with Fake failed");
             {
@@ -1759,4 +1776,95 @@ TEST_CASE("grab engine folders: a big file whose connections a new limit dropped
     CHECK(util::read_file(r.local(f.path)) == t.files.at("/data/big.bin"));
     CHECK(t.logins.load() > logins_then);
     CHECK_FALSE(waited);
+}
+
+TEST_CASE("grab engine folders: with the login refused for its other connections a running folder goes on over the one it has") {
+    Tree t;
+    t.dir("/data");
+    std::uint64_t total = 0;
+    for (int i = 0; i < 12; ++i) {
+        t.file(std::format("/data/s{:02}.bin", i), test::pattern(20'000));
+        total += 20'000;
+    }
+    for (int i = 0; i < 3; ++i) {
+        t.file(std::format("/data/big{}.bin", i), test::pattern(3u << 20));
+        total += 3u << 20;
+    }
+    t.delay = std::chrono::milliseconds(1);
+    auto pool = t.pool(4, test::quiet_clock());
+    Run r(pool, "refused-goes-on", 4, 3);
+    { auto listed = folder::list(r.job, r.tree, r.m, {}); REQUIRE_MESSAGE(listed, listed.error_or("")); }
+    pool->trim_idle(1); // its listing's connections but one closed since
+    t.refuse_login_from = t.logins + 1;
+    t.reads_wait_for_logins = t.logins + 1; // another worker asks for a login while the first reads
+    const int before = t.logins;
+    folder::run(r.job, r.tree, r.m, {});
+    for (const auto& f : r.tree.files) CHECK_MESSAGE(f.status == folder::State::done, f.path, ": ", f.error);
+    CHECK_FALSE(r.tree.login_refused);
+    CHECK(t.logins == before + 1); // one refused, however many files and workers
+    r.job.pool.reset();
+    pool.reset();
+    CHECK(t.asked() == total); // nothing twice
+}
+
+TEST_CASE("grab engine folders: a folder whose login is refused fails at once, its row by one refusal; another transfer's open connection isn't waited for") {
+    Tree t;
+    t.dir("/data");
+    for (int i = 0; i < 5; ++i) t.file(std::format("/data/s{}.bin", i), "small");
+    t.file("/data/big.bin", test::pattern(3u << 20));
+    // The listing itself: 8 workers, one login, what it came to in the tree.
+    {
+        t.refuse_login_from = 1;
+        auto pool = t.pool(8);
+        Run r(pool, "refused-listing", 8);
+        bool by_connection = true;
+        const auto listed = folder::list(r.job, r.tree, r.m, {}, &by_connection);
+        REQUIRE_FALSE(listed);
+        CHECK(listed.error() == "cannot list the folder: Fake refused the login: it refused the password");
+        CHECK_FALSE(by_connection);
+        REQUIRE(r.tree.login_refused.has_value());
+        CHECK(t.logins == 1);
+    }
+    // Listed before (a restart, a Retry): its files fail, one login made, or none beside a transfer
+    // that still has a connection.
+    for (const bool other_open : {false, true}) {
+        CAPTURE(other_open);
+        t.refuse_login_from = 0;
+        auto pool = t.pool(4, test::quiet_clock());
+        Run r(pool, "refused-listed");
+        { auto listed = folder::list(r.job, r.tree, r.m, {}); REQUIRE_MESSAGE(listed, listed.error_or("")); }
+        CHECK_FALSE(r.tree.login_refused);
+        std::optional<ssh::Pool::Lease> other;
+        if (other_open) other = pool->acquire();
+        pool->trim_idle(0);
+        t.refuse_login_from = 1;
+        const int before = t.logins;
+        folder::run(r.job, r.tree, r.m, {}); // waiting for `other`, held to the end here, it never ends
+        const auto o = folder::outcome(r.tree);
+        CHECK(o.failed == 6);
+        CHECK(o.by_connection == 0);
+        REQUIRE(r.tree.login_refused.has_value());
+        if (r.tree.login_refused) CHECK(r.tree.login_refused->problem.kind == ssh::Kind::password_refused);
+        CHECK(t.logins == before + 1);
+        // Run again: the refusal is remembered, and no login is made.
+        folder::retry_files(r.tree, false);
+        folder::run(r.job, r.tree, r.m, {});
+        CHECK(folder::outcome(r.tree).failed == 6);
+        CHECK(t.logins == before + 1);
+    }
+    // Only small files, or only big ones: noted by either.
+    for (const bool big : {false, true}) {
+        CAPTURE(big);
+        Tree one;
+        one.dir("/data");
+        one.file("/data/a.bin", big ? test::pattern(3u << 20) : std::string("small"));
+        auto pool = one.pool(4);
+        Run r(pool, "refused-kind");
+        { auto listed = folder::list(r.job, r.tree, r.m, {}); REQUIRE_MESSAGE(listed, listed.error_or("")); }
+        pool->trim_idle(0);
+        one.refuse_login_from = 1;
+        folder::run(r.job, r.tree, r.m, {});
+        CHECK(folder::outcome(r.tree).failed == 1);
+        CHECK(r.tree.login_refused.has_value());
+    }
 }

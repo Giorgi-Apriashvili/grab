@@ -445,8 +445,8 @@ them.
     - Nothing is written to disk: previews go from the stream to the window in memory.
     - They come over grab's own SSH connections: one connection of the server's budget, kept a minute after the last preview, plus free ones
       for a big image or PDF. Moving on cancels the one still loading. A login that fails is
-      tried again only after Test, Trust or a save in Settings (or 30 s, when it may pass by
-      itself), so flipping through images never hammers a server that refuses you.
+      tried again only after Test, Trust or a save in Settings, a Retry in Downloads or ⟳ in Browse
+      (or 30 s, when it may pass by itself), so flipping through images never hammers a server that refuses you.
   - Previews and Play open the file by its path: no folder on the way needs to be listable (a
     Storage Box's `/` isn't).
   - Double-click on any other file still downloads it; Enter and the Download button always
@@ -962,7 +962,8 @@ them.
     again one connection at a time, 1, 2, 4, 8, then 15 seconds apart, and after 5 minutes
     without any data the download fails ("the server keeps refusing connections"); Retry or
     Resume picks it up again. A refused login or a changed host key stops the download at
-    once with the server's message, instead of trying again.
+    once with the server's message, instead of trying again, and the rest of the queue for that
+    server isn't tried; a transfer already running goes on over the connections it has.
   - **The window and a `grab` command at the same time** each have their own connections, each
     up to the budget. While one of them is connected to a server, what the other is turned away
     there isn't remembered, and neither tries one more: what is left beside the first one's
@@ -1025,9 +1026,9 @@ them.
   download is being moved to its folder, keeps them going in the notification area, and grab exits
   by itself when they finish (with a queue-end choice set, after its countdown; see [When the queue
   ends](#when-the-queue-ends)). When the window is idle, closing it quits. A notification reports
-  each finished or failed download while the window isn't in front. Clicking it, or the tray icon,
-  brings the window back. The tray icon's menu has Show grab, When the queue ends and Quit; Quit
-  asks first while something still runs.
+  each finished or failed download while the window isn't in front (one for all that a server's
+  refused login ends). Clicking it, or the tray icon, brings the window back. The tray icon's menu
+  has Show grab, When the queue ends and Quit; Quit asks first while something still runs.
 - It needs the Microsoft Edge WebView2 Runtime, which ships with Windows 11 and current
   Windows 10. Without it, grab-gui offers the download link.
 - It never prompts for a passphrase, since it has no console: grab's client takes a key file's
@@ -2292,8 +2293,9 @@ proxy = socks5://alice@127.0.0.1:1080
   connection refused (is it running?)", "the proxy turned down the user name and password"); grab
   never tries directly instead. A proxy that turns the login down, or isn't a proxy of that kind,
   fails the connection at once, with no retries within that download, search, list or Browse; the
-  next one asks the proxy again. Previews and Play wait for Test, Trust or a save in Settings
-  before they try that server again, as for a wrong server password.
+  next one asks the proxy again. Previews and Play wait for Test, Trust or a save in Settings,
+  a Retry in Downloads or ⟳ in Browse before they try that server again, as for a wrong server
+  password.
 - **A proxy that turns a connection away** while grab has others open to the server through it
   may only be full: that counts as the server turning it away, which can teach the server's
   limit (see Connections per server, under [GUI](#gui)). With none of grab's open there, nor one
@@ -2457,13 +2459,13 @@ jump = Main
   own connections and its `max_connections`: count them on a jump host that takes few logins at
   once. Servers that start together wait for the first login, and a login the jump host refused
   (a wrong password, a changed key) isn't tried again for any server behind it until a Test, Trust
-  or save of the jump host or of a server through it. After a server's last connection the login
-  stays 30 seconds; a `grab` command ends it when it ends. The server's own connection count
-  (`max_connections`) is as before. A limit grab learns for the server is kept with its route:
-  through another jump host, or none, it starts from the server's own number again. The jump
-  host turning its own login away never teaches it; its "no room for another forwarded
-  connection" counts as any refusal does (see Connections per server, under [GUI](#gui)), as the
-  server's limit on that route.
+  or save of the jump host or of a server through it, or a Retry or ⟳ on one of those. After a
+  server's last connection the login stays 30 seconds; a `grab` command ends it when it ends. The
+  server's own connection count (`max_connections`) is as before. A limit grab learns for the
+  server is kept with its route: through another jump host, or none, it starts from the server's
+  own number again. The jump host turning its own login away never teaches it; its "no room for
+  another forwarded connection" counts as any refusal does (see Connections per server, under
+  [GUI](#gui)), as the server's limit on that route.
 - **When that login drops,** every connection of that server drops with it ("the connection to the
   jump host Main was lost"), and downloads and uploads try again and go on, as after any dropped
   connection.
@@ -2952,8 +2954,9 @@ grab config [-c PATH]
 - With several matches you get a numbered list, best first. Exact names rank first, then
   names starting with your first word, then the shallowest, then alphabetical, so a
   season lists in episode order. Answer `3`, `1-5,8`, `a` for all, Enter for `[1]`, or `q`.
-  Each pick is downloaded in turn and a summary follows. `--first` and `--all` answer
-  without asking, for scripts; they don't go together (exit code `1`).
+  Each pick is downloaded in turn and a summary follows; a refused login ends the run with the
+  first pick, the others not tried. `--first` and `--all` answer without asking, for scripts;
+  they don't go together (exit code `1`).
 - A `TARGET` containing `/` is a path, absolute or relative to the login home, and is
   checked as-is instead of searched for.
 - Without `-s` or `-f`, grab looks for files: `grab lioness` is `grab -s lioness`.

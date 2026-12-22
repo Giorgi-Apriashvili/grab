@@ -172,7 +172,7 @@ TEST_CASE("the two programs' mark: a pool Pools made holds it from its first log
     t.host = "127.0.0.1";
     t.port = server->port;
     t.user = "u";
-    t.agent = true;
+    t.password = "fake-pw"; // a login way that can work here: else nothing is dialled at all
     t.known_hosts = f.dir / "known_hosts";
     t.connect_timeout = 10s;
     t.timeout = 10s;
@@ -216,7 +216,7 @@ TEST_CASE("the two programs' mark: a proxy that turns a Pools pool away with not
     t.host = "capped.invalid";
     t.port = 2222;
     t.user = "u";
-    t.agent = true;
+    t.password = "fake-pw"; // a login way that can work here: else nothing is dialled at all
     t.known_hosts = f.dir / "known_hosts";
     t.connect_timeout = 10s;
     t.timeout = 10s;

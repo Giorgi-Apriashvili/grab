@@ -29,6 +29,13 @@ namespace grab::test {
 
 using namespace std::chrono_literals;
 
+// A pool's clock a hundred seconds further on at each look: no login worked in its last minute, so
+// each new one is made alone, as after a quiet minute.
+inline std::function<ssh::Pool::Clock::time_point()> quiet_clock() {
+    auto n = std::make_shared<std::atomic<std::int64_t>>(0);
+    return [n] { return ssh::Pool::Clock::time_point{} + std::chrono::seconds(100 * n->fetch_add(1)); };
+}
+
 // Pooled sessions on in-memory SFTP servers sharing one set of files; what each was asked for is
 // collected as it closes.
 struct FakePool {
@@ -46,6 +53,10 @@ struct FakePool {
     std::map<int, int> breaks;                     // login -> the read on which its stream breaks
     std::optional<budget::Failure> login_fails;    // every login fails so
     ssh::Problem login_problem;                    // ...with this stage and kind (ADD-SERVER.md 5.6)
+    budget::From login_from = budget::From::server; // ...and whose login it was
+    // > 0: logins from this one on are refused for good (the password changed on the server), those
+    // before it still open.
+    std::atomic<int> refuse_login_from{0};
     std::atomic<int> drop_logins{0};               // the next this many logins fail as a network's would (other)
     // A server that takes this many connections at once (0: any): a login past them is turned
     // away, saying `turned_away_said` first when it isn't empty (OpenSSH's login gate) (LIMITS.md 3.3).
@@ -230,6 +241,13 @@ struct FakePool {
             if (login_fails) {
                 ssh::Error e(*login_fails, "Fake refused the login: the key was refused");
                 e.problem = login_problem;
+                e.from = login_from;
+                throw e;
+            }
+            if (const int from = refuse_login_from; from > 0 && login >= from) {
+                ssh::Error e(budget::Failure::fatal, "Fake refused the login: it refused the password", std::nullopt,
+                             ssh::LoginStep::login);
+                e.problem = {.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused};
                 throw e;
             }
             if (drop_logins-- > 0) throw ssh::Error(budget::Failure::other, "Fake didn't answer within 5 s");
