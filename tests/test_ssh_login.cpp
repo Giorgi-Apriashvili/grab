@@ -769,7 +769,7 @@ TEST_CASE("ssh login: an empty agent's hint names a key of the person's to add, 
     CHECK(hint() == R"(Add yours with: `ssh-add C:\Users\you\.ssh\id_ed25519`)");
     REQUIRE(util::write_file_atomic(there.dir / ".ssh" / "work", "-----BEGIN OPENSSH PRIVATE KEY-----\nmade up\n"));
     CHECK(hint() == std::format("Add yours with: `{}`", ssh::add_command(there.dir / ".ssh" / "work")));
-    CHECK(hint().contains("work`"));
+    CHECK(hint().contains(R"(\.ssh\work)")); // in quotes where the temp folder's own name needs them (RUNNER~1)
     CHECK_FALSE(there.server.accepted());
 }
 

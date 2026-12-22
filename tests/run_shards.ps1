@@ -314,13 +314,13 @@ public sealed class Child : IDisposable {
 function New-Home([string]$dir) {
     # Fresh also in a -Work folder an earlier run used.
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
-    foreach ($sub in 'Roaming', 'Local', 'Temp') { New-Item -ItemType Directory -Force -Path (Join-Path $dir $sub) | Out-Null }
+    foreach ($sub in 'Roaming', 'Local', 'TEMP~1') { New-Item -ItemType Directory -Force -Path (Join-Path $dir $sub) | Out-Null }
     $vars = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($e in [Environment]::GetEnvironmentVariables().GetEnumerator()) { $vars[[string]$e.Key] = [string]$e.Value }
     $vars['APPDATA'] = Join-Path $dir 'Roaming'
     $vars['LOCALAPPDATA'] = Join-Path $dir 'Local'
-    $vars['TEMP'] = Join-Path $dir 'Temp'
-    $vars['TMP'] = Join-Path $dir 'Temp'
+    $vars['TEMP'] = Join-Path $dir 'TEMP~1' # a ~ as in CI's C:\Users\RUNNER~1: some texts quote such a path
+    $vars['TMP'] = Join-Path $dir 'TEMP~1'
     [void]$vars.Remove('GRAB_CONFIG')
     , $vars
 }
