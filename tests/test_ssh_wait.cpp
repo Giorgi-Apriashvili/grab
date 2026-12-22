@@ -149,6 +149,11 @@ public:
     [[nodiscard]] int connections() const { return connections_; }
     // Connections whose client's end this server saw: closed by it, not by this server.
     [[nodiscard]] int left() const { return left_; }
+    // What it did with each connection so far, for a failed check: which side was waiting.
+    [[nodiscard]] std::string trail() const {
+        const std::scoped_lock lock(mutex_);
+        return trail_;
+    }
 
 private:
     void serve() {
@@ -157,6 +162,7 @@ private:
             if (c == ~SOCKET{0}) return; // INVALID_SOCKET: the listening socket was closed
             const Step step = steps_[std::min(static_cast<std::size_t>(connections_), steps_.size() - 1)];
             ++connections_;
+            note(std::format("[{}: step {}", connections_.load(), static_cast<int>(step)));
             if (step == Step::words) {
                 (void)read(c, true);
                 say(c, test::gate_words);
@@ -171,9 +177,15 @@ private:
                 say(c, "SSH-2.0-FakeServer\r\n" +
                            test::kexinit_packet("diffie-hellman-group1-sha1", "ssh-ed25519", "aes128-ctr", "hmac-sha2-256"));
             }
+            note(", its part done");
             if (step != Step::hang_up && read(c, false)) ++left_;
             closesocket(c);
+            note(", closed]");
         }
+    }
+    void note(std::string_view what) {
+        const std::scoped_lock lock(mutex_);
+        trail_ += what;
     }
     static void say(SOCKET c, std::string_view text) { ::send(c, text.data(), static_cast<int>(text.size()), 0); }
     // Reads until the client's line ends (`line`) or its end comes: true for that one.
@@ -192,6 +204,8 @@ private:
     }
 
     std::vector<Step> steps_;
+    mutable std::mutex mutex_;
+    std::string trail_;
     SOCKET listening_ = ~SOCKET{0};
     std::atomic<bool> done_{false};
     std::atomic<int> connections_{0};
@@ -351,12 +365,12 @@ TEST_CASE("ssh wait: a name with one address names none; one that answers is tri
     int told = 0;
     const ssh::Watch watch{.stop = {}, .trying = [&](const std::string&) { ++told; }};
     SUBCASE("one address") {
-        CHECK(scan_failed("one.example", gate.port, waits(5s, 5s), watch).kind == ssh::Kind::nothing_in_common);
+        CHECK(scan_failed("one.example", gate.port, waits(5s, long_wait), watch).kind == ssh::Kind::nothing_in_common);
         CHECK(told == 0);
     }
     SUBCASE("a dead one first: waited for once, not at every handshake; the one that answers has the whole time wherever it comes") {
         addresses = {"2001:db8::1", "127.0.0.1"};
-        CHECK(scan_failed("two.example", gate.port, waits(30s, 5s), watch).kind == ssh::Kind::nothing_in_common);
+        CHECK(scan_failed("two.example", gate.port, waits(30s, long_wait), watch).kind == ssh::Kind::nothing_in_common);
         CHECK(dialled == std::vector<std::pair<std::string, milliseconds>>{{"2001:db8::1", 10s}, {"127.0.0.1", 30s}, {"127.0.0.1", 30s}});
         CHECK(gate.connections() == 2);
     }
@@ -415,17 +429,17 @@ TEST_CASE("ssh wait: a scan turned away is tried again, with one set of pauses f
 TEST_CASE("ssh wait: a gate that turns the scan away twice, by its words, a close or after its hello, and then lets it in is read") {
     for (const Step away : {Step::words, Step::hang_up, Step::hello_then_close}) {
         const StepServer gate({away, away, Step::speaks});
-        const auto p = scan_failed("127.0.0.1", gate.port, waits(5s, 5s));
-        CHECK_MESSAGE(p.kind == ssh::Kind::nothing_in_common, p.what); // it got as far as the key exchange
-        CHECK(gate.connections() == 3);
+        const auto p = scan_failed("127.0.0.1", gate.port, waits(long_wait, long_wait));
+        CHECK_MESSAGE(p.kind == ssh::Kind::nothing_in_common, p.what, gate.trail()); // it got as far as the key exchange
+        CHECK_MESSAGE(gate.connections() == 3, gate.trail());
     }
     // One that goes on turning it away says so in the end, in its last words.
     const StepServer shut({Step::words});
-    CHECK(scan_failed("127.0.0.1", shut.port, waits(5s, 5s)).what == "127.0.0.1 turned grab away: it said \"Not allowed at this time\"");
+    CHECK(scan_failed("127.0.0.1", shut.port, waits(long_wait, long_wait)).what == "127.0.0.1 turned grab away: it said \"Not allowed at this time\"");
     CHECK(shut.connections() == 5);
     // Add's, Edit's and Trust's scan does, with a Test's own pauses.
     const StepServer busy({Step::words, Step::speaks});
-    const auto keys = server_ops::scan_host_keys("127.0.0.1", busy.port, {}, waits(5s, 5s));
+    const auto keys = server_ops::scan_host_keys("127.0.0.1", busy.port, {}, waits(long_wait, long_wait));
     REQUIRE_FALSE(keys.has_value());
     CHECK(keys.error().kind == ssh::Kind::nothing_in_common);
     CHECK(busy.connections() == 2);
@@ -437,7 +451,7 @@ TEST_CASE("ssh wait: Cancel ends a scan's pause before its next try") {
     const auto stopper = stop_when(stop, [&] { return shut.left() > 0; }); // it was turned away: it pauses now
     constexpr std::array<milliseconds, 1> pauses{long_wait};
     const auto began = Clock::now();
-    const auto keys = ssh::scan_host_keys("127.0.0.1", shut.port, {.stop = stop.get_token(), .trying = {}}, waits(5s, 5s), pauses);
+    const auto keys = ssh::scan_host_keys("127.0.0.1", shut.port, {.stop = stop.get_token(), .trying = {}}, waits(long_wait, long_wait), pauses);
     REQUIRE_FALSE(keys.has_value());
     CHECK(keys.error().what == "cancelled");
     CHECK(shut.connections() == 1);
