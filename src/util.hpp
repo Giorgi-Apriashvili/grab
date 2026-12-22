@@ -17,6 +17,11 @@ namespace grab::util {
 // Strip leading/trailing whitespace (including CR from CRLF files).
 [[nodiscard]] std::string_view trim(std::string_view s);
 
+// The same for what a person typed or pasted (a name, a host, a user, a path): also the white space that
+// comes along from a web page or a document, no-break and other Unicode spaces and the byte order mark,
+// as the window's page trims its fields (JavaScript's trim). Never for a password.
+[[nodiscard]] std::string_view trim_typed(std::string_view s);
+
 // Split on `sep`, trimming each item and dropping empty ones.
 [[nodiscard]] std::vector<std::string> split(std::string_view s, char sep);
 

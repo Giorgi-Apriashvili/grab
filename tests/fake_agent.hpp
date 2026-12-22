@@ -2,7 +2,7 @@
 
 // An SSH agent on a named pipe of its own for the tests (ADD-SERVER.md 9): a test points
 // SSH_AUTH_SOCK at it (AgentSock: libssh2 reads it through the C runtime) and grab's login talks to it as
-// to the OpenSSH agent: it lists the keys it holds and signs with them. Its keys are throwaway
+// to the OpenSSH agent: it lists the keys it holds and signs with them, or not. Its keys are throwaway
 // ed25519 keys made by OpenSSL for the run; nothing here touches this PC's own agent, its keys or
 // ~/.ssh. libssh2 asks Pageant first, so a case using it skips while a Pageant window is open
 // (pageant_open).
@@ -119,12 +119,26 @@ private:
     std::string blob_;
 };
 
+// One key the agent holds, and what it calls it.
+struct Held {
+    const Ed25519Key* key = nullptr;
+    std::string comment = "grab-test-agent";
+};
+
 // The agent: one client at a time on \\.\pipe\grab-test-agent-<pid>-<n>, each served until it hangs
-// up. It holds `key` (nullptr: none) and signs with it, unless `signs` is false: then it answers a
-// signature request with a failure, as a locked agent or a denied approval does. Ends with the object.
+// up. It holds `keys` in that order and signs with them, or as `how` says. Ends with the object.
 class FakeAgent {
 public:
-    explicit FakeAgent(const Ed25519Key* key, bool signs = true) : key_(key), signs_(signs) {
+    enum class How {
+        signs,
+        declines,      // a signature request gets a failure, as from a locked agent or a denied approval
+        never_signs,   // and no answer at all: an approval nobody gives
+        never_answers, // nor does the list
+    };
+    // Holding `key` alone (nullptr: none).
+    explicit FakeAgent(const Ed25519Key* key, bool signs = true)
+        : FakeAgent(key != nullptr ? std::vector<Held>{{.key = key}} : std::vector<Held>{}, signs ? How::signs : How::declines) {}
+    explicit FakeAgent(std::vector<Held> keys, How how = How::signs) : keys_(std::move(keys)), how_(how) {
         static std::atomic<int> made{0};
         pipe_ = std::format(R"(\\.\pipe\grab-test-agent-{}-{})", GetCurrentProcessId(), ++made);
         stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -146,6 +160,8 @@ public:
     [[nodiscard]] const std::string& pipe() const { return pipe_; }
     [[nodiscard]] int lists() const { return lists_.load(); }
     [[nodiscard]] int signatures() const { return signatures_.load(); }
+    // Signatures asked for, given or not.
+    [[nodiscard]] int asked() const { return asked_.load(); }
     // How often it was connected to.
     [[nodiscard]] int clients() const { return clients_.load(); }
 
@@ -211,18 +227,23 @@ private:
         std::string body;
         if (!request.empty() && request[0] == 11) {
             ++lists_;
+            if (how_ == How::never_answers) WaitForSingleObject(stop_, INFINITE);
             body.push_back(12);
-            put_u32(body, key_ != nullptr ? 1 : 0);
-            if (key_ != nullptr) {
-                put_string(body, key_->blob());
-                put_string(body, "grab-test-agent");
+            put_u32(body, static_cast<std::uint32_t>(keys_.size()));
+            for (const auto& held : keys_) {
+                put_string(body, held.key->blob());
+                put_string(body, held.comment);
             }
         } else if (!request.empty() && request[0] == 13) {
             std::size_t at = 1;
             const auto blob = take_string(request, at);
             const auto data = take_string(request, at);
-            const bool ours = signs_ && key_ != nullptr && blob && data && *blob == key_->blob();
-            const auto sig = ours ? key_->sign(*data) : std::nullopt;
+            ++asked_;
+            if (how_ == How::never_signs) WaitForSingleObject(stop_, INFINITE);
+            std::optional<std::string> sig;
+            for (const auto& held : keys_) {
+                if (how_ == How::signs && blob && data && *blob == held.key->blob()) sig = held.key->sign(*data);
+            }
             if (sig) {
                 ++signatures_;
                 body.push_back(14);
@@ -265,13 +286,14 @@ private:
         if (listening_ != INVALID_HANDLE_VALUE) CloseHandle(std::exchange(listening_, INVALID_HANDLE_VALUE));
     }
 
-    const Ed25519Key* key_;
-    bool signs_;
+    std::vector<Held> keys_;
+    How how_;
     std::string pipe_;
     HANDLE stop_ = nullptr;
     HANDLE listening_ = INVALID_HANDLE_VALUE;
     std::atomic<int> lists_{0};
     std::atomic<int> signatures_{0};
+    std::atomic<int> asked_{0};
     std::atomic<int> clients_{0};
     std::thread thread_;
 };

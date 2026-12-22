@@ -218,6 +218,19 @@ TEST_CASE("a replacement character for what Windows can't take (SETTINGS.md deci
     }
 }
 
+TEST_CASE("a character typed that can't be told from what is around it is named (ADD-SERVER.md 5.6)") {
+    for (const std::string plain : {"", "box.example", "u 1", "\u10E1\u10D4\u10E0", "h\u00F6st", "bad \xFF byte"}) {
+        CAPTURE(plain);
+        CHECK(local::hidden_character(plain).empty());
+    }
+    CHECK(local::hidden_character("box\u200B") == "U+200B");
+    CHECK(local::hidden_character("b\u00ADox\u200B") == "U+00AD"); // the first
+    CHECK(local::hidden_character("b\u00A0ox") == "U+00A0");
+    CHECK(local::hidden_character("b\u3000ox") == "U+3000");
+    CHECK(local::hidden_character("\u202Ebox") == "U+202E");
+    CHECK(local::hidden_character("box\uFEFF") == "U+FEFF");
+}
+
 TEST_CASE("the replacement characters allowed, and why the others aren't") {
     for (const char* c : {"", "_", "-", " ", "~", "#", "^", ";", "'", "‛", "＿", "é", "😀", "\xC2\xA0"}) {
         INFO(c);

@@ -48,6 +48,22 @@ std::string_view trim(std::string_view s) {
     return s.substr(b, e - b + 1);
 }
 
+std::string_view trim_typed(std::string_view s) {
+    // Beside trim's: U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F, U+3000, U+FEFF.
+    constexpr auto spaces = std::to_array<std::string_view>(
+        {"\u00A0", "\u1680", "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005", "\u2006", "\u2007", "\u2008",
+         "\u2009", "\u200A", "\u2028", "\u2029", "\u202F", "\u205F", "\u3000", "\uFEFF"});
+    for (bool more = true; more;) {
+        s = trim(s);
+        more = false;
+        for (const auto space : spaces) {
+            for (; s.starts_with(space); more = true) s.remove_prefix(space.size());
+            for (; s.ends_with(space); more = true) s.remove_suffix(space.size());
+        }
+    }
+    return s;
+}
+
 std::vector<std::string> split(std::string_view s, char sep) {
     std::vector<std::string> out;
     std::size_t start = 0;

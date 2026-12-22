@@ -57,9 +57,17 @@ std::string_view advice(budget::Failure kind, const ssh::Problem& problem, budge
     case ssh::Kind::host_key_unsupported: return ". If the key is right, use Trust… in Settings";
     default: break;
     }
-    if (problem.stage == ssh::Stage::login && ssh::held(problem)) {
-        return from == budget::From::jump_host ? ". Edit the jump host in Settings to try again"
-                                               : ". Edit the server in Settings to try again";
+    const std::string_view edit = from == budget::From::jump_host ? ". Edit the jump host in Settings to try again"
+                                                                  : ". Edit the server in Settings to try again";
+    if (problem.stage == ssh::Stage::login && ssh::held(problem)) return edit;
+    switch (problem.kind) { // what its details say, which another try finds again
+    case ssh::Kind::no_secret:
+    case ssh::Kind::key_public:
+    case ssh::Kind::key_on_device:
+    case ssh::Kind::key_unusable:
+    case ssh::Kind::passphrase_needed:
+    case ssh::Kind::passphrase_wrong: return edit;
+    default: break;
     }
     if (kind == budget::Failure::fatal) return ". Test the server in Settings to try again";
     return {};

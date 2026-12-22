@@ -25,6 +25,7 @@
 #include "ssh_hash.hpp"
 #include "ssh_pool.hpp"
 #include "ssh_read.hpp"
+#include "throwaway_key.hpp"
 #include "upload.hpp"
 #include "upload_check.hpp"
 #include "util.hpp"
@@ -106,11 +107,11 @@ struct Scratch {
         std::filesystem::create_directories(grab_known_hosts_path().parent_path());
         std::ofstream(grab_known_hosts_path(), std::ios::binary | std::ios::trunc) << text;
     }
-    // A login by a key file that is there, as a section has it: a login way that can work on this
+    // A login by a key file grab can use, as a section has it: a login way that can work on this
     // PC, without which nothing is asked of a jump host at all (ADD-SERVER.md 5.9).
     [[nodiscard]] std::string key_login() const {
         const auto file = dir / "id";
-        REQUIRE(util::write_file_atomic(file, "not a key: never read as far as a login\n"));
+        REQUIRE(util::write_file_atomic(file, test::throwaway_key()));
         return std::format("auth = key\nkey_file = {}\n", util::path_to_utf8(file));
     }
     [[nodiscard]] std::vector<server_ops::ServerInfo> list() const { return server_ops::list_servers(env()); }

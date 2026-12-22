@@ -28,6 +28,7 @@
 #include "sftp.hpp"
 #include "ssh.hpp"
 #include "ssh_pool.hpp"
+#include "throwaway_key.hpp"
 #include "util.hpp"
 
 #include <doctest/doctest.h>
@@ -96,11 +97,11 @@ struct Scratch {
     }
     Scratch(const Scratch&) = delete;
     Scratch& operator=(const Scratch&) = delete;
-    // A login by a key file that is there, as a section has it: a login way that can work on this
+    // A login by a key file grab can use, as a section has it: a login way that can work on this
     // PC, without which nothing is dialled at all (ADD-SERVER.md 5.9).
     [[nodiscard]] std::string key_login() const {
         const auto file = dir / "id";
-        REQUIRE(util::write_file_atomic(file, "not a key: never read as far as a login\n"));
+        REQUIRE(util::write_file_atomic(file, test::throwaway_key()));
         return "auth = key\nkey_file = " + util::path_to_utf8(file) + "\n";
     }
     void clean() const {
@@ -646,6 +647,156 @@ TEST_CASE("a server's details are checked as grab.conf takes them (G5, G28)") {
     s = server(Auth::agent);
     s.search_roots = {"/a,b"};
     CHECK(server_ops::check_server(s).value_or(server_ops::Problem{}).field == "roots");
+}
+
+TEST_CASE("check: an invisible character in the host or the user comes with what to do; a malformed agent_key is refused") {
+    auto s = server(Auth::agent);
+    s.host = "box\u200B.example.com";
+    auto why = server_ops::check_server(s).value_or(server_ops::Problem{});
+    CHECK(why.field == "host");
+    CHECK(why.why == "the host holds an invisible character (U+200B)");
+    CHECK(why.hint == "Type it again rather than pasting it.");
+    s = server(Auth::agent);
+    s.user = "u\u00A01";
+    why = server_ops::check_server(s).value_or(server_ops::Problem{});
+    CHECK(why.field == "user");
+    CHECK(why.hint == "Type it again rather than pasting it.");
+    s = server(Auth::agent);
+    s.host = "a b";
+    CHECK(server_ops::check_server(s).value_or(server_ops::Problem{}).hint.empty());
+    s = server(Auth::agent);
+    s.agent_key = "SHA256:short";
+    CHECK(server_ops::check_server(s).value_or(server_ops::Problem{}).field == "agentKey");
+    s.agent_key = "";
+    CHECK_FALSE(server_ops::check_server(s));
+}
+
+TEST_CASE("check: a key file is looked at before a save, with the passphrase typed or the one a save keeps (ADD-SERVER.md 5.2)") {
+    Scratch s;
+    s.write("grab.conf", grab_conf);
+    const auto file = [&](const std::string& name, std::string_view text) {
+        REQUIRE(util::write_file_atomic(s.dir / name, text));
+        return util::path_to_utf8(s.dir / name);
+    };
+    auto keyed = server(Auth::key);
+    const auto look = [&](const std::string& typed) { return server_ops::check_key(s.env(), keyed, typed).value_or(ssh::Problem{}); };
+    keyed.key_file = file("plain", test::throwaway_key());
+    CHECK_FALSE(server_ops::check_key(s.env(), keyed, ""));
+    CHECK_FALSE(server_ops::check_key(s.env(), server(Auth::agent), ""));
+    CHECK_FALSE(server_ops::check_key(s.env(), server(Auth::password), "fake-pw"));
+    keyed.key_file = file("key.ppk", "PuTTY-User-Key-File-3: ssh-ed25519\r\nEncryption: none\r\n");
+    CHECK(look("").what == "this file isn't a private key grab can read");
+    CHECK(look("").field == "keyFile");
+    CHECK(look("").hint.contains("Export OpenSSH key"));
+
+    // A protected one, first with nothing saved for it.
+    keyed.key_file = file("locked", test::locked_pem_key("fake-phrase"));
+    CHECK(look("").what == "this key is protected by a passphrase: enter it");
+    CHECK(look("").field == "secret");
+    CHECK(look("fake-typo").what == "this passphrase doesn't open the key");
+    CHECK(look("fake-typo").hint == "Checked on this PC; nothing was sent to the server.");
+    CHECK_FALSE(look("fake-typo").detail.contains("fake-"));
+    CHECK_FALSE(server_ops::check_key(s.env(), keyed, "fake-phrase"));
+    // Saved: an Edit that types nothing keeps it, wherever the server moves; another file doesn't get it.
+    REQUIRE(server_ops::update_server(s.env(), keyed, std::string("fake-phrase"), std::nullopt).has_value());
+    CHECK_FALSE(server_ops::check_key(s.env(), keyed, ""));
+    keyed.host = "box2.example.com";
+    CHECK_FALSE(server_ops::check_key(s.env(), keyed, ""));
+    const auto locked = keyed.key_file;
+    keyed.key_file = file("another", s.read("locked"));
+    CHECK(look("").kind == ssh::Kind::passphrase_needed);
+    keyed.key_file = locked;
+    keyed.name = "new"; // no server of that name has one
+    CHECK(look("").kind == ssh::Kind::passphrase_needed);
+
+    // An imported server's password beside its key logs in where the key can't: an Edit of its folders isn't
+    // held up. Moved, it loses that password.
+    keyed = server(Auth::key);
+    keyed.key_file = locked;
+    REQUIRE(server_ops::update_server(s.env(), keyed, std::string("fake-old"), std::nullopt).has_value());
+    CHECK(look("").kind == ssh::Kind::passphrase_wrong);
+    auto store = s.secrets();
+    store["box"]["password"] = fake("fake-pw");
+    REQUIRE(passwords::save(s.store(), store));
+    CHECK_FALSE(server_ops::check_key(s.env(), keyed, ""));
+    // The key changed by this Edit is looked at all the same: another file, or a passphrase typed.
+    CHECK(look("fake-typo").kind == ssh::Kind::passphrase_wrong);
+    keyed.key_file = util::path_to_utf8(s.dir / "key.ppk");
+    CHECK(look("").kind == ssh::Kind::key_unusable);
+    keyed.key_file = locked;
+    keyed.port = 2223;
+    CHECK(look("").kind == ssh::Kind::passphrase_wrong);
+}
+
+TEST_CASE("check: a key that stops a save is said in grab.log, its passphrase never") {
+    Scratch s;
+    s.write("grab.conf", grab_conf);
+    auto keyed = server(Auth::key);
+    REQUIRE(util::write_file_atomic(s.dir / "locked", test::locked_pem_key("fake-phrase")));
+    keyed.key_file = util::path_to_utf8(s.dir / "locked");
+    struct Off {
+        log::Settings before = log::settings();
+        ~Off() { log::configure(before, {}); }
+    } const off;
+    log::configure({.on = true, .file = s.dir / "grab.log", .keep = 1}, s.dir / "grab.conf");
+    CHECK_FALSE(server_ops::check_key(s.env(), keyed, "fake-phrase"));
+    CHECK(server_ops::check_key(s.env(), keyed, "fake-typo"));
+    const std::string text = s.read("grab.log");
+    const auto at = text.find("key not usable");
+    CHECK_MESSAGE(at != std::string::npos, text);
+    CHECK(text.find("key not usable", at + 1) == std::string::npos); // the key that opens isn't said
+    CHECK(text.contains(keyed.name));
+    CHECK(text.contains("this passphrase doesn't open the key"));
+    CHECK(text.contains("hint: Checked on this PC"));
+    CHECK(text.contains("details: key file "));
+    CHECK_FALSE(text.contains("fake-"));
+}
+
+TEST_CASE("agent_key: written by an add, kept by an edit that doesn't say, dropped with ssh-agent, never lost to a line grab can't read") {
+    const std::string print = "SHA256:" + std::string(42, 'a') + "A";
+    const std::string line = "agent_key = " + print + "\n";
+    Scratch s;
+    s.write("grab.conf", "[grab]\n");
+    auto box = server(Auth::agent);
+    box.agent_key = print;
+    const auto added = server_ops::add_server(s.env(), box, std::nullopt, box_keys);
+    REQUIRE_MESSAGE(added.has_value(), added.error_or(""));
+    CHECK(s.read("grab.conf").contains(line));
+    CHECK(s.env().cfg.unknown_keys.empty());
+    const auto save = [&](const servers::NewServer& wanted, const std::optional<std::string>& secret = std::nullopt) {
+        const auto done = server_ops::update_server(s.env(), wanted, secret, std::nullopt);
+        CHECK_MESSAGE(done.has_value(), done.error_or(""));
+    };
+    // As the window and the command save it now: they know no agent_key.
+    auto edit = server(Auth::agent);
+    edit.search_roots = {"/srv"};
+    save(edit);
+    CHECK(s.read("grab.conf").contains(line));
+    save(server_ops::edit_defaults(server_ops::list_servers(s.env()).front()));
+    CHECK(s.read("grab.conf").contains(line));
+    // Also when something else in the section can't be read; and a line that can't be stops the save.
+    const std::string good = s.read("grab.conf");
+    auto text = good;
+    s.write("grab.conf", text.replace(text.find("port = 23"), 9, "port = 2x"));
+    save(edit);
+    CHECK(s.read("grab.conf").contains(line));
+    text = good;
+    const std::string broken = text.replace(text.find(print), print.size(), "SHA256:short");
+    s.write("grab.conf", broken);
+    const auto stopped = server_ops::update_server(s.env(), edit, std::nullopt, std::nullopt);
+    REQUIRE_FALSE(stopped.has_value());
+    CHECK(stopped.error_or("").starts_with("[box] agent_key: write the key's fingerprint"));
+    CHECK(stopped.error_or("").ends_with("correct the line (grab config) first"));
+    CHECK(s.read("grab.conf") == broken);
+    // "" is any of the agent's keys; another way to log in has none of them.
+    s.write("grab.conf", good);
+    edit.agent_key = "";
+    save(edit);
+    CHECK_FALSE(s.read("grab.conf").contains(print));
+    s.write("grab.conf", good);
+    save(server(Auth::password), "fake-pw");
+    CHECK_FALSE(s.read("grab.conf").contains(print));
+    CHECK(server_ops::list_servers(s.env()).front().error.empty());
 }
 
 TEST_CASE("add: keys pinned, the password in the store for its login, the section in grab.conf, no rclone") {

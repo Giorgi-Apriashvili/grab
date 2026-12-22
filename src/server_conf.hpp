@@ -10,6 +10,7 @@
 //   user = alice
 //   auth = agent | key | password | stored_key
 //   key_file = C:\Users\a\.ssh\id_ed25519   the key for `key`; beside `agent`, which agent key
+//   agent_key = SHA256:...        beside `agent`: only the agent's key of this fingerprint is ever used
 //   proxy = socks5://alice@127.0.0.1:9050   the proxy grab reaches the server through (PROXIES.md;
 //                                 http://host:port too; none: directly); its password is in the store
 //   jump = Main                   the saved server grab logs in to first and reaches this one
@@ -52,6 +53,9 @@ struct Connection {
     std::string user;
     Auth auth = Auth::agent;
     std::optional<std::string> key_file;
+    // With `agent`: the fingerprint of the one key this server uses (ADD-SERVER.md 5.2); blank: any. Not a
+    // key_file: a key held by a key manager or Pageant has none.
+    std::string agent_key;
     // The `proxy` line (kind none: directly). Never its password: grab.conf doesn't hold it (the
     // store's proxy_password does, passwords.hpp), and lines() never writes one.
     proxy::Proxy proxy;
@@ -68,10 +72,10 @@ struct Connection {
 };
 
 // The keys above, in the order grab writes them.
-inline constexpr std::array<std::string_view, 11> keys = {"host",           "port",       "user",
-                                                          "auth",           "key_file",   "proxy",
-                                                          "jump",           "shell_type", "md5sum_command",
-                                                          "sha1sum_command", "path_override"};
+inline constexpr std::array<std::string_view, 12> keys = {"host",       "port",           "user",
+                                                          "auth",       "key_file",       "agent_key",
+                                                          "proxy",      "jump",           "shell_type",
+                                                          "md5sum_command", "sha1sum_command", "path_override"};
 
 // What an rclone setting's key starts with in a grab.conf section.
 inline constexpr std::string_view rclone_prefix = "rclone.";
@@ -125,6 +129,8 @@ enum class Asked { form, command };
 [[nodiscard]] std::optional<std::string> check_port(int port);
 // A key file: `exists` says whether there is a file at that path (the caller looks).
 [[nodiscard]] std::optional<std::string> check_key_file(std::string_view path, bool exists);
+// An agent's key by its fingerprint (`agent_key`): "SHA256:" and 43 characters.
+[[nodiscard]] std::optional<std::string> check_agent_key(std::string_view fingerprint);
 // One search folder: no ',' (search_roots is a list of them).
 [[nodiscard]] std::optional<std::string> check_search_root(std::string_view root);
 // The whole of `c` (all of the above but the key file's existence), "[name] host: ..." for each

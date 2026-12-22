@@ -124,10 +124,10 @@ TEST_CASE("ssh: a key kept in grab's store logs in from memory, with and without
         const auto listed = login_with(k, k.passphrase);
         CHECK_MESSAGE(listed == std::size_t{1}, k.name, ": ", listed.error_or("listed"));
     }
-    // A wrong passphrase: refused, said as the key kept in grab's store, the phrase not shown.
+    // A wrong passphrase: said as this PC's, of the key kept in grab's store, the phrase not shown.
     const auto wrong = login_with(keys[0], "fake-wrong");
     REQUIRE_FALSE(wrong);
-    CHECK(wrong.error().find("refused the login: it refused the key kept in grab's store") != std::string::npos);
+    CHECK(wrong.error() == "the passphrase kept in grab's store doesn't open the key kept there");
     CHECK(wrong.error().find("fake-") == std::string::npos);
     server.reset();
     fs::remove_all(dir, ec);

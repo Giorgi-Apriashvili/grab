@@ -76,7 +76,8 @@ default_remote = hetzner
 host = files.example.com
 port = 22
 user = alice
-# How to log in: agent (the keys in Windows' ssh-agent; with key_file, only that one), key
+# How to log in: agent (the keys in Windows' ssh-agent; with key_file, only that one if it holds
+# it; with agent_key = SHA256:..., as `ssh-add -l` shows a key, that one and never another), key
 # (key_file; its passphrase, if any, in grab's store), password (in grab's store: enter it
 # with `grab server edit hetzner`) or stored_key (a key imported from rclone.conf, kept in
 # grab's store with its passphrase).

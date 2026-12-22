@@ -179,12 +179,20 @@ enum class Purpose { trust, edit };
 // them, then as grab.conf's `proxy` line is (server_conf::check_proxy); a SOCKS5 user can't hold
 // ':' (rclone's user:password form), as `grab server` asks.
 struct Problem {
-    // "host", "port", "user", "keyFile", "proxy" (the proxy's host, or the proxy as a whole),
+    // "host", "port", "user", "keyFile", "agentKey", "proxy" (the proxy's host, or the proxy as a whole),
     // "proxyPort", "proxyUser", "proxySecret", "jump", "roots", "bind", "connectTimeout", "ioTimeout"
     std::string field;
     std::string why;
+    std::string hint{}; // what to do about it, where the words don't say ("Type it again rather than pasting it.")
 };
 [[nodiscard]] std::optional<Problem> check_server(const servers::NewServer& s);
+// Why the key file of `s` (Auth::key) can't log in, looked at on this PC before anything is asked of the
+// server (ADD-SERVER.md 5.2; key_file::look): not a private key grab reads, or its passphrase missing or
+// wrong. `typed`: the passphrase typed; "" stands for the one a save would keep for the server `env`
+// already has (update_server). Its `field` is "keyFile" or "secret"; nullopt when the key opens, for the
+// other ways to log in, and for a server that keeps a password beside its key while neither the file nor
+// its passphrase is changed. Asked once for each save it can stop: what it finds goes to grab.log.
+[[nodiscard]] std::optional<ssh::Problem> check_key(const Env& env, const servers::NewServer& s, const std::string& typed);
 
 // ---- changes ------------------------------------------------------------------------------
 

@@ -105,6 +105,17 @@ TEST_CASE("refusal: previews and Play say which server to edit: the one whose lo
     CHECK(refusal::advice(fatal, refused, From::server) == ". Edit the server in Settings to try again");
     CHECK(refusal::advice(fatal, refused, From::jump_host) == ". Edit the jump host in Settings to try again");
     CHECK(refusal::advice(fatal, agent, From::server) == ". Test the server in Settings to try again");
+    // The agent's state isn't in the server's details: the key added there is enough.
+    CHECK(refusal::advice(fatal, {.stage = ssh::Stage::this_pc, .kind = ssh::Kind::agent_key_missing}, From::server) ==
+          ". Test the server in Settings to try again");
+    // What the server's own details say wrong, Edit puts right.
+    for (const auto kind : {ssh::Kind::key_public, ssh::Kind::key_on_device, ssh::Kind::key_unusable, ssh::Kind::passphrase_needed,
+                            ssh::Kind::passphrase_wrong, ssh::Kind::no_secret}) {
+        CHECK(refusal::advice(fatal, {.stage = ssh::Stage::this_pc, .kind = kind}, From::server) ==
+              ". Edit the server in Settings to try again");
+        CHECK(refusal::advice(fatal, {.stage = ssh::Stage::this_pc, .kind = kind}, From::jump_host) ==
+              ". Edit the jump host in Settings to try again");
+    }
     CHECK(refusal::advice(budget::Failure::other, {}, From::server).empty());
     using ssh::Kind;
     for (const auto kind : {Kind::host_key_untrusted, Kind::host_key_changed, Kind::host_key_unsupported}) {

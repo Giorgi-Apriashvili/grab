@@ -7,6 +7,8 @@
 #include "gui_state.hpp"
 #include "ini.hpp"
 #include "jump.hpp"
+#include "key_file.hpp"
+#include "local_name.hpp"
 #include "log.hpp"
 #include "passwords.hpp"
 #include "pins.hpp"
@@ -336,6 +338,7 @@ server_conf::Connection connection_of(const servers::NewServer& s) {
     c.user = s.user;
     c.auth = s.auth;
     if ((s.auth == servers::Auth::key || s.auth == servers::Auth::agent) && !s.key_file.empty()) c.key_file = s.key_file;
+    if (s.auth == servers::Auth::agent) c.agent_key = s.agent_key.value_or("");
     return c;
 }
 
@@ -428,6 +431,14 @@ std::optional<proxy::Proxy> proxy_after(const passwords::Store& store, const ser
     }
     if (!current || current->from == guard::ProxyFrom::none) return std::nullopt;
     return std::move(current->proxy);
+}
+
+// The `agent_key` line of [name] as written, "" for none: read whatever else of the section can't be.
+std::string line_agent_key(const Env& env, std::string_view name) {
+    const auto doc = ini::parse(env.grab_text);
+    const auto* section = doc ? doc->find(name) : nullptr;
+    const auto value = section != nullptr ? section->get("agent_key") : std::nullopt;
+    return value ? std::string(util::trim(*value)) : std::string();
 }
 
 // ---- jump hosts (JUMPHOSTS.md 3.9) ------------------------------------------------------------------
@@ -1145,13 +1156,19 @@ std::optional<Problem> check_proxy_fields(const proxy::Proxy& p, std::string_vie
 } // namespace
 
 std::optional<Problem> check_server(const servers::NewServer& s) {
-    if (auto why = server_conf::check_host(s.host)) return Problem{.field = "host", .why = std::move(*why)};
+    const auto hint = [](std::string_view typed) {
+        return local::hidden_character(typed).empty() ? std::string() : std::string(ssh::retype_hint);
+    };
+    if (auto why = server_conf::check_host(s.host)) return Problem{.field = "host", .why = std::move(*why), .hint = hint(s.host)};
     if (auto why = server_conf::check_port(s.port)) return Problem{.field = "port", .why = std::move(*why)};
-    if (auto why = server_conf::check_user(s.user)) return Problem{.field = "user", .why = std::move(*why)};
+    if (auto why = server_conf::check_user(s.user)) return Problem{.field = "user", .why = std::move(*why), .hint = hint(s.user)};
     if (s.auth == servers::Auth::key || (s.auth == servers::Auth::agent && !s.key_file.empty())) {
         std::error_code ec;
         const bool there = std::filesystem::is_regular_file(util::path_from_utf8(s.key_file), ec);
         if (auto why = server_conf::check_key_file(s.key_file, there)) return Problem{.field = "keyFile", .why = std::move(*why)};
+    }
+    if (s.auth == servers::Auth::agent && s.agent_key && !s.agent_key->empty()) {
+        if (auto why = server_conf::check_agent_key(*s.agent_key)) return Problem{.field = "agentKey", .why = std::move(*why)};
     }
     if (s.proxy && s.proxy->kind != proxy::Kind::none) {
         const proxy::Proxy& p = *s.proxy;
@@ -1201,6 +1218,39 @@ std::optional<Problem> check_server(const servers::NewServer& s) {
         }
     }
     return std::nullopt;
+}
+
+std::optional<ssh::Problem> check_key(const Env& env, const servers::NewServer& s, const std::string& typed) {
+    if (s.auth != servers::Auth::key) return std::nullopt;
+    std::string passphrase = typed;
+    if (find_server(env.cfg, s.name) != nullptr) {
+        const auto now = details_in(env.grab_text, s.name).connection;
+        const auto store = passwords::load(env.passwords);
+        if (now && *now && store) {
+            // What update_server keeps of the store: the passphrase, not from one key file to another; and
+            // a password beside the key (an imported server's), for the same login, which logs in where the
+            // key can't: a key this Edit leaves alone doesn't stop it.
+            const auto& was = **now;
+            const bool key_before = was.auth == servers::Auth::key;
+            const passwords::Binding login{.user = was.user, .host = was.host, .port = was.port};
+            const bool same_login = login == passwords::Binding{.user = s.user, .host = s.host, .port = s.port};
+            const bool same_key = key_before && was.key_file == s.key_file && typed.empty();
+            if (same_key && same_login && passwords::value_for(*store, s.name, passwords::password, login)) return std::nullopt;
+            if (passphrase.empty() && (!key_before || was.key_file == s.key_file)) {
+                passphrase = passwords::value_for(*store, s.name, passwords::passphrase, login).value_or("");
+            }
+        }
+    }
+    const auto file = util::path_from_utf8(s.key_file);
+    const auto look = key_file::look(file, passphrase);
+    std::ranges::fill(passphrase, '\0');
+    if (look.state == key_file::State::opens) return std::nullopt;
+    // The words of a server that isn't saved: the form, or the next question, is where it is put right.
+    auto why = ssh::key_problem(ssh::About{.server = {}, .user = s.user, .host = s.host, .port = s.port}, file, look);
+    std::vector<std::string> line{"key not usable", s.name};
+    for (auto& field : ssh::log_fields("", why)) line.push_back(std::move(field));
+    log::write("server", line);
+    return why;
 }
 
 namespace {
@@ -1504,6 +1554,15 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
     const bool agent_kept = wanted.auth == servers::Auth::agent && wanted.key_file.empty() && current &&
                             current->auth == servers::Auth::agent;
     if (!agent_kept) next.key_file = connection_of(wanted).key_file;
+    // Only this key of the agent's stays through a save that doesn't say, as long as the agent logs in; a
+    // line grab can't read stops the save, rather than let the agent offer every key it holds.
+    next.agent_key = connection_of(wanted).agent_key;
+    if (wanted.auth == servers::Auth::agent && !wanted.agent_key) {
+        next.agent_key = line_agent_key(env, wanted.name);
+        if (auto bad = next.agent_key.empty() ? std::nullopt : server_conf::check_agent_key(next.agent_key)) {
+            return util::failf("[{}] agent_key: {}; correct the line (grab config) first", wanted.name, *bad);
+        }
+    }
     const bool moved = !current || current->host != next.host || current->port != next.port || current->user != next.user;
     const bool method = !current || current->auth != next.auth;
     // Another key file: the old one's passphrase goes unless a new one is typed (it was the old

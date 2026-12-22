@@ -38,6 +38,17 @@ TEST_CASE("a profile folder with non-ASCII letters stays itself (G140)") {
 }
 #endif
 
+TEST_CASE("what a person typed is trimmed of every white space a page or a document gives along (ADD-SERVER.md 5.2)") {
+    CHECK(util::trim_typed("  box \t\r\n") == "box");
+    CHECK(util::trim_typed("\u00A0 box.example\u00A0\t") == "box.example");
+    CHECK(util::trim_typed("\uFEFF\u2003\u3000u1\u2028\u202F") == "u1");
+    CHECK(util::trim_typed("a\u00A0b") == "a\u00A0b"); // inside: named, never dropped
+    CHECK(util::trim_typed("\u200Bbox") == "\u200Bbox"); // not a space
+    CHECK(util::trim_typed("\u00E9") == "\u00E9");
+    CHECK(util::trim_typed("\u00A0\u00A0").empty());
+    CHECK(util::trim_typed("").empty());
+}
+
 TEST_CASE("trim strips spaces, tabs and CR") {
     CHECK(util::trim("  abc \t\r\n") == "abc");
     CHECK(util::trim("") == "");

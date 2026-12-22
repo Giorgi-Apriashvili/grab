@@ -88,7 +88,7 @@ TEST_CASE("server_conf: a section's proxy line, read with proxy::parse and writt
     CHECK(lines[4] == std::pair<std::string, std::string>{"key_file", "C:\\keys\\id"});
     CHECK(lines[5] == std::pair<std::string, std::string>{"proxy", "socks5://al%40ice@127.0.0.1:9050"});
     CHECK(lines[6] == std::pair<std::string, std::string>{"shell_type", "unix"});
-    CHECK(std::ranges::find(server_conf::keys, "proxy") - server_conf::keys.begin() == 5);
+    CHECK(std::ranges::find(server_conf::keys, "proxy") - server_conf::keys.begin() == 6);
     // Written back, it reads the same; a password in the Connection is never written.
     std::string text = "[s]\n";
     auto with_password = c;
@@ -150,6 +150,42 @@ TEST_CASE("server_conf: a proxy line grab can't use refuses the server, never ig
           std::vector<std::string>{"[Box] host fe80::1%eth0: an address with a zone can't go through a proxy"});
 }
 
+TEST_CASE("server_conf: agent_key, the one key of the agent's a server uses, by its fingerprint and only beside auth = agent") {
+    const std::string print = "SHA256:" + std::string(42, 'a') + "A";
+    const auto section = [](const std::string& auth, const std::string& value) {
+        return std::format("[s]\nhost = h\nuser = u\nauth = {}\nagent_key = {}\n", auth, value);
+    };
+    const auto read = parse_section(section("agent", print + " "));
+    REQUIRE_MESSAGE(read.has_value(), read.error_or(""));
+    const Connection c = read->value_or(Connection{});
+    CHECK(c.agent_key == print);
+    // Written after key_file, only when it is set, and read back the same.
+    CHECK(server_conf::lines(c).back() == std::pair<std::string, std::string>{"agent_key", print});
+    CHECK(std::ranges::find(server_conf::keys, "agent_key") == std::ranges::find(server_conf::keys, "key_file") + 1);
+    std::string text = "[s]\n";
+    for (const auto& [key, value] : server_conf::lines(c)) text = servers::set_value(text, "s", key, value).value();
+    CHECK(parse_section(text) == read);
+    CHECK(std::ranges::none_of(server_conf::lines(parse_section(section("agent", "")).value().value_or(Connection{})),
+                               [](const auto& line) { return line.first == "agent_key"; }));
+    // Anything else makes the section unusable: ignored, the agent would offer every key it holds.
+    CHECK(parse_section(section("password", print)).error_or("") == "[s] agent_key goes with auth = agent, not password");
+    for (const std::string& bad : {std::string("ED25519"), print.substr(7), print + "=", print + "a"}) {
+        CAPTURE(bad);
+        CHECK(parse_section(section("agent", bad)).error_or("") ==
+              "[s] agent_key: write the key's fingerprint as ssh-add -l shows it: SHA256: and 43 characters");
+    }
+}
+
+TEST_CASE("server_conf: a host or user with a character that doesn't show says which one it is (ADD-SERVER.md 5.6)") {
+    using server_conf::check_host;
+    CHECK(check_host("box.\u200Bexample") == "the host holds an invisible character (U+200B)");
+    CHECK(check_host("box\u00A0.example") == "the host holds an invisible character (U+00A0)");
+    CHECK(server_conf::check_user("u1\uFEFF") == "the user holds an invisible character (U+FEFF)");
+    CHECK_FALSE(server_conf::check_user("\u10E1\u10D4\u10E0"));
+    const std::vector<std::string> none;
+    CHECK(server_conf::check_new_name("b\u200Box", none) == "the name holds an invisible character (U+200B)");
+}
+
 TEST_CASE("server_conf: a section's jump line, written after proxy; what the section alone refuses (JUMPHOSTS.md 3.9)") {
     const auto read = parse_section("[Box]\nshell_type = unix\njump =  Main \nhost = 10.0.0.5\nuser = giorgi\nauth = agent\n",
                                     "Box");
@@ -161,7 +197,7 @@ TEST_CASE("server_conf: a section's jump line, written after proxy; what the sec
     REQUIRE(lines.size() == 6);
     CHECK(lines[4] == std::pair<std::string, std::string>{"jump", "Main"});
     CHECK(lines[5] == std::pair<std::string, std::string>{"shell_type", "unix"});
-    CHECK(std::ranges::find(server_conf::keys, "jump") - server_conf::keys.begin() == 6);
+    CHECK(std::ranges::find(server_conf::keys, "jump") - server_conf::keys.begin() == 7);
     std::string text = "[Box]\n";
     for (const auto& [key, value] : lines) text = servers::set_value(text, "Box", key, value).value();
     CHECK(parse_section(text, "Box") == read);

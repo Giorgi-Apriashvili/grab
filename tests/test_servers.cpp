@@ -12,6 +12,7 @@ TEST_CASE("server names") {
     CHECK_FALSE(servers::validate_name("hetzner").has_value());
     CHECK_FALSE(servers::validate_name("arch_box-2.eu").has_value());
     CHECK(servers::validate_name("").has_value());
+    CHECK(servers::validate_name("b\u200Box") == "the name holds an invisible character (U+200B)");
     CHECK(servers::validate_name("grab").has_value());
     CHECK(servers::validate_name("GRAB").has_value());
     CHECK(servers::validate_name("my server").has_value());

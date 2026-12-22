@@ -1,5 +1,6 @@
 #include "servers.hpp"
 
+#include "local_name.hpp"
 #include "util.hpp"
 
 #include <openssl/evp.h>
@@ -16,6 +17,9 @@ namespace grab::servers {
 
 std::optional<std::string> validate_name(std::string_view name) {
     if (name.empty()) return "a name is required";
+    if (const auto hidden = local::hidden_character(name); !hidden.empty()) {
+        return std::format("the name holds an invisible character ({})", hidden);
+    }
     if (name.size() > 64) return "use at most 64 characters";
     if (util::to_lower(name) == "grab") return "\"grab\" is reserved for grab.conf's own section";
     if (name.front() == '-' || name.front() == '.') return "the name cannot start with - or .";

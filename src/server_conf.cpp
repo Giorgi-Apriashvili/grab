@@ -1,9 +1,11 @@
 #include "server_conf.hpp"
 
 #include "conn_budget.hpp"
+#include "local_name.hpp"
 #include "proxy.hpp"
 #include "rclone_encoding.hpp"
 #include "servers.hpp"
+#include "ssh_agent.hpp"
 #include "util.hpp"
 
 #include <algorithm>
@@ -106,6 +108,10 @@ std::expected<std::optional<Connection>, std::string> parse(const ini::Section& 
     if (c.key_file && c.auth != Auth::key && c.auth != Auth::agent) {
         return util::failf("[{}] key_file goes with auth = key or agent, not {}", name, auth_name(c.auth));
     }
+    c.agent_key = nonblank(section, "agent_key").value_or("");
+    if (!c.agent_key.empty() && c.auth != Auth::agent) {
+        return util::failf("[{}] agent_key goes with auth = agent, not {}", name, auth_name(c.auth));
+    }
     if (auto line = nonblank(section, "proxy")) {
         // Refused, never ignored: the server would connect directly past it.
         auto parsed = proxy::parse(*line, name);
@@ -154,6 +160,7 @@ std::vector<std::pair<std::string, std::string>> lines(const Connection& c) {
         if (value && !value->empty()) out.emplace_back(key, *value);
     };
     add("key_file", c.key_file);
+    if (!c.agent_key.empty()) out.emplace_back("agent_key", c.agent_key);
     if (c.proxy.kind != proxy::Kind::none) out.emplace_back("proxy", proxy::text(c.proxy)); // never its password
     if (!c.jump.empty()) out.emplace_back("jump", c.jump);
     add("shell_type", c.shell_type);
@@ -220,6 +227,9 @@ std::optional<std::string> check_host(std::string_view host, Asked asked) {
     const bool command = asked == Asked::command;
     if (host.empty()) return "a host is required";
     if (auto bad = check_value(host)) return bad;
+    if (const auto hidden = local::hidden_character(host); !hidden.empty()) {
+        return std::format("the host holds an invisible character ({})", hidden);
+    }
     if (host.front() == '-') return "the host can't start with -";
     if (host.size() > 253) return "use at most 253 characters";
     // Never the value itself in these: what was pasted can hold a password.
@@ -256,6 +266,9 @@ std::optional<std::string> check_bind(std::string_view address) {
 std::optional<std::string> check_user(std::string_view user) {
     if (user.empty()) return "a user is required";
     if (auto bad = check_value(user)) return bad;
+    if (const auto hidden = local::hidden_character(user); !hidden.empty()) {
+        return std::format("the user holds an invisible character ({})", hidden);
+    }
     if (user.front() == '-') return "the user can't start with -";
     return std::nullopt;
 }
@@ -282,6 +295,11 @@ std::optional<std::string> check_key_file(std::string_view path, bool exists) {
     return std::nullopt;
 }
 
+std::optional<std::string> check_agent_key(std::string_view fingerprint) {
+    if (ssh::is_fingerprint(fingerprint)) return std::nullopt;
+    return "write the key's fingerprint as ssh-add -l shows it: SHA256: and 43 characters";
+}
+
 std::optional<std::string> check_search_root(std::string_view root) {
     if (auto bad = check_value(root)) return bad;
     if (root.contains(',')) return "a folder with ',' in its name can't be a search folder (',' separates them)";
@@ -297,6 +315,7 @@ std::vector<std::string> check(std::string_view name, const Connection& c) {
     add("port", check_port(c.port));
     add("user", check_user(c.user));
     if (c.key_file) add("key_file", check_value(*c.key_file));
+    if (!c.agent_key.empty()) add("agent_key", check_agent_key(c.agent_key));
     add("proxy", check_proxy(c.proxy, name));
     // A proxy takes the server's name or address as it is: a zone means nothing to it (3.8).
     // Said only of a host that is one: another value isn't repeated (check_host).

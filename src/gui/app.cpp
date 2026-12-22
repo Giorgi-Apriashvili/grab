@@ -47,6 +47,7 @@
 #include "ssh.hpp"
 #include "ssh_pool.hpp"
 #include "ssh_read.hpp"
+#include "ssh_words.hpp"
 #include "update.hpp"
 #include "upload.hpp"
 #include "upload_existing.hpp"
@@ -148,9 +149,9 @@ std::optional<proxy::Proxy> proxy_of(const Value& msg) {
     if (kind == "none") return proxy::Proxy{};
     if (kind != "socks5" && kind != "http") return std::nullopt;
     return proxy::Proxy{.kind = kind == "socks5" ? proxy::Kind::socks5 : proxy::Kind::http,
-                        .host = std::string(util::trim(msg.string_of("proxyHost").value_or(""))),
+                        .host = std::string(util::trim_typed(msg.string_of("proxyHost").value_or(""))),
                         .port = int_of(msg, "proxyPort"),
-                        .user = std::string(util::trim(msg.string_of("proxyUser").value_or(""))),
+                        .user = std::string(util::trim_typed(msg.string_of("proxyUser").value_or(""))),
                         .password = {}};
 }
 
@@ -3139,14 +3140,15 @@ void App::servers_changed() {
 void App::save_server(const Value& msg) {
     const bool editing = bool_of(msg, "editing");
     servers::NewServer s;
-    s.name = std::string(util::trim(msg.string_of("name").value_or("")));
-    s.host = std::string(util::trim(msg.string_of("host").value_or("")));
-    s.user = std::string(util::trim(msg.string_of("user").value_or("")));
+    // Typed or pasted: one trim for the window and `grab server` (never for a password).
+    s.name = std::string(util::trim_typed(msg.string_of("name").value_or("")));
+    s.host = std::string(util::trim_typed(msg.string_of("host").value_or("")));
+    s.user = std::string(util::trim_typed(msg.string_of("user").value_or("")));
     s.port = int_of(msg, "port");
     s.max_depth = int_of(msg, "depth");
     const std::string auth = msg.string_of("auth").value_or("password");
     s.auth = server_conf::parse_auth(auth).value_or(servers::Auth::password);
-    if (s.auth == servers::Auth::key) s.key_file = std::string(util::trim(msg.string_of("keyFile").value_or("")));
+    if (s.auth == servers::Auth::key) s.key_file = std::string(util::trim_typed(msg.string_of("keyFile").value_or("")));
     if (const Value* roots = msg.find("roots"); roots != nullptr && roots->kind == Value::Kind::array) {
         for (const auto& r : roots->items) {
             if (r.kind == Value::Kind::string && !util::trim(r.str).empty()) {
@@ -3160,7 +3162,7 @@ void App::save_server(const Value& msg) {
     // "jump", another saved server as the jump host (JUMPHOSTS.md decision 4; "" none). The proxy's
     // password apart from `s`, which is copied around.
     const bool through = msg.string_of("proxyKind") == "jump";
-    const std::string jump = through ? std::string(util::trim(msg.string_of("jump").value_or(""))) : std::string();
+    const std::string jump = through ? std::string(util::trim_typed(msg.string_of("jump").value_or(""))) : std::string();
     s.proxy = through ? std::optional(proxy::Proxy{}) : proxy_of(msg);
     s.jump = jump;
     // Used only as a jump host (decision 5), always given by the form.
@@ -3168,15 +3170,22 @@ void App::save_server(const Value& msg) {
     auto proxy_secret = std::make_shared<Secret>(msg.string_of("proxySecret").value_or(""));
     if (!s.proxy || s.proxy->kind == proxy::Kind::none || s.proxy->user.empty()) proxy_secret->wipe(); // sent only with a user
 
-    auto invalid = [this](const char* field, const std::string& message) {
+    // Under its field: what is wrong there, a hint of what to do and the library's own text, if any.
+    auto wrong = [this](const ssh::Problem& why) {
         Value v = Value::make_object();
         v.set("type", str("serverError"));
-        v.set("field", str(field));
-        v.set("message", str(message));
+        v.set("field", str(why.field));
+        v.set("message", str(why.what));
+        if (!why.hint.empty()) v.set("hint", str(why.hint));
+        if (!why.detail.empty()) v.set("detail", str(why.detail));
         post(v);
     };
+    auto invalid = [wrong](const char* field, const std::string& message) { wrong({.what = message, .field = field}); };
     if (!editing) {
-        if (auto why = servers::validate_name(s.name)) return invalid("name", *why);
+        if (auto why = servers::validate_name(s.name)) {
+            const bool hidden = !local::hidden_character(s.name).empty();
+            return wrong({.what = *why, .hint = hidden ? std::string(ssh::retype_hint) : std::string(), .field = "name"});
+        }
     }
     if (!s.proxy) {
         return invalid("connect", "choose how grab connects to it: Directly, SOCKS5 proxy, HTTP proxy or Another server");
@@ -3217,10 +3226,10 @@ void App::save_server(const Value& msg) {
     // The checks grab.conf's details get everywhere (G5, G28), the proxy's password's length and
     // the Connection group's address included: after it is read, so a bad one is said under its field.
     if (auto problem = server_ops::check_server(WithProxyPassword(s, proxy_secret->value()).get())) {
-        return invalid(problem->field.c_str(), problem->why);
+        return wrong({.what = problem->why, .hint = problem->hint, .field = problem->field});
     }
 
-    settings_task([this, editing, s, secret, proxy_secret, invalid](std::stop_token stop) {
+    settings_task([this, editing, s, secret, proxy_secret, wrong, invalid](std::stop_token stop) {
         auto env = load_env();
         if (!env) return settings_error(env.error());
         Pending p;
@@ -3245,6 +3254,9 @@ void App::save_server(const Value& msg) {
             if (auto why = server_ops::name_taken(*env, s.name)) return invalid("name", *why);
             if (s.auth == servers::Auth::password && p.secret.empty()) return invalid("secret", "enter the password");
         }
+        // Its key file, opened here with its passphrase: one that can't log in is said before the server is
+        // asked anything (ADD-SERVER.md 5.2).
+        if (auto why = server_ops::check_key(*env, s, p.secret.value())) return wrong(*why);
         // The jump host chosen, as the fetch through it and the save take it (JUMPHOSTS.md 3.11): a
         // saved server grab connects to, with no jump host of its own, its key trusted first.
         if (s.jump && !s.jump->empty()) {

@@ -72,6 +72,9 @@ struct Mapping {
 // become one space between what is left (none at the ends), so it can't start a line in grab.log,
 // drive the console or read backwards. At most `most` characters.
 [[nodiscard]] std::string outside_text(std::string_view text, std::size_t most);
+// The first character of `typed` (a name, a host, a user) that can't be told from what is around it, as
+// "U+200B": one that shows nothing, a bidi control, a space that isn't the plain one. "" for none.
+[[nodiscard]] std::string hidden_character(std::string_view typed);
 
 // A local path as Windows compares names (ignoring case), for sets of paths.
 [[nodiscard]] std::filesystem::path::string_type key(const std::filesystem::path& p);

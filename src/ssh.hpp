@@ -39,7 +39,9 @@ namespace grab::ssh {
 
 struct Jump;
 struct HeadRead;
-struct AgentKeys;
+struct About;     // ssh_words.hpp
+struct LoginKeys; // the login's own keys, looked at once (ssh.cpp)
+class AgentKeys;  // ssh_agent.hpp
 
 // A Target's jump host (JUMPHOSTS.md): held through a pointer, as a Target holds it and a jump host
 // is a Target itself, and compared by value, so two Targets are equal only when their jump hosts
@@ -67,6 +69,11 @@ struct Target {
     // for it too), or a password (also answers keyboard-interactive prompts). Secrets stay in
     // memory.
     bool agent = false;
+    // Which of the agent's keys (ADD-SERVER.md 5.2, agent_offer): the one whose public half is beside
+    // this file, where the agent holds it (else all of them); or only the one of this fingerprint
+    // ("SHA256:..."): without it in the agent, the login ends on this PC, whatever else is above.
+    std::filesystem::path agent_key_file;
+    std::string agent_key;
     std::filesystem::path key_file;
     std::string key_pem;
     std::string key_passphrase;
@@ -155,9 +162,14 @@ enum class Kind {
     no_secret,         // no agent, key or password to log in with
     agent_unreachable, // no SSH agent answered (Pageant, the pipe SSH_AUTH_SOCK names, OpenSSH's own)
     agent_empty,       // the agent holds no keys
+    agent_key_missing, // the agent doesn't hold the one key the server uses (Target::agent_key)
     agent_wont_sign,   // the server took one of the agent's keys, but the agent didn't sign (locked, denied)
     key_unreadable,    // the key file can't be read
-    key_unusable,      // libssh2 can't use the key: not a private key it reads, or its passphrase missing or wrong
+    key_public,        // it is a public key
+    key_on_device,     // it is a FIDO key's, which signs nothing without the device
+    key_unusable,      // it isn't a private key libssh2 reads
+    passphrase_needed, // the key is protected, and no passphrase was given
+    passphrase_wrong,  // the passphrase doesn't open the key
     // The login: the server said no, and may count it toward a ban (fail2ban, MaxAuthTries).
     password_refused,   // also an expired one, for now
     more_than_password, // keyboard-interactive asked more than one hidden prompt: those got empty answers
@@ -235,8 +247,8 @@ struct Prompt {
 [[nodiscard]] bool password_answers(int round, std::span<const Prompt> prompts);
 // The kind of a failed public-key try (an agent's key, a key file, the stored key), from libssh2's
 // code and words: the server's no (key_refused, or agent_keys_refused for the agent's), the agent not
-// signing a key the server took (agent_wont_sign), the key file's private half not readable with
-// its passphrase (key_unusable), else other (the link failed).
+// signing a key the server took (agent_wont_sign), a key file that can't be decoded or doesn't sign
+// (key_unusable: key_file::look says why), else other (the link failed).
 [[nodiscard]] Kind key_failure(int rc, std::string_view message, bool agent);
 // The kind of a failed password try (`keyboard_interactive`: that way; `asked_more`: a prompt got an
 // empty answer), from libssh2's code and words: the server's no, else other (the link failed).
@@ -360,8 +372,9 @@ class Connection {
 public:
     // Connects, checks the host key, logs in. Throws Error. `server`: the saved server's name, for the
     // words of a server that can't be reached ("Box (u123@box.example:23) didn't answer within 30 s");
-    // empty: its host alone. `watch`: whoever waits for it.
-    explicit Connection(const Target& target, std::string_view server = {}, const Watch& watch = {});
+    // empty: its host alone. `watch`: whoever waits for it. `edit`: the saved server to edit when its login
+    // can't work on this PC, for a jump host's own login, whose words don't say its name (About::edit).
+    explicit Connection(const Target& target, std::string_view server = {}, const Watch& watch = {}, std::string_view edit = {});
     ~Connection();
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
@@ -420,6 +433,9 @@ public:
     struct Wire {
         Connection* login = nullptr; // for the login's prompts; none in a scan
         std::atomic<std::uint64_t> received{0};
+        // The last socket call brought something: what the login does next is this PC's (the agent's
+        // signature) rather than the server's answer, whose wait first finds nothing to read.
+        std::atomic<bool> heard{false};
         bool lost = false; // a socket read saw the server close, or a send or read failed
         int error = 0;     // ... with this code (0: the server's clean close)
         std::string piece;      // the last read, from `given` on not handed to libssh2 yet
@@ -436,14 +452,14 @@ public:
     };
 
 private:
-    void open(const Target& target, std::string_view server, const Watch& watch);
+    void open(const Target& target, std::string_view server, const Watch& watch, std::string_view edit);
     void close();
     // Throws failure(kind, what).
     [[noreturn]] void fail(budget::Failure kind, std::string_view what) const;
     // Error: `what`, then libssh2's last error.
     [[nodiscard]] Error failure(budget::Failure kind, std::string_view what) const;
     void check_host_key(const Target& target, std::string_view known_hosts_text);
-    void log_in(const Target& target, AgentKeys& agent);
+    void log_in(const Target& target, const About& about, AgentKeys& agent, LoginKeys& keys, const std::stop_token& stop);
 
     std::uintptr_t socket_ = ~std::uintptr_t{0};
     _LIBSSH2_SESSION* session_ = nullptr;
@@ -530,6 +546,12 @@ struct HostKey {
 // The type a public key blob names (its first field: "ssh-rsa" for an RSA key, whichever
 // signature was agreed); empty when it names none.
 [[nodiscard]] std::string key_type(std::string_view blob);
+// Takes the first string of `in`, SSH's own form (RFC 4251, 5): its length in 4 bytes, then its bytes.
+// nullopt, `in` as it was, when it doesn't begin with a whole one.
+[[nodiscard]] std::optional<std::string_view> take_string(std::string_view& in);
+// Starts Winsock and libssh2, once for the program: every connection does, and whoever only uses
+// libssh2 for something on this PC (a key file, the agent).
+void start_library();
 // "SHA256:" and the blob's SHA-256 in base64 without padding, as ssh-keygen -l shows it.
 [[nodiscard]] std::string fingerprint(std::string_view blob);
 // The HostKey of a blob; nullopt when it names no type.

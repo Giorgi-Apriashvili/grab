@@ -257,6 +257,15 @@ std::string outside_text(std::string_view text, std::size_t most) {
     return out;
 }
 
+std::string hidden_character(std::string_view typed) {
+    for (const auto& p : pieces(typed)) {
+        const char32_t r = p.rune;
+        const bool space = r == 0x00A0 || r == 0x1680 || (r >= 0x2000 && r <= 0x200A) || r == 0x202F || r == 0x205F || r == 0x3000;
+        if (p.bad < 0 && (space || is_bidi(r) || invisible(r))) return std::format("U+{:04X}", static_cast<std::uint32_t>(r));
+    }
+    return {};
+}
+
 std::filesystem::path::string_type key(const std::filesystem::path& p) {
     auto s = p.native();
 #ifdef _WIN32

@@ -1,14 +1,18 @@
 #pragma once
 
-// The words of a server that can't be reached (ADD-SERVER.md 5.6): what happened in one sentence, one
-// hint of what to check or do, and the library's own text for grab.log and the window's Details. Pure
-// functions of what the lookup, the connects or the server's first bytes came to, so the window, the
-// command, the queue and the log say the same. Every address with its port has IPv6 in brackets, and
-// what a server said is quoted through local::outside_text.
+// The words of a failure (ADD-SERVER.md 5.6), on this PC (a key file, the SSH agent) or reaching the
+// server: what happened in one sentence, one hint of what to check or do, and the library's own text for
+// grab.log and the window's Details. Pure functions of what the key file, the agent, the lookup, the
+// connects or the server's first bytes came to, so the window, the command, the queue and the log say the
+// same. Every address with its port has IPv6 in brackets, and what comes from outside grab (a server's
+// words, a file's name, a key's comment) is quoted through local::outside_text.
 
+#include "key_file.hpp"
 #include "ssh.hpp"
+#include "ssh_agent.hpp"
 
 #include <chrono>
+#include <filesystem>
 #include <optional>
 #include <span>
 #include <string>
@@ -24,11 +28,38 @@ struct About {
     std::string_view user;
     std::string_view host;
     int port = 22;
+    // The saved server whose Edit puts its login right, where the words name it otherwise: a jump host's own
+    // login, whose name its caller says first (jump::login_failed). Empty: `server`.
+    std::string_view edit{};
 };
 // "box.example"; a saved server's name, then its address in brackets: "Box (u123@box.example:23)".
 [[nodiscard]] std::string named(const About& a);
 // "box.example:23", "[::1]:22"; a saved server as named() says it.
 [[nodiscard]] std::string named_at(const About& a);
+
+// ---- this PC: nothing was asked of the server for any of these --------------------------------------
+
+// Why key file `file` can't log in, for a `look` that isn't State::opens. For a saved server (a.server, or
+// a.edit) the words are read far from the form: they name the file, and each hint the server to edit.
+[[nodiscard]] Problem key_problem(const About& a, const std::filesystem::path& file, const key_file::Look& look);
+// The same for the key kept in grab's store (stored_key), which has no file to name and none to choose.
+[[nodiscard]] Problem stored_key_problem(const About& a, const key_file::Look& look);
+// `detail`: which agent was asked, and libssh2's words (AgentStatus::detail).
+[[nodiscard]] Problem agent_unreachable_problem(std::string detail = {});
+// `key`: a key file of the person's to add (the first of key_file::find_keys), empty for none.
+[[nodiscard]] Problem agent_empty_problem(const std::filesystem::path& key, std::string detail = {});
+[[nodiscard]] Problem agent_key_missing_problem(std::string_view fingerprint);
+// `others_refused`: the server said no to another of the agent's keys, so nothing says it refused none.
+[[nodiscard]] Problem agent_wont_sign_problem(const AgentKey& key, bool others_refused = false);
+[[nodiscard]] Problem no_secret_problem(const About& a);
+// The ssh-add command for `key`, to be copied into a console: quoted where its name asks for it. An
+// example's name when `key` is empty, or its name could mean something else there ($, `, %, quotes) or
+// holds a character that doesn't show.
+[[nodiscard]] std::string add_command(const std::filesystem::path& key);
+// The hint beside "the host holds an invisible character (U+200B)" (local::hidden_character).
+inline constexpr std::string_view retype_hint = "Type it again rather than pasting it.";
+
+// ---- reaching the server --------------------------------------------------------------------------
 
 // Its name's lookup failed with getaddrinfo's `code`; `online`: whether this PC has a network.
 [[nodiscard]] Problem lookup_problem(const About& a, int code, bool online);

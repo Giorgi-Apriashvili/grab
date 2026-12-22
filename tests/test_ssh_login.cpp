@@ -7,12 +7,16 @@
 #include "conn_budget.hpp"
 #include "fetch.hpp"
 #include "jump.hpp"
+#include "key_file.hpp"
+#include "log.hpp"
 #include "refusal.hpp"
 #include "sftp.hpp"
 #include "ssh.hpp"
 #include "ssh_pool.hpp"
 #include "ssh_walk.hpp"
+#include "ssh_words.hpp"
 #include "test_tools.hpp"
+#include "throwaway_key.hpp"
 #include "util.hpp"
 
 #include <doctest/doctest.h>
@@ -25,9 +29,11 @@
 #include <filesystem>
 #include <format>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -38,6 +44,7 @@
 #include "fake_agent.hpp"
 #include "one_shot_server.hpp"
 #include "rclone_serve.hpp"
+#include "scoped_env.hpp"
 
 #include <processthreadsapi.h> // GetCurrentProcessId
 
@@ -223,7 +230,8 @@ TEST_CASE("ssh login: a key file that can't be read isn't held: the next acquire
     target.key_file = keys / "later";
     Counted c(target);
     const auto unreadable = refusal_of([&] { return c.pool->acquire(); });
-    CHECK(unreadable.problem == ssh::Problem{.stage = ssh::Stage::this_pc, .kind = ssh::Kind::key_unreadable});
+    CHECK(unreadable.problem.stage == ssh::Stage::this_pc);
+    CHECK(unreadable.problem.kind == ssh::Kind::key_unreadable);
     CHECK_FALSE(c.pool->remembered());
     CHECK(serve.key_attempts() == 0); // nothing reached the server's login
     // Previews and Play don't keep it either.
@@ -236,7 +244,7 @@ TEST_CASE("ssh login: a key file that can't be read isn't held: the next acquire
     fs::remove_all(keys, ec);
 }
 
-TEST_CASE("ssh login: a wrong passphrase for an encrypted PEM key is this PC's, never held: the next acquire logs in (rclone serve sftp)") {
+TEST_CASE("ssh login: a wrong passphrase for an encrypted PEM key is this PC's, never held, and nothing is connected for it (rclone serve sftp)") {
     const auto keygen = test::ssh_keygen();
     const fs::path keys = fs::temp_directory_path() / "grab-test-login-passphrase-keys";
     std::error_code ec;
@@ -255,7 +263,9 @@ TEST_CASE("ssh login: a wrong passphrase for an encrypted PEM key is this PC's, 
     target.key_passphrase = "fake-wrong-phrase";
     Counted c(target);
     const auto wrong = refusal_of([&] { return c.pool->acquire(); });
-    CHECK_MESSAGE((wrong.problem == ssh::Problem{.stage = ssh::Stage::this_pc, .kind = ssh::Kind::key_unusable}), wrong.what());
+    CHECK(wrong.problem.stage == ssh::Stage::this_pc);
+    CHECK(wrong.problem.kind == ssh::Kind::passphrase_wrong);
+    CHECK(std::string(wrong.what()) == "this passphrase doesn't open the key");
     CHECK_FALSE(wrong.remembered);
     CHECK_FALSE(c.pool->remembered());
     // Previews and Play don't keep it either: each logs in again.
@@ -263,6 +273,11 @@ TEST_CASE("ssh login: a wrong passphrase for an encrypted PEM key is this PC's, 
     CHECK(thrown([&] { return c.pool->acquire_remembered(); }));
     CHECK(*c.logins == 3);
     c.pool.reset();
+    CHECK(serve.key_attempts() == 0);
+    target.key_passphrase = "fake-phrase-1";
+    Counted right(target);
+    CHECK_FALSE(thrown([&] { return right.pool->acquire(); }));
+    CHECK(serve.key_attempts() > 0);
     fs::remove_all(keys, ec);
 }
 
@@ -283,20 +298,22 @@ TEST_CASE("ssh login: an agent that can't be reached, holds no keys or won't sig
     Counted c(target);
     const auto failed = [&](ssh::Kind kind, ssh::Stage stage) {
         const auto e = refusal_of([&] { return c.pool->acquire(); });
-        CHECK(e.problem == ssh::Problem{.stage = stage, .kind = kind});
+        CHECK(e.problem.stage == stage);
+        CHECK(e.problem.kind == kind);
         CHECK_FALSE(e.remembered);
+        return e;
     };
     {
         // No agent at all: a pipe name nobody serves (never this PC's own agent).
         const test::AgentSock none(std::format(R"(\\.\pipe\grab-test-no-agent-{})", GetCurrentProcessId()));
-        failed(ssh::Kind::agent_unreachable, ssh::Stage::this_pc);
+        (void)failed(ssh::Kind::agent_unreachable, ssh::Stage::this_pc);
         CHECK_FALSE(c.pool->remembered());
         CHECK(*c.logins == 1);
     }
     {
         const test::FakeAgent empty(nullptr);
         const test::AgentSock sock(empty.pipe());
-        failed(ssh::Kind::agent_empty, ssh::Stage::this_pc);
+        (void)failed(ssh::Kind::agent_empty, ssh::Stage::this_pc);
         CHECK_FALSE(c.pool->remembered());
         CHECK(*c.logins == 2);
         CHECK(serve.key_attempts() == 0);
@@ -305,10 +322,23 @@ TEST_CASE("ssh login: an agent that can't be reached, holds no keys or won't sig
         // The server takes the key and asks for its signature; the agent declines (locked, denied).
         const test::FakeAgent declines(&known, false);
         const test::AgentSock sock(declines.pipe());
-        failed(ssh::Kind::agent_wont_sign, ssh::Stage::this_pc);
+        const auto e = failed(ssh::Kind::agent_wont_sign, ssh::Stage::this_pc);
+        CHECK(std::string(e.what()) ==
+              "ssh-agent didn't sign with the key grab-test-agent: it may be locked or waiting for your approval");
+        CHECK(e.problem.hint == "Unlock it or approve the request, then try again. Nothing was refused by the server.");
         CHECK_FALSE(c.pool->remembered());
         CHECK(*c.logins == 3);
         CHECK(declines.signatures() == 0);
+    }
+    {
+        // The server said no to another of its keys first: then nothing is said of what it refused.
+        Counted two(target);
+        const test::FakeAgent declines({{.key = &unknown}, {.key = &known}}, test::FakeAgent::How::declines);
+        const test::AgentSock sock(declines.pipe());
+        const auto e = refusal_of([&] { return two.pool->acquire(); });
+        CHECK(e.problem.kind == ssh::Kind::agent_wont_sign);
+        CHECK(e.problem.hint == "Unlock it or approve the request, then try again.");
+        CHECK_FALSE(two.pool->remembered());
     }
     {
         // Reachable, with the key the server knows: the next acquire logs in.
@@ -349,8 +379,7 @@ TEST_CASE("ssh login: with several ways, what the server counted decides: no age
     const auto e = refusal_of([&] { return c.pool->acquire(); });
     CHECK(e.problem == ssh::Problem{.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused});
     CHECK(std::string(e.what()) ==
-          "127.0.0.1 refused the login: ssh-agent can't be reached (is the OpenSSH Authentication Agent running?); it "
-          "refused the password");
+          "127.0.0.1 refused the login: it refused the password; on this PC: grab can't reach an SSH agent on this PC");
     CHECK(refusal_of([&] { return c.pool->acquire(); }).remembered);
     CHECK(*c.logins == 1);
     CHECK(serve.password_attempts() == 1);
@@ -402,13 +431,12 @@ struct Listening {
 // A pipe name nobody serves (never this PC's own agent).
 std::string no_agent() { return std::format(R"(\\.\pipe\grab-test-no-agent-{})", GetCurrentProcessId()); }
 
-constexpr const char* unreachable_words =
-    "127.0.0.1 refused the login: ssh-agent can't be reached (is the OpenSSH Authentication Agent running?)";
-constexpr const char* none_words = "127.0.0.1 refused the login: it accepted none of ssh-agent's keys";
+constexpr const char* unreachable_words = "grab can't reach an SSH agent on this PC";
+constexpr const char* none_words = "ssh-agent holds no keys";
 
 } // namespace
 
-TEST_CASE("ssh login: with no login way that can work on this PC nothing is connected, however often it is asked, with today's words") {
+TEST_CASE("ssh login: with no login way that can work on this PC nothing is connected, however often it is asked, and it is said as this PC's") {
     if (test::pageant_open()) {
         MESSAGE("a Pageant window is open, which libssh2 asks before any agent pipe; skipped");
         return;
@@ -423,7 +451,10 @@ TEST_CASE("ssh login: with no login way that can work on this PC nothing is conn
             const auto e = refusal_of([&] { return c.pool->acquire(); });
             CHECK(e.kind == budget::Failure::fatal);
             CHECK(e.step == ssh::LoginStep::login);
-            CHECK(e.problem == ssh::Problem{.stage = ssh::Stage::this_pc, .kind = kind});
+            CHECK(e.problem.stage == ssh::Stage::this_pc);
+            CHECK(e.problem.kind == kind);
+            CHECK(e.problem.what == words);
+            if (kind == K::agent_unreachable || kind == K::agent_empty) CHECK(e.problem.detail.contains("grab-test-"));
             CHECK_FALSE(e.remembered); // never held: the next one looks again
             CHECK(std::string(e.what()) == words);
             REQUIRE_FALSE(there.server.accepted()); // it takes one connection: another would wait for good
@@ -434,7 +465,8 @@ TEST_CASE("ssh login: with no login way that can work on this PC nothing is conn
     agent.agent = true;
     auto file = there.target();
     file.key_file = there.dir / "gone";
-    const std::string gone = "the key file can't be read: " + util::path_to_utf8(file.key_file);
+    const std::string gone =
+        std::format("grab can't read {}: {}", util::path_to_utf8(file.key_file), key_file::look(file.key_file, "").reason);
     {
         const test::AgentSock none(no_agent());
         twenty(agent, K::agent_unreachable, unreachable_words);
@@ -448,8 +480,38 @@ TEST_CASE("ssh login: with no login way that can work on this PC nothing is conn
         twenty(agent, K::agent_empty, none_words);
         CHECK(empty.lists() == 20);
     }
-    twenty(file, K::key_unreadable, "127.0.0.1 refused the login: " + gone);
-    twenty(there.target(), K::no_secret, "127.0.0.1 refused the login: there is no agent, key or password to log in with");
+    twenty(file, K::key_unreadable, gone);
+    twenty(there.target(), K::no_secret, "there is no agent, key or password to log in with");
+    // A key file of each kind that can't log in.
+    const auto with = [&](std::string_view text, const std::string& passphrase = {}) {
+        file.key_file = there.dir / "key";
+        file.key_passphrase = passphrase;
+        REQUIRE(util::write_file_atomic(file.key_file, text));
+        return file;
+    };
+    twenty(with("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB6Bsa4oXG6xHsftTM6N3ppyaddx/DT22OmQ7A6jE8Tq me@pc\n"), K::key_public,
+           "this is a public key (.pub): choose the private key");
+    twenty(with("PuTTY-User-Key-File-3: ssh-ed25519\r\nEncryption: none\r\n"), K::key_unusable,
+           "this file isn't a private key grab can read");
+    if (const auto keygen = test::ssh_keygen()) {
+        // One protected as ssh-keygen does it, each look at it costing its bcrypt rounds.
+        test::make_key(*keygen, there.dir / "locked", {"-t", "ed25519"}, "fake-phrase-1");
+        file.key_file = there.dir / "locked";
+        for (const std::string passphrase : {"", "fake-wrong-phrase"}) {
+            file.key_passphrase = passphrase;
+            const auto e = refusal_of([&] { return Counted(file).pool->acquire(); });
+            CHECK(e.problem.kind == (passphrase.empty() ? K::passphrase_needed : K::passphrase_wrong));
+            CHECK(std::string(e.what()) == (passphrase.empty() ? "this key is protected by a passphrase: enter it"
+                                                               : "this passphrase doesn't open the key"));
+            CHECK_FALSE(e.problem.hint.contains("fake-"));
+            CHECK_FALSE(e.problem.detail.contains("fake-"));
+        }
+        CHECK_FALSE(there.server.accepted());
+    }
+    // And the one kept in grab's store.
+    auto stored = there.target();
+    stored.key_pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nFAKEKEYBYTES\n-----END OPENSSH PRIVATE KEY-----\n";
+    twenty(stored, K::key_unusable, "the key kept in grab's store isn't a private key grab can read");
 }
 
 TEST_CASE("ssh login: another login way that can work is tried: a password or a key file beside an agent that isn't there connects") {
@@ -467,7 +529,7 @@ TEST_CASE("ssh login: another login way that can work is tried: a password or a 
             target.password = "fake-pw";
         } else {
             target.key_file = there.dir / "id";
-            REQUIRE(util::write_file_atomic(target.key_file, "not a key grab reads: looked at only at the login\n"));
+            REQUIRE(util::write_file_atomic(target.key_file, test::throwaway_key()));
         }
         const auto e = thrown([&] {
             Counted c(target);
@@ -508,6 +570,22 @@ TEST_CASE("ssh login: the agent's keys are listed once a connection, and it isn'
     CHECK_FALSE(thrown([&] { return c.pool->acquire(); }));
     CHECK(agent.lists() == 2);
     CHECK(agent.signatures() == 2);
+    // A server that doesn't log in with ssh-agent never asks it: a key manager may raise its unlock prompt.
+    const int clients = agent.clients();
+    target.agent = false;
+    {
+        const Counted by_password(target);
+        CHECK_FALSE(thrown([&] { return by_password.pool->acquire(); }));
+    }
+    target.password.clear();
+    target.key_file = serve.dir() / "not known";
+    REQUIRE(util::write_file_atomic(target.key_file, test::throwaway_key()));
+    {
+        const Counted by_key(target); // the server doesn't know this key: it is offered all the same
+        CHECK(thrown([&] { return by_key.pool->acquire(); }));
+    }
+    CHECK(agent.clients() == clients);
+    CHECK(agent.lists() == 2);
 }
 
 TEST_CASE("ssh login: through a jump host nothing is asked of it when the server's own login can't work here, nor connected when the jump host's can't") {
@@ -527,7 +605,8 @@ TEST_CASE("ssh login: through a jump host nothing is asked of it when the server
     server.jump = ssh::JumpRef(ssh::Jump{.name = "Main", .target = jump_login, .server = "Box"});
     const int before = jump::logins_tried();
     const auto own = refused(server);
-    CHECK(own.problem == ssh::Problem{.stage = ssh::Stage::this_pc, .kind = ssh::Kind::agent_unreachable});
+    CHECK(own.problem.stage == ssh::Stage::this_pc);
+    CHECK(own.problem.kind == ssh::Kind::agent_unreachable);
     CHECK(std::string(own.what()) == unreachable_words);
     CHECK(jump::logins_tried() == before);
     // The jump host's: said as its own, nothing connected to it, and never kept.
@@ -541,16 +620,203 @@ TEST_CASE("ssh login: through a jump host nothing is asked of it when the server
         const auto over = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (jump::running() > 0 && std::chrono::steady_clock::now() < over) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         const auto its = refused(server);
-        CHECK(its.problem == ssh::Problem{.stage = ssh::Stage::this_pc, .kind = ssh::Kind::agent_unreachable});
-        CHECK(std::string(its.what()) == "the jump host Main refused the login (tester): ssh-agent can't be reached (is the "
-                                         "OpenSSH Authentication Agent running?)");
+        CHECK(its.problem.stage == ssh::Stage::this_pc);
+        CHECK(its.problem.kind == ssh::Kind::agent_unreachable);
+        CHECK(its.problem.field == "jump");
+        CHECK(std::string(its.what()) == "the jump host Main: grab can't reach an SSH agent on this PC");
         CHECK_FALSE(its.remembered);
     }
-    CHECK(jump::logins_tried() == before + 2);
+    // Its key is locked and no passphrase is saved: its own Edit is named, never that of the server behind it.
+    jump_login.agent = false;
+    jump_login.key_file = bastion.dir / "id";
+    REQUIRE(util::write_file_atomic(jump_login.key_file, test::locked_pem_key("fake-phrase")));
+    server.jump = ssh::JumpRef(ssh::Jump{.name = "Main", .target = jump_login, .server = "Box"});
+    const auto locked = refused(server);
+    CHECK(locked.problem.kind == ssh::Kind::passphrase_needed);
+    CHECK(std::string(locked.what()) == "the jump host Main: this key is protected by a passphrase: enter it");
+    CHECK(locked.problem.hint == "Edit Main and enter the key's passphrase.");
+    CHECK(jump::logins_tried() == before + 3);
     CHECK_FALSE(jump::kept_failure(jump_login));
     CHECK_FALSE(bastion.server.accepted());
     CHECK_FALSE(behind.server.accepted());
     jump::stop_all();
+}
+
+TEST_CASE("ssh login: ssh-agent offers every key, or only the one beside key_file or of agent_key (fake agent, rclone serve sftp)") {
+    if (test::pageant_open()) {
+        MESSAGE("a Pageant window is open, which libssh2 asks before any agent pipe; skipped");
+        return;
+    }
+    // Seven keys, the server's the last: a server ends a login after six refused (OpenSSH's MaxAuthTries).
+    const std::vector<test::Ed25519Key> made(7);
+    const auto& known = made.back();
+    const test::SftpServe serve("grab-test-login-offer", {.user = "tester", .password = {}, .authorized = known.authorized_line()});
+    if (!serve.here()) {
+        MESSAGE(test::no_test_rclone << ", or no ssh-keygen.exe; skipped");
+        return;
+    }
+    struct Off {
+        log::Settings before = log::settings();
+        ~Off() { log::configure(before, {}); }
+    } const off;
+    log::configure({.on = true, .file = serve.dir() / "grab.log", .keep = 1}, serve.dir() / "grab.conf");
+    const auto noted = [&] { return test::count_lines(serve.dir() / "grab.log", "are offered"); };
+    const auto held = [](std::initializer_list<const test::Ed25519Key*> keys) {
+        std::vector<test::Held> out;
+        for (const auto* key : keys) out.push_back({.key = key});
+        return out;
+    };
+    auto target = serve.target();
+    target.agent = true;
+    const auto offered = [&](const ssh::Target& t, bool works) {
+        const int before = serve.key_attempts();
+        const Counted c(t);
+        CHECK(thrown([&] { return c.pool->acquire(); }).has_value() != works);
+        return serve.key_attempts() - before;
+    };
+    REQUIRE(util::write_file_atomic(serve.dir() / "id.pub", known.authorized_line()));
+    auto by_file = target;
+    by_file.agent_key_file = serve.dir() / "id"; // the private half isn't there, and isn't needed
+    auto by_print = target;
+    by_print.agent_key = ssh::fingerprint(known.blob());
+    {
+        const test::FakeAgent three(held({&made[0], &made[1], &known}));
+        const test::AgentSock sock(three.pipe());
+        const int every = offered(target, true);
+        const int one = offered(by_file, true);
+        CHECK_MESSAGE(every == one + 2, serve.log());
+        CHECK(offered(by_print, true) == one);
+        CHECK(noted() == 0);
+        CHECK(three.lists() == 3);
+        // A key file the agent doesn't hold: all of them, as without it, and one line says so.
+        REQUIRE(util::write_file_atomic(serve.dir() / "id.pub", made[4].authorized_line()));
+        CHECK(offered(by_file, true) == every);
+        CHECK(noted() == 1);
+        REQUIRE(util::write_file_atomic(serve.dir() / "id.pub", known.authorized_line()));
+    }
+    {
+        std::vector<test::Held> all;
+        for (const auto& key : made) all.push_back({.key = &key});
+        const test::FakeAgent seven(all);
+        const test::AgentSock sock(seven.pipe());
+        (void)offered(target, false);
+        ssh::forget_refused_login("127.0.0.1", target.port);
+        (void)offered(by_file, true);
+        (void)offered(by_print, true);
+        CHECK(seven.signatures() == 2);
+    }
+    CHECK(noted() == 1);
+}
+
+TEST_CASE("ssh login: a server that uses one key of the agent's ends on this PC when the agent doesn't hold it, whatever else it has") {
+    if (test::pageant_open()) {
+        MESSAGE("a Pageant window is open, which libssh2 asks before any agent pipe; skipped");
+        return;
+    }
+    const test::Ed25519Key held;
+    const test::Ed25519Key wanted;
+    const Listening there("grab-test-login-agent-key");
+    const Listening bastion("grab-test-login-agent-key-bastion");
+    auto target = there.target();
+    target.agent = true;
+    target.agent_key = ssh::fingerprint(wanted.blob());
+    target.password = "fake-pw"; // no fallback
+    const std::string missing = std::format("ssh-agent doesn't hold the key this server uses ({})", target.agent_key);
+    const auto refused = [&](const ssh::Target& t) { return refusal_of([&] { return Counted(t).pool->acquire(); }); };
+    const test::FakeAgent agent(&held);
+    const test::AgentSock sock(agent.pipe());
+    const auto e = refused(target);
+    CHECK(e.problem.stage == ssh::Stage::this_pc);
+    CHECK(e.problem.kind == ssh::Kind::agent_key_missing);
+    CHECK(std::string(e.what()) == missing);
+    CHECK_FALSE(e.remembered);
+    // A jump host's own login is held to its key the same way.
+    auto behind = there.target();
+    behind.password = "fake-pw";
+    auto main = target;
+    main.port = bastion.server.port;
+    main.known_hosts = bastion.dir / "known_hosts";
+    behind.jump = ssh::JumpRef(ssh::Jump{.name = "Main", .target = main, .server = "Box"});
+    const auto its = refused(behind);
+    CHECK(its.problem.kind == ssh::Kind::agent_key_missing);
+    CHECK(std::string(its.what()) == "the jump host Main: " + missing);
+    jump::stop_all();
+    CHECK(agent.asked() == 0);
+    CHECK_FALSE(there.server.accepted());
+    CHECK_FALSE(bastion.server.accepted());
+    // Another key makes another login: a pool isn't shared, nor a jump host's login.
+    auto other = target;
+    other.agent_key.clear();
+    CHECK_FALSE(other == target);
+    other = target;
+    other.agent_key_file = "C:/keys/id";
+    CHECK_FALSE(other == target);
+}
+
+TEST_CASE("ssh login: an empty agent's hint names a key of the person's to add, found in their .ssh by its first line") {
+    if (test::pageant_open()) {
+        MESSAGE("a Pageant window is open, which libssh2 asks before any agent pipe; skipped");
+        return;
+    }
+    const Listening there("grab-test-login-empty-hint");
+    fs::create_directories(there.dir / ".ssh");
+    const test::ScopedEnv home("USERPROFILE", util::path_to_utf8(there.dir).c_str());
+    const test::FakeAgent empty(nullptr);
+    const test::AgentSock sock(empty.pipe());
+    auto target = there.target();
+    target.agent = true;
+    const auto hint = [&] { return refusal_of([&] { return Counted(target).pool->acquire(); }).problem.hint; };
+    CHECK(hint() == R"(Add yours with: `ssh-add C:\Users\you\.ssh\id_ed25519`)");
+    REQUIRE(util::write_file_atomic(there.dir / ".ssh" / "work", "-----BEGIN OPENSSH PRIVATE KEY-----\nmade up\n"));
+    CHECK(hint() == std::format("Add yours with: `{}`", ssh::add_command(there.dir / ".ssh" / "work")));
+    CHECK(hint().contains("work`"));
+    CHECK_FALSE(there.server.accepted());
+}
+
+TEST_CASE("ssh login: an agent that keeps the login waiting for its signature lets go when it is cancelled, and when the program closes (fake agent, rclone serve sftp)") {
+    if (test::pageant_open()) {
+        MESSAGE("a Pageant window is open, which libssh2 asks before any agent pipe; skipped");
+        return;
+    }
+    const test::Ed25519Key known;
+    const test::SftpServe serve("grab-test-login-hangs", {.user = "tester", .password = {}, .authorized = known.authorized_line()});
+    if (!serve.here()) {
+        MESSAGE(test::no_test_rclone << ", or no ssh-keygen.exe; skipped");
+        return;
+    }
+    auto target = serve.target();
+    target.agent = true;
+    using How = test::FakeAgent::How;
+    for (const How how : {How::never_signs, How::never_answers}) {
+        for (const bool closing : {false, true}) {
+            CAPTURE(static_cast<int>(how));
+            CAPTURE(closing);
+            // The unused second key is never offered once the login is given up.
+            const test::Ed25519Key second;
+            const test::FakeAgent agent({{.key = &known}, {.key = &second}}, how);
+            const test::AgentSock sock(agent.pipe());
+            std::stop_source stop;
+            const std::jthread ender([&] {
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                const auto waits = [&] { return how == How::never_signs ? agent.asked() > 0 : agent.lists() > 0; };
+                while (!waits() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                if (closing) ssh::close_all_connections();
+                else stop.request_stop();
+            });
+            std::optional<ssh::Error> ended;
+            try {
+                const auto session = ssh::open_session(target, "Box", ssh::Watch{.stop = stop.get_token(), .trying = {}});
+            } catch (const ssh::Error& e) { // else this never ends
+                ended = e;
+            }
+            if (closing) ssh::allow_connections();
+            REQUIRE(ended.has_value());
+            if (!ended) return;
+            if (closing) CHECK(std::string(ended->what()) == ssh::closing_text);
+            else CHECK_MESSAGE(ended->cancelled, ended->what());
+            CHECK(agent.asked() == (how == How::never_signs ? 1 : 0));
+        }
+    }
 }
 
 TEST_CASE("ssh login: a password changed on the server after a login that worked and a quiet minute is one failed login, a connection still open or not (rclone serve sftp)") {

@@ -28,6 +28,9 @@ struct NewServer {
     std::string user;
     Auth auth = Auth::password;
     std::string key_file;                  // Auth::key
+    // Auth::agent: only the agent's key of this fingerprint (`agent_key`); nullopt keeps the section's (a
+    // new server: any of them), "" any. Another way to log in drops it.
+    std::optional<std::string> agent_key;
     std::vector<std::string> search_roots; // blank = login home
     int max_depth = 4;
     // The most connections grab opens to the server, the window's and a command's alike (each

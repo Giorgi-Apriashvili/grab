@@ -6,6 +6,7 @@
 #include "guard.hpp"
 #include "gui_state.hpp"
 #include "learned_limit.hpp"
+#include "local_name.hpp"
 #include "notices.hpp"
 #include "process.hpp"
 #include "proxy.hpp"
@@ -27,6 +28,7 @@
 #include <iostream>
 #include <print>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -54,7 +56,7 @@ std::optional<std::string> ask(std::string_view prompt, std::string_view def = {
     std::fflush(stderr);
     std::string line;
     if (!std::getline(std::cin, line)) return std::nullopt;
-    const auto t = util::trim(line);
+    const auto t = util::trim_typed(line);
     return t.empty() ? std::string(def) : std::string(t);
 }
 
@@ -187,6 +189,7 @@ std::optional<std::string> ask_until(std::string_view prompt, std::string_view d
         if (!a) return std::nullopt;
         if (auto why = valid(*a)) {
             std::println(stderr, "  {}", *why);
+            if (!local::hidden_character(*a).empty()) std::println(stderr, "  hint: {}", ssh::retype_hint);
             continue;
         }
         return a;
@@ -310,6 +313,16 @@ bool ask_details(const Env& env, servers::NewServer& s, std::optional<std::strin
     return true;
 }
 
+// Whether the key file of `s` can't log in, said with `nothing` ("nothing was added"): before the server
+// is asked anything.
+bool key_refused(const Env& env, const servers::NewServer& s, const std::optional<std::string>& secret, std::string_view nothing) {
+    const auto why = server_ops::check_key(env, s, secret.value_or(""));
+    if (!why) return false;
+    error(*why);
+    std::println(stderr, "{}", nothing);
+    return true;
+}
+
 // The connection test, printed: the same path searches, downloads, previews, Play and
 // verification use. exit_ok when it passed, exit_stopped when Ctrl+C ended it.
 int print_test(const Env& env, const std::string& name) {
@@ -375,7 +388,7 @@ int server_add(const Env& env, const std::string& prefill) {
         return exit_usage;
     };
     servers::NewServer s;
-    auto name = ask_until("Name (used with -r)", prefill, taken);
+    auto name = ask_until("Name (used with -r)", util::trim_typed(prefill), taken);
     if (!name) return aborted();
     s.name = *name;
     std::optional<std::string> secret;
@@ -383,6 +396,7 @@ int server_add(const Env& env, const std::string& prefill) {
         .proxy = proxy::Proxy{}, .from = guard::ProxyFrom::none, .password_saved = false, .why = {}};
     // No jump host offered, and no jump-only question for a new server (JUMPHOSTS.md 3.12).
     if (!ask_details(env, s, secret, nullptr, directly, server_ops::edit_jump(env, s.name))) return aborted();
+    if (key_refused(env, s, secret, "nothing was added")) return exit_config;
 
     // Host key first: nothing is written unless the user trusts the server. Not fetched past a
     // route grab can't take (an inherited RCLONE_SFTP_SOCKS_PROXY covers a new server too); through
@@ -419,6 +433,7 @@ int server_edit(const Env& env, const std::string& name) {
         std::println(stderr, "\nno more input; nothing was changed");
         return exit_usage;
     }
+    if (key_refused(env, s, secret, "nothing was changed")) return exit_config;
 
     // A new address, or one never pinned: its host key first, as for add, through the proxy just
     // given.

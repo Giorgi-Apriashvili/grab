@@ -311,16 +311,17 @@ ssh::Error login_failed(const ssh::Jump& jump, const ssh::Error& error) {
         return {budget::Failure::fatal, std::format("the jump host {}: {}", j, what), std::nullopt,
                 ssh::LoginStep::host_key};
     }
-    if (error.step == ssh::LoginStep::login) {
-        const auto colon = what.find(" refused the login: ");
+    const auto colon = what.find(" refused the login: ");
+    if (error.step == ssh::LoginStep::login && (error.problem.stage != ssh::Stage::this_pc || colon != std::string::npos)) {
         const std::string reason = colon == std::string::npos ? what : what.substr(colon + 20);
         return {budget::Failure::fatal,
                 std::format("the jump host {} refused the login ({}): {}", j, jump.target.user, reason), std::nullopt,
                 ssh::LoginStep::login};
     }
     if (!error.problem.what.empty()) {
-        // It couldn't be reached, or isn't an SSH server (ssh_words.hpp): the same words, for the jump
-        // host. Never a cap of the server behind it, which the server's pool would learn.
+        // It couldn't be reached, isn't an SSH server, or its login can't work on this PC (ssh_words.hpp):
+        // the same words, for the jump host. Never a cap of the server behind it, which the server's pool
+        // would learn.
         ssh::Problem p = error.problem;
         p.what = std::format("the jump host {}: {}", j, p.what);
         p.field = "jump";
@@ -671,7 +672,7 @@ std::unique_ptr<Session> log_in_with_grab(const ssh::Jump& jump, const std::stop
     const std::string route = ssh::route_said(jump.target);
     const std::string server = logged_as(jump);
     try {
-        ssh::Connection c(jump.target, {}, ssh::Watch{.stop = stop, .trying = {}});
+        ssh::Connection c(jump.target, {}, ssh::Watch{.stop = stop, .trying = {}}, jump.name);
         const ssh::Agreed a = c.agreed();
         log::write("login", {server, who, route,
                              std::format("ok in {:.1f} s", static_cast<double>(c.login_time().count()) / 1000),

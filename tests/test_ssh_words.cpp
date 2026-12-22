@@ -5,6 +5,7 @@
 // servers are sockets on 127.0.0.1: nothing here depends on this PC's network.
 
 #include "conn_budget.hpp"
+#include "key_file.hpp"
 #include "local_name.hpp"
 #include "log.hpp"
 #include "proxy.hpp"
@@ -151,6 +152,128 @@ TEST_CASE("ssh words: a server is said as typed, or by its saved name with its a
     CHECK(ssh::named_at(six) == "[2001:db8::1]:22");
     CHECK(ssh::named({.server = "Six", .user = "u", .host = "fe80::1%12", .port = 2222}) == "Six (u@[fe80::1%12]:2222)");
     CHECK(ssh::named({.server = "Box", .user = "", .host = "h", .port = 22}) == "Box (h:22)");
+}
+
+TEST_CASE("ssh words: a key file that can't log in, in the plan's words, under its field (ADD-SERVER.md 5.6)") {
+    using key_file::Look;
+    using key_file::State;
+    const std::filesystem::path file = "C:/keys/id";
+    const std::string name = util::path_to_utf8(file);
+    const auto of = [&](State state, const ssh::About& about = typed) {
+        return ssh::key_problem(about, file, Look{.state = state, .reason = "Access is denied", .detail = "libssh2 -16: words", .public_line = {}, .hash = {}});
+    };
+    struct Row {
+        State state;
+        Kind kind;
+        std::string what;
+        std::string hint;
+        std::string field;
+    };
+    const std::vector<Row> rows{
+        {.state = State::public_key, .kind = Kind::key_public, .what = "this is a public key (.pub): choose the private key",
+         .hint = R"(It has the same name without .pub, such as C:\Users\you\.ssh\id_ed25519.)", .field = "keyFile"},
+        {.state = State::not_a_key, .kind = Kind::key_unusable, .what = "this file isn't a private key grab can read",
+         .hint = "grab reads OpenSSH and PEM private keys. Save a PuTTY .ppk key in OpenSSH format first (PuTTYgen: Conversions "
+                 "\u2192 Export OpenSSH key).",
+         .field = "keyFile"},
+        {.state = State::unreadable, .kind = Kind::key_unreadable, .what = "grab can't read " + name + ": Access is denied",
+         .hint = "", .field = "keyFile"},
+        {.state = State::security_key, .kind = Kind::key_on_device,
+         .what = "this key is on a FIDO security key: its file can't log in by itself",
+         .hint = "Add it to ssh-agent with ssh-add, then choose ssh-agent instead of the key file.", .field = "keyFile"},
+        {.state = State::passphrase_needed, .kind = Kind::passphrase_needed,
+         .what = "this key is protected by a passphrase: enter it", .hint = "", .field = "secret"},
+        {.state = State::passphrase_wrong, .kind = Kind::passphrase_wrong, .what = "this passphrase doesn't open the key",
+         .hint = "Checked on this PC; nothing was sent to the server.", .field = "secret"},
+    };
+    for (const auto& row : rows) {
+        const auto p = of(row.state);
+        CHECK(p.what == row.what);
+        CHECK(p.hint == row.hint);
+        CHECK(p.field == row.field);
+        CHECK(p.kind == row.kind);
+        CHECK(p.stage == ssh::Stage::this_pc);
+        CHECK_FALSE(ssh::held(p));
+        if (row.state != State::unreadable) CHECK(p.detail == "key file " + name + "; libssh2 -16: words");
+    }
+    // A saved server's, met by a login far from the form: which file it is, and which server to edit. A jump
+    // host's own login has the same, its name said by its caller (jump::login_failed).
+    const ssh::About bastion{.server = "", .user = "u", .host = "jump.example", .port = 22, .edit = "Main"};
+    for (const auto& [about, edit] : {std::pair{saved, "dit Box"}, std::pair{bastion, "dit Main"}}) {
+        for (const auto& row : rows) {
+            const auto p = of(row.state, about);
+            CAPTURE(p.what);
+            CHECK_MESSAGE(p.hint.contains(edit), p.hint);
+            CHECK(p.hint.starts_with(row.state == State::security_key ? "Add it to ssh-agent" : row.hint));
+            CHECK(p.kind == row.kind);
+            CHECK(p.field == row.field);
+            if (row.field == "keyFile") CHECK(p.what.contains(name));
+            CHECK_FALSE(p.what.contains("this file"));
+        }
+    }
+    CHECK(of(State::not_a_key, saved).what == name + " isn't a private key grab can read");
+    CHECK(of(State::public_key, saved).what == name + " is a public key: the login needs the private key");
+    CHECK(of(State::security_key, saved).what == "the key " + name + " is on a FIDO security key: its file can't log in by itself");
+    CHECK(of(State::security_key, saved).hint ==
+          "Add it to ssh-agent with ssh-add, then edit Box and choose ssh-agent instead of the key file.");
+    CHECK(of(State::unreadable, saved).hint == "Edit Box to choose another key file.");
+    CHECK(of(State::passphrase_needed, saved).hint == "Edit Box and enter the key's passphrase.");
+    CHECK(of(State::passphrase_wrong, saved).hint ==
+          "Checked on this PC; nothing was sent to the server. Edit Box to enter the right one.");
+    // A file's name is anyone's text.
+    const auto odd = ssh::key_problem(typed, util::path_from_utf8("C:/a\u202Eb"),
+                                      Look{.state = State::unreadable, .reason = "gone", .detail = {}, .public_line = {}, .hash = {}});
+    CHECK_FALSE(odd.what.contains("\u202E"));
+    // The key kept in grab's store: never "this file".
+    for (const auto state : {State::not_a_key, State::security_key, State::passphrase_needed, State::passphrase_wrong}) {
+        const auto p = ssh::stored_key_problem(saved, Look{.state = state, .reason = {}, .detail = "d", .public_line = {}, .hash = {}});
+        CHECK(p.what.contains("grab's store"));
+        CHECK(p.hint == "Edit Box and choose a key file or ssh-agent instead.");
+        CHECK(p.field == "auth");
+        CHECK(p.stage == ssh::Stage::this_pc);
+    }
+}
+
+TEST_CASE("ssh words: the agent out of reach, empty, without the server's key or not signing, in the plan's words (ADD-SERVER.md 5.6)") {
+    const auto away = ssh::agent_unreachable_problem();
+    CHECK(away.what == "grab can't reach an SSH agent on this PC");
+    CHECK(away.hint ==
+          "Start the OpenSSH Authentication Agent service (in Services, or in an administrator PowerShell: `Get-Service ssh-agent | "
+          "Set-Service -StartupType Automatic -PassThru | Start-Service`), or Pageant, or your key manager with its SSH agent turned "
+          "on. Then add your key with ssh-add. Without ssh-add.exe (OpenSSH Client not installed): choose Key file instead.");
+    CHECK(ssh::agent_empty_problem({}).what == "ssh-agent holds no keys");
+    CHECK(ssh::agent_empty_problem({}).hint == R"(Add yours with: `ssh-add C:\Users\you\.ssh\id_ed25519`)");
+    CHECK(ssh::agent_key_missing_problem("SHA256:x").what == "ssh-agent doesn't hold the key this server uses (SHA256:x)");
+    const auto silent = ssh::agent_wont_sign_problem({.type = "ssh-ed25519", .fingerprint = "SHA256:x", .comment = "me@laptop"});
+    CHECK(silent.what == "ssh-agent didn't sign with the key me@laptop: it may be locked or waiting for your approval");
+    CHECK(silent.hint == "Unlock it or approve the request, then try again. Nothing was refused by the server.");
+    CHECK(silent.detail == "ssh-ed25519 SHA256:x");
+    CHECK(ssh::agent_wont_sign_problem({.type = "ssh-ed25519", .fingerprint = "SHA256:x", .comment = ""}).what.contains("the key SHA256:x:"));
+    CHECK(ssh::no_secret_problem(saved).hint == "Edit Box and choose how to log in.");
+    CHECK(away.detail.empty());
+    CHECK(ssh::agent_unreachable_problem("asked x").detail == "asked x");
+    CHECK(ssh::agent_empty_problem({}, "asked x").detail == "asked x");
+    for (const auto& p : {away, ssh::agent_empty_problem({}), ssh::agent_key_missing_problem("SHA256:x"), silent, ssh::no_secret_problem(typed)}) {
+        CHECK(p.stage == ssh::Stage::this_pc);
+        CHECK(p.field == "auth");
+        CHECK_FALSE(ssh::held(p));
+        CHECK_FALSE(ssh::server_counted(p.kind));
+    }
+}
+
+TEST_CASE("ssh words: the ssh-add command shown can be copied: quoted for its spaces, never a name that means more to a console") {
+    const auto shown = [](std::string_view name) { return ssh::add_command(util::path_from_utf8(name)); };
+    const std::string example = R"(ssh-add C:\Users\you\.ssh\id_ed25519)";
+    CHECK(shown(R"(C:\Users\me\.ssh\id_rsa)") == R"(ssh-add C:\Users\me\.ssh\id_rsa)");
+    CHECK(shown("C:\\Users\\\u10D2\u10D8\u10DD\\.ssh\\id") == "ssh-add C:\\Users\\\u10D2\u10D8\u10DD\\.ssh\\id");
+    CHECK(shown(R"(C:\Users\A B\.ssh\id)") == R"(ssh-add "C:\Users\A B\.ssh\id")");
+    CHECK(shown(R"(C:\k\a&calc)") == R"(ssh-add "C:\k\a&calc")");
+    CHECK(shown(R"(C:\k\a;b)") == R"(ssh-add "C:\k\a;b")");
+    for (const std::string odd : {"", "C:\\k\\$(calc)", "C:\\k\\`x", "C:\\k\\%PATH%", "C:\\k\\it's", "C:\\k\\a\u201Dx", "C:\\k\\a\u2019x",
+                                  "C:\\k\\a\u202Eb", "C:\\k\\a\u200Bb"}) {
+        CAPTURE(odd);
+        CHECK(shown(odd) == example);
+    }
 }
 
 TEST_CASE("ssh words: a name that isn't known, and a DNS that didn't answer or a PC with no network (ADD-SERVER.md 5.6)") {

@@ -44,6 +44,8 @@ std::expected<Target, std::string> target_for(std::string_view name, const serve
     }
     case server_conf::Auth::agent:
         t.agent = true;
+        t.agent_key = c.agent_key;
+        if (c.key_file) t.agent_key_file = util::path_from_utf8(*c.key_file);
         break;
     case server_conf::Auth::key:
         if (!c.key_file) return util::failf("{}: auth = key needs a key_file", name);

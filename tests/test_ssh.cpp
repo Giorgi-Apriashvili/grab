@@ -707,6 +707,16 @@ TEST_CASE("ssh: a server's target from its grab.conf section and the secrets sav
         REQUIRE(t);
         CHECK(t->agent);
         CHECK(t->password.empty());
+        CHECK(t->agent_key.empty());
+        CHECK(t->agent_key_file.empty());
+        // Which of the agent's keys: never a key file to log in with.
+        c.key_file = "C:/keys/id_ed25519";
+        c.agent_key = "SHA256:" + std::string(42, 'a') + "A";
+        t = ssh::target_for("Box", c, store, grab_known);
+        REQUIRE(t);
+        CHECK(t->agent_key == c.agent_key);
+        CHECK(t->agent_key_file == std::filesystem::path("C:/keys/id_ed25519"));
+        CHECK(t->key_file.empty());
     }
     SUBCASE("a key file, its passphrase, and a password beside it that rclone tries too") {
         c.auth = server_conf::Auth::key;

@@ -1,9 +1,11 @@
 #include "ssh_words.hpp"
 
+#include "key_file.hpp"
 #include "local_name.hpp"
 #include "proxy.hpp"
 #include "refusal.hpp"
 #include "ssh.hpp"
+#include "ssh_agent.hpp"
 #include "util.hpp"
 
 #ifdef _WIN32
@@ -17,6 +19,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <filesystem>
 #include <format>
 #include <map>
 #include <mutex>
@@ -79,6 +82,17 @@ Problem reaching(Kind kind, std::string what, std::string hint, std::string fiel
                    .field = std::move(field),
                    .detail = std::move(detail)};
 }
+
+Problem on_this_pc(Kind kind, std::string what, std::string hint, std::string field, std::string detail = {}) {
+    return Problem{.stage = Stage::this_pc,
+                   .kind = kind,
+                   .what = std::move(what),
+                   .hint = std::move(hint),
+                   .field = std::move(field),
+                   .detail = std::move(detail)};
+}
+
+constexpr std::size_t path_most = 300; // characters of a file's name in a message
 
 // `what`, after the login refused there lately: the likely cause comes first.
 std::string held_off(const std::optional<system_clock::time_point>& refused_at, std::string what) {
@@ -155,6 +169,130 @@ std::string named(const About& a) {
 }
 
 std::string named_at(const About& a) { return a.server.empty() ? proxy::address(a.host, a.port) : named(a); }
+
+namespace {
+
+// The server to edit when its login can't work, empty while there is none.
+std::string_view to_edit(const About& a) { return a.edit.empty() ? a.server : a.edit; }
+
+} // namespace
+
+Problem key_problem(const About& a, const std::filesystem::path& file, const key_file::Look& look) {
+    using enum key_file::State;
+    const std::string name = local::outside_text(util::path_to_utf8(file), path_most);
+    const std::string_view server = to_edit(a);
+    const bool form = server.empty(); // the words are under the field where the file is chosen
+    const std::string another = form ? std::string() : std::format("Edit {} to choose another key file.", server);
+    std::string detail = "key file " + name + (look.detail.empty() ? "" : "; " + look.detail);
+    switch (look.state) {
+    case unreadable:
+        return on_this_pc(Kind::key_unreadable, std::format("grab can't read {}: {}", name, look.reason), another, "keyFile");
+    case public_key:
+        return on_this_pc(Kind::key_public,
+                          form ? std::string("this is a public key (.pub): choose the private key")
+                               : std::format("{} is a public key: the login needs the private key", name),
+                          R"(It has the same name without .pub, such as C:\Users\you\.ssh\id_ed25519.)" +
+                              (form ? std::string() : std::format(" Edit {} to choose it.", server)),
+                          "keyFile", std::move(detail));
+    case security_key:
+        return on_this_pc(Kind::key_on_device,
+                          form ? std::string("this key is on a FIDO security key: its file can't log in by itself")
+                               : std::format("the key {} is on a FIDO security key: its file can't log in by itself", name),
+                          form ? std::string("Add it to ssh-agent with ssh-add, then choose ssh-agent instead of the key file.")
+                               : std::format("Add it to ssh-agent with ssh-add, then edit {} and choose ssh-agent instead of "
+                                             "the key file.",
+                                             server),
+                          "keyFile", std::move(detail));
+    case passphrase_needed:
+        return on_this_pc(Kind::passphrase_needed, "this key is protected by a passphrase: enter it",
+                          form ? std::string() : std::format("Edit {} and enter the key's passphrase.", server),
+                          "secret", std::move(detail));
+    case passphrase_wrong:
+        return on_this_pc(Kind::passphrase_wrong, "this passphrase doesn't open the key",
+                          "Checked on this PC; nothing was sent to the server." +
+                              (form ? std::string() : std::format(" Edit {} to enter the right one.", server)),
+                          "secret", std::move(detail));
+    case not_a_key:
+    case opens: break;
+    }
+    return on_this_pc(Kind::key_unusable, std::format("{} isn't a private key grab can read", form ? "this file" : name),
+                      std::string("grab reads OpenSSH and PEM private keys. Save a PuTTY .ppk key in OpenSSH format first (PuTTYgen: "
+                                  "Conversions → Export OpenSSH key).") +
+                          (form ? std::string() : " " + another),
+                      "keyFile", std::move(detail));
+}
+
+Problem stored_key_problem(const About& a, const key_file::Look& look) {
+    // Edit asks for no passphrase of it (it was imported with its own): another way to log in is chosen there.
+    const std::string_view server = to_edit(a);
+    std::string hint = server.empty() ? "Choose a key file or ssh-agent for the server instead."
+                                      : std::format("Edit {} and choose a key file or ssh-agent instead.", server);
+    const auto with = [&](Kind kind, std::string what) { return on_this_pc(kind, std::move(what), std::move(hint), "auth", look.detail); };
+    using enum key_file::State;
+    switch (look.state) {
+    case security_key:
+        return with(Kind::key_on_device, "the key kept in grab's store is on a FIDO security key: it can't log in by itself");
+    case passphrase_needed:
+        return with(Kind::passphrase_needed, "the key kept in grab's store is protected by a passphrase, and none is kept with it");
+    case passphrase_wrong:
+        return with(Kind::passphrase_wrong, "the passphrase kept in grab's store doesn't open the key kept there");
+    default: return with(Kind::key_unusable, "the key kept in grab's store isn't a private key grab can read");
+    }
+}
+
+Problem agent_unreachable_problem(std::string detail) {
+    return on_this_pc(Kind::agent_unreachable, "grab can't reach an SSH agent on this PC",
+#ifdef _WIN32
+                      "Start the OpenSSH Authentication Agent service (in Services, or in an administrator PowerShell: "
+                      "`Get-Service ssh-agent | Set-Service -StartupType Automatic -PassThru | Start-Service`), or Pageant, or "
+                      "your key manager with its SSH agent turned on. Then add your key with ssh-add. Without ssh-add.exe "
+                      "(OpenSSH Client not installed): choose Key file instead.",
+#else
+                      "Start ssh-agent, name its socket in SSH_AUTH_SOCK, and add your key with ssh-add.",
+#endif
+                      "auth", std::move(detail));
+}
+
+Problem agent_empty_problem(const std::filesystem::path& key, std::string detail) {
+    return on_this_pc(Kind::agent_empty, "ssh-agent holds no keys", std::format("Add yours with: `{}`", add_command(key)), "auth",
+                      std::move(detail));
+}
+
+Problem agent_key_missing_problem(std::string_view fingerprint) {
+    return on_this_pc(Kind::agent_key_missing, std::format("ssh-agent doesn't hold the key this server uses ({})", fingerprint),
+                      "Add that key with ssh-add, or unlock the key manager that holds it.", "auth");
+}
+
+Problem agent_wont_sign_problem(const AgentKey& key, bool others_refused) {
+    return on_this_pc(Kind::agent_wont_sign,
+                      std::format("ssh-agent didn't sign with the key {}: it may be locked or waiting for your approval",
+                                  key.comment.empty() ? key.fingerprint : key.comment),
+                      others_refused ? "Unlock it or approve the request, then try again."
+                                     : "Unlock it or approve the request, then try again. Nothing was refused by the server.",
+                      "auth",
+                      std::format("{} {}", key.type, key.fingerprint));
+}
+
+Problem no_secret_problem(const About& a) {
+    const std::string_view server = to_edit(a);
+    return on_this_pc(Kind::no_secret, "there is no agent, key or password to log in with",
+                      server.empty() ? std::string() : std::format("Edit {} and choose how to log in.", server), "auth");
+}
+
+std::string add_command(const std::filesystem::path& key) {
+    const std::string name = util::path_to_utf8(key);
+    // PowerShell takes the curly quotes for quotes too.
+    const bool plain = !name.empty() && local::outside_text(name, path_most) == name &&
+                       name.find_first_of("$`%\"'") == std::string::npos && !name.contains("\u2018") && !name.contains("\u2019") &&
+                       !name.contains("\u201A") && !name.contains("\u201B") && !name.contains("\u201C") &&
+                       !name.contains("\u201D") && !name.contains("\u201E");
+    if (!plain) return R"(ssh-add C:\Users\you\.ssh\id_ed25519)";
+    const bool simple = std::ranges::all_of(name, [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || std::string_view(R"(\/:._-)").contains(c) ||
+               static_cast<unsigned char>(c) >= 0x80;
+    });
+    return simple ? "ssh-add " + name : std::format("ssh-add \"{}\"", name);
+}
 
 Problem lookup_problem(const About& a, int code, bool online) {
     std::string detail = std::format("looking up {}: {} ({})", a.host, code, lookup_text(code));

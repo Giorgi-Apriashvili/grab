@@ -2113,7 +2113,10 @@ auth = password
 ```
 
 - `auth = agent`: the keys loaded in the Windows ssh-agent (`ssh-add`); with `key_file`, only
-  that key.
+  that key, told by the `.pub` file beside it, or all of them when the agent doesn't hold it or
+  there is no `.pub` (grab.log then says so). With `agent_key = SHA256:...`, a key's fingerprint
+  as `ssh-add -l` shows it, that key and never another: while the agent doesn't hold it, grab
+  says so and doesn't connect. Edit keeps the line for as long as the server uses ssh-agent.
 - `auth = key`: `key_file`, with its passphrase, if it has one, in grab's password store.
 - `auth = password`: the password in grab's password store.
 - `auth = stored_key`: a key an rclone.conf held inline (`key_pem`), imported into grab's store
