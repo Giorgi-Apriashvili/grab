@@ -8,6 +8,7 @@
 #include "cli_console.hpp"
 #include "cli_then.hpp"
 #include "cli_upload.hpp"
+#include "conn_budget.hpp"
 #include "engine.hpp"
 #include "fake_md5sum.hpp"
 #include "fake_pool.hpp"
@@ -16,6 +17,7 @@
 #include "power.hpp"
 #include "process.hpp"
 #include "rate.hpp"
+#include "ssh.hpp"
 #include "upload.hpp"
 #include "upload_existing.hpp"
 #include "util.hpp"
@@ -314,6 +316,37 @@ TEST_CASE("grab upload: a pattern leaves out links, junctions and grab's partial
     REQUIRE_MESSAGE(named.has_value(), named.error_or(""));
     CHECK(named->size() == 2);
     CHECK(notes.empty());
+}
+
+TEST_CASE("grab upload: a server that can't be reached is said once, by its name, with what to check under it") {
+    Dir d("unreached");
+    const auto local = put_local(d.path, "a.txt", "a");
+    Server srv;
+    srv.fake.login_fails = budget::Failure::other;
+    const auto lines_with = [](const std::string& all, std::string_view part) {
+        int n = 0;
+        for (auto at = all.find(part); at != std::string::npos; at = all.find(part, at + part.size())) ++n;
+        return n;
+    };
+    {
+        // Its words name the server already.
+        srv.fake.login_problem = {.kind = ssh::Kind::connection_refused, .what = "Fake (u@h:22) refused the connection on port 22",
+                                  .hint = "Check the port."};
+        Run run(srv, d, "named.txt");
+        CHECK(run({"upload", text(local), "Fake:/up"}) == exit_upload_failed);
+        const auto said = run.said();
+        CHECK_MESSAGE(has(said, "grab: error: Fake (u@h:22) refused the connection on port 22"), said);
+        CHECK_FALSE(has(said, "Couldn't reach"));
+        CHECK(lines_with(said, "hint: Check the port.") == 1);
+    }
+    {
+        srv.fake.login_problem = {.kind = ssh::Kind::no_route, .what = "this PC has no route to it", .hint = ""};
+        Run run(srv, d, "unnamed.txt");
+        CHECK(run({"upload", text(local), "Fake:/up"}) == exit_upload_failed);
+        const auto said = run.said();
+        CHECK_MESSAGE(has(said, "grab: error: Couldn't reach Fake: this PC has no route to it"), said);
+        CHECK(lines_with(said, "hint:") == 0);
+    }
 }
 
 TEST_CASE("grab upload: the answers typed at the question about files already there") {

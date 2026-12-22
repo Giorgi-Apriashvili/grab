@@ -236,7 +236,7 @@ std::expected<void, std::string> take_connect(std::string_view name, std::string
         // A blank one: no bind for this run, whatever the server's.
         if (value.starts_with('-')) return util::failf("--bind {}: the address can't start with -", value);
         if (!value.empty()) {
-            if (auto bad = server_conf::check_host(value)) return util::failf("--bind {}: {}", value, *bad);
+            if (auto bad = server_conf::check_bind(value)) return util::failf("--bind {}: {}", value, *bad);
         }
         into.bind = std::string(value);
         return {};

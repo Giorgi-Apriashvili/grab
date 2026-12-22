@@ -761,6 +761,10 @@ private:
     // Settings: server operations run one at a time on settings_thread_.
     void settings_task(std::function<void(std::stop_token)> task);
     void settings_error(const std::string& message) const;
+    void settings_error(const ssh::Problem& why) const; // with its hint and details
+    // What to check, and the library's own text, into the answer `v` of a search or a folder that failed
+    // with `error` because `server` couldn't be reached.
+    void add_trouble(json::Value& v, const std::string& server, std::string_view error);
     [[nodiscard]] std::expected<server_ops::Env, std::string> load_env() const;
     void post_servers(const server_ops::Env& env) const;
     void post_host_keys(const Pending& p) const;

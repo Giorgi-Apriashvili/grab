@@ -2,6 +2,7 @@
 
 #include "conn_budget.hpp"
 #include "local_name.hpp"
+#include "proxy.hpp"
 #include "server_conf.hpp"
 #include "ssh_target.hpp"
 #include "util.hpp"
@@ -540,10 +541,7 @@ std::expected<GrabConfig, std::string> parse_grab_config(const ini::Document& do
             else return util::failf("[{}] engine must be rclone or grab, got '{}'", s.name, *v);
         }
         if (auto v = nonblank(s, "bind")) {
-            if (auto bad = server_conf::check_host(*v)) {
-                return util::failf("[{}] bind: {}", s.name,
-                                   v->starts_with('-') ? std::string("the address can't start with -") : *bad);
-            }
+            if (auto bad = server_conf::check_bind(*v)) return util::failf("[{}] bind: {}", s.name, *bad);
             r.bind = *v;
         }
         auto connect = time_value(s, "connect_timeout", true);
@@ -699,7 +697,7 @@ std::string describe_remote(const RcloneRemote& remote, std::string_view method,
                                   : remote.key_use_agent ? "ssh-agent"
                                   : remote.key_file      ? "key file"
                                                          : "password";
-    return std::format("{}@{}:{}, {}, lookup {}", remote.user, remote.host, remote.port, auth, lookup);
+    return std::format("{}@{}, {}, lookup {}", remote.user, proxy::address(remote.host, remote.port), auth, lookup);
 }
 
 std::string lead_in(std::string_view name, std::string_view description) {

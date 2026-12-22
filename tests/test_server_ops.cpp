@@ -14,6 +14,7 @@
 #include "gui_state.hpp"
 #include "ini.hpp"
 #include "learned_limit.hpp"
+#include "log.hpp"
 #include "notices.hpp"
 #include "passwords.hpp"
 #include "pins.hpp"
@@ -1590,6 +1591,11 @@ TEST_CASE("a test's lines as the command prints them: one grab line, or why the 
     t.grab_ok = false;
     t.grab_error = "Box: host key not trusted: use Trust";
     CHECK(server_ops::test_lines(t) == std::vector<std::string>{"grab: FAILED: Box: host key not trusted: use Trust"});
+    // What to check, on a line of its own; the library's own text stays in grab.log.
+    t.grab_hint = "Check the port.";
+    t.grab_detail = "127.0.0.1:1: 10061";
+    CHECK(server_ops::test_lines(t) ==
+          std::vector<std::string>{"grab: FAILED: Box: host key not trusted: use Trust", "hint: Check the port."});
     server_ops::TestResult g;
     g.unusable = "[Box] needs one read at a time (rclone.disable_concurrent_reads), which grab can't, ...";
     CHECK(server_ops::test_lines(g) == std::vector<std::string>{"not usable: " + g.unusable});
@@ -1597,6 +1603,63 @@ TEST_CASE("a test's lines as the command prints them: one grab line, or why the 
         CHECK(line.find("rclone (") == std::string::npos);
         CHECK(line.find("ssh (") == std::string::npos);
     }
+}
+
+TEST_CASE("a server that can't be reached: Test, Trust's scan and Add's say what happened and what to check, and grab.log has all of it (ADD-SERVER.md 5.6)") {
+    Scratch s;
+    // Nothing listens on port 1.
+    s.write("grab.conf", "[Box]\nhost = 127.0.0.1\nport = 1\nuser = me\n" + s.key_login() + "connect_timeout = 5s\n");
+    Scratch::pins("[127.0.0.1]:1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n");
+    const auto env = s.env();
+    struct Off {
+        log::Settings before = log::settings();
+        ~Off() { log::configure(before, {}); }
+    } const off;
+    log::configure({.on = true, .file = s.dir / "grab.log", .keep = 1}, s.conf);
+    const std::string hint = "Check the port your provider gives (SSH's usual port is 22)";
+
+    // A saved server is named, with its login.
+    const auto tested = server_ops::test_connection(env, "Box");
+    REQUIRE(tested.has_value());
+    CHECK(tested->grab_error == "Box (me@127.0.0.1:1) refused the connection on port 1");
+    CHECK(tested->grab_hint.starts_with(hint));
+    CHECK(tested->grab_detail.starts_with("127.0.0.1:1: 10061 ("));
+    CHECK(server_ops::test_lines(*tested) ==
+          std::vector<std::string>{"grab: FAILED: " + tested->grab_error, "hint: " + tested->grab_hint});
+    const auto trust = server_ops::reach_for(env, "Box");
+    REQUIRE(trust.has_value());
+    const auto keys = server_ops::scan_host_keys("127.0.0.1", 1, {}, *trust);
+    REQUIRE_FALSE(keys.has_value());
+    CHECK(keys.error().what == tested->grab_error);
+    CHECK(keys.error().hint == tested->grab_hint);
+    CHECK(keys.error().kind == ssh::Kind::connection_refused);
+    CHECK(keys.error().field == "port");
+    // A form's address, not saved yet (Add's, an Edit's): as typed.
+    auto typed = server(Auth::agent, "New");
+    typed.host = "127.0.0.1";
+    typed.port = 1;
+    for (const std::string name : {"New", "Box"}) {
+        typed.name = name;
+        const auto reach = server_ops::reach_for_save(env, typed);
+        REQUIRE_MESSAGE(reach.has_value(), reach.error_or(""));
+        const auto scanned = server_ops::scan_host_keys("127.0.0.1", 1, {}, *reach);
+        REQUIRE_FALSE(scanned.has_value());
+        CHECK(scanned.error().what == "127.0.0.1 refused the connection on port 1");
+    }
+    const std::string text = s.read("grab.log");
+    CHECK_MESSAGE(text.contains(std::format("\tlogin\tBox\tme@127.0.0.1:1\tdirectly\tfailed (other): {}\thint: {}\tdetails: {}\n",
+                                            tested->grab_error, tested->grab_hint, tested->grab_detail)),
+                  text);
+    CHECK_MESSAGE(text.contains(std::format("\tserver\thost key not read\t127.0.0.1 refused the connection on port 1\thint: {}\t"
+                                            "details: 127.0.0.1:1: 10061 (",
+                                            tested->grab_hint)),
+                  text);
+}
+
+TEST_CASE("a server at an IPv6 address: its messages have it in brackets with the port") {
+    CHECK(server_ops::pin_host_keys("unused", "2001:db8::1", 2222, {}).error_or("") == "no host keys of [2001:db8::1]:2222 to pin");
+    CHECK(server_ops::pin_host_keys("unused", "2001:db8::1", 2222, {"other ssh-ed25519 AAAA"}).error_or("") ==
+          "the host keys to pin aren't [2001:db8::1]:2222's; read them again");
 }
 
 TEST_CASE("the window's notice after an import names the servers moved and what each still needs") {
@@ -1896,7 +1959,7 @@ TEST_CASE("proxies: every way grab reaches a server dials its proxy: Test, Trust
         REQUIRE_MESSAGE(reach.has_value(), reach.error_or(""));
         const auto keys = server_ops::scan_host_keys("x.invalid", 23, {}, *reach);
         REQUIRE_FALSE(keys.has_value());
-        dialled("scan", keys.error());
+        dialled("scan", keys.error().what);
     }
     // The context the window and the command load (engine::load_context): searches, lists, Browse
     // and the pools downloads, uploads, previews, Play and Verify take.
@@ -2288,8 +2351,8 @@ TEST_CASE("proxies: grab server add and edit fetch the host key through the prox
         REQUIRE_MESSAGE(reach.has_value(), reach.error_or(""));
         const auto keys = server_ops::scan_host_keys("x.invalid", 23, {}, *reach);
         REQUIRE_FALSE(keys.has_value());
-        CHECK(keys.error().find("x.invalid refused the connection on port 23") != std::string::npos);
-        CHECK(keys.error().find("fake-") == std::string::npos);
+        CHECK(keys.error().what.find("x.invalid refused the connection on port 23") != std::string::npos);
+        CHECK(keys.error().what.find("fake-") == std::string::npos);
         const auto requests = proxied.requests();
         REQUIRE(requests.size() > seen);
         for (auto i = seen; i < requests.size(); ++i) {
@@ -2304,8 +2367,8 @@ TEST_CASE("proxies: grab server add and edit fetch the host key through the prox
     REQUIRE(reach.has_value());
     const auto keys = server_ops::scan_host_keys("x.invalid", 23, {}, *reach);
     REQUIRE_FALSE(keys.has_value());
-    CHECK(keys.error().find("the proxy turned down the user name and password") != std::string::npos);
-    CHECK(keys.error().find("fake-") == std::string::npos);
+    CHECK(keys.error().what.find("the proxy turned down the user name and password") != std::string::npos);
+    CHECK(keys.error().what.find("fake-") == std::string::npos);
     CHECK(proxied.requests().size() == seen + 1);
 }
 #endif

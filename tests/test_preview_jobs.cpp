@@ -179,12 +179,14 @@ TEST_CASE("preview fetch: failures in the window's words, never kept") {
 
     s.login_fails = budget::Failure::fatal;
     s.login_error = "65.21.224.123's host key isn't trusted yet";
+    s.login_problem = {.stage = ssh::Stage::reach, .kind = ssh::Kind::host_key_untrusted};
     auto login = s.fetch("/f/a.png");
     CHECK(login.answer.status == 502);
     CHECK(text(login.answer) ==
           "Can't log in to Main: 65.21.224.123's host key isn't trusted yet. If the key is right, use Trust… in Settings.");
     CHECK_FALSE(login.keep);
     s.login_error = "Fake refused the login: ssh-agent can't be reached";
+    s.login_problem = {.stage = ssh::Stage::this_pc, .kind = ssh::Kind::agent_unreachable};
     auto agent = s.fetch("/f/a.png");
     CHECK(text(agent.answer) ==
           "Can't log in to Main: Fake refused the login: ssh-agent can't be reached. Test the server in Settings to try again.");

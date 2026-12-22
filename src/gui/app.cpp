@@ -1850,6 +1850,7 @@ void App::run_search(int id, const std::string& remote, const engine::SearchRequ
             v.set("id", num(id));
             v.set("message", str(message));
             v.set("cancelled", Value::make_bool(cancelled));
+            add_trouble(v, remote, message);
             post(v);
         };
         if (util::trim(req.target).empty()) return fail("type something to search for", false);
@@ -2354,6 +2355,7 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
             v.set("path", str(path));
             v.set("top", Value::make_bool(top));
             v.set("error", str(error));
+            add_trouble(v, remote, error);
             if (!failure.empty()) v.set("failure", str(std::string(failure)));
             v.set("uploadable", Value::make_bool(false));
             {
@@ -2862,10 +2864,23 @@ void App::settings_task(std::function<void(std::stop_token)> task) {
     });
 }
 
-void App::settings_error(const std::string& message) const {
+void App::settings_error(const std::string& message) const { settings_error(ssh::Problem{.what = message}); }
+
+void App::add_trouble(Value& v, const std::string& server, std::string_view error) {
+    const auto pool = pools_.current(server);
+    const auto why = pool ? pool->trouble(error) : std::nullopt;
+    if (!why) return;
+    if (!why->hint.empty()) v.set("hint", str(why->hint));
+    if (!why->detail.empty()) v.set("detail", str(why->detail));
+}
+
+void App::settings_error(const ssh::Problem& why) const {
     Value v = Value::make_object();
     v.set("type", str("serverError"));
-    v.set("message", str(message));
+    v.set("message", str(why.what));
+    // A server that can't be reached: what to check, and the library's own text (the Details line).
+    if (!why.hint.empty()) v.set("hint", str(why.hint));
+    if (!why.detail.empty()) v.set("detail", str(why.detail));
     post(v);
 }
 
@@ -3282,6 +3297,9 @@ void App::test_server(const std::string& name, std::stop_token stop) {
         // verified ("checksums: md5sum"); or why grab doesn't connect to it at all.
         v.set("grabOk", result->grab_ok ? Value::make_bool(*result->grab_ok) : Value{});
         v.set("grabError", str(result->grab_error));
+        // What to check then, and the library's own text (the card's Details line).
+        v.set("grabHint", str(result->grab_hint));
+        v.set("grabDetail", str(result->grab_detail));
         v.set("unusable", str(result->unusable));
         v.set("grabSearch", str(result->grab_search));
         v.set("checksums", str(result->checksums));

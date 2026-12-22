@@ -89,12 +89,20 @@ TEST_CASE("refusal: previews and Play say which server to edit: the one whose lo
     const ssh::Problem refused{.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused};
     const ssh::Problem agent{.stage = ssh::Stage::this_pc, .kind = ssh::Kind::agent_unreachable};
     using From = budget::From;
-    CHECK(refusal::advice("no", fatal, refused, From::server) == ". Edit the server in Settings to try again");
-    CHECK(refusal::advice("no", fatal, refused, From::jump_host) == ". Edit the jump host in Settings to try again");
-    CHECK(refusal::advice("no", fatal, agent, From::server) == ". Test the server in Settings to try again");
-    CHECK(refusal::advice("no", budget::Failure::other, {}, From::server).empty());
-    CHECK(refusal::advice("its host key has changed", fatal, refused, From::jump_host) ==
-          ". If the key is right, use Trust… in Settings");
+    CHECK(refusal::advice(fatal, refused, From::server) == ". Edit the server in Settings to try again");
+    CHECK(refusal::advice(fatal, refused, From::jump_host) == ". Edit the jump host in Settings to try again");
+    CHECK(refusal::advice(fatal, agent, From::server) == ". Test the server in Settings to try again");
+    CHECK(refusal::advice(budget::Failure::other, {}, From::server).empty());
+    using ssh::Kind;
+    for (const auto kind : {Kind::host_key_untrusted, Kind::host_key_changed, Kind::host_key_unsupported}) {
+        for (const auto from : {From::server, From::jump_host}) {
+            CHECK(refusal::advice(fatal, {.stage = ssh::Stage::reach, .kind = kind}, from) ==
+                  ". If the key is right, use Trust… in Settings");
+        }
+    }
+    // By the kind, never by the words: a server's own are quoted in some.
+    const ssh::Problem gate{.kind = Kind::turned_away, .what = "x turned grab away: it said \"host key\""};
+    CHECK(refusal::advice(budget::Failure::refused, gate, From::server).empty());
 }
 
 TEST_CASE("refusal: the command says how many of its picks were not tried") {

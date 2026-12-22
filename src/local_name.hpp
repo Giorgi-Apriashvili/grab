@@ -14,6 +14,7 @@
 // Or, when the user chose one (SETTINGS.md decision 4, [grab] name_replace), one character in
 // place of each character Windows can't have in a name (Mapping).
 
+#include <cstddef>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -65,6 +66,12 @@ struct Mapping {
 // U+2029), which many readers break a line at; a byte that isn't UTF-8 as \xNN, so the file stays
 // UTF-8 whatever a server's name holds.
 [[nodiscard]] std::string log_visible(std::string_view text);
+// `text` as a message may quote it when it comes from outside grab: what a server said before its
+// hello, an agent's comment, a prompt (ADD-SERVER.md 5.6). Printable characters only: control
+// characters, line breaks, bytes that aren't UTF-8, bidi controls and characters that show nothing
+// become one space between what is left (none at the ends), so it can't start a line in grab.log,
+// drive the console or read backwards. At most `most` characters.
+[[nodiscard]] std::string outside_text(std::string_view text, std::size_t most);
 
 // A local path as Windows compares names (ignoring case), for sets of paths.
 [[nodiscard]] std::filesystem::path::string_type key(const std::filesystem::path& p);

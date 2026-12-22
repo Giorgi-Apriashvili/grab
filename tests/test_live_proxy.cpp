@@ -255,7 +255,7 @@ TEST_CASE("proxy: live, Trust's host-key scan through the proxy (GRAB_TEST_PROXY
     const ssh::Reach reach{.bind = "", .bind_from = "--bind", .connect_timeout = std::nullopt, .proxy = t->proxy, .jump = {}};
     const auto started = Clock::now();
     const auto keys = ssh::scan_host_keys(t->host, t->port, std::chrono::seconds(30), {}, reach);
-    REQUIRE_MESSAGE(keys, keys.error_or(""));
+    REQUIRE_MESSAGE(keys, keys.error_or(ssh::Problem{}).what);
     say(std::format("scan through the proxy: {:.2f} s", seconds(Clock::now() - started)));
     const std::string pinned = util::read_file(t->known_hosts).value_or("");
     CHECK_FALSE(keys->empty());

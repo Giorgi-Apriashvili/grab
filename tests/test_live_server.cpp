@@ -602,7 +602,7 @@ TEST_CASE("live server: what it answers grab's own client, printed only (GRAB_TE
         auto started = Clock::now();
         auto keys = ssh::scan_host_keys(t.host, t.port, std::chrono::seconds(10));
         if (!keys) {
-            say(std::format("host-key scan failed in {:.2f} s: {}", seconds(Clock::now() - started), keys.error()));
+            say(std::format("host-key scan failed in {:.2f} s: {}", seconds(Clock::now() - started), keys.error().what));
         } else {
             say(std::format("host-key scan: {} key(s) in {:.2f} s", keys->size(), seconds(Clock::now() - started)));
             for (const auto& k : *keys) {

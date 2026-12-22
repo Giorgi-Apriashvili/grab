@@ -893,7 +893,7 @@ TEST_CASE("jump hosts: every way grab reaches a server behind a jump host asks t
         REQUIRE_MESSAGE(reach.has_value(), reach.error_or(""));
         const auto keys = server_ops::scan_host_keys("x.invalid", 23, {}, *reach);
         REQUIRE_FALSE(keys.has_value());
-        through("scan", keys.error());
+        through("scan", keys.error().what);
     }
     NewServer added;
     added.name = "nw";
@@ -904,7 +904,7 @@ TEST_CASE("jump hosts: every way grab reaches a server behind a jump host asks t
     added.jump = "Main";
     const auto add_reach = server_ops::reach_for_save(env, added);
     REQUIRE_MESSAGE(add_reach.has_value(), add_reach.error_or(""));
-    through("Add's fetch", server_ops::scan_host_keys("x.invalid", 23, {}, *add_reach).error_or(""));
+    through("Add's fetch", server_ops::scan_host_keys("x.invalid", 23, {}, *add_reach).error_or(ssh::Problem{}).what);
 
     // The context the window and the commands load: searches, lists, Browse.
     const auto ctx = engine::load_context(s.conf, std::string("bx"), false);

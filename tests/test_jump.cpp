@@ -9,9 +9,11 @@
 #include "conn_budget.hpp"
 #include "engine.hpp"
 #include "jump.hpp"
+#include "log.hpp"
 #include "proxy.hpp"
 #include "sftp.hpp"
 #include "ssh.hpp"
+#include "ssh_words.hpp"
 #include "ssh_pool.hpp"
 #include "test_tools.hpp"
 #include "util.hpp"
@@ -44,6 +46,7 @@
 #include "rclone_serve.hpp"
 
 #include <winsock2.h> // IWYU pragma: keep (the socket API)
+#include <winerror.h>
 
 using namespace grab;
 using namespace std::chrono_literals;
@@ -266,14 +269,24 @@ TEST_CASE("jump: a channel refused, a login failing and a lost login are said in
     CHECK_FALSE(away.proxied.has_value());
     CHECK(std::string(away.what()) ==
           "the jump host Main closed the connection before the login (too many connections to Main?)");
-    const auto unreachable = login(ssh::Error(budget::Failure::other, "can't reach jump.invalid:22: no answer"));
-    CHECK(std::string(unreachable.what()) == "the jump host Main: can't reach jump.invalid:22: no answer");
-    // A refused connection in words, as a proxy's is (3.13); a direct server's text keeps the code.
-    const auto down = login(ssh::Error(budget::Failure::other,
-                                       std::format("can't reach 65.21.224.123:39909: connection failed ({})", WSAECONNREFUSED)));
+    const auto unreachable = login(ssh::Error(budget::Failure::other, "can't start an SSH session"));
+    CHECK(std::string(unreachable.what()) == "the jump host Main: can't start an SSH session");
+    // One that can't be reached, or isn't an SSH server, in a direct server's own words with its hint
+    // (ADD-SERVER.md 5.6), said for the jump host; never a cap of the server behind it.
+    const ssh::About at{.server = "", .user = "u", .host = "jump.invalid", .port = 39909};
+    const std::vector<ssh::Attempt> refused_there{{.address = "203.0.113.7", .error = WSAECONNREFUSED}};
+    const auto down = login(ssh::Error(budget::Failure::other, ssh::connect_problem(at, refused_there, std::nullopt)));
     CHECK(down.kind == budget::Failure::other);
-    CHECK(std::string(down.what()) ==
-          "the jump host Main: can't reach 65.21.224.123:39909: connection refused (is it running?)");
+    CHECK(std::string(down.what()) == "the jump host Main: jump.invalid refused the connection on port 39909");
+    CHECK(down.problem.what == down.what());
+    CHECK(down.problem.kind == ssh::Kind::connection_refused);
+    CHECK(down.problem.field == "jump"); // not the form's own Port
+    CHECK(down.problem.hint.starts_with("Check the port your provider gives"));
+    const auto gate = login(ssh::Error(budget::Failure::refused,
+                                       ssh::no_hello_problem(at, {.head = "Too many connections\r\n", .closed = true, .library = "x"},
+                                                             std::nullopt)));
+    CHECK(gate.kind == budget::Failure::other);
+    CHECK(std::string(gate.what()) == "the jump host Main: jump.invalid turned grab away: it said \"Too many connections\"");
     CHECK(std::string(login(ssh::closing_error()).what()) == ssh::closing_text);
     CHECK(jump::lost_text(j) == "the connection to the jump host Main was lost");
     // With the server going through it named (a Target made for a saved server has it).
@@ -287,7 +300,7 @@ TEST_CASE("jump: a channel refused, a login failing and a lost login are said in
                                               "on Main's card, or grab server trust Main)");
 }
 
-TEST_CASE("jump: a jump host that refuses the connection says so in words, a direct server's text unchanged") {
+TEST_CASE("jump: a jump host that refuses the connection says so as a direct server does, with its hint") {
     // grab's own client against 127.0.0.1:1, where nothing listens: refused at once.
     const auto known_hosts = std::filesystem::temp_directory_path() / "grab-test-jump-refused-known_hosts";
     REQUIRE(util::write_file_atomic(known_hosts, "[127.0.0.1]:1 ssh-ed25519 "
@@ -295,6 +308,15 @@ TEST_CASE("jump: a jump host that refuses the connection says so in words, a dir
     auto opts = jump::options();
     opts.log_in = nullptr; // grab's own client
     JumpOptions o(std::move(opts));
+    const auto log_dir = std::filesystem::temp_directory_path() / "grab-test-jump-refused-log";
+    std::error_code ec;
+    std::filesystem::remove_all(log_dir, ec);
+    std::filesystem::create_directories(log_dir);
+    struct Off {
+        log::Settings before = log::settings();
+        ~Off() { log::configure(before, {}); }
+    } const off;
+    log::configure({.on = true, .file = log_dir / "grab.log", .keep = 1}, log_dir / "grab.conf");
     ssh::Target jt;
     jt.host = "127.0.0.1";
     jt.port = 1;
@@ -308,13 +330,23 @@ TEST_CASE("jump: a jump host that refuses the connection says so in words, a dir
     } catch (const ssh::Error& e) {
         what = e.what();
         CHECK(e.kind == budget::Failure::other);
+        CHECK(e.problem.what == what);
+        CHECK(e.problem.kind == ssh::Kind::connection_refused);
+        CHECK(e.problem.hint.starts_with("Check the port your provider gives"));
     }
-    CHECK(what == "the jump host Main: can't reach 127.0.0.1:1: connection refused (is it running?)");
+    CHECK(what == "the jump host Main: 127.0.0.1 refused the connection on port 1");
+    // Its login's line in grab.log: the words, the hint and the system's own text.
+    const std::string logged = util::read_file(log_dir / "grab.log").value_or("");
+    CHECK_MESSAGE(logged.find("\tjump host Main for Box\t") != std::string::npos, logged);
+    CHECK_MESSAGE(logged.find("\tfailed (other): 127.0.0.1 refused the connection on port 1\thint: Check the port") != std::string::npos, logged);
+    CHECK(logged.find("\tdetails: 127.0.0.1:1: 10061 (") != std::string::npos);
+    CHECK(logged.find("fake-pw") == std::string::npos);
+    std::filesystem::remove_all(log_dir, ec);
     try {
         ssh::Connection c(jt);
         FAIL("connected");
     } catch (const ssh::Error& e) {
-        CHECK(std::string(e.what()) == std::format("can't reach 127.0.0.1:1: connection failed ({})", WSAECONNREFUSED));
+        CHECK(std::string(e.what()) == "127.0.0.1 refused the connection on port 1");
     }
     std::filesystem::remove(known_hosts);
 }
@@ -1265,7 +1297,7 @@ TEST_CASE("jump: Trust's scan, a key login, SFTP and a read through the pump, to
     // Trust's scan: each handshake a channel of the one login.
     const ssh::Reach reach{.bind = "", .bind_from = "--bind", .connect_timeout = std::nullopt, .proxy = {}, .jump = t.jump};
     const auto keys = ssh::scan_host_keys(t.host, t.port, 10s, {}, reach);
-    REQUIRE_MESSAGE(keys, keys.error_or(""));
+    REQUIRE_MESSAGE(keys, keys.error_or(ssh::Problem{}).what);
     REQUIRE(keys->size() == 1);
     CHECK(keys->front().key == sftp_server.host_key);
     host->with([](test::FakeJumpHost& h) {

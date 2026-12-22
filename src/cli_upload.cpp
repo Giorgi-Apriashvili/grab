@@ -300,6 +300,17 @@ struct DirLook {
     bool missing = false;
     std::string why;
 };
+// Why the server couldn't be reached, naming it (the words of a connection often do already).
+std::string unreached(std::string_view server, std::string_view why) {
+    return why.starts_with(server) ? std::string(why) : std::format("Couldn't reach {}: {}", server, why);
+}
+
+// "grab: error: <why>", and what to check when the server couldn't be reached (once a run).
+void say_error(const UploadSetup& s, LiveLine& line, const std::string& why) {
+    line.message("grab: error: " + why);
+    if (const auto hint = s.pool->take_hint(why); !hint.empty()) line.message("hint: " + hint);
+}
+
 DirLook look_dir(UploadSetup& s, std::string_view dir) {
     const std::string where = dir.empty() ? std::string("the login folder") : std::string(dir);
     // One seat of the server's budget, as the check's own looks take.
@@ -320,10 +331,10 @@ DirLook look_dir(UploadSetup& s, std::string_view dir) {
         return {.folder = false, .missing = false,
                 .why = std::format("cannot look at {} on {}: {}", where, s.server, sftp::describe(there.error()))};
     } catch (const ssh::Error& e) {
-        return {.folder = false, .missing = false, .why = std::format("Couldn't reach {}: {}", s.server, e.what())};
+        return {.folder = false, .missing = false, .why = unreached(s.server, e.what())};
     } catch (const sftp::Broken& e) {
         if (lease) lease->broken();
-        return {.folder = false, .missing = false, .why = std::format("Couldn't reach {}: {}", s.server, e.what())};
+        return {.folder = false, .missing = false, .why = unreached(s.server, e.what())};
     }
 }
 
@@ -595,7 +606,7 @@ int send_file(UploadSetup& s, const upload::Check& check, std::size_t k, upload:
         break;
     }
     line.clear();
-    line.message("grab: error: " + r.error + not_tried(s, run, r.login_refused));
+    say_error(s, line, r.error + not_tried(s, run, r.login_refused));
     if (upload::saved_progress(s.records_dir, s.server, p.target)) {
         line.message(std::format("grab: what was sent is kept on {}; {}", s.server, go_on(run, 0)));
     } else if (run.sent > 0) {
@@ -994,7 +1005,7 @@ int run_upload(const Options& opts, const std::vector<fs::path>& locals, UploadS
             line.finish("stopped");
             return proc::exit_stopped;
         }
-        line.message("grab: error: " + dir.why);
+        say_error(s, line, dir.why);
         return dir.missing ? exit_upload_not_found : exit_upload_failed;
     }
     // The server's side: whether this account may write there (-n: nothing written, only what can
@@ -1007,7 +1018,7 @@ int run_upload(const Options& opts, const std::vector<fs::path>& locals, UploadS
         return proc::exit_stopped;
     }
     if (!check.writable.value_or(false)) {
-        line.message("grab: error: " + (check.why.empty() ? std::format("{} can't be written to", where) : check.why));
+        say_error(s, line, check.why.empty() ? std::format("{} can't be written to", where) : check.why);
         return exit_upload_failed;
     }
     std::size_t refused = 0; // items that can't go

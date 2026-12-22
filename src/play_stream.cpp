@@ -87,7 +87,7 @@ std::string why(const ssh::ReadError& e, std::string_view server) {
     switch (e.kind) {
     case ssh::ReadFailure::stopped: return "stopped";
     case ssh::ReadFailure::login:
-        return std::format("can't log in to {}: {}{}", server, e.message, refusal::advice(e.message, e.login, e.problem, e.from));
+        return std::format("can't log in to {}: {}{}", server, e.message, refusal::advice(e.login, e.problem, e.from));
     case ssh::ReadFailure::status:
         if (e.code == sftp::Code::no_such_file) return std::format("not found on {}", server);
         return std::format("{} answered: {}", server, e.message);

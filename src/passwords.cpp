@@ -1,9 +1,11 @@
 #include "passwords.hpp"
 
+#include "proxy.hpp"
 #include "util.hpp"
 
 #include <charconv>
 #include <format>
+#include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -27,7 +29,7 @@ std::optional<int> port_of(std::string_view text) {
 
 } // namespace
 
-std::string Binding::text() const { return std::format("{}@{}:{}", user, host, port); }
+std::string Binding::text() const { return std::format("{}@{}", user, proxy::address(host, port)); }
 
 bool encrypted() {
 #ifdef _WIN32

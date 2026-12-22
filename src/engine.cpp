@@ -11,6 +11,7 @@
 #include "rclone_encoding.hpp"
 #include "rclone_import.hpp"
 #include "remote.hpp"
+#include "server_conf.hpp"
 #include "ini.hpp"
 #include "sftp.hpp"
 #include "ssh_find.hpp"
@@ -251,7 +252,7 @@ std::expected<passwords::Store, std::string> server_secrets(const Context& ctx) 
 // "[Main] common_flags' --bind 10.0.0.2 isn't read any more: ...": `old` with no `bind` key.
 std::string old_bind_text(std::string_view server, const OldBind& old) {
     // The value as written, when it is one grab.conf would take as `bind`.
-    const bool plain = !old.value.empty() && !old.value.starts_with('-') && !server_conf::check_host(old.value);
+    const bool plain = !old.value.empty() && !old.value.starts_with('-') && !server_conf::check_bind(old.value);
     const std::string flag = !plain                          ? old.flag
                              : old.flag == "-o BindAddress" ? std::format("{}={}", old.flag, old.value)
                                                              : std::format("{} {}", old.flag, old.value);

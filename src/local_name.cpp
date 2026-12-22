@@ -235,6 +235,28 @@ std::string log_visible(std::string_view text) {
     return out;
 }
 
+std::string outside_text(std::string_view text, std::size_t most) {
+    std::string out;
+    std::size_t count = 0;
+    bool gap = false; // something that doesn't show came since the last character
+    for (const auto& p : pieces(text)) {
+        const auto r = static_cast<std::uint32_t>(p.rune);
+        const bool shows = p.bad < 0 && r > 0x20 && r != 0x7F && !(r >= 0x80 && r <= 0xA0) && !is_bidi(p.rune) &&
+                           !invisible(p.rune) && !(r >= 0xE000 && r <= 0xF8FF) && (r & 0xFFFE) != 0xFFFE;
+        if (!shows) {
+            gap = true;
+            continue;
+        }
+        const bool space = gap && count > 0;
+        gap = false;
+        if (count + (space ? 2 : 1) > most) break;
+        if (space) out += ' ';
+        append_utf8(out, p.rune);
+        count += space ? 2 : 1;
+    }
+    return out;
+}
+
 std::filesystem::path::string_type key(const std::filesystem::path& p) {
     auto s = p.native();
 #ifdef _WIN32

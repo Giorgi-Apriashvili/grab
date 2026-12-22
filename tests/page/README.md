@@ -45,6 +45,8 @@ When done per download (the rows' When done submenu for one row and several: its
 some or none, one setAfter per change, Move to… through the folder picker, Don't move, its keys and
 pointer; the row's tooltip line; a Move's words, bar, buttons and message rows on a finished download;
 the head's counts, the filter and sort; the move's question in the existing-file dialog; afterSet),
+a server that can't be reached (the hint and the Details line under its words, in the banners, under a
+field and on its card),
 the message strips' × (the banners over Browse and Settings, the update banner, the import notice:
 the button, keys and pointer (a press keeps the keys where they were), where the keys go on, shown again by the next message, the update banner's buttons kept across queue changes),
 Browse's selection (SELECTION.md 3.16: the behaviour table's rows in `selection-cases.json`, presses,

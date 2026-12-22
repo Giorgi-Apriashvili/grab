@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -222,7 +223,7 @@ TEST_CASE("server_conf: clear messages for sections with a host but odd details"
           "[s] key_file goes with auth = key or agent, not password");
     CHECK(error("[s]\nhost = h\nuser = u\nauth = agent\nport = 22x\n") == "[s] port must be a number from 1 to 65535, got '22x'");
     CHECK(error("[s]\nhost = h\nuser = u\nauth = agent\nport = 70000\n") ==
-          "[s] port: the port must be from 1 to 65535");
+          "[s] port: a number from 1 to 65535");
     CHECK(error("[s]\nhost = -oProxyCommand=x\nuser = u\nauth = agent\n") == "[s] host: the host can't start with -");
     CHECK(error("[s]\nhost = h\nuser = -l\nauth = agent\n") == "[s] user: the user can't start with -");
     CHECK(error("[s]\nhost = h\nauth = agent\n") == "[s] user: a user is required");
@@ -230,6 +231,100 @@ TEST_CASE("server_conf: clear messages for sections with a host but odd details"
     CHECK(error("[s]\nhost = h\nuser = u\nauth = password\nrclone.pass = x\n").find("rclone.pass can't be set in grab.conf") !=
           std::string::npos);
     CHECK(error("[s]\nhost = h\nuser = u\nauth = agent\nrclone.set_env = A=b\n").find("rclone.set_env") != std::string::npos);
+}
+
+TEST_CASE("server_conf: what is typed into Host with a port, brackets, a scheme or a user gets words for where each part goes (ADD-SERVER.md 5.6)") {
+    using server_conf::Asked;
+    using server_conf::check_host;
+    using Typed = std::tuple<std::string_view, std::string_view, std::string_view>; // the host, the form's words, the command's ("" fine)
+    const std::string_view field = "give the port in its own field (Port)";
+    const std::string_view question = "give the port at the next question";
+    const std::string_view scheme = "give the host name alone, without sftp:// or http://";
+    const std::string_view user = "give the user name in its own field (User)";
+    const std::string_view user_asked = "give the host alone: the user name has its own question";
+    const std::string_view not_six = "this isn't an IPv6 address";
+    const std::string_view plain = "use a host name (letters, digits, - and .) or an IP address";
+    const std::string_view bare = "give the IPv6 address without brackets";
+    for (const auto& [host, form, command] : std::to_array<Typed>({
+             // One ':' with only digits after it is a port, whatever is before it.
+             {"65.21.224.123:39909", field, question},
+             {"name:2222", field, question},
+             {"box.example:23", field, question},
+             {"cafe:22", field, question},
+             {"name:", plain, plain},
+             {"name:ssh", plain, plain},
+             // Two or more: an IPv6 address, or nothing.
+             {"::1", "", ""},
+             {"2001:db8::1", "", ""},
+             {"fe80::1%12", "", ""},
+             {"fe80::1%eth0", "", ""},
+             {"::ffff:10.0.0.1", "", ""},
+             {"1:2:3:4:5:6:7:8", "", ""},
+             {"1:2:3", not_six, not_six},
+             {"cafe:22:33", not_six, not_six},
+             {"2001:db8::1::2", not_six, not_six},
+             {"12345::1", not_six, not_six},
+             {"fe80::1%", not_six, not_six},
+             {"fe80::1%a b", not_six, not_six},
+             {"a.b:22:x", not_six, not_six},
+             // Brackets.
+             {"[::1]", bare, bare},
+             {"[fe80::1%12]", bare, bare},
+             {"[::1]:22", "give the IPv6 address without brackets, and the port in its own field",
+              "give the IPv6 address without brackets, and the port at the next question"},
+             {"[box.example]:23", "give the host name or IP address without brackets, and the port in its own field",
+              "give the host name or IP address without brackets, and the port at the next question"},
+             {"[::1", bare, bare},
+             {"[", "give the host name or IP address without brackets", "give the host name or IP address without brackets"},
+             // An address pasted whole: its scheme first, then its user.
+             {"sftp://box.example", scheme, scheme},
+             {"http://x", scheme, scheme},
+             {"sftp://dragon:fake-pw@box.example:23/srv", scheme, scheme},
+             {"dragon@box.example", user, user_asked},
+             {"dragon@box.example:23", user, user_asked},
+             {"dragon:fake-pw@box.example", user, user_asked},
+             {"dragon:fake-pw@box.example:23", user, user_asked},
+             {"fake-pw@[::1]:22", user, user_asked},
+         })) {
+        CAPTURE(host);
+        CHECK(check_host(host).value_or("") == form);
+        CHECK(check_host(host, Asked::command).value_or("") == command);
+    }
+    // The value is never in the words: a password can be pasted there.
+    for (const std::string_view secret :
+         {"dragon:fake-pw@box.example", "sftp://dragon:fake-pw@box.example:23/srv", "fake-pw:22", "[fake-pw]:22", "[fake-pw",
+          "fake-pw:x", "a:b:fake-pw", "fake-pw box", "-fake-pw", "fake-pw\nx", ".fake-pw"}) {
+        CAPTURE(secret);
+        for (const auto asked : {Asked::form, Asked::command}) {
+            const auto why = check_host(secret, asked);
+            REQUIRE(why.has_value());
+            CHECK(why.value_or("").find("fake") == std::string::npos);
+        }
+    }
+    // Nor in what a grab.conf section says of itself, a proxy or jump host beside it (their zone rule
+    // names the host).
+    server_conf::Connection c;
+    c.host = "dragon:fake%40pw@box.example";
+    c.user = "u";
+    c.auth = server_conf::Auth::agent;
+    c.proxy = proxy::Proxy{.kind = proxy::Kind::socks5, .host = "127.0.0.1", .port = 1080, .user = "", .password = ""};
+    CHECK(server_conf::check("Box", c) == std::vector<std::string>{std::format("[Box] host: {}", user)});
+    c.proxy = {};
+    c.jump = "Main";
+    CHECK(server_conf::check("Box", c) == std::vector<std::string>{std::format("[Box] host: {}", user)});
+    c.host = "fe80::1%12";
+    CHECK(server_conf::check("Box", c).size() == 1); // a host that is one is named
+}
+
+TEST_CASE("server_conf: the address connections leave from is an address, not a server's (its words have no Port or User)") {
+    using server_conf::check_bind;
+    for (const std::string_view good : {"10.0.0.2", "::1", "fe80::1%eth0", "my-pc"}) CHECK_FALSE(check_bind(good));
+    CHECK(check_bind("-x") == "the address can't start with -");
+    for (const std::string_view bad : {"10.0.0.2:22", "[::1]", "u@10.0.0.2", "1:2:3", "a b"}) {
+        CAPTURE(bad);
+        CHECK(check_bind(bad) == "use an address of this PC, without a port or brackets");
+    }
+    CHECK(check_bind("a\nb") == "it can't hold control characters or line breaks");
 }
 
 TEST_CASE("server_conf: the checks the command, the window and the import share (G28, G5, G169)") {
@@ -243,12 +338,12 @@ TEST_CASE("server_conf: the checks the command, the window and the import share 
     CHECK_FALSE(check_host("::ffff:10.0.0.1"));
     CHECK(check_host("") == "a host is required");
     CHECK(check_host("-oProxyCommand=calc") == "the host can't start with -");
-    CHECK(check_host("[::1]") == "use an IPv6 address without brackets, or a host name");
     CHECK(check_host("a b") == "use a host name (letters, digits, - and .) or an IP address");
     CHECK(check_host(".example"));
     CHECK(check_host("h\u00F6st.example"));
     CHECK(check_host("h\nx"));
-    CHECK(check_host(std::string(254, 'a')));
+    CHECK(check_host(std::string(254, 'a')) == "use at most 253 characters");
+    CHECK(check_host("fe80::1%" + std::string(300, 'a')) == "use at most 253 characters"); // an IPv6 zone too
 
     using server_conf::check_value;
     CHECK_FALSE(check_value("C:\\Users\\a b\\id_\u10E1"));
@@ -257,7 +352,8 @@ TEST_CASE("server_conf: the checks the command, the window and the import share 
     }
     CHECK_FALSE(server_conf::check_user("john doe@example.com"));
     CHECK(server_conf::check_user("-x"));
-    CHECK(server_conf::check_port(0));
+    CHECK(server_conf::check_port(0) == "a number from 1 to 65535"); // the window's words and the command's
+    CHECK(server_conf::check_port(70000) == "a number from 1 to 65535");
     CHECK_FALSE(server_conf::check_port(65535));
     CHECK_FALSE(server_conf::check_key_file("C:\\k\\id", true));
     CHECK(server_conf::check_key_file("C:\\k\\id", false) == "there is no file C:\\k\\id");
@@ -266,7 +362,7 @@ TEST_CASE("server_conf: the checks the command, the window and the import share 
 
     const std::vector<std::string> sections{"Main", "box", "\u10E1\u10D4\u10E0\u10D5\u10D4\u10E0\u10D8"};
     CHECK_FALSE(server_conf::check_new_name("Box.Guest", sections));
-    CHECK(server_conf::check_new_name("x", sections) == "use at least 2 characters (grab 0.20 and earlier read one letter as a drive)");
+    CHECK(server_conf::check_new_name("x", sections) == "use at least 2 characters (one letter reads as a drive, like C:)");
     CHECK(server_conf::check_new_name("box", sections) == "there is a server called box already");
     CHECK(server_conf::check_new_name("BOX", sections) ==
           "BOX differs from the server box only in case, which Windows doesn't tell apart");

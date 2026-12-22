@@ -15,7 +15,14 @@
 #include <utility>
 
 #ifdef _WIN32
+#include <winsock2.h> // IWYU pragma: keep (before windows.h)
+#include <in6addr.h>
+#include <ws2tcpip.h> // IWYU pragma: keep (inet_pton)
+
 #include <windows.h> // IWYU pragma: keep (CompareStringOrdinal)
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #endif
 
 namespace grab::server_conf {
@@ -48,8 +55,6 @@ std::size_t characters(std::string_view s) {
 bool host_char(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_';
 }
-
-bool hex_char(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
 
 } // namespace
 
@@ -189,25 +194,63 @@ std::optional<std::string> check_value(std::string_view value) {
     return std::nullopt;
 }
 
-std::optional<std::string> check_host(std::string_view host) {
+namespace {
+
+// An IPv6 address, with an optional %zone.
+bool ipv6(std::string_view text) {
+    const auto zone = text.find('%');
+    if (zone != std::string_view::npos) {
+        const auto name = text.substr(zone + 1);
+        if (name.empty() || !std::ranges::all_of(name, host_char)) return false;
+    }
+    in6_addr address{};
+    return inet_pton(AF_INET6, std::string(text.substr(0, zone)).c_str(), &address) == 1;
+}
+
+bool digits(std::string_view text) {
+    return !text.empty() && std::ranges::all_of(text, [](char c) { return c >= '0' && c <= '9'; });
+}
+
+// A host name or an IPv4 address.
+bool plain_host(std::string_view host) { return host.front() != '.' && std::ranges::all_of(host, host_char); }
+
+} // namespace
+
+std::optional<std::string> check_host(std::string_view host, Asked asked) {
+    const bool command = asked == Asked::command;
     if (host.empty()) return "a host is required";
     if (auto bad = check_value(host)) return bad;
     if (host.front() == '-') return "the host can't start with -";
     if (host.size() > 253) return "use at most 253 characters";
-    // An IPv6 address (without brackets; "%zone" allowed), else a host name or an IPv4 address.
-    if (host.contains(':')) {
-        const auto zone = host.find('%');
-        const auto address = host.substr(0, zone);
-        const bool ok = std::ranges::all_of(address, [](char c) { return hex_char(c) || c == ':' || c == '.'; }) &&
-                        (zone == std::string_view::npos ||
-                         (zone + 1 < host.size() && std::ranges::all_of(host.substr(zone + 1), host_char)));
-        if (ok) return std::nullopt;
-        return "use an IPv6 address without brackets, or a host name";
+    // Never the value itself in these: what was pasted can hold a password.
+    if (host.contains("://")) return "give the host name alone, without sftp:// or http://";
+    if (host.contains('@')) {
+        return command ? "give the host alone: the user name has its own question" : "give the user name in its own field (User)";
     }
-    if (host.front() == '.' || !std::ranges::all_of(host, host_char)) {
-        return "use a host name (letters, digits, - and .) or an IP address";
+    const std::string_view port_goes = command ? "at the next question" : "in its own field";
+    if (host.front() == '[') {
+        const auto close = host.find(']');
+        const auto inside = host.substr(1, close == std::string_view::npos ? close : close - 1);
+        const auto after = close == std::string_view::npos ? std::string_view() : host.substr(close + 1);
+        const std::string_view what = ipv6(inside) ? "the IPv6 address" : "the host name or IP address";
+        if (!after.starts_with(':')) return std::format("give {} without brackets", what);
+        return std::format("give {} without brackets, and the port {}", what, port_goes);
     }
+    const auto colons = std::ranges::count(host, ':');
+    if (colons == 1 && digits(host.substr(host.find(':') + 1))) {
+        return command ? "give the port at the next question" : "give the port in its own field (Port)";
+    }
+    if (colons > 1) return ipv6(host) ? std::nullopt : std::optional<std::string>("this isn't an IPv6 address");
+    if (!plain_host(host)) return "use a host name (letters, digits, - and .) or an IP address";
     return std::nullopt;
+}
+
+std::optional<std::string> check_bind(std::string_view address) {
+    if (address.empty()) return "an address is required";
+    if (auto bad = check_value(address)) return bad;
+    if (address.front() == '-') return "the address can't start with -";
+    if (address.size() <= 253 && (address.contains(':') ? ipv6(address) : plain_host(address))) return std::nullopt;
+    return "use an address of this PC, without a port or brackets";
 }
 
 std::optional<std::string> check_user(std::string_view user) {
@@ -228,7 +271,7 @@ std::optional<std::string> check_proxy(const proxy::Proxy& p, std::string_view s
 }
 
 std::optional<std::string> check_port(int port) {
-    if (port < 1 || port > 65535) return "the port must be from 1 to 65535";
+    if (port < 1 || port > 65535) return "a number from 1 to 65535";
     return std::nullopt;
 }
 
@@ -256,7 +299,9 @@ std::vector<std::string> check(std::string_view name, const Connection& c) {
     if (c.key_file) add("key_file", check_value(*c.key_file));
     add("proxy", check_proxy(c.proxy, name));
     // A proxy takes the server's name or address as it is: a zone means nothing to it (3.8).
-    if (c.proxy.kind != proxy::Kind::none && c.host.contains('%')) {
+    // Said only of a host that is one: another value isn't repeated (check_host).
+    const bool zone = c.host.contains('%') && !check_host(c.host);
+    if (c.proxy.kind != proxy::Kind::none && zone) {
         out.push_back(std::format("[{}] host {}: an address with a zone can't go through a proxy", name, c.host));
     }
     if (!c.jump.empty()) {
@@ -265,7 +310,7 @@ std::vector<std::string> check(std::string_view name, const Connection& c) {
         if (same_ignoring_case(c.jump, name)) out.push_back(jump_itself_text(name, c.jump));
         if (c.proxy.kind != proxy::Kind::none) out.push_back(jump_and_proxy_text(name));
         // The jump host looks the name up: a zone means nothing there.
-        if (c.host.contains('%')) out.push_back(jump_zone_text(name, c.host));
+        if (zone) out.push_back(jump_zone_text(name, c.host));
     }
     add("shell_type", c.shell_type ? check_value(*c.shell_type) : std::nullopt);
     add("md5sum_command", c.md5sum_command ? check_value(*c.md5sum_command) : std::nullopt);
@@ -307,7 +352,7 @@ bool same_ignoring_case(std::string_view a, std::string_view b) {
 
 std::optional<std::string> check_new_name(std::string_view name, const std::vector<std::string>& sections) {
     if (auto bad = servers::validate_name(name)) return bad;
-    if (characters(name) < 2) return "use at least 2 characters (grab 0.20 and earlier read one letter as a drive)";
+    if (characters(name) < 2) return "use at least 2 characters (one letter reads as a drive, like C:)";
     for (const auto& other : sections) {
         if (other == name) return std::format("there is a server called {} already", name);
         if (same_ignoring_case(other, name)) {

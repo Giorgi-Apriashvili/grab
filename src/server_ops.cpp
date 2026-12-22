@@ -19,6 +19,7 @@
 #include "ssh_find.hpp"
 #include "ssh_hash.hpp"
 #include "ssh_pool.hpp"
+#include "ssh_words.hpp"
 #include "util.hpp"
 
 #include <algorithm>
@@ -26,12 +27,14 @@
 #include <charconv>
 #include <chrono>
 #include <cstddef>
+#include <expected>
 #include <format>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <system_error>
 #include <tuple>
 #include <utility>
@@ -781,12 +784,19 @@ std::vector<ServerInfo> list_servers(const Env& env) {
 
 // ---- host keys -----------------------------------------------------------------------------
 
-std::expected<HostKeys, std::string> scan_host_keys(const std::string& host, int port, std::stop_token stop,
-                                                    const ssh::Reach& reach) {
+std::expected<HostKeys, ssh::Problem> scan_host_keys(const std::string& host, int port, std::stop_token stop,
+                                                     const ssh::Reach& reach) {
     // A Trust or a save of a server through a jump host tries a refused login of it again (3.3).
     if (reach.jump) jump::forget_failure(reach.jump->target);
-    auto scanned = ssh::scan_host_keys(host, port, std::chrono::seconds(10), std::move(stop), reach);
-    if (!scanned) return util::fail(scanned.error());
+    auto scanned = ssh::scan_host_keys(host, port, std::chrono::seconds(10), stop, reach);
+    if (!scanned) {
+        if (!stop.stop_requested()) {
+            std::vector<std::string> line{"host key not read"};
+            for (auto& field : ssh::log_fields("", scanned.error())) line.push_back(std::move(field));
+            log::write("server", line);
+        }
+        return std::unexpected(std::move(scanned.error()));
+    }
     HostKeys keys;
     for (const auto& key : *scanned) {
         keys.lines.push_back(ssh::known_host_line(host, port, key));
@@ -974,7 +984,13 @@ std::expected<ssh::Reach, std::string> reach_of(const Env& env, std::string_view
 } // namespace
 
 std::expected<ssh::Reach, std::string> reach_for(const Env& env, std::string_view name, Purpose purpose) {
-    return reach_of(env, name, purpose, line_jump(env, name));
+    auto out = reach_of(env, name, purpose, line_jump(env, name));
+    // A saved server's messages name it with its login (Trust); a form's say the host typed.
+    if (out && purpose == Purpose::trust && find_server(env.cfg, name) != nullptr) {
+        out->server = std::string(name);
+        if (const auto c = connection_in(env.grab_text, name); c && *c) out->user = (*c)->user;
+    }
+    return out;
 }
 
 std::expected<ssh::Reach, std::string> reach_for_save(const Env& env, const servers::NewServer& wanted) {
@@ -1064,12 +1080,12 @@ std::expected<void, std::string> edit_known_hosts(const std::filesystem::path& k
 
 std::expected<void, std::string> pin_host_keys(const std::filesystem::path& known_hosts, std::string_view host,
                                                int port, const std::vector<std::string>& lines) {
-    if (lines.empty()) return util::failf("no host keys of {}:{} to pin", host, port);
+    if (lines.empty()) return util::failf("no host keys of {} to pin", proxy::address(host, port));
     for (const auto& line : lines) {
         const auto t = util::trim(line);
         const auto names = util::split(t.substr(0, t.find_first_of(" \t")), ',');
         if (std::ranges::none_of(names, [&](const std::string& n) { return servers::names_host(n, host, port); })) {
-            return util::failf("the host keys to pin aren't {}:{}'s; read them again", host, port);
+            return util::failf("the host keys to pin aren't {}'s; read them again", proxy::address(host, port));
         }
     }
     return edit_known_hosts(known_hosts, [&](std::string_view text) {
@@ -1168,8 +1184,7 @@ std::optional<Problem> check_server(const servers::NewServer& s) {
     if (s.connect) {
         // As grab.conf's load takes them (parse_grab_config), so a save never makes it unreadable.
         if (const auto& bind = s.connect->bind) {
-            if (bind->starts_with('-')) return Problem{.field = "bind", .why = "the address can't start with -"};
-            if (auto why = server_conf::check_host(*bind)) return Problem{.field = "bind", .why = std::move(*why)};
+            if (auto why = server_conf::check_bind(*bind)) return Problem{.field = "bind", .why = std::move(*why)};
         }
         if (const auto t = s.connect->connect_timeout; t && (t->count() < 0 || *t > max_io_timeout)) {
             return Problem{.field = "connectTimeout", .why = "a whole number of seconds from 0 (no limit) to 86400 (24 hours)"};
@@ -1303,7 +1318,7 @@ std::expected<std::string, std::string> add_server(const Env& loaded, const serv
     }
     if (!set) return undo(set.error());
     if (auto written = write_grab_conf(env, *set); !written) return undo(written.error());
-    log::write("server", {"added", s.name, std::format("{}@{}:{}", c.user, c.host, c.port), login_logged(c.auth)});
+    log::write("server", {"added", s.name, std::format("{}@{}", c.user, proxy::address(c.host, c.port)), login_logged(c.auth)});
     // A new server starts with no pins, save-to rules or Save-to folder, whatever was left under
     // its name.
     std::vector<std::string> notes;
@@ -1626,7 +1641,7 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
     const std::string described = servers::replace_lead_in(
         *text, wanted.name, lead_in(wanted.name, describe_remote(remote, resolved.search, login_said(next))));
     if (auto written = write_grab_conf(env, described); !written) return undo(written.error());
-    log::write("server", {"edited", wanted.name, std::format("{}@{}:{}", next.user, next.host, next.port),
+    log::write("server", {"edited", wanted.name, std::format("{}@{}", next.user, proxy::address(next.host, next.port)),
                           login_logged(next.auth)});
 
     std::vector<std::string> notes;
@@ -1664,7 +1679,7 @@ std::expected<void, std::string> trust_server(const Env& loaded, std::string_vie
     }
     auto pinned = pin_host_keys(env.known_hosts, (*c)->host, (*c)->port, keys.lines);
     if (pinned) {
-        log::write("server", {"trusted", std::string(name), std::format("{}:{}", (*c)->host, (*c)->port)});
+        log::write("server", {"trusted", std::string(name), proxy::address((*c)->host, (*c)->port)});
         forget_refused_logins(env, name);
     }
     return pinned;
@@ -2027,6 +2042,13 @@ void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path
         result.grab_ok = false;
         result.grab_error = std::move(why);
     };
+    // The connection's failure, with its hint and the library's own text.
+    auto failed_by = [&](const ssh::Error& e) {
+        ssh::Problem p = ssh::problem_of(e);
+        result.grab_hint = std::move(p.hint);
+        result.grab_detail = std::move(p.detail);
+        failed(std::move(p.what));
+    };
     auto target = engine::ssh_target(ctx);
     if (!target) return failed(target.error());
     // The route the test takes, said with its result (the window's "through the ... proxy", "through
@@ -2076,7 +2098,7 @@ void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path
             return failed("its home folder can't be listed: " + sftp::describe(listed.error()));
         }
     } catch (const ssh::Error& e) {
-        return failed(e.what());
+        return failed_by(e);
     } catch (const sftp::Broken& e) {
         return failed(e.what());
     }
@@ -2183,7 +2205,11 @@ std::expected<TestResult, std::string> test_connection(const Env& env, std::stri
 std::vector<std::string> test_lines(const TestResult& t) {
     if (!t.unusable.empty()) return {"not usable: " + t.unusable};
     if (!t.grab_ok) return {};
-    if (!*t.grab_ok) return {"grab: FAILED: " + t.grab_error};
+    if (!*t.grab_ok) {
+        std::vector<std::string> out{"grab: FAILED: " + t.grab_error};
+        if (!t.grab_hint.empty()) out.push_back("hint: " + t.grab_hint);
+        return out;
+    }
     std::string how = t.login_only ? "grab: OK, logged in (used only as a jump host)" : "grab: OK, home folder listed";
     if (!t.grab_search.empty()) how += ", searches " + t.grab_search;
     if (!t.checksums.empty()) how += ", " + t.checksums;

@@ -36,7 +36,7 @@ struct Binding {
     std::string host;
     int port = 22;
     bool operator==(const Binding&) const = default;
-    // "user@host:port", for messages.
+    // "user@host:port", an IPv6 address in brackets, for messages.
     [[nodiscard]] std::string text() const;
 };
 

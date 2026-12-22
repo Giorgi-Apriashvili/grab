@@ -99,16 +99,17 @@ std::string fake_blob(std::string_view type) {
 // A server with these host key types (as blob types), answering scanning handshakes as SSH's
 // negotiation does: the first algorithm offered that it has. Records the offers.
 struct FakeKeyServer {
-    explicit FakeKeyServer(std::vector<std::string> types, std::optional<std::size_t> fail = std::nullopt)
-        : has(std::move(types)), fail_at(fail) {}
+    explicit FakeKeyServer(std::vector<std::string> types, std::optional<std::size_t> fail = std::nullopt, bool closes = false)
+        : has(std::move(types)), fail_at(fail), hangs_up(closes) {}
     std::vector<std::string> has;
     std::optional<std::size_t> fail_at; // that handshake fails for another reason (the link)
+    bool hangs_up; // it closes the link when no type agrees, which libssh2 reports the same way
     std::vector<std::string> offers;
     ssh::Shake shake() {
         return [this](std::string_view offer) -> std::expected<std::string, ssh::ShakeError> {
             offers.emplace_back(offer);
             if (fail_at && offers.size() == *fail_at + 1)
-                return std::unexpected(ssh::ShakeError{.no_match = false, .message = "connection reset"});
+                return std::unexpected(ssh::ShakeError{.no_match = false, .lost = false, .problem = {.what = "connection reset"}});
             for (std::size_t b = 0; b <= offer.size();) {
                 const std::size_t e = std::min(offer.find(',', b), offer.size());
                 const std::string alg(offer.substr(b, e - b));
@@ -116,7 +117,10 @@ struct FakeKeyServer {
                 if (std::ranges::find(has, type) != has.end()) return fake_blob(type);
                 b = e + 1;
             }
-            return std::unexpected(ssh::ShakeError{.no_match = true, .message = "Unable to exchange encryption keys"});
+            return std::unexpected(ssh::ShakeError{
+                .no_match = true,
+                .lost = hangs_up,
+                .problem = {.kind = hangs_up ? ssh::Kind::closed_early : ssh::Kind::other, .what = "Unable to exchange encryption keys"}});
         };
     }
 };
@@ -203,14 +207,26 @@ TEST_CASE("ssh: a scan offers the key types not found yet and ends at the first 
         FakeKeyServer server({"ssh-dss"});
         auto keys = ssh::scan_host_keys(server.shake(), "old:22");
         REQUIRE_FALSE(keys);
-        CHECK(keys.error().find("old:22 has no host key grab can check") != std::string::npos);
+        CHECK(keys.error().what.starts_with("old:22 has no host key grab can check"));
+        CHECK(keys.error().kind == ssh::Kind::nothing_in_common);
         CHECK(server.offers.size() == 1);
+    }
+    SUBCASE("a server that closes the link: no key read, that is the failure; after one, it only has no more types") {
+        FakeKeyServer none({"ssh-dss"}, std::nullopt, true);
+        const auto closed = ssh::scan_host_keys(none.shake(), "shut:22");
+        REQUIRE_FALSE(closed);
+        CHECK(closed.error().kind == ssh::Kind::closed_early);
+        CHECK(closed.error().what == "Unable to exchange encryption keys"); // its own words, as they are
+        FakeKeyServer one({"ssh-ed25519"}, std::nullopt, true);
+        const auto keys = ssh::scan_host_keys(one.shake(), "one:22");
+        REQUIRE(keys);
+        CHECK(types_of(*keys) == std::vector<std::string>{"ssh-ed25519"});
     }
     SUBCASE("a handshake failing otherwise fails the scan: no key type is left out unsaid") {
         FakeKeyServer server({"ssh-ed25519", "ssh-rsa"}, 1);
         auto keys = ssh::scan_host_keys(server.shake(), "flaky:22");
         REQUIRE_FALSE(keys);
-        CHECK(keys.error() == "can't read the host keys of flaky:22: connection reset");
+        CHECK(keys.error().what == "can't read the host keys of flaky:22: connection reset");
     }
     SUBCASE("a key of a type not asked for ends it") {
         const ssh::Shake stubborn = [](std::string_view) -> std::expected<std::string, ssh::ShakeError> {
@@ -218,7 +234,7 @@ TEST_CASE("ssh: a scan offers the key types not found yet and ends at the first 
         };
         auto keys = ssh::scan_host_keys(stubborn, "odd:22");
         REQUIRE_FALSE(keys);
-        CHECK(keys.error().find("showed a ssh-ed25519 key when grab asked for ecdsa") != std::string::npos);
+        CHECK(keys.error().what.find("showed a ssh-ed25519 key when grab asked for ecdsa") != std::string::npos);
     }
     SUBCASE("stopped: before the next handshake") {
         std::stop_source stop;
@@ -230,7 +246,7 @@ TEST_CASE("ssh: a scan offers the key types not found yet and ends at the first 
         };
         auto keys = ssh::scan_host_keys(stopping, "s:22", stop.get_token());
         REQUIRE_FALSE(keys);
-        CHECK(keys.error() == "cancelled");
+        CHECK(keys.error().what == "cancelled");
         CHECK(server.offers.size() == 1);
     }
 }
@@ -239,7 +255,7 @@ TEST_CASE("ssh: a scan of a port nobody listens on fails without waiting for its
     const auto started = std::chrono::steady_clock::now();
     auto keys = ssh::scan_host_keys("127.0.0.1", 1, std::chrono::seconds(10));
     REQUIRE_FALSE(keys);
-    CHECK(keys.error().starts_with("can't read the host keys of 127.0.0.1:1: can't reach 127.0.0.1:1"));
+    CHECK(keys.error().what == "127.0.0.1 refused the connection on port 1");
     CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(8));
 }
 
@@ -385,7 +401,7 @@ TEST_CASE("ssh: --bind connects from that address, and one this machine can't us
     };
     const auto here = kind_of("127.0.0.1");
     CHECK(here.first == budget::Failure::other); // bound, then refused: the server's matter
-    CHECK(here.second.starts_with("can't reach 127.0.0.1:1"));
+    CHECK(here.second == "127.0.0.1 refused the connection on port 1");
     const auto foreign = kind_of("192.0.2.1"); // TEST-NET-1: never this machine's
     CHECK(foreign.first == budget::Failure::fatal);
     CHECK(foreign.second.find("--bind") != std::string::npos);
@@ -498,7 +514,7 @@ TEST_CASE("ssh: a server's words before it turns grab away are kept, also when i
     CHECK(said.said == "Not allowed at this time");
     CHECK(said.before_hello);
     CHECK(std::string_view(said.what()) ==
-          "SSH handshake with 127.0.0.1 failed: it said \"Not allowed at this time\" and closed the connection");
+          "127.0.0.1 turned grab away: it said \"Not allowed at this time\"");
     // A reset without a word: before the hello, nothing said.
     OneShotServer silent("", Shot::reset_silently);
     const auto dropped = failure(silent);
@@ -626,7 +642,7 @@ TEST_CASE("ssh: closing grab ends a login stuck in the handshake at once, and ev
     // So does a host-key scan (Trust, Add).
     const auto scanned = ssh::scan_host_keys("127.0.0.1", silent.port, std::chrono::seconds(60));
     REQUIRE_FALSE(scanned.has_value());
-    CHECK(scanned.error().find(ssh::closing_text) != std::string::npos);
+    CHECK(scanned.error().what.find(ssh::closing_text) != std::string::npos);
 
     // Allowed again (tests only), a connection reaches the server again: a port nobody listens on
     // is refused as before, not "closing".
@@ -1227,7 +1243,7 @@ TEST_CASE("ssh: live, a host-key scan finds the keys pinned for the server (GRAB
     }
     const auto started = std::chrono::steady_clock::now();
     auto keys = ssh::scan_host_keys(t->host, t->port, std::chrono::seconds(10));
-    REQUIRE_MESSAGE(keys, keys.error_or(""));
+    REQUIRE_MESSAGE(keys, keys.error_or(ssh::Problem{}).what);
     MESSAGE("scan: " << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() << " s");
     const std::string pinned = util::read_file(t->known_hosts).value_or("");
     CHECK_FALSE(keys->empty());

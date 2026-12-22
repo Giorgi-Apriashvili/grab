@@ -85,7 +85,7 @@ const state = {
   // when that was a refused login (refusedWords).
   browse: {
     id: 0, server: '', path: '', top: true, crumbs: [], items: [], severalRoots: false,
-    source: '', age: 0, unreached: false, refused: '', refreshing: false, listError: '', listRefused: '', error: '', loading: false,
+    source: '', age: 0, unreached: false, refused: '', refreshing: false, listError: '', listRefused: '', error: '', hint: '', detail: '', loading: false,
     under: null, pendingSelect: null, pendingUnpicked: false, pendingPicks: null, keepSelection: false, typed: null, wordsFrom: null,
     uploadable: false, // the backend's word: the folder shown takes uploads (not the made-up top of several roots)
   },
@@ -346,10 +346,28 @@ for (const id of ['#banner', '#settings-banner', '#update-banner', '#import-bann
   $(id).addEventListener('mousedown', (ev) => { if (ev.target.closest('.strip-x')) ev.preventDefault(); });
 }
 
-function showBanner(text) {
+// `text` into `el` and, for a server that can't be reached (ADD-SERVER.md 5.6), what to check under it
+// and the library's own words in a Details line. A server's words may be in any of them.
+function showProblem(el, text, hint = '', detail = '') {
+  el.textContent = bidiVisible(text || '');
+  for (const [cls, line] of [['problem-hint', hint], ['problem-detail', detail && `Details: ${detail}`]]) {
+    if (!line) continue;
+    const more = document.createElement('span');
+    more.className = cls;
+    more.textContent = bidiVisible(line);
+    el.append(more);
+  }
+}
+
+// A server's address with its port, an IPv6 one in brackets: "[2001:db8::1]:22".
+function hostPort(host, port) {
+  return `${String(host).includes(':') ? `[${host}]` : host}:${port}`;
+}
+
+function showBanner(text, hint = '', detail = '') {
   const b = $('#banner');
   b.hidden = !text;
-  b.querySelector('.banner-text').textContent = bidiVisible(text || '');
+  showProblem(b.querySelector('.banner-text'), text, hint, detail);
 }
 $('#banner').addEventListener('click', (ev) => {
   if (ev.target.closest('.strip-x')) closeStrip(ev.currentTarget, () => showBanner(''));
@@ -450,8 +468,9 @@ function onSearchResult(msg) {
 function onSearchError(msg) {
   if (msg.id !== state.searchId) return;
   const u = state.browse.under;
-  if (u) u.error = msg.cancelled ? 'Search stopped.' : msg.message; // shown where results would be
-  else if (!msg.cancelled) showBanner(msg.message);
+  // Shown where results would be.
+  if (u) Object.assign(u, { error: msg.cancelled ? 'Search stopped.' : msg.message, hint: msg.hint || '', detail: msg.detail || '' });
+  else if (!msg.cancelled) showBanner(msg.message, msg.hint, msg.detail);
   state.resultNote = msg.cancelled ? 'Search stopped' : '';
   setSearching(false);
   renderSummary();
@@ -607,6 +626,13 @@ function drawRows() {
   if (away) away.style.top = `${(state.cursor - first) * ROW}px`;
 }
 
+// Why there is nothing to show, with what to check when the server couldn't be reached.
+function emptyProblem(empty, { error, hint, detail }) {
+  const words = document.createElement('div');
+  showProblem(words, error, hint, detail);
+  empty.replaceChildren(words);
+}
+
 // The empty list's words; while they show, the grid is described by them (3.13), so a screen reader
 // hears "This folder is empty." with the list's name.
 function renderEmpty() {
@@ -623,13 +649,13 @@ function renderEmpty() {
     empty.innerHTML = `<span><span class="spinner"></span>Searching ${u.all ? 'every server' : `${esc(u.name)} and its folders`}` +
       ` for “${esc(state.lastQuery)}”…</span>`;
   } else if (u && u.error) {
-    empty.textContent = bidiVisible(u.error);
+    emptyProblem(empty, u);
   } else if (u) {
     empty.textContent = bidiVisible(`Nothing ${u.all ? 'on any server' : `in ${u.name} or its folders`} matches “${u.query}”.`);
   } else if (b.loading) {
     empty.innerHTML = `<span><span class="spinner"></span>Opening ${esc(browseHere())}…</span>`;
   } else if (b.error) {
-    empty.textContent = bidiVisible(b.error);
+    emptyProblem(empty, b);
   } else if (!state.remotes.length) {
     empty.innerHTML = '<div>No servers yet. Add the Linux server you want to download from.<br>' +
       '<button type="button" class="primary" data-act="add-server">Add a server</button></div>';
@@ -2140,7 +2166,7 @@ function onBrowseResult(msg) {
     return;
   }
   Object.assign(b, {
-    loading: false, error: msg.error || '', path: msg.path, top: msg.top, crumbs: msg.crumbs || [],
+    loading: false, error: msg.error || '', hint: msg.hint || '', detail: msg.detail || '', path: msg.path, top: msg.top, crumbs: msg.crumbs || [],
     source: msg.source || '', age: msg.age || 0, unreached: !!msg.unreached, refused: msg.refused || '',
     refreshing: !!msg.refreshing, listError: msg.listError || '', listRefused: msg.listRefused || '',
     severalRoots: !!msg.severalRoots, uploadable: !!msg.uploadable && !msg.error,
@@ -4191,7 +4217,9 @@ for (const id of ['#exact', '#search-clear', '#filters-btn']) $(id).addEventList
 function clearSearch() {
   if (state.searching) {
     stopSearch();
-    if (state.browse.under) state.browse.under.error = 'Search stopped. Enter searches again; Esc goes back to the folder.';
+    if (state.browse.under) {
+      Object.assign(state.browse.under, { error: 'Search stopped. Enter searches again; Esc goes back to the folder.', hint: '', detail: '' });
+    }
     renderEmpty();
   } else if (state.browse.under) {
     closeBelow();
@@ -11177,10 +11205,10 @@ const SEARCHED_TEXT = {
   probe: 'with find, else by listing folders',
 };
 
-function showSettingsBanner(text) {
+function showSettingsBanner(text, hint = '', detail = '') {
   const b = $('#settings-banner');
   b.hidden = !text;
-  b.querySelector('.banner-text').textContent = bidiVisible(text || '');
+  showProblem(b.querySelector('.banner-text'), text, hint, detail);
 }
 $('#settings-banner').addEventListener('click', (ev) => {
   if (ev.target.closest('.strip-x')) closeStrip(ev.currentTarget, () => showSettingsBanner(''));
@@ -11273,7 +11301,10 @@ function testLine(t, route = '') {
       (t.checksums ? ` · ${esc(t.checksums)}` : '') + agreedText(t.agreed);
     return `<span class="good">✓ Connection OK${via}</span><span class="muted">${how}</span>`;
   }
-  return `<span><span class="bad">✗ Connection${via} failed:</span> <span class="detail">${esc(t.grabError || 'failed')}</span></span>`;
+  // What to check then, and the library's own words, each on a line of its own (showProblem's).
+  const more = (t.grabHint ? `<span class="problem-hint">${esc(t.grabHint)}</span>` : '') +
+    (t.grabDetail ? `<span class="problem-detail">Details: ${esc(t.grabDetail)}</span>` : '');
+  return `<span><span class="bad">✗ Connection${via} failed:</span> <span class="detail">${esc(t.grabError || 'failed')}</span>${more}</span>`;
 }
 
 // What a server agreed to at Test (decision 3): " · agreed: curve25519-sha256 · ssh-ed25519 ·
@@ -11406,7 +11437,7 @@ function serverCard(s) {
   // A jump-only server's searches and downloads aren't said: it has none.
   const meta = s.error
     ? `<span class="bad">${esc(s.error)}</span>`
-    : `${esc(s.user)}@${esc(s.host)}:${s.port}${routeText(s)}${jumpForText(s)} · ${loginText(s)}` +
+    : `${esc(s.user)}@${esc(hostPort(s.host, s.port))}${routeText(s)}${jumpForText(s)} · ${loginText(s)}` +
       (s.jumpOnly ? '' : ` · searched ${SEARCHED_TEXT[s.search] || SEARCHED_TEXT.probe} in ${esc(where)}, depth ${s.depth}` +
         ` · ${connsText(s)}`) +
       (s.connectionKeys ? ` · ${esc(s.connectionKeys)}` : '');
@@ -11909,7 +11940,7 @@ function onHostKeys(msg) {
     : msg.lines.map((l) => `<tr><td>key</td><td><code>${esc(l)}</code></td></tr>`).join('');
   showModal({
     title: msg.kind === 'trust' ? `Trust ${msg.name}?` : 'Trust this server?',
-    html: `<p><b>${esc(msg.host)}:${msg.port}</b> presents these host keys:</p>` +
+    html: `<p><b>${esc(hostPort(msg.host, msg.port))}</b> presents these host keys:</p>` +
       `<table class="fingerprints">${rows}</table>` +
       '<p class="muted">Compare them with the fingerprints your provider shows, or run ' +
       '<code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code> on the server. ' +
@@ -11927,7 +11958,7 @@ function onServerError(msg) {
   setStatus('');
   const target = msg.field && settings.form && document.querySelector(`.field-error[data-for="${msg.field}"]`);
   if (target) {
-    target.textContent = bidiVisible(msg.message);
+    showProblem(target, msg.message, msg.hint, msg.detail);
     const input = { name: '#f-name', host: '#f-host', port: '#f-port', user: '#f-user', keyFile: '#f-key',
       secret: '#f-secret', depth: '#f-depth', connections: '#f-conns', connect: '#f-proxy button',
       proxy: '#f-proxy-host', proxyPort: '#f-proxy-port', proxyUser: '#f-proxy-user',
@@ -11935,9 +11966,9 @@ function onServerError(msg) {
       ioTimeout: '#f-io-timeout' }[msg.field];
     if (input) $(input).focus();
   } else if (settings.open) {
-    showSettingsBanner(msg.message);
+    showSettingsBanner(msg.message, msg.hint, msg.detail);
   } else {
-    showBanner(msg.message);
+    showBanner(msg.message, msg.hint, msg.detail);
   }
 }
 

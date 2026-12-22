@@ -52,7 +52,7 @@ struct FakePool {
     std::atomic<std::size_t> slice_from_now{0};    // > 0: every session's `slice` from its next use on
     std::map<int, int> breaks;                     // login -> the read on which its stream breaks
     std::optional<budget::Failure> login_fails;    // every login fails so
-    ssh::Problem login_problem;                    // ...with this stage and kind (ADD-SERVER.md 5.6)
+    ssh::Problem login_problem;                    // ...with this stage and kind, and its words if any (ADD-SERVER.md 5.6)
     budget::From login_from = budget::From::server; // ...and whose login it was
     // > 0: logins from this one on are refused for good (the password changed on the server), those
     // before it still open.
@@ -239,7 +239,8 @@ struct FakePool {
         return std::make_shared<ssh::Pool>([this]() -> std::unique_ptr<ssh::Session> {
             const int login = ++logins;
             if (login_fails) {
-                ssh::Error e(*login_fails, "Fake refused the login: the key was refused");
+                ssh::Error e(*login_fails, login_problem.what.empty() ? "Fake refused the login: the key was refused"
+                                                                      : login_problem.what);
                 e.problem = login_problem;
                 e.from = login_from;
                 throw e;

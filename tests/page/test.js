@@ -2811,7 +2811,33 @@ try {
       ['✓ Host key pinned✓ Connection OK through the SOCKS5 proxy alice@127.0.0.1:9050 · home folder listed · searches with find · checksums: md5sum',
         '✓ Host key pinned✗ Connection through the SOCKS5 proxy fake-user@127.0.0.1:9 failed: the proxy turned down the user name and password',
         '✓ Host key pinned✓ Connection OK · home folder listed · searches with find · checksums: md5sum']);
+    // A server that can't be reached (ADD-SERVER.md 5.6): what to check and the library's own words
+    // under it, each on its own line, as text.
+    settings.tests = { plain: tested({ name: 'plain', ok: false, grabOk: false, grabSearch: '', checksums: '',
+      grabError: 'plain (u@x.example:22) answered, but not as an SSH server: it said "<b>hi</b>"', grabHint: 'Check the <port>.',
+      grabDetail: 'libssh2 -13: \u202Ebanner' }) };
+    renderServers();
+    const failedCard = card('plain').querySelector('.server-status');
+    check('card: a failed test says what to check and the library\'s words under what happened, as text',
+      [statusOf('plain'), failedCard.querySelectorAll('b').length,
+        ['.problem-hint', '.problem-detail'].map((x) => { const el = failedCard.querySelector(x); return el && getComputedStyle(el).display; })],
+      ['✓ Host key pinned✗ Connection failed: plain (u@x.example:22) answered, but not as an SSH server: it said "<b>hi</b>"' +
+        'Check the <port>.Details: libssh2 -13: ⟨U+202E⟩banner', 0, ['block', 'block']]);
     settings.tests = {};
+
+    // An IPv6 address with its port, in brackets: on the card and in the host-key question.
+    const plainHost = settings.servers.find((s) => s.name === 'plain').host;
+    settings.servers.find((s) => s.name === 'plain').host = '2001:db8::1';
+    renderServers();
+    const sixCard = card('plain').querySelector('.server-meta').textContent.startsWith('u@[2001:db8::1]:23 ');
+    settings.servers.find((s) => s.name === 'plain').host = plainHost;
+    renderServers();
+    onHostKeys({ type: 'hostKeys', kind: 'add', name: 'six', host: '2001:db8::1', port: 2222, fingerprints: [{ type: 'ED25519', hash: 'SHA256:x' }],
+      lines: [], note: '' });
+    const sixAsked = $('#modal-body b').textContent;
+    closeModal(false);
+    check('server: an IPv6 address has brackets before its port, a name none', [sixCard, sixAsked, hostPort('box.example', 23)],
+      [true, '[2001:db8::1]:2222', 'box.example:23']);
 
     // Add: directly unless a proxy is chosen.
     openForm(null);
@@ -12405,6 +12431,69 @@ try {
     check('strips: Settings\' banner\'s × (keys go on from the category); the same refusal again shows it',
       [sShown, sKeys, sFocus, sClosed, sSame, sPointer, sClosed2, sText],
       [[false, want, refused], [true, true], true, true, false, true, true, [null, '<b>x</b>', false]]);
+
+    // A server that can't be reached (ADD-SERVER.md 5.6): what to check under what happened, then the
+    // library's own words as a muted Details line, each on a line of its own; in Settings' banner, in
+    // the one over Browse once Settings is closed, and under a field of the form. What a server said is
+    // text, its bidi controls marked, never markup.
+    const closedPort = { type: 'serverError', message: '127.0.0.1 refused the connection on port 1',
+      hint: 'Check the port your provider gives.', detail: '127.0.0.1:1: 10061 (refused)' };
+    const linesOf = (sel) => {
+      const el = $(sel);
+      return [el.firstChild ? el.firstChild.textContent : '', ...[...el.children].map((x) => `${x.className}|${x.textContent}|${getComputedStyle(x).display}`)];
+    };
+    const wantLines = [closedPort.message, 'problem-hint|Check the port your provider gives.|block', 'problem-detail|Details: 127.0.0.1:1: 10061 (refused)|block'];
+    openSettings(true); // the Add form open: a scan's failure has no field yet, so the banner says it
+    onServerError(closedPort);
+    const inSettings = [$('#settings-banner').hidden, linesOf('#settings-banner .banner-text'),
+      [...document.querySelectorAll('.field-error')].every((x) => !x.textContent)];
+    const mutedNow = [...$('#settings-banner .banner-text').children].map((x) => getComputedStyle(x).color === getComputedStyle($('.muted')).color);
+    onServerError({ type: 'serverError', message: 'no server called Box' });
+    const without = linesOf('#settings-banner .banner-text');
+    onServerError({ ...closedPort, field: 'port' });
+    const underField = [linesOf('.field-error[data-for="port"]'), document.activeElement === $('#f-port')];
+    clearFieldErrors();
+    const cleared = linesOf('.field-error[data-for="port"]');
+    const odd = 'x:1 answered, but not as an SSH server: it said "<b>\u202Egnp.exe</b>"';
+    onServerError({ type: 'serverError', message: odd, hint: '<i>h</i>', detail: '<i>\u202Ed</i>' });
+    const asText = [$('#settings-banner').querySelectorAll('b, i').length, linesOf('#settings-banner .banner-text')];
+    showSettingsBanner('');
+    const gone = linesOf('#settings-banner .banner-text');
+    closeSettings();
+    onServerError(closedPort);
+    const overBrowse = linesOf('#banner .banner-text');
+    showBanner('');
+    // The same for a search or a folder that failed so: in the banner, or where the rows would be.
+    const place = [state.searchId, state.browse, state.hits];
+    state.browse = { ...state.browse, under: null, loading: false, error: '', id: 77, typed: null, server: 'Main' };
+    state.hits = [];
+    onSearchError({ type: 'searchError', id: state.searchId, message: closedPort.message, hint: closedPort.hint, detail: closedPort.detail });
+    const searchSays = linesOf('#banner .banner-text');
+    showBanner('');
+    const rowsPlace = () => { renderEmpty(); return linesOf('#empty > div'); };
+    state.browse.under = { query: 'x', name: 'tv', all: false };
+    onSearchError({ type: 'searchError', id: state.searchId, message: closedPort.message, hint: closedPort.hint, detail: closedPort.detail });
+    const belowSays = [rowsPlace(), $('#banner').hidden];
+    onSearchError({ type: 'searchError', id: state.searchId, message: 'search cancelled', cancelled: true });
+    const stopSays = rowsPlace();
+    state.browse.under = null;
+    onBrowseResult({ type: 'browseResult', id: 77, remote: 'Main', path: '/srv', top: false, items: [], error: closedPort.message, hint: closedPort.hint,
+      detail: closedPort.detail });
+    const folderSays = rowsPlace();
+    onBrowseResult({ type: 'browseResult', id: 77, remote: 'Main', path: '/srv', top: false, items: [] });
+    const folderThen = $('#empty').textContent.includes(closedPort.message);
+    [state.searchId, state.browse, state.hits] = place;
+    renderEmpty();
+    renderBrowseBar();
+    check('server: a search or a folder that can\'t reach it says the same, and nothing of it after',
+      [searchSays, belowSays, stopSays, folderSays, folderThen], [wantLines, [wantLines, true], ['Search stopped.'], wantLines, false]);
+    check('server: one that can\'t be reached says what to check and the library\'s words under what happened, in Settings\' banner',
+      [inSettings, mutedNow, without], [[false, wantLines, true], [true, true], ['no server called Box']]);
+    check('server: the same under a field of the form, and over Browse with Settings closed', [underField, cleared, overBrowse],
+      [[wantLines, true], [''], wantLines]);
+    check('server: what a server said is shown as text, its bidi controls marked', [asText, gone],
+      [[0, ['x:1 answered, but not as an SSH server: it said "<b>⟨U+202E⟩gnp.exe</b>"', 'problem-hint|<i>h</i>|block',
+        'problem-detail|Details: <i>⟨U+202E⟩d</i>|block']], ['']]);
 
     // The update banner: × in each of its states but while an update runs; Later stays. The × hides
     // it until the backend's next word ('update', also sent on every page load), not until a queue

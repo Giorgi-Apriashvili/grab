@@ -3,14 +3,22 @@
 #include "conn_budget.hpp"
 #include "jump.hpp"
 #include "proxy.hpp"
+#include "ssh_words.hpp"
 #include "util.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h> // IWYU pragma: keep
 #include <ws2tcpip.h> // IWYU pragma: keep
+// Whether this PC has a network (online; winsock2.h and ws2tcpip.h have the types these need).
+#include <ifdef.h>
+#include <iphlpapi.h> // IWYU pragma: keep
+#include <ipifcons.h>
+#include <iptypes.h>
+#include <ws2ipdef.h>
 // HeadRead's overlapped receive (winsock2.h brings windows.h in first).
 #include <ioapiset.h>
 #include <minwindef.h>
+#include <winerror.h>
 #include <winnt.h>
 #else
 #include <fcntl.h>
@@ -33,16 +41,20 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <expected>
 #include <format>
 #include <fstream>
 #include <ios>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <ranges>
 #include <span>
 #include <sstream>
+#include <stop_token>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -130,23 +142,108 @@ void set_blocking(socket_t s, bool blocking) {
 #endif
 }
 
-// The addresses of `name` (port 0 when empty), freed with them.
-struct Addresses {
-    addrinfo* first = nullptr;
-    Addresses() = default;
-    Addresses(const Addresses&) = delete;
-    Addresses& operator=(const Addresses&) = delete;
-    ~Addresses() {
-        if (first) freeaddrinfo(first);
-    }
-    bool resolve(const std::string& name, int port) {
-        addrinfo hints{};
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_flags = port == 0 ? AI_PASSIVE : 0;
-        return getaddrinfo(name.c_str(), std::to_string(port).c_str(), &hints, &first) == 0 && first;
-    }
+// How the tests reach the network in place of this PC's own (set_network).
+struct NetworkHook {
+    std::mutex mutex;
+    std::shared_ptr<const Network> network = std::make_shared<const Network>();
 };
+
+NetworkHook& network_hook() {
+    static NetworkHook h;
+    return h;
+}
+
+std::shared_ptr<const Network> network() {
+    auto& h = network_hook();
+    std::scoped_lock lock(h.mutex);
+    return h.network;
+}
+
+// One address a name has: as connect and bind take it, and as numbers.
+struct Address {
+    sockaddr_storage at{};
+    socklen_t length = 0;
+    std::string text;
+    [[nodiscard]] int family() const { return at.ss_family; }
+    [[nodiscard]] const sockaddr* get() const { return reinterpret_cast<const sockaddr*>(&at); }
+};
+
+// The addresses of `name` with `port` (0: to bind to), in the system's order; `error`: why there are
+// none, in getaddrinfo's codes.
+struct Addresses {
+    int error = 0;
+    std::vector<Address> all;
+};
+
+Addresses system_addresses(const std::string& name, int port, int flags) {
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = flags | (port == 0 ? AI_PASSIVE : 0);
+    addrinfo* first = nullptr;
+    Addresses out{.error = getaddrinfo(name.c_str(), std::to_string(port).c_str(), &hints, &first), .all = {}};
+    for (const addrinfo* a = first; out.error == 0 && a != nullptr; a = a->ai_next) {
+        if (a->ai_addrlen > sizeof(sockaddr_storage)) continue;
+        Address one;
+        std::memcpy(&one.at, a->ai_addr, a->ai_addrlen);
+        one.length = static_cast<socklen_t>(a->ai_addrlen);
+        std::array<char, 128> text{};
+        if (getnameinfo(a->ai_addr, one.length, text.data(), static_cast<socklen_t>(text.size()), nullptr, 0,
+                        NI_NUMERICHOST) == 0) {
+            one.text = text.data();
+        }
+        out.all.push_back(std::move(one));
+    }
+    if (first != nullptr) freeaddrinfo(first);
+    if (out.error == 0 && out.all.empty()) out.error = EAI_NONAME;
+    return out;
+}
+
+Addresses look_up(const Network& net, const std::string& name, int port) {
+    const auto told = net.look_up ? net.look_up(name) : std::nullopt;
+    if (!told) return system_addresses(name, port, 0);
+    Addresses out{.error = told->error, .all = {}};
+    for (const auto& text : told->addresses) {
+        for (auto& a : system_addresses(text, port, AI_NUMERICHOST).all) out.all.push_back(std::move(a));
+    }
+    if (out.error == 0 && out.all.empty()) out.error = EAI_NONAME;
+    return out;
+}
+
+// Whether this PC has a network: an adapter that is up with a gateway or a DNS server. Asked only once
+// a name wasn't found, as Windows says "no such host" with nothing to ask too.
+bool online(const Network& net) {
+    if (net.online) return net.online();
+#ifdef _WIN32
+    constexpr ULONG flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                            GAA_FLAG_SKIP_FRIENDLY_NAME;
+    std::vector<IP_ADAPTER_ADDRESSES> room;
+    ULONG bytes = 32 * 1024;
+    ULONG rc = ERROR_BUFFER_OVERFLOW;
+    for (int tries = 0; rc == ERROR_BUFFER_OVERFLOW && tries < 4; ++tries) {
+        room.resize(bytes / sizeof(IP_ADAPTER_ADDRESSES) + 1);
+        bytes = static_cast<ULONG>(room.size() * sizeof(IP_ADAPTER_ADDRESSES));
+        rc = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, room.data(), &bytes);
+    }
+    if (rc == ERROR_NO_DATA) return false; // no adapter has an address
+    if (rc != NO_ERROR) return true;       // not known: as the lookup said it
+    // The addresses Windows gives every adapter without a DNS server of its own (fec0:0:0:ffff::1).
+    const auto real_dns = [](const IP_ADAPTER_DNS_SERVER_ADDRESS* d) {
+        const auto* at = reinterpret_cast<const sockaddr_in6*>(d->Address.lpSockaddr);
+        return at->sin6_family != AF_INET6 || !IN6_IS_ADDR_SITELOCAL(&at->sin6_addr);
+    };
+    for (const auto* a = room.data(); a != nullptr; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        if (a->FirstGatewayAddress != nullptr) return true;
+        for (const auto* d = a->FirstDnsServerAddress; d != nullptr; d = d->Next) {
+            if (real_dns(d)) return true;
+        }
+    }
+    return false;
+#else
+    return true;
+#endif
+}
 
 // A time in ms as Winsock's select and libssh2 take it (32 bits): one longer than that is no limit
 // (0) rather than one wrapped round to something short (parse_duration already maps these).
@@ -185,6 +282,74 @@ void check_route(const Target& t) {
     }
 }
 
+using Deadline = std::chrono::steady_clock::time_point;
+
+// What dialling one address came to: the connected socket (non-blocking, tracked), or the system's
+// code (0: no answer by the deadline).
+struct Dialled {
+    socket_t socket = no_socket;
+    int error = 0;
+    bool bind_failed = false; // it can't connect from the bind address: `error`
+};
+
+// One address dialled, from `from` when it is set, until `until` at most (max: as long as the system
+// tries). Throws closing_error once the program closes.
+Dialled dial(const Address& a, const Address* from, Deadline until) {
+    const socket_t c = ::socket(a.family(), SOCK_STREAM, IPPROTO_TCP);
+    if (c == no_socket) return {.socket = no_socket, .error = last_socket_error()};
+    if (!track(c)) throw closing_error();
+    if (from != nullptr && ::bind(c, from->get(), from->length) != 0) {
+        const int e = last_socket_error();
+        close_tracked(c);
+        return {.socket = no_socket, .error = e, .bind_failed = true};
+    }
+    set_blocking(c, false);
+    if (::connect(c, a.get(), a.length) == 0) return {.socket = c};
+    int e = last_socket_error();
+#ifdef _WIN32
+    const bool in_progress = e == WSAEWOULDBLOCK;
+#else
+    const bool in_progress = e == EINPROGRESS;
+#endif
+    if (in_progress) {
+        // A quarter of a second at a time, so the program closing doesn't wait out connect_timeout.
+        // No limit: as long as the system tries. A refusal comes as an exception (Windows).
+        int ready = 0;
+        fd_set w;
+        fd_set x;
+        for (;;) {
+            FD_ZERO(&w);
+            FD_ZERO(&x);
+            FD_SET(c, &w);
+            FD_SET(c, &x);
+            auto slice = std::chrono::milliseconds(250);
+            if (until != Deadline::max()) {
+                const auto left =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now());
+                if (left.count() <= 0) break;
+                slice = std::min(slice, left);
+            }
+            timeval tv{.tv_sec = 0, .tv_usec = static_cast<long>(slice.count() * 1000)};
+            ready = select(static_cast<int>(c + 1), nullptr, &w, &x, &tv);
+            if (ready != 0 || closing()) break;
+        }
+        if (closing()) {
+            close_tracked(c);
+            throw closing_error();
+        }
+        e = ready < 0 ? last_socket_error() : 0;
+        if (ready > 0) {
+            int err = 0;
+            socklen_t len = sizeof err;
+            getsockopt(c, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len);
+            if (err == 0 && FD_ISSET(c, &w)) return {.socket = c};
+            e = err;
+        }
+    }
+    close_tracked(c);
+    return {.socket = no_socket, .error = e};
+}
+
 // A TCP connection to host:port within `connect_timeout`, from the `bind` address when one is set
 // (an address of the same family as the server's). Through a proxy it is one to the proxy (only
 // the proxy's name is looked up here: the proxy looks up the server's), which its handshake then
@@ -192,7 +357,8 @@ void check_route(const Target& t) {
 // against the proxy's addresses. A proxy that fails fails it: nothing is tried directly.
 // Through a jump host it is a tunnel's near end (JUMPHOSTS.md 3.1): nothing is looked up or dialled
 // here for the server, whose name goes to the jump host as written; a jump host that fails fails it.
-socket_t connect_tcp(const Target& t) {
+// `about`: the server, for the words of one that can't be reached (ssh_words.hpp).
+socket_t connect_tcp(const Target& t, const About& about) {
     if (closing()) throw closing_error();
     check_route(t);
     if (t.jump) {
@@ -215,117 +381,72 @@ socket_t connect_tcp(const Target& t) {
     const proxy::Proxy& via = t.proxy;
     const bool proxied = via.kind != proxy::Kind::none;
     const std::string proxy_at = proxied ? proxy::address(via.host, via.port) : std::string();
-    Addresses found;
-    if (!found.resolve(proxied ? via.host : t.host, proxied ? via.port : t.port)) {
-        throw Error(budget::Failure::other, proxied ? std::format("can't find the proxy {}", via.host)
-                                                    : std::format("can't find the server {}", t.host));
+    const auto net = network();
+    const Addresses found = look_up(*net, proxied ? via.host : t.host, proxied ? via.port : t.port);
+    if (found.error != 0) {
+        if (proxied) throw Error(budget::Failure::other, std::format("can't find the proxy {}", via.host));
+        throw Error(budget::Failure::other, lookup_problem(about, found.error, online(*net)));
     }
     Addresses local;
-    if (!t.bind.empty() && !local.resolve(t.bind, 0))
-        throw Error(budget::Failure::fatal, std::format("can't find the address {} to connect from ({})", t.bind, t.bind_from));
-    auto from_for = [&](const addrinfo* a) -> const addrinfo* {
-        for (const addrinfo* l = local.first; l; l = l->ai_next) {
-            if (l->ai_family == a->ai_family) return l;
-        }
-        return nullptr;
-    };
-    if (local.first) {
-        bool any = false;
-        for (const addrinfo* a = found.first; a && !any; a = a->ai_next) any = from_for(a) != nullptr;
-        if (!any)
+    if (!t.bind.empty()) {
+        local = look_up(*net, t.bind, 0);
+        if (local.error != 0) {
             throw Error(budget::Failure::fatal,
-                        std::format("{} ({}) and {} have no address of the same kind (IPv4, IPv6)", t.bind, t.bind_from,
-                                    proxied ? "the proxy " + via.host : t.host));
+                        std::format("can't find the address {} to connect from ({})", t.bind, t.bind_from));
+        }
+    }
+    auto from_for = [&](const Address& a) -> const Address* {
+        const auto it = std::ranges::find(local.all, a.family(), &Address::family);
+        return it == local.all.end() ? nullptr : &*it;
+    };
+    if (!local.all.empty() && std::ranges::none_of(found.all, [&](const Address& a) { return from_for(a) != nullptr; })) {
+        throw Error(budget::Failure::fatal,
+                    std::format("{} ({}) and {} have no address of the same kind (IPv4, IPv6)", t.bind, t.bind_from,
+                                proxied ? "the proxy " + via.host : t.host));
     }
     const std::int32_t ms = ms_or_none(t.connect_timeout);
     // Through a proxy one deadline covers every address tried and the proxy's handshake.
     const auto dialled = std::chrono::steady_clock::now();
-    std::string why = "no address";
-    int failed_with = 0;
+    std::vector<Attempt> tried;
     socket_t s = no_socket;
-    for (addrinfo* a = found.first; a && s == no_socket; a = a->ai_next) {
-        const addrinfo* from = from_for(a);
-        if (local.first && !from) continue;
-        socket_t c = ::socket(a->ai_family, a->ai_socktype, a->ai_protocol);
-        if (c == no_socket) continue;
-        if (!track(c)) throw closing_error();
-        if (from && ::bind(c, from->ai_addr, static_cast<int>(from->ai_addrlen)) != 0) {
-            const int e = last_socket_error();
-            close_tracked(c);
-            throw Error(budget::Failure::fatal, std::format("can't connect from {} ({}): error {}", t.bind, t.bind_from, e));
+    for (const Address& a : found.all) {
+        const Address* from = from_for(a);
+        if (!local.all.empty() && from == nullptr) continue;
+        const auto began = std::chrono::steady_clock::now();
+        const auto limit = std::chrono::milliseconds(ms);
+        if (const auto told = net->dial ? net->dial(a.text, proxied ? via.port : t.port, limit) : std::nullopt) {
+            tried.push_back(Attempt{.address = a.text, .error = told->error, .waited = told->waited});
+            continue;
         }
-        set_blocking(c, false);
-        int rc = ::connect(c, a->ai_addr, static_cast<int>(a->ai_addrlen));
-        bool ok = rc == 0;
-        if (!ok) {
-            int e = last_socket_error();
-#ifdef _WIN32
-            bool in_progress = e == WSAEWOULDBLOCK;
-#else
-            bool in_progress = e == EINPROGRESS;
-#endif
-            if (in_progress) {
-                // A quarter of a second at a time, so the program closing doesn't wait out
-                // connect_timeout. No limit: as long as the system tries. A refusal comes as an
-                // exception (Windows).
-                const auto until = (proxied ? dialled : std::chrono::steady_clock::now()) + std::chrono::milliseconds(ms);
-                int ready = 0;
-                fd_set w;
-                fd_set x;
-                for (;;) {
-                    FD_ZERO(&w);
-                    FD_ZERO(&x);
-                    FD_SET(c, &w);
-                    FD_SET(c, &x);
-                    auto slice = std::chrono::milliseconds(250);
-                    if (ms > 0) {
-                        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            until - std::chrono::steady_clock::now());
-                        if (left.count() <= 0) break;
-                        slice = std::min(slice, left);
-                    }
-                    timeval tv{.tv_sec = 0, .tv_usec = static_cast<long>(slice.count() * 1000)};
-                    ready = select(static_cast<int>(c + 1), nullptr, &w, &x, &tv);
-                    if (ready != 0 || closing()) break;
-                }
-                if (closing()) {
-                    close_tracked(c);
-                    throw closing_error();
-                }
-                if (ready > 0) {
-                    int err = 0;
-                    socklen_t len = sizeof err;
-                    getsockopt(c, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len);
-                    ok = err == 0 && FD_ISSET(c, &w);
-                    why = ok ? "" : std::format("connection failed ({})", err);
-                    failed_with = err;
-                } else {
-                    failed_with = ready < 0 ? last_socket_error() : 0;
-                    why = ready < 0 ? std::format("connection failed ({})", failed_with) : "no answer";
-                }
-            } else {
-                why = std::format("connection failed ({})", e);
-                failed_with = e;
-            }
+        const auto got = dial(a, from, ms > 0 ? (proxied ? dialled : began) + limit : Deadline::max());
+        if (got.bind_failed) {
+            throw Error(budget::Failure::fatal,
+                        std::format("can't connect from {} ({}): error {}", t.bind, t.bind_from, got.error));
         }
-        if (ok) {
-            if (!proxied) set_blocking(c, true); // a proxy's handshake runs non-blocking first
-            s = c;
-        } else {
-            close_tracked(c);
+        if (got.socket != no_socket) {
+            s = got.socket;
+            break;
         }
+        auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began);
+        if (ms > 0) waited = std::min(waited, limit); // its whole time is said as that time, not a few ms more
+        tried.push_back(Attempt{.address = a.text, .error = got.error, .waited = waited});
     }
     if (s == no_socket) {
-        if (!proxied) throw Error(budget::Failure::other, std::format("can't reach {}:{}: {}", t.host, t.port, why));
-        if (why == "no answer") {
+        if (!proxied) {
+            throw Error(budget::Failure::other, connect_problem(about, tried, refused_lately(t.host, t.port)));
+        }
+        const int failed_with = tried.empty() ? 0 : tried.back().error;
+        if (!tried.empty() && failed_with == 0) {
             throw Error(budget::Failure::other, std::format("the proxy {} didn't answer within {}", proxy_at,
                                                             proxy::say_time(std::chrono::milliseconds(ms))));
         }
+        const std::string why = tried.empty() ? "no address" : std::format("connection failed ({})", failed_with);
         const std::string from = t.bind.empty() ? std::string() : std::format(" from {} ({})", t.bind, t.bind_from);
         throw Error(budget::Failure::other,
                     std::format("can't reach the proxy {}{}: {}", proxy_at, from,
                                 failed_with == connection_refused ? "connection refused (is it running?)" : why));
     }
+    if (!proxied) set_blocking(s, true); // a proxy's handshake runs non-blocking first
     int one = 1;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof one);
     if (proxied) {
@@ -373,7 +494,7 @@ std::string closed_before_banner(const Target& t) {
 }
 
 // Until the server's hello is whole, the connection's bytes are read up to head_read at a time, and
-// at most head_most of them kept (Connection::Head).
+// at most head_most of them kept (Connection::Wire).
 constexpr std::size_t head_read = 4096;
 constexpr std::size_t head_most = 8192;
 
@@ -419,6 +540,13 @@ std::string words_before_hello(std::string_view head) {
 std::optional<Error> jump_lost(const Target& t, socket_t s) {
     if (!t.jump || jump::ended(static_cast<std::uintptr_t>(s)) != jump::Ended::lost) return std::nullopt;
     return Error(budget::Failure::other, jump::lost_text(*t.jump));
+}
+
+// libssh2's last error as a Problem's detail: "libssh2 -13: Failed getting banner".
+std::string library_text(LIBSSH2_SESSION* s) {
+    char* msg = nullptr;
+    const int code = libssh2_session_last_error(s, &msg, nullptr, 0);
+    return std::format("libssh2 {}: {}", code, msg && *msg ? msg : "no text");
 }
 
 std::string last_error(LIBSSH2_SESSION* s) {
@@ -802,57 +930,6 @@ KnownHost check_known(LIBSSH2_SESSION* session, std::string_view text, std::stri
     return KnownHost::unknown;
 }
 
-// One handshake that asks for the host key algorithms in `offer` and logs in to nothing: the blob
-// of the key the server showed.
-std::expected<std::string, ShakeError> read_host_key(const Target& t, std::string_view offer) {
-    socket_t s = no_socket;
-    try {
-        s = connect_tcp(t);
-    } catch (const Error& e) {
-        return std::unexpected(ShakeError{.no_match = false, .message = e.what()});
-    }
-    LIBSSH2_SESSION* session = libssh2_session_init_ex(nullptr, nullptr, nullptr, nullptr);
-    std::expected<std::string, ShakeError> result = std::unexpected(ShakeError{.message = "can't start an SSH session"});
-    if (session) {
-        libssh2_session_set_blocking(session, 1);
-        libssh2_session_set_timeout(session, ms_or_none(t.timeout));
-        libssh2_session_method_pref(session, LIBSSH2_METHOD_KEX, std::string(kex_algorithms).c_str());
-        libssh2_session_method_pref(session, LIBSSH2_METHOD_CRYPT_CS, std::string(cipher_algorithms).c_str());
-        libssh2_session_method_pref(session, LIBSSH2_METHOD_CRYPT_SC, std::string(cipher_algorithms).c_str());
-        libssh2_session_method_pref(session, LIBSSH2_METHOD_MAC_CS, std::string(mac_algorithms).c_str());
-        libssh2_session_method_pref(session, LIBSSH2_METHOD_MAC_SC, std::string(mac_algorithms).c_str());
-        std::size_t len = 0;
-        int type = 0;
-        if (libssh2_session_method_pref(session, LIBSSH2_METHOD_HOSTKEY, std::string(offer).c_str()) != 0) {
-            result = std::unexpected(ShakeError{.message = last_error(session)});
-        } else if (int rc = libssh2_session_handshake(session, s); rc != 0) {
-            // No algorithm in common; with the same key exchanges and ciphers as the first
-            // handshake, that is the host key types asked for.
-            const bool no_match = rc == LIBSSH2_ERROR_KEX_FAILURE || rc == LIBSSH2_ERROR_METHOD_NOT_SUPPORTED;
-            // Through a proxy or a jump host, closed before the server's banner (a scan is the first
-            // contact); through a jump host whose login was lost, that loss.
-            const bool silent = routed(t) && libssh2_session_banner_get(session) == nullptr &&
-                                (rc == LIBSSH2_ERROR_SOCKET_DISCONNECT || rc == LIBSSH2_ERROR_SOCKET_RECV ||
-                                 rc == LIBSSH2_ERROR_BANNER_RECV);
-            const auto lost = jump_lost(t, s);
-            result = std::unexpected(ShakeError{.no_match = no_match && !lost,
-                                                .message = lost     ? lost->what()
-                                                           : silent ? closed_before_banner(t)
-                                                                    : last_error(session)});
-        } else if (const char* key = libssh2_session_hostkey(session, &len, &type); key && len > 0) {
-            result = std::string(key, len);
-        } else {
-            result = std::unexpected(ShakeError{.message = "the server showed no host key"});
-        }
-        libssh2_session_disconnect(session, "grab has read the host key");
-        libssh2_session_free(session);
-    }
-    if (t.jump) jump::forget(static_cast<std::uintptr_t>(s));
-    close_tracked(s);
-    if (!result && closing()) result = std::unexpected(ShakeError{.message = std::string(closing_text)});
-    return result;
-}
-
 } // namespace
 
 KnownHost check_known_host(std::string_view known_hosts_text, std::string_view host, int port, std::string_view blob) {
@@ -867,58 +944,6 @@ KnownHost check_known_host(std::string_view known_hosts_text, std::string_view h
         libssh2_session_free(session);
         throw;
     }
-}
-
-std::expected<std::vector<HostKey>, std::string> scan_host_keys(const Shake& shake, std::string_view where,
-                                                               const std::stop_token& stop) {
-    std::vector<std::string_view> left(scan_algorithms.begin(), scan_algorithms.end());
-    std::vector<HostKey> keys;
-    while (!left.empty()) {
-        if (stop.stop_requested()) return util::fail("cancelled");
-        std::string offer;
-        for (const auto alg : left) offer += (offer.empty() ? "" : ",") + std::string(alg);
-        auto blob = shake(offer);
-        if (!blob) {
-            // The types left aren't the server's: every key it has of the others was read.
-            if (blob.error().no_match && !keys.empty()) break;
-            if (blob.error().no_match) {
-                return util::failf("{} has no host key grab can check (ssh-ed25519, ECDSA, or RSA with SHA-2 "
-                                   "signatures), or only key exchanges too old for it: {}",
-                                   where, blob.error().message);
-            }
-            return util::failf("can't read the host keys of {}: {}", where, blob.error().message);
-        }
-        auto key = host_key(*blob);
-        if (!key) return util::failf("{} showed a host key grab can't read", where);
-        // An RSA key answers both rsa-sha2 algorithms; a type that answers none of those asked
-        // (or was found already) would never end the scan.
-        auto covered = [&](std::string_view alg) {
-            return key->type == "ssh-rsa" ? alg.starts_with("rsa-sha2-") : alg == key->type;
-        };
-        if (std::ranges::none_of(left, covered)) {
-            return util::failf("{} showed a {} key when grab asked for {}", where, key->type, offer);
-        }
-        std::erase_if(left, covered);
-        keys.push_back(std::move(*key));
-    }
-    return keys;
-}
-
-std::expected<std::vector<HostKey>, std::string> scan_host_keys(const std::string& host, int port,
-                                                               std::chrono::milliseconds timeout, std::stop_token stop,
-                                                               const Reach& reach) {
-    init_once();
-    Target t;
-    t.host = host;
-    t.port = port;
-    t.connect_timeout = reach.connect_timeout.value_or(timeout);
-    t.timeout = timeout;
-    t.bind = reach.bind;
-    t.bind_from = reach.bind_from;
-    t.proxy = reach.proxy;
-    t.jump = reach.jump;
-    const Shake shake = [&t](std::string_view offer) { return read_host_key(t, offer); };
-    return scan_host_keys(shake, std::format("{}:{}", host, port), stop);
 }
 
 #ifdef _WIN32
@@ -1084,11 +1109,10 @@ std::optional<Error> no_way_in(const Target& target, AgentKeys& agent) {
 
 } // namespace
 
-// libssh2 callbacks reach the Connection through the session's abstract pointer.
+// libssh2 callbacks reach the socket's Wire through the session's abstract pointer.
 struct SessionAccess {
     static LIBSSH2_RECV_FUNC(recv) {
-        auto* self = static_cast<Connection*>(*abstract);
-        Connection::Head& head = self->head_;
+        auto& head = *static_cast<Connection::Wire*>(*abstract);
         // The rest of a read taken before the hello was whole, in order.
         if (head.given < head.piece.size()) {
             const std::size_t n = std::min(length, head.piece.size() - head.given);
@@ -1113,12 +1137,12 @@ struct SessionAccess {
 #else
             const auto n = ::recv(static_cast<socket_t>(socket), got.data(), got.size(), flags);
 #endif
-            if (n < 0) return self->socket_failed();
+            if (n < 0) return head.failed();
             if (n == 0) {
-                self->link_lost_ = true;
+                head.lost = true;
                 return 0;
             }
-            self->received_.fetch_add(static_cast<std::uint64_t>(n), std::memory_order_relaxed);
+            head.received.fetch_add(static_cast<std::uint64_t>(n), std::memory_order_relaxed);
             const std::string_view piece(got.data(), static_cast<std::size_t>(n));
             head.kept.append(piece.substr(0, head_most - std::min(head_most, head.kept.size())));
             head.done = head.kept.size() >= head_most || hello_in(head.kept);
@@ -1128,22 +1152,21 @@ struct SessionAccess {
             return static_cast<ssize_t>(head.given);
         }
         auto n = ::recv(static_cast<socket_t>(socket), static_cast<char*>(buffer), static_cast<int>(length), flags);
-        if (n < 0) return self->socket_failed();
-        if (n == 0) self->link_lost_ = true; // the server closed the link
-        self->received_.fetch_add(static_cast<std::uint64_t>(n), std::memory_order_relaxed);
+        if (n < 0) return head.failed();
+        if (n == 0) head.lost = true; // the server closed the link
+        head.received.fetch_add(static_cast<std::uint64_t>(n), std::memory_order_relaxed);
         return n;
     }
     // libssh2's own send, but a failed one marks the link lost (a reset can fail a send before
     // any recv sees it).
     static LIBSSH2_SEND_FUNC(send) {
-        auto* self = static_cast<Connection*>(*abstract);
         auto n = ::send(static_cast<socket_t>(socket), static_cast<const char*>(buffer), static_cast<int>(length),
                         flags);
-        return n < 0 ? self->socket_failed() : n;
+        return n < 0 ? static_cast<Connection::Wire*>(*abstract)->failed() : n;
     }
     static LIBSSH2_USERAUTH_KBDINT_RESPONSE_FUNC(answer) {
         (void)name, (void)name_len, (void)instruction, (void)instruction_len;
-        auto* self = static_cast<Connection*>(*abstract);
+        auto* self = static_cast<Connection::Wire*>(*abstract)->login;
         std::vector<Prompt> asked;
         for (int i = 0; i < num_prompts; ++i) {
             const auto* text = reinterpret_cast<const char*>(prompts[i].text);
@@ -1166,23 +1189,215 @@ struct SessionAccess {
     }
 };
 
-long long Connection::socket_failed() {
+long long Connection::Wire::failed() {
     const int e = last_socket_error();
 #ifdef _WIN32
     if (e == WSAEWOULDBLOCK || e == WSAEINTR) return -EAGAIN;
-    link_lost_ = true;
+    if (!lost) error = e; // what ended it first
+    lost = true;
     return -EIO;
 #else
     if (e == EAGAIN || e == EWOULDBLOCK || e == EINTR) return -EAGAIN;
-    link_lost_ = true;
+    if (!lost) error = e; // what ended it first
+    lost = true;
     return -e;
 #endif
 }
 
-Connection::Connection(const Target& target) {
+namespace {
+
+// The handshake of `session`, whose abstract is `wire`, over socket `s`: grab's own callbacks in
+// place, each wait within `timeout`, and the bytes before the server's hello kept (Wire::kept). As
+// libssh2_session_handshake returns.
+int shake_hands(LIBSSH2_SESSION* session, socket_t s, Connection::Wire& wire, std::chrono::milliseconds timeout) {
+    libssh2_session_callback_set2(session, LIBSSH2_CALLBACK_RECV,
+                                  reinterpret_cast<libssh2_cb_generic*>(&SessionAccess::recv));
+    libssh2_session_callback_set2(session, LIBSSH2_CALLBACK_SEND,
+                                  reinterpret_cast<libssh2_cb_generic*>(&SessionAccess::send));
+    libssh2_session_set_blocking(session, 1);
+    libssh2_session_set_timeout(session, ms_or_none(timeout));
+    // The reads before the hello wait as libssh2 would have: the session's time, from here. The first
+    // is posted now, before grab's hello goes out (HeadRead).
+    if (const std::int32_t ms = ms_or_none(timeout); ms > 0) {
+        wire.until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    }
+#ifdef _WIN32
+    HeadRead first(s);
+    wire.first = &first;
+    struct Unhook {
+        Connection::Wire& wire;
+        ~Unhook() { wire.first = nullptr; }
+    } const unhook{.wire = wire};
+#endif
+    return libssh2_session_handshake(session, s);
+}
+
+// The algorithms grab offers beside the host key's (exposed in ssh.hpp).
+void offer_algorithms(LIBSSH2_SESSION* session) {
+    libssh2_session_method_pref(session, LIBSSH2_METHOD_KEX, std::string(kex_algorithms).c_str());
+    libssh2_session_method_pref(session, LIBSSH2_METHOD_CRYPT_CS, std::string(cipher_algorithms).c_str());
+    libssh2_session_method_pref(session, LIBSSH2_METHOD_CRYPT_SC, std::string(cipher_algorithms).c_str());
+    libssh2_session_method_pref(session, LIBSSH2_METHOD_MAC_CS, std::string(mac_algorithms).c_str());
+    libssh2_session_method_pref(session, LIBSSH2_METHOD_MAC_SC, std::string(mac_algorithms).c_str());
+}
+
+// Whether the server's hello came: also one libssh2 took that hello_in didn't make out.
+bool hello_came(LIBSSH2_SESSION* session, const Connection::Wire& wire) {
+    const char* banner = libssh2_session_banner_get(session);
+    return hello_in(wire.kept) || (banner != nullptr && std::string_view(banner).starts_with("SSH-"));
+}
+
+// The words of a handshake that failed before the server's hello (ssh_words.hpp).
+Problem no_hello(LIBSSH2_SESSION* session, const Connection::Wire& wire, const Target& t, const About& about) {
+    const std::string library = library_text(session);
+    return no_hello_problem(about,
+                            NoHello{.head = wire.kept,
+                                    .closed = wire.lost,
+                                    .waited = std::chrono::milliseconds(ms_or_none(t.timeout)),
+                                    .library = library,
+                                    .error = wire.error},
+                            routed(t) ? std::nullopt : refused_lately(t.host, t.port));
+}
+
+// One handshake that asks for the host key algorithms in `offer` and logs in to nothing: the blob
+// of the key the server showed.
+std::expected<std::string, ShakeError> read_host_key(const Target& t, const About& about, std::string_view offer) {
+    const auto failed = [](std::string what, bool no_match = false) {
+        return std::unexpected(ShakeError{.no_match = no_match, .lost = false, .problem = {.what = std::move(what)}});
+    };
+    socket_t s = no_socket;
+    try {
+        s = connect_tcp(t, about);
+    } catch (const Error& e) {
+        return std::unexpected(ShakeError{.no_match = false, .lost = false, .problem = problem_of(e)});
+    }
+    Connection::Wire wire;
+    LIBSSH2_SESSION* session = libssh2_session_init_ex(nullptr, nullptr, nullptr, &wire);
+    std::expected<std::string, ShakeError> result = failed("can't start an SSH session");
+    if (session) {
+        offer_algorithms(session);
+        std::size_t len = 0;
+        int type = 0;
+        if (libssh2_session_method_pref(session, LIBSSH2_METHOD_HOSTKEY, std::string(offer).c_str()) != 0) {
+            result = failed(last_error(session));
+        } else if (const int rc = shake_hands(session, s, wire, t.timeout); rc != 0) {
+            if (const auto lost = jump_lost(t, s)) {
+                // Through a jump host whose login was lost: that loss.
+                result = failed(lost->what());
+            } else if (wire.lost && routed(t) && wire.received.load(std::memory_order_relaxed) == 0) {
+                // Through a proxy or a jump host, closed before the server's hello (a scan is the first
+                // contact).
+                result = failed(closed_before_banner(t));
+            } else if (!hello_came(session, wire)) {
+                result = std::unexpected(
+                    ShakeError{.no_match = false, .lost = false, .problem = no_hello(session, wire, t, about)});
+            } else {
+                // No algorithm in common; with the same key exchanges and ciphers as the first
+                // handshake, that is the host key types asked for. libssh2 says the same of a link that
+                // ended meanwhile, so that is told apart as the login does (Connection::open).
+                const bool no_match = rc == LIBSSH2_ERROR_KEX_FAILURE || rc == LIBSSH2_ERROR_METHOD_NOT_SUPPORTED;
+                if (wire.lost) {
+                    result = std::unexpected(
+                        ShakeError{.no_match = no_match,
+                                   .lost = true,
+                                   .problem = handshake_closed_problem(about, wire.error, library_text(session))});
+                } else {
+                    result = failed(last_error(session), no_match);
+                }
+            }
+        } else if (const char* key = libssh2_session_hostkey(session, &len, &type); key && len > 0) {
+            result = std::string(key, len);
+        } else {
+            result = failed("the server showed no host key");
+        }
+        libssh2_session_disconnect(session, "grab has read the host key");
+        libssh2_session_free(session);
+    }
+    if (t.jump) jump::forget(static_cast<std::uintptr_t>(s));
+    close_tracked(s);
+    if (!result && closing()) result = failed(std::string(closing_text));
+    return result;
+}
+
+} // namespace
+
+std::expected<std::vector<HostKey>, Problem> scan_host_keys(const Shake& shake, std::string_view where,
+                                                           const std::stop_token& stop) {
+    const auto failed = [](std::string what, Kind kind = Kind::other) {
+        return std::unexpected(Problem{.stage = Stage::reach, .kind = kind, .what = std::move(what)});
+    };
+    std::vector<std::string_view> left(scan_algorithms.begin(), scan_algorithms.end());
+    std::vector<HostKey> keys;
+    while (!left.empty()) {
+        if (stop.stop_requested()) return failed("cancelled");
+        std::string offer;
+        for (const auto alg : left) offer += (offer.empty() ? "" : ",") + std::string(alg);
+        auto blob = shake(offer);
+        if (!blob) {
+            Problem& why = blob.error().problem;
+            // The types left aren't the server's: every key it has of the others was read. Also when it
+            // closed the link on it, as some servers do when no type agrees.
+            if (blob.error().no_match && !keys.empty()) break;
+            if (blob.error().no_match && !blob.error().lost) {
+                return failed(std::format("{} has no host key grab can check (ssh-ed25519, ECDSA, or RSA with SHA-2 "
+                                          "signatures), or only key exchanges too old for it: {}",
+                                          where, why.what),
+                              Kind::nothing_in_common);
+            }
+            // libssh2's own words, or a proxy's, say what failed only with this before them.
+            if (why.kind == Kind::other && why.detail.empty()) why.what = std::format("can't read the host keys of {}: {}", where, why.what);
+            return std::unexpected(std::move(why));
+        }
+        auto key = host_key(*blob);
+        if (!key) return failed(std::format("{} showed a host key grab can't read", where));
+        // An RSA key answers both rsa-sha2 algorithms; a type that answers none of those asked
+        // (or was found already) would never end the scan.
+        auto covered = [&](std::string_view alg) {
+            return key->type == "ssh-rsa" ? alg.starts_with("rsa-sha2-") : alg == key->type;
+        };
+        if (std::ranges::none_of(left, covered)) {
+            return failed(std::format("{} showed a {} key when grab asked for {}", where, key->type, offer));
+        }
+        std::erase_if(left, covered);
+        keys.push_back(std::move(*key));
+    }
+    return keys;
+}
+
+std::expected<std::vector<HostKey>, Problem> scan_host_keys(const std::string& host, int port,
+                                                           std::chrono::milliseconds timeout, std::stop_token stop,
+                                                           const Reach& reach) {
+    init_once();
+    Target t;
+    t.host = host;
+    t.port = port;
+    t.connect_timeout = reach.connect_timeout.value_or(timeout);
+    t.timeout = timeout;
+    t.bind = reach.bind;
+    t.bind_from = reach.bind_from;
+    t.proxy = reach.proxy;
+    t.jump = reach.jump;
+    const About about{.server = reach.server, .user = reach.user, .host = host, .port = port};
+    const Shake shake = [&](std::string_view offer) { return read_host_key(t, about, offer); };
+    return scan_host_keys(shake, named_at(about), stop);
+}
+
+void set_network(Network network) {
+    auto& h = network_hook();
+    std::scoped_lock lock(h.mutex);
+    h.network = std::make_shared<const Network>(std::move(network));
+}
+
+Problem problem_of(const Error& e) {
+    Problem p = e.problem;
+    if (p.what.empty()) p.what = e.what();
+    return p;
+}
+
+Connection::Connection(const Target& target, std::string_view server) {
     init_once();
     try {
-        open(target);
+        open(target, server);
     } catch (...) {
         close(); // a constructor that throws gets no destructor
         // A login cut short by close_all_connections isn't the server turning grab away (no
@@ -1210,15 +1425,16 @@ void Connection::close() {
 }
 
 Connection::Released Connection::release() {
-    Released out{.session = session_, .socket = socket_, .received = received_.load(std::memory_order_relaxed)};
+    Released out{.session = session_, .socket = socket_, .received = wire_.received.load(std::memory_order_relaxed)};
     session_ = nullptr;
     socket_ = ~std::uintptr_t{0};
     std::ranges::fill(password_, '\0');
     return out;
 }
 
-void Connection::open(const Target& target) {
+void Connection::open(const Target& target, std::string_view server) {
     auto started = std::chrono::steady_clock::now();
+    const About about{.server = server, .user = target.user, .host = target.host, .port = target.port};
     // The server's pin is checked before anything is dialled (JUMPHOSTS.md 3.1): a server grab
     // would refuse costs no TCP connection, and through a jump host no login there and no channel.
     // Only a route that can't be taken is said first. known_hosts is read here (libssh2's own
@@ -1233,7 +1449,8 @@ void Connection::open(const Target& target) {
                            Stage::reach, Kind::host_key_untrusted);
     }
     password_ = target.password;
-    session_ = libssh2_session_init_ex(nullptr, nullptr, nullptr, this);
+    wire_.login = this;
+    session_ = libssh2_session_init_ex(nullptr, nullptr, nullptr, &wire_);
     if (!session_) fail(budget::Failure::other, "can't start an SSH session");
     // Beside the pin, whether a login way can work on this PC at all (ADD-SERVER.md 5.9): one that
     // can't would cost the server a connection that never logs in, each time it is asked. Through a
@@ -1243,43 +1460,19 @@ void Connection::open(const Target& target) {
     if (const auto why = no_way_in(target, agent)) throw Error(*why);
     jumped_ = static_cast<bool>(target.jump);
     if (target.jump) jump_lost_ = jump::lost_text(*target.jump);
-    socket_ = static_cast<std::uintptr_t>(connect_tcp(target));
-    libssh2_session_callback_set2(session_, LIBSSH2_CALLBACK_RECV,
-                                  reinterpret_cast<libssh2_cb_generic*>(&SessionAccess::recv));
-    libssh2_session_callback_set2(session_, LIBSSH2_CALLBACK_SEND,
-                                  reinterpret_cast<libssh2_cb_generic*>(&SessionAccess::send));
-    libssh2_session_set_blocking(session_, 1);
-    libssh2_session_set_timeout(session_, ms_or_none(target.timeout));
-
-    libssh2_session_method_pref(session_, LIBSSH2_METHOD_KEX, std::string(kex_algorithms).c_str());
-    libssh2_session_method_pref(session_, LIBSSH2_METHOD_CRYPT_CS, std::string(cipher_algorithms).c_str());
-    libssh2_session_method_pref(session_, LIBSSH2_METHOD_CRYPT_SC, std::string(cipher_algorithms).c_str());
-    libssh2_session_method_pref(session_, LIBSSH2_METHOD_MAC_CS, std::string(mac_algorithms).c_str());
-    libssh2_session_method_pref(session_, LIBSSH2_METHOD_MAC_SC, std::string(mac_algorithms).c_str());
+    socket_ = static_cast<std::uintptr_t>(connect_tcp(target, about));
+    offer_algorithms(session_);
     if (libssh2_session_method_pref(session_, LIBSSH2_METHOD_HOSTKEY, hostkeys.c_str()) != 0) {
         throw with_problem(failure(budget::Failure::fatal, "grab can't check this kind of host key (" + hostkeys + ")"),
                            Stage::reach, Kind::host_key_unsupported);
     }
 
-    // The reads before the hello wait as libssh2 would have: the session's time, from here. The first
-    // is posted now, before grab's hello goes out (HeadRead).
-    if (const std::int32_t ms = ms_or_none(target.timeout); ms > 0) {
-        head_.until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-    }
-#ifdef _WIN32
-    HeadRead first(static_cast<socket_t>(socket_));
-    head_.first = &first;
-    struct Unhook {
-        Head& head;
-        ~Unhook() { head.first = nullptr; }
-    } const unhook{.head = head_};
-#endif
-    if (int rc = libssh2_session_handshake(session_, static_cast<socket_t>(socket_)); rc != 0) {
+    if (int rc = shake_hands(session_, static_cast<socket_t>(socket_), wire_, target.timeout); rc != 0) {
         // A dropped or reset connection before the login is the server turning grab away
         // (MaxStartups, a full Storage Box); libssh2 reports a drop during the key exchange as a
         // key exchange failure, so the link's own state tells the two apart. Through a jump host
         // the pump says whether its login was lost meanwhile, which is that loss instead.
-        const bool lost = link_lost_;
+        const bool lost = wire_.lost;
         if (lost) {
             if (auto gone = jump_lost(target, static_cast<socket_t>(socket_))) throw *gone;
         }
@@ -1287,24 +1480,23 @@ void Connection::open(const Target& target) {
         bool hopeless = !lost && (rc == LIBSSH2_ERROR_KEX_FAILURE || rc == LIBSSH2_ERROR_METHOD_NOT_SUPPORTED);
         bool slow = rc == LIBSSH2_ERROR_TIMEOUT;
         const auto kind = hopeless ? budget::Failure::fatal : slow ? budget::Failure::other : budget::Failure::refused;
+        const std::string what = "SSH handshake with " + target.host + " failed";
+        Error e = lost && routed(target) && wire_.received.load(std::memory_order_relaxed) == 0
+                      ? Error(budget::Failure::refused, closed_before_banner(target), budget::Failure::other)
+                  : !hello_came(session_, wire_) ? Error(kind, no_hello(session_, wire_, target, about))
+                                                 : failure(kind, what);
+        if (hopeless) e = with_problem(std::move(e), Stage::reach, Kind::nothing_in_common);
         // The server's words before it closed (OpenSSH's gate: "Not allowed at this time"), and
         // whether its hello had come, for the pool's rule (LIMITS.md 3.3).
-        const std::string said = words_before_hello(head_.kept);
-        Error e = lost && routed(target) && received_.load(std::memory_order_relaxed) == 0
-                      ? Error(budget::Failure::refused, closed_before_banner(target), budget::Failure::other)
-                  : lost && !said.empty()
-                      ? Error(kind, std::format("SSH handshake with {} failed: it said \"{}\" and closed the connection",
-                                                target.host, said))
-                      : failure(kind, "SSH handshake with " + target.host + " failed");
-        e.before_hello = !hello_in(head_.kept);
-        e.said = said;
+        e.before_hello = !hello_in(wire_.kept);
+        e.said = words_before_hello(wire_.kept);
         throw e;
     }
     // The handshake is done: libssh2 took the hello, whatever hello_in made of it, so the reads go
     // straight to the socket from here (a hello it took that hello_in didn't would keep every read
     // waiting in the head's).
-    head_.done = true;
-    head_.kept = std::string();
+    wire_.done = true;
+    wire_.kept = std::string();
     // The server's software, for the log and the pool's rule: printable ASCII, as words are kept.
     if (const char* banner = libssh2_session_banner_get(session_)) {
         for (const char* c = banner; *c != '\0' && hello_.size() < 120; ++c) {
@@ -1314,14 +1506,20 @@ void Connection::open(const Target& target) {
     try {
         check_host_key(target, text);
         log_in(target, agent);
-    } catch (const Error&) {
+    } catch (const Error& e) {
         // Through a jump host whose login went meanwhile: that loss, never a login refused (which
         // previews would keep).
-        if (link_lost_) {
+        if (wire_.lost) {
             if (auto gone = jump_lost(target, static_cast<socket_t>(socket_))) throw *gone;
+        }
+        // On record for the whole run (refused_lately): a server that holds this PC's address off next
+        // looks like one that is down.
+        if (server_counted(e.problem.kind) && !routed(target)) {
+            note_refused_login(target.host, target.port, std::chrono::system_clock::now());
         }
         throw;
     }
+    if (!routed(target)) forget_refused_login(target.host, target.port);
     login_time_ =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
 }
@@ -1550,7 +1748,7 @@ bool Connection::keepalive() {
 }
 
 std::expected<ExecResult, ExecError> Connection::exec(std::string_view command, const ExecOptions& options) {
-    SshCommand channel(session_, static_cast<socket_t>(socket_), received_, dropped_,
+    SshCommand channel(session_, static_cast<socket_t>(socket_), wire_.received, dropped_,
                        JumpLoss{.socket = socket_, .text = jump_lost_});
     return run_command(channel, command, options);
 }

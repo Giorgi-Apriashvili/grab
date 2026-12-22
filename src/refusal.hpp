@@ -46,13 +46,13 @@ namespace grab::refusal {
 // (its jump host's login).
 [[nodiscard]] std::string_view cause(const ssh::Refused& r);
 
-// What to do about a login that failed for a preview or Play, after its words `message` (". Edit the
-// server in Settings to try again"): "" for one that may pass by itself. A refused login is Edit's to
+// What to do about a login that failed for a preview or Play, after its words (". Edit the server in
+// Settings to try again"): "" for one that may pass by itself. Never told by the words: a server's own
+// can be quoted in them. A refused login is Edit's to
 // put right; Test would only be one more failed login. One that failed on this PC (the agent, a key
 // file) was never refused: Test tries it again. `kind`, `problem` and `from`: the login's (ssh::Error);
 // a jump host's is put right by editing that server, not the one behind it.
-[[nodiscard]] std::string_view advice(std::string_view message, budget::Failure kind, const ssh::Problem& problem,
-                                      budget::From from);
+[[nodiscard]] std::string_view advice(budget::Failure kind, const ssh::Problem& problem, budget::From from);
 
 // The refusals the window's queue has said already.
 class Said {

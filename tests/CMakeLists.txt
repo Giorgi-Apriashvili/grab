@@ -70,6 +70,7 @@ add_executable(grab_tests
     test_update.cpp
     test_about.cpp
     test_ssh.cpp
+    test_ssh_words.cpp
     test_proxy.cpp
     test_sftp.cpp
     test_ssh_pool.cpp

@@ -97,6 +97,11 @@ std::string not_tried(const Session& s, const std::optional<ssh::Refused>& r) {
     return refusal::others_not_tried(s.left, mode_noun(s.opts.mode));
 }
 
+// Under the error of a pick whose server can't be reached: what to check, once a run (Pool::take_hint).
+void print_hint(const Session& s, std::string_view error) {
+    if (const auto hint = s.pool->take_hint(error); !hint.empty()) std::println(stderr, "hint: {}", hint);
+}
+
 // Keeps `text` for the log's end line of the pick being fetched.
 void say(const Session& s, std::string text) {
     if (s.said != nullptr) *s.said = std::move(text);
@@ -272,6 +277,7 @@ int fetch_file(const Session& s, const std::string& path, int id, std::filesyste
     }
     s.line.clear();
     std::println(stderr, "grab: error: {}{}", result.error, not_tried(s, result.login_refused));
+    print_hint(s, result.error);
     say(s, result.error);
     if (fetch::saved_progress(target, path, {}, rclone_remote)) {
         std::println(stderr, "grab: what was fetched is kept; run the same command again to continue");
@@ -329,6 +335,7 @@ int fetch_folder(const Session& s, const std::string& path, int id, const PickDe
     if (auto listed = folder::list(job, tree, m, s.stop); !listed) {
         s.line.clear();
         std::println(stderr, "grab: error: {}{}", listed.error(), not_tried(s, tree.login_refused));
+        print_hint(s, listed.error());
         say(s, listed.error());
         return exit_download_failed;
     }

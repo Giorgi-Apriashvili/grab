@@ -4,6 +4,7 @@
 #include "log.hpp"
 #include "proxy.hpp"
 #include "ssh.hpp"
+#include "ssh_words.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h> // IWYU pragma: keep
@@ -60,7 +61,6 @@ constexpr int shut_send = SD_SEND;
 constexpr int shut_both = SD_BOTH;
 int socket_error() { return WSAGetLastError(); }
 bool would_block(int e) { return e == WSAEWOULDBLOCK || e == WSAEINTR; }
-constexpr int connection_refused = WSAECONNREFUSED;
 // WSAPoll, not select: Windows' select takes FD_SETSIZE sockets (64) and FD_SET drops the rest
 // silently, and one jump host can carry more tunnels than that (JUMPHOSTS.md 3.3, 3.15).
 int poll_sockets(std::vector<pollfd_t>& fds, milliseconds most) {
@@ -85,7 +85,6 @@ constexpr int shut_send = SHUT_WR;
 constexpr int shut_both = SHUT_RDWR;
 int socket_error() { return errno; }
 bool would_block(int e) { return e == EAGAIN || e == EWOULDBLOCK || e == EINTR; }
-constexpr int connection_refused = ECONNREFUSED;
 int poll_sockets(std::vector<pollfd_t>& fds, milliseconds most) {
     return ::poll(fds.data(), static_cast<nfds_t>(fds.size()), static_cast<int>(most.count()));
 }
@@ -318,17 +317,19 @@ ssh::Error login_failed(const ssh::Jump& jump, const ssh::Error& error) {
                 std::format("the jump host {} refused the login ({}): {}", j, jump.target.user, reason), std::nullopt,
                 ssh::LoginStep::login};
     }
+    if (!error.problem.what.empty()) {
+        // It couldn't be reached, or isn't an SSH server (ssh_words.hpp): the same words, for the jump
+        // host. Never a cap of the server behind it, which the server's pool would learn.
+        ssh::Problem p = error.problem;
+        p.what = std::format("the jump host {}: {}", j, p.what);
+        p.field = "jump";
+        return {error.kind == budget::Failure::fatal ? budget::Failure::fatal : budget::Failure::other, std::move(p)};
+    }
     if (error.kind == budget::Failure::refused) {
         // Never a cap of the server behind it, which the server's pool would learn.
         return {budget::Failure::other,
                 std::format("the jump host {} closed the connection before the login (too many connections to {}?)", j,
                             j)};
-    }
-    // A refused connection said as a proxy's is (3.13), where a direct server's text keeps the
-    // system's code (ssh.cpp's connect_tcp).
-    const std::string refused = std::format("connection failed ({})", connection_refused);
-    if (what.starts_with("can't reach ") && what.ends_with(refused)) {
-        what.replace(what.size() - refused.size(), refused.size(), "connection refused (is it running?)");
     }
     return {error.kind, std::format("the jump host {}: {}", j, what)};
 }
@@ -679,7 +680,11 @@ std::unique_ptr<Session> log_in_with_grab(const ssh::Jump& jump) {
         const char* kind = e.kind == budget::Failure::refused ? "refused"
                            : e.kind == budget::Failure::fatal ? "fatal"
                                                               : "other";
-        log::write("login", {server, who, route, std::format("failed ({}): {}", kind, e.what())});
+        std::vector<std::string> line{server, who, route};
+        for (auto& field : ssh::log_fields(std::format("failed ({}): ", kind), ssh::problem_of(e))) {
+            line.push_back(std::move(field));
+        }
+        log::write("login", line);
         throw;
     }
 }
@@ -969,7 +974,8 @@ void Bastion::run() {
                 continue;
             }
             failure = login_failed(jump_, e);
-            failure->problem = e.problem; // its stage and kind (ADD-SERVER.md 5.6), for the words
+            // Its stage and kind (ADD-SERVER.md 5.6), where login_failed kept no words of its own.
+            if (failure->problem.what.empty()) failure->problem = e.problem;
             if (ssh::held(e.problem)) failure->refused_at = std::chrono::system_clock::now();
             // A refused login is kept: several servers' downloads must not each try it again on a
             // bastion with fail2ban (3.3), until a Test, Trust or save (forget_failure). Never one on

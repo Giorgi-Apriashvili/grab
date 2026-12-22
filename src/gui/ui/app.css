@@ -1536,6 +1536,10 @@ button.strip-x:hover:not(:disabled) { background: color-mix(in srgb, var(--text)
 .inline-hint { margin-left: 8px; }
 .field-error { font-size: 12px; color: var(--danger); }
 .field-error:empty { display: none; }
+/* Under what happened to a server that can't be reached (app.js showProblem): what to check, then the
+   library's own words. */
+.problem-hint, .problem-detail { display: block; margin-top: 3px; font-size: 12px; color: var(--muted); user-select: text; overflow-wrap: anywhere; }
+.problem-detail { font-size: 11px; }
 /* Connect's four choices (JUMPHOSTS.md 3.11) in one row of the least window's form, and the Through
    list of saved servers under it. */
 .connect-set button { padding: 0 9px; }

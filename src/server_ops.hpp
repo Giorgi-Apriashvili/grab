@@ -117,9 +117,10 @@ struct HostKeys {
 
 // The server's host keys and their fingerprints, read by grab's own client (ssh::scan_host_keys:
 // handshakes with no login, nothing written): no ssh-keyscan, ssh.exe or ssh-keygen. 10 s for each
-// handshake; `reach`: the server's bind, connect_timeout and proxy (reach_for).
-[[nodiscard]] std::expected<HostKeys, std::string> scan_host_keys(const std::string& host, int port,
-                                                                  std::stop_token stop = {}, const ssh::Reach& reach = {});
+// handshake; `reach`: the server's bind, connect_timeout and proxy (reach_for). Why not, in its words
+// (ssh::Problem: what happened, a hint, the library's own text), which also go to grab.log.
+[[nodiscard]] std::expected<HostKeys, ssh::Problem> scan_host_keys(const std::string& host, int port,
+                                                                   std::stop_token stop = {}, const ssh::Reach& reach = {});
 // How server `name`'s host-key fetch (Trust, Add, Edit) connects: its bind and connect_timeout as
 // every connection takes them (engine::connect_settings with [grab]'s defaults, which refuses a
 // bind left in an old key; engine::connect_time), and its proxy with the proxy's password
@@ -335,9 +336,12 @@ struct JumpOffer {
 
 struct TestResult {
     // grab's own client, which downloads, searches, lists, previews, plays and verifies: its login
-    // and home folder listed (grab_ok), or why not (grab_error).
+    // and home folder listed (grab_ok), or why not (grab_error), with a hint of what to check and the
+    // library's own text where grab has them (ssh::Problem).
     std::optional<bool> grab_ok;
     std::string grab_error;
+    std::string grab_hint;
+    std::string grab_detail;
     // Why grab doesn't connect to the server at all (guard::text, or a bind left in an old key):
     // nothing was tried.
     std::string unusable;
@@ -437,11 +441,12 @@ using TestOn = std::function<std::expected<TestSeat, std::string>(const std::sto
 [[nodiscard]] std::expected<TestResult, std::string> test_connection(const Env& env, std::string_view name,
                                                                      std::stop_token stop = {}, const TestOn& on = {});
 
-// A test's result as `grab server add | edit | test` print it, one line:
+// A test's result as `grab server add | edit | test` print it, one line, and a failure's hint on its own:
 //   grab: OK, home folder listed, searches with find (GNU find), checksums: md5sum, agreed:
 //     curve25519-sha256 ssh-ed25519 chacha20-poly1305@openssh.com
 //   grab: OK, logged in (used only as a jump host), agreed: ...
 //   grab: FAILED: <why>
+//   hint: <what to check>
 //   not usable: [Box] connects through an ssh command (rclone.ssh in grab's store), which grab can't, ...
 [[nodiscard]] std::vector<std::string> test_lines(const TestResult& t);
 

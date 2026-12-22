@@ -53,6 +53,7 @@ TEST_CASE("passwords: the store's text form survives a round trip; anything else
     CHECK_FALSE(passwords::from_text("grab-passwords 1\nBox\tu\th\t0\tpassword\tx\n").has_value()); // no such port
     CHECK_FALSE(passwords::from_text("grab-passwords 1\n\tu\th\t22\tpassword\tx\n").has_value());  // no server
     CHECK(Binding{.user = "u", .host = "h", .port = 2222}.text() == "u@h:2222");
+    CHECK(Binding{.user = "u", .host = "2001:db8::1", .port = 22}.text() == "u@[2001:db8::1]:22");
 }
 
 TEST_CASE("passwords: a value is found only for the login it was saved for") {

@@ -1541,7 +1541,7 @@ ssh::Pool::Options program_options(int limit) {
     return o;
 }
 
-constexpr ssh::Problem refused_password{.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused};
+const ssh::Problem refused_password{.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused};
 
 // What an acquire threw, or nullopt when it gave a connection.
 template <class Acquire>
@@ -1757,7 +1757,7 @@ TEST_CASE("ssh pool: callers that waited behind a cold login that failed unheld 
         ssh::Problem problem;
     };
     // A server that doesn't answer (5 s, 30 s through a proxy), and the agent unreachable on this PC.
-    for (const Case c :
+    for (const Case& c :
          {Case{.failure = budget::Failure::other, .problem = {.stage = ssh::Stage::reach, .kind = ssh::Kind::other}},
           Case{.failure = budget::Failure::fatal,
                .problem = {.stage = ssh::Stage::this_pc, .kind = ssh::Kind::agent_unreachable}}}) {

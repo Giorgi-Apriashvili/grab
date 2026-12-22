@@ -13,11 +13,13 @@
 #include "server_prompt.hpp"
 #include "servers.hpp"
 #include "ssh.hpp"
+#include "ssh_words.hpp"
 #include "util.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <iostream>
@@ -38,6 +40,10 @@ constexpr int exit_config = 2;
 constexpr int exit_not_found = 3;
 
 void error(std::string_view msg) { std::println(stderr, "grab: error: {}", msg); }
+// A server that can't be reached: what happened, and a hint of what to check.
+void error(const ssh::Problem& why) {
+    for (const auto& line : ssh::error_lines(why)) std::println(stderr, "{}", line);
+}
 
 // Prompts on stderr; Enter keeps `def`. nullopt at end of input.
 std::optional<std::string> ask(std::string_view prompt, std::string_view def = {}) {
@@ -67,9 +73,9 @@ std::string through(const proxy::Proxy& p) {
 // (server_ops::reach_for, reach_for_save, which refuse a server grab doesn't connect to), or its
 // jump host; a key read through a proxy or a jump host that grab's known_hosts doesn't hold yet
 // gets the note to compare it.
-std::expected<server_ops::HostKeys, std::string> fetch_host_key(const Env& env, const std::string& host, int port,
-                                                                const ssh::Reach& reach) {
-    std::println(stderr, "Fetching the host key of {}:{}{} ...", host, port,
+std::expected<server_ops::HostKeys, ssh::Problem> fetch_host_key(const Env& env, const std::string& host, int port,
+                                                                 const ssh::Reach& reach) {
+    std::println(stderr, "Fetching the host key of {}{} ...", proxy::address(host, port),
                  reach.jump ? " through the jump host " + reach.jump->name : through(reach.proxy));
     auto keys = server_ops::scan_host_keys(host, port, {}, reach);
     if (!keys) return keys;
@@ -81,7 +87,9 @@ std::expected<server_ops::HostKeys, std::string> fetch_host_key(const Env& env, 
     if (const auto note = server_ops::fetch_note(env.known_hosts, host, port, *keys, reach); !note.empty()) {
         std::println(stderr, "{}\n", note);
     }
-    if (!confirm("Trust this server?")) return util::fail("host key not trusted; nothing was changed");
+    if (!confirm("Trust this server?")) {
+        return std::unexpected(ssh::Problem{.what = "host key not trusted; nothing was changed"});
+    }
     return keys;
 }
 
@@ -133,7 +141,7 @@ int server_list(const Env& env) {
         const std::string jump_host = server_ops::jump_host_text(s);
         // A connection limit grab learned, only while it applies (LIMITS.md 3.9).
         const auto learned = server_ops::learned_limit(env, s);
-        std::println("{} {:<14} {}@{}:{}  {}, {}, {}{}{}{}{}", mark, s.name, s.user, s.host, s.port,
+        std::println("{} {:<14} {}@{}  {}, {}, {}{}{}{}{}", mark, s.name, s.user, proxy::address(s.host, s.port),
                      server_ops::login_text(s), search, server_ops::host_key_text(s),
                      s.connection_keys.empty() ? std::string() : ", " + s.connection_keys,
                      route.empty() ? std::string() : ", " + route, jump_host.empty() ? std::string() : ", " + jump_host,
@@ -195,11 +203,13 @@ bool ask_details(const Env& env, servers::NewServer& s, std::optional<std::strin
                  const server_ops::ServerInfo* current, const server_ops::ProxyOffer& proxy,
                  const server_ops::JumpOffer& jump) {
     using servers::Auth;
-    auto host = ask_until("Host name or IP", s.host, [](const std::string& v) { return server_conf::check_host(v); });
+    auto host = ask_until("Host name or IP", s.host, [](const std::string& v) {
+        return server_conf::check_host(v, server_conf::Asked::command);
+    });
     if (!host) return false;
     s.host = *host;
     auto port = ask_until("SSH port", std::to_string(s.port), [](const std::string& v) -> std::optional<std::string> {
-        return parse_int(v, 1, 65535) ? std::nullopt : std::optional<std::string>("a number from 1 to 65535");
+        return server_conf::check_port(parse_int(v, 1, 65535).value_or(0));
     });
     if (!port) return false;
     s.port = *parse_int(*port, 1, 65535);
@@ -420,7 +430,7 @@ int server_test(const Env& env, const std::string& name, const std::vector<std::
     }
     // Its route as the test takes it; a jump-only server's test only logs in (decision 5).
     const std::string route = server_ops::test_route_text(all, *s);
-    std::println(stderr, "Testing {} ({}@{}:{}){}{} ...", name, s->user, s->host, s->port,
+    std::println(stderr, "Testing {} ({}@{}){}{} ...", name, s->user, proxy::address(s->host, s->port),
                  route.empty() ? std::string() : " " + route, s->jump_only ? ", used only as a jump host: the login" : "");
     const int rc = print_test(env, name);
     // A connection limit grab learned, only while it applies (LIMITS.md 3.9).

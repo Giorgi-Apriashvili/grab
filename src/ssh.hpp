@@ -166,16 +166,36 @@ enum class Kind {
     too_many_tries, // the server ended the login after too many tries (its words: chunk 3)
     // The login, with nothing the server counts.
     no_password_method, // the server lists neither "password" nor keyboard-interactive: none was sent
-    // Reaching the server.
+    // Reaching the server: the connection (ssh_words.hpp has the words of these).
+    no_such_name,       // the server's name isn't known
+    lookup_failed,      // its name couldn't be looked up: this PC's DNS didn't answer, or there is no network
+    connection_refused, // nothing listens there, or this PC is held off
+    no_answer,          // no address of it answered in time
+    no_route,           // this PC has no way to its network
+    // Reaching the server: what it said before its hello.
+    not_ssh,      // it answered, but not as an SSH server
+    closed_early, // it closed before a word
+    silent,       // it took the connection and said nothing
+    turned_away,  // it said why and closed (OpenSSH's login gate)
+    nothing_in_common, // no host key type, key exchange or cipher both sides know
+    // Reaching the server: its host key.
     host_key_untrusted,
     host_key_changed,
     host_key_unsupported,
 };
 
-// A failure's stage and kind (5.6), carried in an Error.
+// A failure (5.6), carried in an Error and by a host-key scan: its stage and kind, and its words
+// where grab has them: `what` happened in one sentence, a `hint` of what to check or do, the form's
+// `field` it is about ("host", "port", "jump"; "" none), and in `detail` the library's or Windows'
+// own text and codes, for grab.log and the window's Details line. A login's failure has only its
+// stage and kind for now: its words are the Error's (problem_of).
 struct Problem {
     Stage stage = Stage::reach;
     Kind kind = Kind::other;
+    std::string what{};
+    std::string hint{};
+    std::string field{};
+    std::string detail{};
     bool operator==(const Problem&) const = default;
 };
 
@@ -218,6 +238,9 @@ struct Error : std::runtime_error {
     Error(budget::Failure kind, const std::string& what, std::optional<budget::Failure> proxied = std::nullopt,
           LoginStep step = LoginStep::other)
         : std::runtime_error(what), kind(kind), proxied(proxied), step(step) {}
+    // One with its words (ssh_words.hpp): `problem.what` is what it says.
+    Error(budget::Failure kind, Problem problem)
+        : std::runtime_error(problem.what), kind(kind), step(LoginStep::other), problem(std::move(problem)) {}
     budget::Failure kind;
     // Set on a `refused` that came through a proxy (PROXIES.md 3.4): the proxy turned grab away
     // (SOCKS 02, HTTP 403/405), or closed the connection before it answered, or the tunnel closed
@@ -253,6 +276,9 @@ struct Error : std::runtime_error {
     // each one thrown from memory say the same time, which tells one refusal from the next.
     std::optional<std::chrono::system_clock::time_point> refused_at;
 };
+
+// `e`'s Problem, with the Error's own words in `what` where it has none.
+[[nodiscard]] Problem problem_of(const Error& e);
 
 // A login refused in a way that is remembered for every caller (held), as it goes from the
 // connection that met it to who says it: the queue's rows and its one notification, the command,
@@ -319,8 +345,10 @@ struct ExecError {
 
 class Connection {
 public:
-    // Connects, checks the host key, logs in. Throws Error.
-    explicit Connection(const Target& target);
+    // Connects, checks the host key, logs in. Throws Error. `server`: the saved server's name, for the
+    // words of a server that can't be reached ("Box (u123@box.example:23) didn't answer within 30 s");
+    // empty: its host alone.
+    explicit Connection(const Target& target, std::string_view server = {});
     ~Connection();
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
@@ -350,7 +378,7 @@ public:
     // The same one by one, for Test (SETTINGS.md 3.3).
     [[nodiscard]] Agreed agreed() const;
     // Bytes received on the socket so far (SSH framing included).
-    [[nodiscard]] std::uint64_t received() const { return received_.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t received() const { return wire_.received.load(std::memory_order_relaxed); }
     // How long the connect, key exchange and login took.
     [[nodiscard]] std::chrono::milliseconds login_time() const { return login_time_; }
     // The server's hello, its first line: "SSH-2.0-OpenSSH_10.6p1 Debian-5" (plain text, for the
@@ -367,8 +395,34 @@ public:
     };
     [[nodiscard]] Released release();
 
+    // The socket under a session as grab reads it, in a login and in a scan's handshake: libssh2's
+    // receive and send callbacks reach it through the session's abstract.
+    //
+    // What comes before the server's hello is whole is taken in reads of up to head_read bytes rather
+    // than libssh2's one byte at a time, each waiting as the bytes come: a server that writes its
+    // words ("Not allowed at this time") and closes without reading grab's hello resets the
+    // connection, and Windows drops what was received and not read yet when the reset comes
+    // (LIMITS.md 3.3, 8). libssh2 gets the bytes in order from `piece`; once the hello is in (or
+    // head_most bytes came without one), reads go to it straight.
+    struct Wire {
+        Connection* login = nullptr; // for the login's prompts; none in a scan
+        std::atomic<std::uint64_t> received{0};
+        bool lost = false; // a socket read saw the server close, or a send or read failed
+        int error = 0;     // ... with this code (0: the server's clean close)
+        std::string piece;      // the last read, from `given` on not handed to libssh2 yet
+        std::size_t given = 0;
+        std::string kept;       // every byte up to the hello, at most head_most
+        bool done = false;
+        // A read before the hello waits until then at most (the session's time from the handshake on;
+        // max: no limit).
+        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max();
+        HeadRead* first = nullptr; // Windows: the first read, posted before grab's hello went out
+        // The socket call that just failed: -EAGAIN when it only has to wait, else the link is lost.
+        long long failed();
+    };
+
 private:
-    void open(const Target& target);
+    void open(const Target& target, std::string_view server);
     void close();
     // Throws failure(kind, what).
     [[noreturn]] void fail(budget::Failure kind, std::string_view what) const;
@@ -384,33 +438,14 @@ private:
     // (password_answers).
     int kbdint_rounds_ = 0;
     bool kbdint_more_ = false;
-    std::atomic<std::uint64_t> received_{0};
+    Wire wire_;
     std::chrono::milliseconds login_time_{0};
-    // What came before the server's hello was whole, taken in reads of up to head_read bytes rather
-    // than libssh2's one byte at a time, each waiting as the bytes come: a server that writes its
-    // words ("Not allowed at this time") and closes without reading grab's hello resets the
-    // connection, and Windows drops what was received and not read yet when the reset comes
-    // (LIMITS.md 3.3, 8). libssh2 gets the bytes in order from `piece`; once the hello is in (or
-    // head_most bytes came without one), reads go to it straight.
-    struct Head {
-        std::string piece;      // the last read, from `given` on not handed to libssh2 yet
-        std::size_t given = 0;
-        std::string kept;       // every byte up to the hello, at most head_most
-        bool done = false;
-        // A read waits until then at most (the session's time from the handshake on; max: no limit).
-        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max();
-        HeadRead* first = nullptr; // Windows: the first read, posted before grab's hello went out (open)
-    };
-    Head head_;
     std::string hello_;
     bool dropped_ = false;
-    bool link_lost_ = false; // a socket read saw the server close, or a send or read failed
-    bool jumped_ = false;    // the socket is a tunnel's near end (jump::ended knows why it ended)
+    bool jumped_ = false; // the socket is a tunnel's near end (jump::ended knows why it ended)
     // Through a jump host, what its channels and commands say when that login was lost
     // (jump::lost_text) rather than the generic failure.
     std::string jump_lost_;
-    // The socket call that just failed: -EAGAIN when it only has to wait, else the link is lost.
-    long long socket_failed();
     friend struct SessionAccess;
 };
 
@@ -506,10 +541,13 @@ inline constexpr std::array<std::string_view, 6> scan_algorithms{
     "ecdsa-sha2-nistp521", "rsa-sha2-512",        "rsa-sha2-256"};
 
 // One scanning handshake's outcome: the blob of the host key the server showed for `offer`, else
-// why not; `no_match` when it ended only for want of an algorithm both sides know.
+// why not; `no_match` when libssh2 says it ended for want of an algorithm both sides know, which it
+// also says of a link that went meanwhile (`lost`). `problem`: its words where grab has them
+// (ssh_words.hpp), else (Kind::other, no detail) libssh2's in `what`.
 struct ShakeError {
     bool no_match = false;
-    std::string message;
+    bool lost = false;
+    Problem problem;
 };
 using Shake = std::function<std::expected<std::string, ShakeError>(std::string_view offer)>;
 
@@ -523,6 +561,10 @@ struct Reach {
     std::optional<std::chrono::milliseconds> connect_timeout;
     proxy::Proxy proxy;
     JumpRef jump;
+    // The saved server the keys are read for and its login, for messages, as Connection says them
+    // (Trust); empty: the host as typed (Add's and Edit's form).
+    std::string server{};
+    std::string user{};
 };
 
 // Every host key `host`:`port` has of the types grab checks (scan_algorithms), read without a
@@ -532,14 +574,35 @@ struct Reach {
 // handshake has `timeout` (and so has its connection, unless `reach` sets one); `stop` is looked
 // at between them ("cancelled"). Nothing is written. An error when no key could be read (the
 // server has only key types or key exchanges grab doesn't support: SHA-1 ssh-rsa, DSA, old
-// Diffie-Hellman) or a handshake fails for another reason.
-[[nodiscard]] std::expected<std::vector<HostKey>, std::string> scan_host_keys(const std::string& host, int port,
-                                                                             std::chrono::milliseconds timeout,
-                                                                             std::stop_token stop = {},
-                                                                             const Reach& reach = {});
+// Diffie-Hellman) or a handshake fails for another reason: a server that can't be reached, or that
+// isn't an SSH server, in a connection's own words (its Problem); anything else after "can't read the
+// host keys of ...". `what` is never empty.
+[[nodiscard]] std::expected<std::vector<HostKey>, Problem> scan_host_keys(const std::string& host, int port,
+                                                                         std::chrono::milliseconds timeout,
+                                                                         std::stop_token stop = {},
+                                                                         const Reach& reach = {});
 // The same over any handshake (exposed for tests); `where` ("host:port") is for messages.
-[[nodiscard]] std::expected<std::vector<HostKey>, std::string> scan_host_keys(const Shake& shake, std::string_view where,
-                                                                             const std::stop_token& stop = {});
+[[nodiscard]] std::expected<std::vector<HostKey>, Problem> scan_host_keys(const Shake& shake, std::string_view where,
+                                                                         const std::stop_token& stop = {});
+
+// How the connections find and reach a server, for the tests, which never depend on this PC's own
+// network (set_network): what a name's lookup and the connect to one of its addresses end with.
+// nullopt, or a function that isn't set: as the system does it.
+struct Network {
+    struct Looked {
+        int error = 0;                      // getaddrinfo's code; 0: `addresses`
+        std::vector<std::string> addresses; // as numbers, in the order they are tried
+    };
+    std::function<std::optional<Looked>(const std::string& name)> look_up;
+    struct Dialled {
+        int error = 0;                       // the system's code; 0: no answer within the time
+        std::chrono::milliseconds waited{0}; // how long it took
+    };
+    // `limit`: the time it may take (0: as long as the system tries).
+    std::function<std::optional<Dialled>(const std::string& address, int port, std::chrono::milliseconds limit)> dial;
+    std::function<bool()> online; // whether this PC has a network at all, asked when a name isn't found
+};
+void set_network(Network network); // {}: the system's own again
 
 // The program is closing (grab-gui leaving, for an update too): every connection's socket is cut
 // now, so a connect, a login, a read or a command blocked on one fails at once, and so does every

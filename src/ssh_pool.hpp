@@ -271,6 +271,13 @@ public:
         std::chrono::system_clock::time_point at;
     };
     [[nodiscard]] std::optional<Remembered> remembered() const;
+    // Why the last login couldn't be made, when `error` says so in its words: its hint and details, for
+    // the window's searches and folders. nullopt: `error` is about something else.
+    [[nodiscard]] std::optional<Problem> trouble(std::string_view error) const;
+    // What the command prints under `error` ("hint: ..."), when that says why its last login couldn't be
+    // made (ssh::Problem's `what` and `hint`): each hint once until a login works, however many picks
+    // fail the same way. "": none.
+    [[nodiscard]] std::string take_hint(std::string_view error);
 
     // A session: an idle one, else a new login once there is room under the limit and among the
     // logins at once, else waiting for one to come back. nullopt once `stop` is requested. Throws
@@ -545,6 +552,8 @@ private:
     // how many there were. Callers that come after it log in.
     std::optional<Error> lone_failure_;
     std::uint64_t lone_failures_ = 0;
+    std::optional<Problem> trouble_; // why the last login failed, until one works (take_hint)
+    std::string hint_given_;
     int waiting_ = 0; // waiting()
     // acquire_remembered's: the login that failed, whether one of its logins worked since, and
     // whether one is logging in while none has.

@@ -74,16 +74,22 @@ private:
 struct Configured {
     fs::path dir = fs::temp_directory_path() / "grab-test-cli-download";
     fs::path conf = dir / "grab.conf";
-    Configured(const test::SftpServe& serve, std::string_view password) {
+    // `port`: another one than the fake's, pinned too, with no tries again (0: the fake's).
+    Configured(const test::SftpServe& serve, std::string_view password, int port = 0) {
         REQUIRE(util::path_to_utf8(grab_known_hosts_path()).find("grab-tests-home") != std::string::npos);
         clean();
         fs::create_directories(dir / "to");
-        const auto t = serve.target();
+        auto t = serve.target();
+        if (port != 0) t.port = port;
         REQUIRE(util::write_file_atomic(
-            conf, std::format("[grab]\ndefault_remote = Box\n\n[Box]\nhost = 127.0.0.1\nport = {}\nuser = {}\nauth = password\n",
-                              t.port, t.user)));
+            conf, std::format("[grab]\ndefault_remote = Box\n{}\n[Box]\nhost = 127.0.0.1\nport = {}\nuser = {}\nauth = password\n",
+                              port == 0 ? "" : "retries = 0\n", t.port, t.user)));
         fs::create_directories(grab_known_hosts_path().parent_path());
-        REQUIRE(util::write_file_atomic(grab_known_hosts_path(), util::read_file(t.known_hosts).value_or("")));
+        const std::string pins = port == 0 ? util::read_file(t.known_hosts).value_or("")
+                                           : std::format("[127.0.0.1]:{} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB6Bsa4oXG6xHsft"
+                                                         "TM6N3ppyaddx/DT22OmQ7A6jE8Tq\n",
+                                                         port);
+        REQUIRE(util::write_file_atomic(grab_known_hosts_path(), pins));
         fs::create_directories(state_dir(conf));
         REQUIRE(util::write_file_atomic(state_dir(conf) / "gui.json", R"({"keepAwake":false})"));
         const passwords::Store store{
@@ -176,6 +182,18 @@ TEST_CASE("grab: a refused login ends the run's other picks: 8 files are one fai
         const auto alone = run(wrong, {"f0.bin"});
         CHECK_MESSAGE(alone.said.contains(refused + "\n"), alone.said);
         CHECK(alone.tally.not_started == 0);
+    }
+    {
+        // A server that can't be reached: every pick is tried and says so, naming the server; what to
+        // check is said once, under the first (ADD-SERVER.md 5.6).
+        const Configured closed(serve, "fake-right-pw", 1);
+        const auto r = run(closed, {"f0.bin", "f1.bin"});
+        const std::string error = "grab: error: Box (tester@127.0.0.1:1) refused the connection on port 1\n";
+        const auto first = r.said.find(error + "hint: Check the port your provider gives");
+        CHECK_MESSAGE(first != std::string::npos, r.said);
+        CHECK_MESSAGE(r.said.find(error, first + 1) != std::string::npos, r.said);
+        CHECK(r.said.find("hint: ") == r.said.rfind("hint: "));
+        CHECK(r.tally.failed.size() == 2);
     }
     // A file that isn't there fails alone; the picks after it still go.
     const Configured right(serve, "fake-right-pw");

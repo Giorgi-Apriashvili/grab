@@ -2470,16 +2470,15 @@ jump = Main
   jump host Main was lost"), and downloads and uploads try again and go on, as after any dropped
   connection.
 - **Messages say which step failed.** At the jump host itself they start with "the jump host
-  Main": "the jump host Main: can't reach files.example.com:22: connection refused (is it
-  running?)", "the jump host Main refused the login (alice): ...", "the jump host Main closed the
-  connection before the login (too many connections to Main?)" (tried again a few times, seconds
-  apart). On the way on they name both: "Main couldn't reach 10.0.0.5:22 (is the server up, and is
-  that its address as Main sees it?)", "Main didn't reach 10.0.0.5:22 within 30 s", "Main
-  connected onward, then the connection closed before 10.0.0.5 said anything: is the server up on
-  port 22?", "Main has no room for another forwarded connection right now". A jump host that
-  doesn't forward says so, and that fails at once, without the tries again, as a refused login
-  does: "Main doesn't let grab connect onward to 10.0.0.5:22 (forwarding is off for this login
-  there: AllowTcpForwarding, PermitOpen or the key's restrictions; SFTP-only servers can't be jump
+  Main": "the jump host Main: files.example.com refused the connection on port 22", "the jump host
+  Main refused the login (alice): ...", "the jump host Main: files.example.com:22 closed the
+  connection before saying anything" (tried again a few times, seconds apart). On the way on they
+  name both: "Main couldn't reach 10.0.0.5:22 (is the server up, and is that its address as Main
+  sees it?)", "Main didn't reach 10.0.0.5:22 within 30 s", "Main connected onward, then the
+  connection closed before 10.0.0.5 said anything: is the server up on port 22?", "Main has no room
+  for another forwarded connection right now". A jump host that doesn't forward says so, and that
+  fails at once, without the tries again, as a refused login does: "Main doesn't let grab connect
+  onward to 10.0.0.5:22 (forwarding is off for this login there: AllowTcpForwarding, PermitOpen or the key's restrictions; SFTP-only servers can't be jump
   hosts)", or "Main can't be a jump host: it doesn't forward connections (SFTP-only servers
   can't)". A Hetzner Storage Box is such a server: it logs grab in, then refuses to connect onward
   (the first message), so it can be a server behind a jump host but never a jump host itself. The
@@ -3543,8 +3542,9 @@ write it, into the same file.
   with `-> by rules`, the server and `2 of 3 picks`; and at the end its exit code); logins (the
   server, user@host:port, directly or through which proxy or jump host, and "ok in 0.6 s" with
   what was agreed and the server's hello ("SSH-2.0-OpenSSH_10.6"), or "failed" with the kind of
-  failure and grab's words; a jump host's own login as "jump host Main for Lab", and "lost" when
-  it drops); each login a server turned away, as `connections` lines (what it taught, "turned away: learned", in the words
+  failure and grab's words, then its hint and the system's own text where there are some; a jump
+  host's own login as "jump host Main for Lab", and "lost" when it drops); each login a server
+  turned away, as `connections` lines (what it taught, "turned away: learned", in the words
   `-v` uses, what grab knew then, "4 open · alone · the server · before its hello", and the
   error), with what grab didn't remember ("not remembered", another grab being connected there)
   and its tries at one more ("trying", "try worked", "try failed"); downloads and uploads (their
@@ -3558,10 +3558,10 @@ write it, into the same file.
   long, a stop, Cancel, a drop and why, the act and when it was chosen; for the command the run's
   exit code with its `--then`) and what grab asked of Windows (`power` lines: keep awake on and off,
   an act, waking up, why one wasn't done); servers added (with how they log in: password, ssh-agent,
-  key file, key in grab's store), edited, removed, trusted and tested; and update checks with what
-  they found. The window adds servers made default, its changes to files on servers (rename, move,
-  copy, delete, new folder) and their results, a download's When done (`when done` lines: its move,
-  from where to where and how it ended, and its open and show), file list refreshes, the
+  key file, key in grab's store), edited, removed, trusted and tested, and a host key that
+  couldn't be read; and update checks with what they found. The window adds servers made default,
+  its changes to files on servers (rename, move, copy, delete, new folder) and their results,
+  a download's When done (`when done` lines: its move, from where to where and how it ended, and its open and show), file list refreshes, the
   changes to grab.conf's `[grab]` made in Settings, and what went wrong in Play (`play` lines,
   never one for a request that went well, never the player's address: a request that ended early
   and why, such as "no bytes for 30 s", with how Play's connections stood ("Play's connections: 2

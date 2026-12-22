@@ -413,6 +413,10 @@ int run(const Options& opts, cli_then::RunEnd& ended) {
     auto found = search(*ctx, req, opts, trace, pools);
     if (!found) {
         error(found.error());
+        // A server that can't be reached: what to check (ssh::Problem).
+        if (const auto pool = pools.current(ctx->settings.name)) {
+            if (const auto hint = pool->take_hint(found.error()); !hint.empty()) std::println(stderr, "hint: {}", hint);
+        }
         return exit_lookup;
     }
     // What the lookup couldn't look at, in one line however many (review G55).

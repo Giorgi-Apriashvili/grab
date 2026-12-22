@@ -37,7 +37,7 @@ Answer read_failed(const ssh::ReadError& e, std::string_view remote, std::string
     case ssh::ReadFailure::stopped: return cancelled();
     case ssh::ReadFailure::login:
         return failed(502, std::format("Can't log in to {}: {}{}.", remote, e.message,
-                                       refusal::advice(e.message, e.login, e.problem, e.from)));
+                                       refusal::advice(e.login, e.problem, e.from)));
     case ssh::ReadFailure::status:
         if (e.code == sftp::Code::no_such_file) return failed(404, std::format("Not found on {}.", remote));
         return failed(502, std::format("Can't read {} on {}: {}.", name, remote, e.message));

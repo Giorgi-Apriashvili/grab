@@ -107,8 +107,15 @@ struct JumpRefused {
 
 // A value that goes into grab.conf: no control characters, line breaks included (G28).
 [[nodiscard]] std::optional<std::string> check_value(std::string_view value);
-// A host name or IP address, not starting with '-' (G5: ssh would take it for an option).
-[[nodiscard]] std::optional<std::string> check_host(std::string_view host);
+// A host name or IP address, not starting with '-' (G5: ssh would take it for an option). What else
+// was typed or pasted there gets words for where each part goes (ADD-SERVER.md 5.6): a port after it,
+// brackets, a scheme, a user name. The words never hold the value: a pasted user:password@host has a
+// password in it. `asked`: where the parts go, the form's fields (grab.conf's keys are named the
+// same) or the command's next questions.
+enum class Asked { form, command };
+[[nodiscard]] std::optional<std::string> check_host(std::string_view host, Asked asked = Asked::form);
+// The address on this PC a server's connections leave from (`bind`, --bind): check_host's rules.
+[[nodiscard]] std::optional<std::string> check_bind(std::string_view address);
 // A user name, not starting with '-' (G5).
 [[nodiscard]] std::optional<std::string> check_user(std::string_view user);
 // A server's proxy as grab.conf can hold it: what proxy::parse reads back from its line

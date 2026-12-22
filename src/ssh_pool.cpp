@@ -4,7 +4,9 @@
 #include "jump.hpp"
 #include "limit_mark.hpp"
 #include "log.hpp"
+#include "proxy.hpp"
 #include "ssh.hpp"
+#include "ssh_words.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -32,7 +34,7 @@ namespace {
 // client, channel, login.
 class SshSession : public Session {
 public:
-    explicit SshSession(const Target& target) : connection_(target) {}
+    explicit SshSession(const Target& target, std::string_view server = {}) : connection_(target, server) {}
     sftp::Client& sftp() override {
         if (!client_) start_sftp();
         return *client_;
@@ -84,10 +86,10 @@ std::unique_ptr<Session> open_session(const Target& target) { return std::make_u
 std::unique_ptr<Session> open_session(const Target& target, std::string_view server) {
     // Plain parts only: the login (no secret in user@host:port) and the route as route_said says
     // it (never the proxy's password; a jump host by its name and login).
-    const std::string who = std::format("{}@{}:{}", target.user, target.host, target.port);
+    const std::string who = std::format("{}@{}", target.user, proxy::address(target.host, target.port));
     const std::string route = route_said(target);
     try {
-        auto session = open_session(target);
+        std::unique_ptr<Session> session = std::make_unique<SshSession>(target, server);
         std::string agreed;
         std::chrono::milliseconds took{0};
         if (const Connection* c = session->connection()) {
@@ -103,7 +105,10 @@ std::unique_ptr<Session> open_session(const Target& target, std::string_view ser
         const char* kind = e.kind == budget::Failure::refused ? "refused"
                            : e.kind == budget::Failure::fatal ? "fatal"
                                                               : "other";
-        log::write("login", {server, who, route, std::format("failed ({}): {}", kind, e.what())});
+        std::vector<std::string> line{std::string(server), who, route};
+        // Its hint and the library's own words too, where it has them.
+        for (auto& field : log_fields(std::format("failed ({}): ", kind), problem_of(e))) line.push_back(std::move(field));
+        log::write("login", line);
         throw;
     }
 }
@@ -141,6 +146,17 @@ Pool::~Pool() {
 }
 
 namespace {
+
+// The Problem of the ssh::Error in `failed`; nullopt for another one.
+std::optional<Problem> problem_in(const std::exception_ptr& failed) {
+    try {
+        std::rethrow_exception(failed);
+    } catch (const Error& e) {
+        return problem_of(e);
+    } catch (...) {
+        return std::nullopt;
+    }
+}
 
 // A pool's "not now" (Error::not_now).
 Error not_now(const std::string& why) {
@@ -366,6 +382,19 @@ void Pool::try_again() {
 std::optional<Pool::Remembered> Pool::remembered() const {
     std::scoped_lock lock(mutex_);
     return refused_;
+}
+
+std::optional<Problem> Pool::trouble(std::string_view error) const {
+    std::scoped_lock lock(mutex_);
+    if (!trouble_ || !error.contains(trouble_->what)) return std::nullopt;
+    return trouble_;
+}
+
+std::string Pool::take_hint(std::string_view error) {
+    std::scoped_lock lock(mutex_);
+    if (!trouble_ || trouble_->hint.empty() || trouble_->hint == hint_given_ || !error.contains(trouble_->what)) return {};
+    hint_given_ = trouble_->hint;
+    return hint_given_;
 }
 
 const Error* Pool::lone_failed(std::optional<std::uint64_t> waited) const {
@@ -601,10 +630,13 @@ std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, cons
         refused_.reset();
         login_failure_.reset();
         login_works_ = true;
+        trouble_.reset();
+        hint_given_.clear();
         rule_.worked(logged_in_locked());
         handed_out_locked();
         if (!hello.empty()) hello_ = std::move(hello);
     }
+    if (failed && !session) trouble_ = problem_in(failed);
     // Remembered under the lock its login ends under: the callers waiting for room see it as they
     // wake, and none of them logs in. Not one from a login begun before Trust or a save: it was
     // made with what they replaced.

@@ -838,8 +838,8 @@ TEST_CASE("proxy: a proxy closing before it answers, or the tunnel before the se
         const ssh::Reach reach{.bind = "", .bind_from = "--bind", .connect_timeout = std::nullopt, .proxy = drops.proxy(), .jump = {}};
         const auto keys = ssh::scan_host_keys("x.invalid", 2222, std::chrono::seconds(10), {}, reach);
         REQUIRE_FALSE(keys);
-        CHECK(keys.error() == "can't read the host keys of x.invalid:2222: the proxy connected, then the connection "
-                              "closed before x.invalid said anything: is the server up on port 2222?");
+        CHECK(keys.error().what == "can't read the host keys of x.invalid:2222: the proxy connected, then the connection "
+                                   "closed before x.invalid said anything: is the server up on port 2222?");
     }
 }
 
@@ -849,9 +849,9 @@ TEST_CASE("proxy: Trust's host-key scan goes through the proxy, every handshake"
         const ssh::Reach reach{.bind = "", .bind_from = "--bind", .connect_timeout = std::nullopt, .proxy = fake.proxy(), .jump = {}};
         const auto keys = ssh::scan_host_keys("x.invalid", 2222, std::chrono::seconds(10), {}, reach);
         REQUIRE_FALSE(keys);
-        MESSAGE(keys.error());
+        MESSAGE(keys.error().what);
         // The server's KEXINIT came through the proxy: it was the key exchange that failed.
-        CHECK(keys.error().starts_with("x.invalid:2222 has no host key grab can check"));
+        CHECK(keys.error().what.starts_with("x.invalid:2222 has no host key grab can check"));
         const auto asked = fake.requests();
         REQUIRE(asked.size() == 1);
         if (kind == Kind::socks5) CHECK(asked[0].connect == std::string("\x05\x01\x00\x03\x09x.invalid\x08\xae", 16));
@@ -862,6 +862,6 @@ TEST_CASE("proxy: Trust's host-key scan goes through the proxy, every handshake"
     const ssh::Reach through{.bind = "", .bind_from = "--bind", .connect_timeout = std::nullopt, .proxy = dead, .jump = {}};
     const auto keys = ssh::scan_host_keys("x.invalid", 2222, std::chrono::seconds(10), {}, through);
     REQUIRE_FALSE(keys);
-    CHECK(keys.error().find("can't reach the proxy 127.0.0.1:") != std::string::npos);
+    CHECK(keys.error().what.find("can't reach the proxy 127.0.0.1:") != std::string::npos);
 }
 #endif

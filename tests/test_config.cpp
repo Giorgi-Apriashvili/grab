@@ -489,6 +489,9 @@ TEST_CASE("a server's search method as lists and comments name it") {
     // grab.conf's comment says the lookup as the caller resolved it; without one, the default
     // find setting's. No "via ssh + find" or "via rclone lsf" any more.
     CHECK(describe_remote(key) == "u@h:22, key file, lookup with find, else by listing folders");
+    auto six = key;
+    six.host = "2001:db8::1"; // brackets before its port
+    CHECK(describe_remote(six) == "u@[2001:db8::1]:22, key file, lookup with find, else by listing folders");
     CHECK(describe_remote(box) == "u1@u1.your-storagebox.de:23, password, lookup by listing folders");
     RemoteSettings grab;
     grab.find = FindMethod::ssh;
