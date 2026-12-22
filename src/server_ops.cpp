@@ -18,6 +18,7 @@
 #include "rclone_import.hpp"
 #include "saveto.hpp"
 #include "server_conf.hpp"
+#include "servers.hpp"
 #include "sftp.hpp"
 #include "ssh.hpp"
 #include "ssh_find.hpp"
@@ -32,11 +33,13 @@
 #include <chrono>
 #include <cstddef>
 #include <expected>
+#include <filesystem>
 #include <format>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stop_token>
 #include <system_error>
@@ -276,15 +279,17 @@ std::string forget_save_to(const Env& env, const std::string& name) {
 struct StoreForChange {
     passwords::Store store;
     std::string note;
+    std::optional<std::filesystem::path> set_aside; // where the old file went
 };
+
+std::string store_unreadable(const Env& env, std::string_view why) {
+    return std::format("grab's saved passwords ({}) can't be read: {}", util::path_to_utf8(env.passwords), why);
+}
 
 std::expected<StoreForChange, std::string> load_store(const Env& env, std::string_view except) {
     auto loaded = passwords::load_for_change(env.passwords);
-    if (!loaded) {
-        return util::failf("grab's saved passwords ({}) can't be read: {}", util::path_to_utf8(env.passwords),
-                           loaded.error());
-    }
-    StoreForChange out{.store = std::move(loaded->store), .note = {}};
+    if (!loaded) return util::fail(store_unreadable(env, loaded.error()));
+    StoreForChange out{.store = std::move(loaded->store), .note = {}, .set_aside = loaded->set_aside};
     if (!loaded->set_aside) return out;
     std::vector<std::string> typed;
     std::vector<std::string> stored_key;
@@ -308,6 +313,59 @@ std::expected<StoreForChange, std::string> load_store(const Env& env, std::strin
     }
     return out;
 }
+
+// load_store without the change, for a login test before the save (try_login), which writes nothing: a store that
+// can't be decrypted is empty here too, as the save would leave it.
+std::expected<StoreForChange, std::string> read_store(const Env& env) {
+    if (auto data = util::read_file_if_exists(env.passwords); !data) return util::fail(store_unreadable(env, data.error()));
+    return StoreForChange{.store = passwords::load(env.passwords).value_or(passwords::Store{}), .note = {}, .set_aside = {}};
+}
+
+// The files a save changed, as they were before it: put back, to the byte, when a later step fails
+// (ADD-SERVER.md 5.5). For the settings lock's whole hold, so that no other grab's change lies in between.
+class Undo {
+public:
+    // `file` as it is now, before the save writes it. Why it can't be read: the save then doesn't write it.
+    std::expected<void, std::string> keep(const std::filesystem::path& file) {
+        if (std::ranges::contains(files_, file, &Was::file)) return {};
+        auto bytes = util::read_file_if_exists(file);
+        if (!bytes) return util::fail(bytes.error());
+        files_.push_back({.file = file, .bytes = std::move(*bytes)});
+        return {};
+    }
+    // A file the save made beside them (a store set aside): it goes once the rest is back.
+    void made(std::filesystem::path file) { made_ = std::move(file); }
+    // `why`, once every file kept is as it was; and what couldn't be put back, if any.
+    [[nodiscard]] std::unexpected<std::string> fail(std::string why) const {
+        bool all = true;
+        for (const auto& [file, bytes] : std::views::reverse(files_)) {
+            const auto now = util::read_file_if_exists(file);
+            if (now && *now == bytes) continue; // the step that failed left it alone
+            std::expected<void, std::string> back;
+            if (bytes) {
+                back = util::write_file_atomic(file, *bytes);
+            } else if (std::error_code ec; !std::filesystem::remove(file, ec) && ec) {
+                back = util::fail(ec.message());
+            }
+            if (back) continue;
+            all = false;
+            why += std::format("; {} could not be put back: {}", util::path_to_utf8(file), back.error());
+        }
+        if (made_ && all) {
+            std::error_code ec;
+            std::filesystem::remove(*made_, ec); // a copy too many does no harm
+        }
+        return util::fail(std::move(why));
+    }
+
+private:
+    struct Was {
+        std::filesystem::path file;
+        std::optional<std::string> bytes; // nullopt: it wasn't there
+    };
+    std::vector<Was> files_;
+    std::optional<std::filesystem::path> made_;
+};
 
 // The grab.conf keys of `c` set in [name], each only when it differs; a key `c` leaves out is
 // blanked where the section has it. A key the section lacked goes after the one before it in
@@ -598,7 +656,8 @@ std::map<std::string, passwords::Secret> dependent_copies(const Env& env, const 
 
 // A Test, Trust or save of server `name` (JUMPHOSTS.md 3.3): a refused login of it as a jump host,
 // or of its jump host, that the jump-host registry keeps is tried again by the next request.
-void forget_refused_logins(const Env& env, std::string_view name) {
+// `jumps_too`: false for a save made because that jump host refused grab: nothing about it changed.
+void forget_refused_logins(const Env& env, std::string_view name, bool jumps_too = true) {
     const auto* s = find_server(env.cfg, name);
     if (s == nullptr) return;
     auto c = connection_in(env.grab_text, name);
@@ -607,7 +666,7 @@ void forget_refused_logins(const Env& env, std::string_view name) {
     const auto ctx = engine::make_context(env.cfg, *s, std::move(**c), env.grab_conf, doc ? &*doc : nullptr);
     if (const auto target = engine::ssh_target(ctx)) {
         jump::forget_failure(*target);
-        if (target->jump) jump::forget_failure(target->jump->target);
+        if (target->jump && jumps_too) jump::forget_failure(target->jump->target);
     }
 }
 
@@ -782,6 +841,7 @@ std::vector<ServerInfo> list_servers(const Env& env) {
             info.port = conn.port;
             info.auth = conn.auth;
             info.key_file = conn.key_file.value_or("");
+            info.agent_key = conn.agent_key;
             info.host_key_pinned = server_conf::pinned(known, conn.host, conn.port);
             info.host_key_changed = info.host_key_pinned && key_check::changed(conn.host, conn.port, known);
             info.default_connections = budget::default_budget(conn.host);
@@ -847,16 +907,42 @@ std::vector<std::string> servers_at(const Env& env, std::string_view host, int p
     return out;
 }
 
+namespace {
+
+// Below, beside what pins them.
+std::string with_pins(std::string_view known, std::string_view host, int port, const std::vector<std::string>& lines);
+std::expected<std::optional<std::vector<std::string>>, std::string> pins_for(std::string_view known, std::string_view host, int port,
+                                                                             const HostKeys& keys);
+
+} // namespace
+
+ComparedKeys compare_keys(std::string_view host, int port, std::string_view known, HostKeys shown,
+                          const std::optional<HostKeys>& kept) {
+    auto check = key_check::compare(host, port, known, shown.lines);
+    const bool pinned = check.is == key_check::Case::same;
+    if (!pinned && kept) {
+        // Not known_hosts' own: beside the ones answered for, if they still stand there.
+        if (const auto lines = pins_for(known, host, port, *kept); lines && *lines) {
+            check = key_check::compare(host, port, with_pins(known, host, port, **lines), shown.lines);
+            // Those again: they are what was answered for, and as it was answered. A key of another type shown
+            // beside them now was asked about by nobody, so it isn't among them.
+            if (check.is == key_check::Case::same) return {.keys = *kept, .check = std::move(check), .pinned = false};
+        }
+    }
+    shown.as = check.is;
+    return {.keys = std::move(shown), .check = std::move(check), .pinned = pinned};
+}
+
 std::expected<ReadKeys, ssh::Problem> read_host_keys(const Env& env, const std::string& host, int port,
-                                                     const ssh::Watch& watch, const ssh::Reach& reach) {
+                                                     const ssh::Watch& watch, const ssh::Reach& reach,
+                                                     const std::optional<HostKeys>& kept) {
     auto scanned = server_ops::scan_host_keys(host, port, watch, reach);
     if (!scanned) return std::unexpected(std::move(scanned.error()));
-    ReadKeys out{.keys = std::move(*scanned), .check = {}, .servers = servers_at(env, host, port)};
     // A known_hosts that can't be read pins nothing here, as for every login; the save then says why.
     const std::string known = util::read_file_if_exists(env.known_hosts).value_or(std::nullopt).value_or("");
-    out.check = key_check::compare(host, port, known, out.keys.lines);
-    out.keys.as = out.check.is;
-    if (out.check.is == key_check::Case::same) {
+    auto compared = compare_keys(host, port, known, std::move(*scanned), kept);
+    ReadKeys out{.keys = std::move(compared.keys), .check = std::move(compared.check), .servers = servers_at(env, host, port)};
+    if (compared.pinned) {
         key_settled(env, host, port);
     } else if (out.check.is == key_check::Case::changed) {
         std::vector<std::string> line{"host key changed", proxy::address(host, port)};
@@ -1164,30 +1250,47 @@ std::expected<void, std::string> check_key_lines(std::string_view host, int port
     return {};
 }
 
-// `keys`, read from host:port and answered as `keys.as` says, into grab's known_hosts: in place of the ones
-// pinned there, whole, in one write. Under the settings lock, so the pins are looked at once more: the ones
-// trusted already stay as they are, to the byte, unless a login wouldn't take them so written
-// (key_check::mended); and another key than one that is pinned is never taken by an answer that wasn't told so
-// (another grab may have trusted or forgotten one there since). Whether known_hosts was written.
-std::expected<bool, std::string> take_keys(const Env& env, std::string_view host, int port, const HostKeys& keys) {
+// known_hosts' text `known` with `lines` pinned for host:port, in place of all it held for it.
+std::string with_pins(std::string_view known, std::string_view host, int port, const std::vector<std::string>& lines) {
+    return servers::merge_known_hosts(servers::forget_host(known, host, port), lines);
+}
+
+// The lines a save or Trust pins for `keys`, read from host:port and answered as `keys.as` says, beside what
+// known_hosts holds now (`known`); nullopt: known_hosts stays as it is. The ones trusted already stay, to the
+// byte, unless a login wouldn't take them so written (key_check::mended). Another key than one that is pinned is
+// never taken by an answer that wasn't told so (another grab may have trusted or forgotten one there since): a
+// login test goes by the same rule for the keys it keeps in memory (try_login).
+std::expected<std::optional<std::vector<std::string>>, std::string> pins_for(std::string_view known, std::string_view host, int port,
+                                                                             const HostKeys& keys) {
     using key_check::Case;
     if (auto ok = check_key_lines(host, port, keys.lines); !ok) return util::fail(ok.error());
-    const auto existing = util::read_file_if_exists(env.known_hosts);
-    if (!existing) return util::fail(existing.error());
-    const std::string known = existing->value_or("");
     const auto check = key_check::compare(host, port, known, keys.lines);
     const Case now = check.is;
-    const auto pin = [&](const std::vector<std::string>& lines) {
-        return pin_host_keys(env.known_hosts, host, port, lines).transform([] { return true; });
-    };
     if (now == Case::same) {
-        const auto lines = key_check::mended(host, port, known, check);
-        return lines.empty() ? std::expected<bool, std::string>(false) : pin(lines);
+        auto lines = key_check::mended(host, port, known, check);
+        return lines.empty() ? std::nullopt : std::optional(std::move(lines));
     }
     if ((now == Case::changed && keys.as != Case::changed) || (now == Case::fresh && keys.as == Case::same)) {
         return util::failf("the host key trusted for {} was changed by another grab meanwhile: try again", proxy::address(host, port));
     }
-    return pin(keys.lines);
+    return keys.lines;
+}
+
+// pins_for beside `env`'s known_hosts as it is now.
+std::expected<std::optional<std::vector<std::string>>, std::string> pins_now(const Env& env, std::string_view host, int port,
+                                                                             const HostKeys& keys) {
+    const auto existing = util::read_file_if_exists(env.known_hosts);
+    if (!existing) return util::fail(existing.error());
+    return pins_for(existing->value_or(""), host, port, keys);
+}
+
+// Trust's: `keys` into known_hosts, whole, in one write, under the settings lock, so that the pins are looked at
+// once more (pins_for). Whether known_hosts was written.
+std::expected<bool, std::string> take_keys(const Env& env, std::string_view host, int port, const HostKeys& keys) {
+    const auto lines = pins_now(env, host, port, keys);
+    if (!lines) return util::fail(lines.error());
+    if (!*lines) return false;
+    return pin_host_keys(env.known_hosts, host, port, **lines).transform([] { return true; });
 }
 
 } // namespace
@@ -1195,14 +1298,24 @@ std::expected<bool, std::string> take_keys(const Env& env, std::string_view host
 std::expected<void, std::string> pin_host_keys(const std::filesystem::path& known_hosts, std::string_view host,
                                                int port, const std::vector<std::string>& lines) {
     if (auto ok = check_key_lines(host, port, lines); !ok) return ok;
-    return edit_known_hosts(known_hosts, [&](std::string_view text) {
-        return servers::merge_known_hosts(servers::forget_host(text, host, port), lines);
-    });
+    return edit_known_hosts(known_hosts, [&](std::string_view text) { return with_pins(text, host, port, lines); });
 }
 
 std::expected<void, std::string> forget_host_keys(const std::filesystem::path& known_hosts, std::string_view host,
                                                   int port) {
     return edit_known_hosts(known_hosts, [&](std::string_view text) { return servers::forget_host(text, host, port); });
+}
+
+bool must_read_keys(const Env& env, std::string_view host, int port, const std::optional<HostKeys>& kept) {
+    if (kept && check_key_lines(host, port, kept->lines)) return !pins_now(env, host, port, *kept);
+    // One that can't be read pins nothing, as for every login.
+    return !key_check::usable(host, port, util::read_file_if_exists(env.known_hosts).value_or(std::nullopt).value_or(""));
+}
+
+bool read_keys_after(const ssh::Problem& why) {
+    if (!why.jump.empty()) return false;
+    return why.kind == ssh::Kind::host_key_changed || why.kind == ssh::Kind::nothing_in_common ||
+           why.kind == ssh::Kind::host_key_untrusted;
 }
 
 std::optional<std::string> name_taken(const Env& env, const std::string& name) {
@@ -1388,11 +1501,38 @@ std::expected<std::string, std::string> set_connect_keys(std::string text, std::
 
 // ---- changes -------------------------------------------------------------------------------
 
-std::expected<std::string, std::string> add_server(const Env& loaded, const servers::NewServer& s,
-                                                   const std::optional<std::string>& secret, const HostKeys& keys) {
-    auto locked = lock_current(loaded);
-    if (!locked) return util::fail(locked.error());
-    const Env& env = locked->env;
+namespace {
+
+// A save worked out in memory, from grab.conf and grab's store as they are: what both hold after it. add_server
+// and update_server write it; a login test before the save connects as it says (unsaved). One function
+// builds the connection for both, so that what is tested is what is saved (ADD-SERVER.md 5.5).
+struct Planned {
+    server_conf::Connection connection; // the server's section
+    std::string text;                   // grab.conf
+    // grab's store; null when it can't be read at all and nothing of the save needs it.
+    std::shared_ptr<const passwords::Store> store;
+    bool store_changes = false;
+    std::string store_note; // load_store's
+    // An Edit's: the details before it (nullopt: none, or none grab could read), and whether the login moves to
+    // another user, host or port.
+    std::optional<server_conf::Connection> before;
+    bool moved = false;
+};
+// Where a plan has grab's store from: load_store for a save, read_store for a login test.
+using LoadStore = std::function<std::expected<StoreForChange, std::string>()>;
+
+// What a login test learned, into the section it is saved with: only what the section lacks, and only when the
+// login that answered is the one saved.
+void take_commands(server_conf::Connection& c, const Findings& found) {
+    if (found.login != passwords::Binding{.user = c.user, .host = c.host, .port = c.port}) return;
+    if (!c.shell_type) c.shell_type = found.commands.shell_type;
+    if (!c.md5sum_command) c.md5sum_command = found.commands.md5sum_command;
+    if (!c.sha1sum_command) c.sha1sum_command = found.commands.sha1sum_command;
+}
+
+// A new server's save.
+std::expected<Planned, std::string> plan_add(const Env& env, const servers::NewServer& s, const std::optional<std::string>& secret,
+                                             const Findings& found, const LoadStore& load) {
     // The name once more, now that no other change can come in between.
     if (auto why = name_taken(env, s.name)) return util::fail(*why);
     if (auto problem = check_server(s)) return util::failf("{}: {}", problem->field, problem->why);
@@ -1410,13 +1550,11 @@ std::expected<std::string, std::string> add_server(const Env& loaded, const serv
         c.jump = std::move(*jump);
     }
     if (auto bad = server_conf::check(s.name, c); !bad.empty()) return util::fail(bad.front());
+    take_commands(c, found);
 
-    // (Before the rest: chunk 5 turns this order around, ADD-SERVER.md 5.5.)
-    if (auto pinned = take_keys(env, s.host, s.port, keys); !pinned) return util::fail(pinned.error());
     // Its secret, in place of anything a server of that name left in the store.
-    auto loaded_store = load_store(env, s.name);
+    auto loaded_store = load();
     if (!loaded_store) return util::fail(loaded_store.error());
-    const std::string note = std::move(loaded_store->note);
     const passwords::Store before = std::move(loaded_store->store);
     passwords::Store store = before;
     store.erase(s.name);
@@ -1440,19 +1578,6 @@ std::expected<std::string, std::string> add_server(const Env& loaded, const serv
     for (const auto& [name, copy] : dependent_copies(env, &before, self, going_through(env, s.name))) {
         set_copy(store, name, copy);
     }
-    if (store != before) {
-        if (auto saved = passwords::save(env.passwords, store); !saved) return util::fail(saved.error());
-    }
-    // From here a failure puts the store back, so that the name can be added once more (G218).
-    auto undo = [&](std::string why) {
-        if (store != before) {
-            if (auto back = passwords::save(env.passwords, before); !back) {
-                why += std::format("; its saved password could not be removed again: {}", back.error());
-            }
-        }
-        if (!note.empty()) why += "; " + note;
-        return util::fail(std::move(why));
-    };
 
     const RcloneRemote remote = server_conf::to_remote(s.name, c, env.known_hosts);
     std::string text = servers::append_section(env.grab_text,
@@ -1465,13 +1590,93 @@ std::expected<std::string, std::string> add_server(const Env& loaded, const serv
     if (set && s.jump_only != true && (!env.cfg.default_remote || env.cfg.remotes.empty())) {
         set = servers::set_value(*set, "grab", "default_remote", s.name);
     }
-    if (!set) return undo(set.error());
-    if (auto written = write_grab_conf(env, *set); !written) return undo(written.error());
+    if (!set) return util::fail(set.error());
+    const bool changes = store != before;
+    return Planned{.connection = std::move(c),
+                   .text = std::move(*set),
+                   .store = std::make_shared<const passwords::Store>(std::move(store)),
+                   .store_changes = changes,
+                   .store_note = std::move(loaded_store->note),
+                   .before = {},
+                   .moved = false};
+}
+
+// plan_edit's and plan_add's work for a save under the settings lock: grab's store is kept as it was before one
+// that can't be decrypted is set aside.
+LoadStore store_to_change(const Env& env, const std::string& name, Undo& undo) {
+    return [&env, &name, &undo]() -> std::expected<StoreForChange, std::string> {
+        if (auto kept = undo.keep(env.passwords); !kept) return util::fail(store_unreadable(env, kept.error()));
+        auto loaded = load_store(env, name);
+        if (loaded && loaded->set_aside) undo.made(*loaded->set_aside);
+        return loaded;
+    };
+}
+
+// Writes a save, in the order that never leaves a server grab trusts but doesn't have (ADD-SERVER.md 5.5): grab's
+// store, grab.conf, the find answer of the login test, then the pins for host:port (`pins`: none to write), last.
+// `undo` keeps each file before it changes; a step that fails is the error, and nothing of the save is left.
+std::expected<void, std::string> write_save(const Env& env, const Planned& plan, const Findings& found,
+                                            const std::optional<std::vector<std::string>>& pins, Undo& undo) {
+    const auto step = [&undo](const std::filesystem::path& file,
+                              const std::function<std::expected<void, std::string>()>& write) -> std::expected<void, std::string> {
+        auto done = undo.keep(file);
+        if (done) done = write();
+        if (!done) return undo.fail(std::move(done.error()));
+        return {};
+    };
+    const auto& c = plan.connection;
+    if (plan.store_changes) {
+        if (auto done = step(env.passwords, [&] { return passwords::save(env.passwords, *plan.store); }); !done) return done;
+    }
+    if (auto done = step(env.grab_conf, [&] { return write_grab_conf(env, plan.text); }); !done) return done;
+    if (const passwords::Binding login{.user = c.user, .host = c.host, .port = c.port}; found.find && found.login == login) {
+        const auto limits = learned_limits_path(env.grab_conf);
+        const auto write = [&] {
+            // gui.json's old limits, kept if this answer makes limits.json (review G195).
+            auto gui = read_gui_state(limits.parent_path() / "gui.json");
+            auto old_limits = gui && *gui ? std::move((*gui)->server_limits) : std::map<std::string, int>{};
+            ssh::Target at;
+            at.user = c.user;
+            at.host = c.host;
+            at.port = c.port;
+            std::expected<void, std::string> saved;
+            engine::find_memory(limits, at, [&](const std::expected<void, std::string>& r) { saved = r; }, std::move(old_limits))
+                .save(found.find);
+            return saved;
+        };
+        if (auto done = step(limits, write); !done) return done;
+    }
+    if (pins) {
+        if (auto done = step(env.known_hosts, [&] { return pin_host_keys(env.known_hosts, c.host, c.port, *pins); }); !done) return done;
+    }
+    return {};
+}
+
+// The lines to pin for `keys` with a save (pins_now); none given: none.
+std::expected<std::optional<std::vector<std::string>>, std::string> pins_to_save(const Env& env, const servers::NewServer& s,
+                                                                                 const std::optional<HostKeys>& keys) {
+    if (!keys) return std::nullopt;
+    return pins_now(env, s.host, s.port, *keys);
+}
+
+// add_server; `jumps_too`: forget_refused_logins'.
+std::expected<std::string, std::string> save_new(const Env& loaded, const servers::NewServer& s, const std::optional<std::string>& secret,
+                                                 const std::optional<HostKeys>& keys, const Findings& found, bool jumps_too) {
+    auto locked = lock_current(loaded);
+    if (!locked) return util::fail(locked.error());
+    const Env& env = locked->env;
+    Undo undo;
+    const auto plan = plan_add(env, s, secret, found, store_to_change(env, s.name, undo));
+    if (!plan) return undo.fail(plan.error());
+    const auto pins = pins_to_save(env, s, keys);
+    if (!pins) return undo.fail(pins.error());
+    if (auto written = write_save(env, *plan, found, *pins, undo); !written) return util::fail(written.error());
+    const auto& c = plan->connection;
     log::write("server", {"added", local::shown(s.name), std::format("{}@{}", local::shown(c.user), proxy::address(c.host, c.port)), login_logged(c.auth)});
     // A new server starts with no pins, save-to rules or Save-to folder, whatever was left under
     // its name.
     std::vector<std::string> notes;
-    if (!note.empty()) notes.push_back(note);
+    if (!plan->store_note.empty()) notes.push_back(plan->store_note);
     if (auto why = forget_pins(env, s.name, true); !why.empty()) notes.push_back(std::move(why));
     if (auto why = change_saveto(env, true, [&](saveto::Rules& r) { return saveto::forget_server(r, s.name); }); !why.empty()) {
         notes.push_back(std::move(why));
@@ -1479,10 +1684,18 @@ std::expected<std::string, std::string> add_server(const Env& loaded, const serv
     if (auto why = forget_save_to(env, s.name); !why.empty()) notes.push_back(std::move(why));
     // A refused login kept for it as a jump host, or for its jump host, goes with the save.
     if (Env after = env; read_grab_conf(after)) {
-        forget_refused_logins(after, s.name);
-        key_settled(after, s.host, s.port);
+        forget_refused_logins(after, s.name, jumps_too);
+        if (keys) key_settled(after, s.host, s.port);
     }
     return util::join(notes, "; ");
+}
+
+} // namespace
+
+std::expected<std::string, std::string> add_server(const Env& env, const servers::NewServer& s,
+                                                   const std::optional<std::string>& secret, const std::optional<HostKeys>& keys,
+                                                   const Findings& found) {
+    return save_new(env, s, secret, keys, found, true);
 }
 
 servers::NewServer edit_defaults(const ServerInfo& current) {
@@ -1610,12 +1823,34 @@ bool edit_needs_password(const ServerInfo& current, const servers::NewServer& wa
            current.host != wanted.host || current.port != wanted.port || current.user != wanted.user;
 }
 
-std::expected<std::string, std::string> update_server(const Env& loaded, const servers::NewServer& wanted,
-                                                      const std::optional<std::string>& secret,
-                                                      const std::optional<HostKeys>& keys) {
-    auto locked = lock_current(loaded);
-    if (!locked) return util::fail(locked.error());
-    const Env& env = locked->env;
+bool edit_needs_login(const ServerInfo& current, const servers::NewServer& wanted, const std::optional<std::string>& secret) {
+    using servers::Auth;
+    const auto typed = [](const std::optional<std::string>& s) { return s && !s->empty(); };
+    if (!current.error.empty() || current.host != wanted.host || current.port != wanted.port || current.user != wanted.user ||
+        current.auth != wanted.auth) {
+        return true;
+    }
+    if ((wanted.auth == Auth::password || wanted.auth == Auth::key) && typed(secret)) return true;
+    if (wanted.auth == Auth::key && current.key_file != wanted.key_file) return true;
+    // Beside the agent, what isn't given stays (update_server).
+    if (wanted.auth == Auth::agent && ((!wanted.key_file.empty() && current.key_file != wanted.key_file) ||
+                                       (wanted.agent_key && current.agent_key != *wanted.agent_key))) {
+        return true;
+    }
+    // One grab doesn't connect to: its route may be why (a kept proxy grab won't use, a copy of a jump host with no
+    // jump line), and then the lists show it as none. Any route or bind given is a change.
+    if (!current.unusable.empty() && (wanted.proxy || wanted.jump || wanted.connect)) return true;
+    if (wanted.proxy && (!same_proxy(current.proxy, *wanted.proxy) || !wanted.proxy->password.empty())) return true;
+    // (In the jump host's own spelling once saved: the same server.)
+    if (wanted.jump && !server_conf::same_ignoring_case(current.jump, *wanted.jump)) return true;
+    return wanted.connect && current.bind != wanted.connect->bind;
+}
+
+namespace {
+
+// An Edit's save.
+std::expected<Planned, std::string> plan_edit(const Env& env, const servers::NewServer& wanted, const std::optional<std::string>& secret,
+                                              const Findings& found, const LoadStore& load) {
     const auto* settings = find_server(env.cfg, wanted.name);
     if (settings == nullptr) return util::failf("no server called {} in grab.conf", wanted.name);
     // Details that can't be read are replaced, as if there were none; those only the `jump` line
@@ -1691,10 +1926,7 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
         next.jump = it->name; // a line kept as written by hand: saved in the jump host's own spelling
     }
     if (auto bad = server_conf::check(wanted.name, next); !bad.empty()) return util::fail(bad.front());
-
-    if (keys) {
-        if (auto pinned = take_keys(env, wanted.host, wanted.port, *keys); !pinned) return util::fail(pinned.error());
-    }
+    take_commands(next, found);
 
     // The store, only when the login method, the secret or the login changes (G85), or when it
     // can't be read: grab then connects to no server, and saving one with Edit, changed or not, is
@@ -1729,7 +1961,7 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
     const bool unreadable = !readable.has_value();
     std::optional<StoreForChange> loaded_store;
     if (needs_store || unreadable) {
-        auto got = load_store(env, wanted.name);
+        auto got = load();
         if (!got && needs_store) return util::fail(got.error());
         if (got) loaded_store = std::move(*got);
     }
@@ -1764,19 +1996,7 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
         if (proxy_next) set_entries(store, wanted.name, entries);
         set_copy(store, wanted.name, own_copy);
         for (const auto& [name, copy] : copies) set_copy(store, name, copy);
-        if (store != *before) {
-            if (auto saved = passwords::save(env.passwords, store); !saved) return util::fail(saved.error());
-        }
     }
-    auto undo = [&](std::string why) {
-        if (before && store != *before) {
-            if (auto back = passwords::save(env.passwords, *before); !back) {
-                why += std::format("; the saved passwords could not be put back: {}", back.error());
-            }
-        }
-        if (!store_note.empty()) why += "; " + store_note;
-        return util::fail(std::move(why));
-    };
 
     auto text = set_connection(env.grab_text, wanted.name, next);
     if (text) text = servers::set_value(*text, wanted.name, "search_roots", search_roots_value(wanted.search_roots));
@@ -1795,22 +2015,47 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
         }
     }
     if (text && wanted.connect) text = set_connect_keys(*text, wanted.name, *wanted.connect, settings);
-    if (!text) return undo(text.error());
-    const RcloneRemote remote = server_conf::to_remote(settings->rclone_remote, next, env.known_hosts);
-    // The lookup as the next run resolves it, the guard's included (the store as just saved).
-    const auto resolved = resolve(*settings, next, remote, passwords::load(env.passwords));
-    const std::string described = servers::replace_lead_in(
-        *text, wanted.name, lead_in(wanted.name, describe_remote(remote, resolved.search, login_said(next))));
-    if (auto written = write_grab_conf(env, described); !written) return undo(written.error());
+    if (!text) return util::fail(text.error());
+    const bool changes = before && store != *before;
+    const std::expected<passwords::Store, std::string> after = before ? std::move(store) : readable;
+    Planned out{.connection = std::move(next),
+                .text = {},
+                .store = after ? std::make_shared<const passwords::Store>(*after) : nullptr,
+                .store_changes = changes,
+                .store_note = std::move(store_note),
+                .before = current,
+                .moved = moved};
+    const RcloneRemote remote = server_conf::to_remote(settings->rclone_remote, out.connection, env.known_hosts);
+    // The lookup as the next run resolves it, the guard's included (the store as this save leaves it).
+    const auto resolved = resolve(*settings, out.connection, remote, after);
+    out.text = servers::replace_lead_in(
+        *text, wanted.name, lead_in(wanted.name, describe_remote(remote, resolved.search, login_said(out.connection))));
+    return out;
+}
+
+// update_server; `jumps_too`: forget_refused_logins'.
+std::expected<std::string, std::string> save_edit(const Env& loaded, const servers::NewServer& wanted, const std::optional<std::string>& secret,
+                                                  const std::optional<HostKeys>& keys, const Findings& found, bool jumps_too) {
+    auto locked = lock_current(loaded);
+    if (!locked) return util::fail(locked.error());
+    const Env& env = locked->env;
+    Undo undo;
+    const auto plan = plan_edit(env, wanted, secret, found, store_to_change(env, wanted.name, undo));
+    if (!plan) return undo.fail(plan.error());
+    const auto pins = pins_to_save(env, wanted, keys);
+    if (!pins) return undo.fail(pins.error());
+    if (auto written = write_save(env, *plan, found, *pins, undo); !written) return util::fail(written.error());
+    const auto& next = plan->connection;
+    const auto& current = plan->before;
     log::write("server", {"edited", local::shown(wanted.name), std::format("{}@{}", local::shown(next.user), proxy::address(next.host, next.port)),
                           login_logged(next.auth)});
 
     std::vector<std::string> notes;
-    if (!store_note.empty()) notes.push_back(std::move(store_note));
-    if (current && moved) {
+    if (!plan->store_note.empty()) notes.push_back(plan->store_note);
+    if (current && plan->moved) {
         if (current->host != next.host || current->port != next.port) {
             Env after = env;
-            after.grab_text = described;
+            after.grab_text = plan->text;
             if (auto why = forget_unused_keys(after, current->host, current->port, wanted.name); !why.empty()) {
                 notes.push_back(std::move(why));
             }
@@ -1824,10 +2069,18 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
     }
     // A refused login kept for it as a jump host, or for its jump host, goes with the save.
     if (Env after = env; read_grab_conf(after)) {
-        forget_refused_logins(after, wanted.name);
+        forget_refused_logins(after, wanted.name, jumps_too);
         if (keys) key_settled(after, wanted.host, wanted.port);
     }
     return util::join(notes, "; ");
+}
+
+} // namespace
+
+std::expected<std::string, std::string> update_server(const Env& env, const servers::NewServer& wanted,
+                                                      const std::optional<std::string>& secret,
+                                                      const std::optional<HostKeys>& keys, const Findings& found) {
+    return save_edit(env, wanted, secret, keys, found, true);
 }
 
 std::expected<bool, std::string> trust_server(const Env& loaded, std::string_view name, const HostKeys& keys) {
@@ -2172,63 +2425,93 @@ void save_commands(const Env& env, std::string_view name, const server_conf::Con
     }
 }
 
-// The test: a login through grab's own client (the target downloads use) and its home folder
-// listed, then the server's shell and sum commands (saved in grab.conf), then the find check on
-// that connection, which says how searches go; its answer replaces the one saved in `limits_file`
-// (engine::find_memory), so a server changed since is searched the new way by the next command
-// (the window drops its pool's answer, App::test_server). The hash check last, which says whether
-// downloads can be verified there (phase 5). Nothing is set when stopped. With `on`, all of it on the
-// window's seat of the server's own pool (TestSeat), its checks asked again there.
-void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path& limits_file, const std::stop_token& stop,
-               const TestOn& on, TestResult& result) {
+// Whether anything keeps grab from trying `ctx`'s server at all, said in `result`: nothing is dialled then.
+// `trust`: what to say when no key is trusted for its address ("" when one is).
+bool stopped_first(const engine::Context& ctx, const std::string& trust, TestResult& result) {
+    // A server grab doesn't connect to says why (phase 9 steps 6 and 7), and so does a `jump` line grab
+    // can't follow (JUMPHOSTS.md 3.9).
+    if (const auto blocked = engine::grab_blockers(ctx); !blocked.empty()) {
+        result.unusable = guard::text(ctx.settings.name, blocked);
+        return true;
+    }
+    if (!ctx.jump_refused.empty()) {
+        result.unusable = ctx.jump_refused;
+        return true;
+    }
+    if (auto reach = engine::connect_settings(ctx.settings, {}, ctx.config.defaults); !reach) {
+        result.unusable = reach.error();
+        return true;
+    }
+    // A server grab has no key for is refused before anything dials (Main's fail2ban counts each
+    // handshake cut short); so is one behind a jump host that has none (trusted first, 3.4), its
+    // route said with the refusal (the window's "through Main").
+    if (ctx.jump) {
+        result.jump = local::shown(ctx.jump->settings.name);
+        if (auto pinned = engine::check_jump_pinned(*ctx.jump, ctx.settings.name); !pinned) {
+            result.grab_ok = false;
+            result.grab_error = pinned.error();
+            return true;
+        }
+    }
+    if (trust.empty()) return false;
+    result.grab_ok = false;
+    result.grab_error = trust;
+    return true;
+}
+
+// The route a test takes to `target`, said with its result (the window's "through the ... proxy", "through
+// Main"); and a login refused before of a jump host, or of a server through one, is tried again by it (3.3).
+void begin_test(const ssh::Target& target, TestResult& result) {
+    result.proxy = target.proxy;
+    std::ranges::fill(result.proxy.password, '\0');
+    result.proxy.password.clear();
+    if (target.jump) result.jump = target.jump->name;
+    jump::forget_failure(target);
+    if (target.jump) jump::forget_failure(target.jump->target);
+}
+
+// A pool for one test alone: one connection, closed with it.
+ssh::Pool::Options one_connection() {
+    ssh::Pool::Options options;
+    options.limit = 1;
+    options.idle_timer = false;
+    return options;
+}
+
+// What a test hands on as it goes, for whoever runs it to keep or hold: a saved server's Test writes both at
+// once, a login test before a save holds them for the save (Findings).
+struct Learn {
+    std::function<void(const ssh::ServerCommands&)> commands; // its shell and sum commands, when any is new
+    std::function<void(const std::optional<ssh::FindCheck>&)> find; // engine::find_memory's save
+    bool one_login = false; // a check the server refuses beside SFTP isn't asked again on a new login
+};
+
+// The test on `pool`: a new login and its home folder listed, then the server's shell and sum commands,
+// then the find check on that connection, which says how searches go. The hash check last, which says
+// whether downloads can be verified there (phase 5). Nothing is set when stopped. What failed, as the
+// connection said it, when it was the connection: with its stage and kind.
+std::optional<ssh::Error> run_test(engine::Context& ctx, ssh::Pool& pool, const std::stop_token& stop, const Learn& learn,
+                                   TestResult& result) {
     auto failed = [&](std::string why) {
         result.grab_ok = false;
         result.grab_error = std::move(why);
+        return std::nullopt;
     };
     // A failure with its hint and the library's own text.
-    auto failed_by = [&](ssh::Problem p) {
+    auto failed_by = [&](ssh::Error e) {
+        ssh::Problem p = ssh::problem_of(e);
         result.grab_kind = p.kind;
         result.grab_hint = std::move(p.hint);
         result.grab_detail = std::move(p.detail);
         failed(std::move(p.what));
+        return std::optional(std::move(e));
     };
-    auto target = engine::ssh_target(ctx);
-    if (!target) return failed(target.error());
-    // The route the test takes, said with its result (the window's "through the ... proxy", "through
-    // Main").
-    result.proxy = target->proxy;
-    std::ranges::fill(result.proxy.password, '\0');
-    result.proxy.password.clear();
-    if (target->jump) result.jump = target->jump->name;
-    // A Test of a jump host, or of a server through one, tries a refused login of it again (3.3).
-    jump::forget_failure(*target);
-    if (target->jump) jump::forget_failure(target->jump->target);
-    TestSeat seated;
-    if (on) {
-        auto got = on(stop);
-        if (!got) return failed(got.error());
-        seated = std::move(*got);
-        if (!seated.pool) return; // stopped while waiting for its seat
-        // Asked again, as with a pool of its own: not the answers the server's pool kept.
-        seated.pool->forget_find_check();
-        seated.pool->set_hash_check(std::nullopt);
-    } else {
-        ssh::Pool::Options options;
-        options.limit = 1;
-        options.idle_timer = false;
-        seated.pool = std::make_shared<ssh::Pool>(
-            [target = *target, name = ctx.settings.name](const std::stop_token& cancel) {
-                return ssh::open_session(target, name, ssh::Watch{.stop = cancel, .trying = {}});
-            },
-            options);
-    }
-    ssh::Pool& pool = *seated.pool;
     try {
         // A new login, never one the window's pool kept: the Test proves the login works now (at
         // the limit, the oldest idle connection is closed to make room), also past a refusal the
         // pool remembers (ADD-SERVER.md 5.9), which ends once it works. Cancel cuts it short (5.3).
         auto lease = pool.acquire_new(stop, ssh::interactive_retry, true);
-        if (!lease) return;
+        if (!lease) return std::nullopt;
         // What it agreed to (decision 3), for the window's line.
         if (const auto* c = (*lease)->connection()) {
             result.agreed = c->agreed();
@@ -2239,7 +2522,7 @@ void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path
         if (ctx.settings.jump_only) {
             result.login_only = true;
             result.grab_ok = true;
-            return;
+            return std::nullopt;
         }
         // Its login folder listed (phase 7 step 8). One that can't be isn't needed where Search in names other
         // folders, as its hint says to do: the first of those that lists stands for it.
@@ -2248,23 +2531,24 @@ void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path
             const auto& roots = ctx.settings.search_roots;
             const auto other = std::ranges::find_if(
                 roots, [&](const std::string& r) { return !r.empty() && sftp::list(client, rclone_enc::raw_path(r)).has_value(); });
-            if (other == roots.end()) return failed_by(ssh::home_problem(sftp::describe(home.error())));
+            if (other == roots.end()) return failed_by({budget::Failure::fatal, ssh::home_problem(sftp::describe(home.error()))});
             result.listed = *other;
         }
     } catch (const ssh::Error& e) {
-        return failed_by(ssh::problem_of(e));
+        return failed_by(e);
     } catch (const sftp::Broken& e) {
-        if (auto why = pool.trouble(e.what())) return failed_by(std::move(*why)); // the server has no SFTP for the account
-        return failed(e.what());
+        // The server has no SFTP for the account.
+        if (auto why = pool.trouble(e.what())) return failed_by({budget::Failure::fatal, std::move(*why)});
+        return failed_by({budget::Failure::other, ssh::Problem{.stage = ssh::Stage::after_login, .what = e.what()}});
     }
     // Once per server (and again after its login moves): verification needn't ask on every run.
     const ssh::ServerCommands known{.shell_type = ctx.connection.shell_type,
                                     .md5sum_command = ctx.connection.md5sum_command,
                                     .sha1sum_command = ctx.connection.sha1sum_command};
     const auto learned = ssh::learn_commands(pool, known, stop, ssh::interactive_retry);
-    if (stop.stop_requested()) return;
+    if (stop.stop_requested()) return std::nullopt;
     if (learned != known) {
-        save_commands(env, ctx.settings.name, ctx.connection, learned);
+        learn.commands(learned);
         ctx.connection.shell_type = learned.shell_type;
         ctx.connection.md5sum_command = learned.md5sum_command;
         ctx.connection.sha1sum_command = learned.sha1sum_command;
@@ -2272,14 +2556,10 @@ void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path
         ctx.remote.md5sum_command = learned.md5sum_command;
     }
     {
-        // Asked whatever was saved; a save that fails is only asked again by the next search.
-        // gui.json's old limits, kept if this answer makes limits.json (review G195).
-        auto gui = read_gui_state(limits_file.parent_path() / "gui.json");
-        auto old_limits = gui && *gui ? std::move((*gui)->server_limits) : std::map<std::string, int>{};
-        auto memory = engine::find_memory(limits_file, *target, {}, std::move(old_limits));
-        memory.load = {};
-        auto way = ssh::choose_lookup(pool, ctx.grab_method, ctx.settings.name, stop, ssh::interactive_retry, memory);
-        if (stop.stop_requested()) return;
+        // Asked whatever was saved.
+        auto way = ssh::choose_lookup(pool, ctx.grab_method, ctx.settings.name, stop, ssh::interactive_retry,
+                                      ssh::FindMemory{.load = {}, .save = learn.find});
+        if (stop.stop_requested()) return std::nullopt;
         if (!way) return failed(way.error());
         result.grab_search = engine::lookup_text(ctx, *way);
     }
@@ -2287,13 +2567,68 @@ void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path
     if (auto blocked = ssh::hash_blocked(ctx.remote)) {
         result.checksums = "verify can't run: " + blocked->why;
     } else {
-        const auto check = ssh::hash_check(pool, stop, ssh::interactive_retry);
-        if (!check) return; // stopped
+        const auto check = ssh::hash_check(pool, stop, ssh::interactive_retry, !learn.one_login);
+        if (!check) return std::nullopt; // stopped
         // The login worked a moment ago: one failing now is the test's failure, not the check's.
         if (!check->works && check->failure == ssh::HashFailure::login) return failed(check->answer);
         result.checksums = check->works ? "checksums: md5sum" : "verify can't run: " + ssh::hash_check_failed(*check).why;
     }
     result.grab_ok = true;
+    return std::nullopt;
+}
+
+// A saved server's Test: run_test on the target downloads use. The server's commands go into grab.conf as they are
+// learned, and its answer to the find check replaces the one saved in `limits_file` (engine::find_memory), so a
+// server changed since is searched the new way by the next command (the window drops its pool's answer,
+// App::test_server). With `on`, all of it on the window's seat of the server's own pool (TestSeat), its checks asked
+// again there.
+void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path& limits_file, const std::stop_token& stop,
+               const TestOn& on, TestResult& result) {
+    auto failed = [&](std::string why) {
+        result.grab_ok = false;
+        result.grab_error = std::move(why);
+    };
+    auto target = engine::ssh_target(ctx);
+    if (!target) return failed(target.error());
+    begin_test(*target, result);
+    TestSeat seated;
+    if (on) {
+        auto got = on(stop);
+        if (!got) return failed(got.error());
+        seated = std::move(*got);
+        if (!seated.pool) return; // stopped while waiting for its seat
+        // Asked again, as with a pool of its own: not the answers the server's pool kept.
+        seated.pool->forget_find_check();
+        seated.pool->set_hash_check(std::nullopt);
+    } else {
+        seated.pool = std::make_shared<ssh::Pool>(
+            [target = *target, name = ctx.settings.name](const std::stop_token& cancel) {
+                return ssh::open_session(target, name, ssh::Watch{.stop = cancel, .trying = {}});
+            },
+            one_connection());
+    }
+    const Learn learn{
+        .commands = [&](const ssh::ServerCommands& learned) { save_commands(env, ctx.settings.name, ctx.connection, learned); },
+        .find =
+            [&](const std::optional<ssh::FindCheck>& check) {
+                // A save that fails is only asked again by the next search. gui.json's old limits, kept if this
+                // answer makes limits.json (review G195).
+                auto gui = read_gui_state(limits_file.parent_path() / "gui.json");
+                auto old_limits = gui && *gui ? std::move((*gui)->server_limits) : std::map<std::string, int>{};
+                engine::find_memory(limits_file, *target, {}, std::move(old_limits)).save(check);
+            },
+        .one_login = false,
+    };
+    (void)run_test(ctx, *seated.pool, stop, learn, result); // its words are in `result`
+}
+
+// A test's line in grab.log, beside its login's (open_session's): `what` "tested" or "tried".
+void log_test(std::string_view what, std::string_view name, const TestResult& result) {
+    std::vector<std::string> line{std::string(what), local::shown(name), result.ok() ? "ok" : "failed",
+                                  result.ok() ? result.grab_search + (result.checksums.empty() ? "" : ", " + result.checksums)
+                                              : result.unusable.empty() ? result.grab_error : result.unusable};
+    if (result.grab_kind == ssh::Kind::home_unreadable) line.push_back("hint: " + result.grab_hint);
+    log::write("server", line);
 }
 
 } // namespace
@@ -2318,45 +2653,225 @@ std::expected<TestResult, std::string> test_connection(const Env& env, std::stri
     const auto doc = ini::parse(env.grab_text);
     engine::Context ctx = engine::make_context(env.cfg, *s, std::move(**c), env.grab_conf, doc ? &*doc : nullptr);
     TestResult result;
-    // A server grab doesn't connect to says why, and nothing is tried (phase 9 steps 6 and 7), nor
-    // for a `jump` line grab can't follow (JUMPHOSTS.md 3.9).
-    if (const auto blocked = engine::grab_blockers(ctx); !blocked.empty()) {
-        result.unusable = guard::text(name, blocked);
-        return result;
-    }
-    if (!ctx.jump_refused.empty()) {
-        result.unusable = ctx.jump_refused;
-        return result;
-    }
-    if (auto reach = engine::connect_settings(ctx.settings, {}, ctx.config.defaults); !reach) {
-        result.unusable = reach.error();
-        return result;
-    }
-    // A server grab has no key for is refused before anything dials (Main's fail2ban counts each
-    // handshake cut short); so is one behind a jump host that has none (trusted first, 3.4), its
-    // route said with the refusal (the window's "through Main").
-    if (ctx.jump) {
-        result.jump = local::shown(ctx.jump->settings.name);
-        if (auto pinned = engine::check_jump_pinned(*ctx.jump, name); !pinned) {
-            result.grab_ok = false;
-            result.grab_error = pinned.error();
-            return result;
-        }
-    }
-    if (auto pinned = engine::check_pinned(ctx); !pinned) {
-        result.grab_ok = false;
-        result.grab_error = pinned.error();
-        return result;
-    }
+    const auto pinned = engine::check_pinned(ctx);
+    if (stopped_first(ctx, pinned ? std::string() : pinned.error(), result)) return result;
     test_grab(env, ctx, learned_limits_path(env.grab_conf), stop, on, result);
     if (stop.stop_requested()) return util::fail("cancelled");
-    // The test's own line beside its login's (the pool's open_session wrote that one).
-    std::vector<std::string> line{"tested", local::shown(name), result.ok() ? "ok" : "failed",
-                                  result.ok() ? result.grab_search + (result.checksums.empty() ? "" : ", " + result.checksums)
-                                              : result.grab_error};
-    if (result.grab_kind == ssh::Kind::home_unreadable) line.push_back("hint: " + result.grab_hint);
-    log::write("server", line);
+    log_test("tested", name, result);
     return result;
+}
+
+// ---- a login before the save -----------------------------------------------------------------
+
+namespace {
+
+// The server as a save would leave it, for a login: its Context from the planned grab.conf and store, and, when
+// `keys` change them, known_hosts' text with them (Context::known_hosts; unset: the file as it is).
+std::expected<engine::Context, std::string> unsaved(const Env& loaded, Save save, const servers::NewServer& wanted,
+                                                    const std::optional<std::string>& secret, const std::optional<HostKeys>& keys) {
+    // From grab.conf as it is now, as the save would; without the settings lock, as nothing is written.
+    Env env = loaded;
+    if (auto read = read_grab_conf(env); !read) return util::fail(read.error());
+    const LoadStore load = [&env] { return read_store(env); };
+    auto plan = save == Save::add ? plan_add(env, wanted, secret, {}, load) : plan_edit(env, wanted, secret, {}, load);
+    if (!plan) return util::fail(plan.error());
+    std::optional<std::string> known_hosts;
+    if (keys) {
+        const auto existing = util::read_file_if_exists(env.known_hosts);
+        if (!existing) return util::fail(existing.error());
+        const std::string known = existing->value_or("");
+        const auto lines = pins_for(known, wanted.host, wanted.port, *keys);
+        if (!lines) return util::fail(lines.error());
+        if (*lines) known_hosts = with_pins(known, wanted.host, wanted.port, **lines);
+    }
+    // As the next run reads it (engine::load_context).
+    const auto doc = ini::parse(plan->text);
+    if (!doc) return util::fail(doc.error());
+    auto cfg = parse_grab_config(*doc);
+    if (!cfg) return util::fail(cfg.error());
+    const auto* settings = find_server(*cfg, wanted.name);
+    auto c = connection_in(plan->text, wanted.name);
+    if (!c) return util::fail(c.error());
+    if (settings == nullptr || !*c) return util::failf("no server called {} in grab.conf", wanted.name);
+    const RemoteSettings its = *settings;
+    auto ctx = engine::make_context(std::move(*cfg), its, std::move(**c), env.grab_conf, &*doc, std::move(plan->store));
+    ctx.known_hosts = std::move(known_hosts);
+    return ctx;
+}
+
+// Why engine::ssh_target has nothing to connect `ctx` with (`why`, its words): what the form can put right, in a
+// form's words, where grab's store lacks the secret the save would keep.
+ssh::Problem nothing_to_try(const engine::Context& ctx, std::string why) {
+    ssh::Problem p{.stage = ssh::Stage::this_pc, .kind = ssh::Kind::other, .what = std::move(why)};
+    const auto& c = ctx.connection;
+    if (!ctx.store) return p; // it can't be read: its own words
+    const passwords::Binding login{.user = c.user, .host = c.host, .port = c.port};
+    const auto has = [&](std::string_view key) { return passwords::value_for(*ctx.store, ctx.settings.name, key, login).has_value(); };
+    if (c.auth == servers::Auth::password && !has(passwords::password)) {
+        p.kind = ssh::Kind::no_secret;
+        p.what = "enter the password: none is saved for this user, host and port";
+        p.field = "secret";
+    } else if (c.auth == servers::Auth::stored_key) {
+        const bool there = has(passwords::key_pem); // but not one grab reads
+        p.kind = there ? ssh::Kind::key_unusable : ssh::Kind::no_secret;
+        p.what = there ? "the key kept in grab's store can't be read: choose another way to log in"
+                       : "grab's store doesn't hold this server's key any more: choose another way to log in";
+        p.field = "auth";
+    } else if (ctx.jump && !engine::ssh_target(*ctx.jump)) {
+        p.kind = ssh::Kind::no_secret; // the jump host's: put right on its own card first
+        p.field = "jump";
+        p.jump = local::shown(ctx.jump->settings.name);
+    }
+    return p;
+}
+
+} // namespace
+
+std::expected<ssh::Target, std::string> target_after(const Env& env, Save save, const servers::NewServer& wanted,
+                                                     const std::optional<std::string>& secret, const std::optional<HostKeys>& keys) {
+    const auto ctx = unsaved(env, save, wanted, secret, keys);
+    if (!ctx) return util::fail(ctx.error());
+    return engine::ssh_target(*ctx);
+}
+
+Anyway may_save_anyway(const ssh::Problem& why, bool trusted) {
+    using ssh::Kind;
+    const auto with_key = [&](Anyway otherwise) { return trusted ? Anyway::yes : otherwise; };
+    switch (why.kind) {
+    // It may be off, or away right now: what Save anyway is for (decision 1).
+    case Kind::no_such_name:
+    case Kind::lookup_failed:
+    case Kind::connection_refused:
+    case Kind::no_answer:
+    case Kind::no_route:
+    case Kind::closed_early:
+    case Kind::silent:
+    case Kind::turned_away:
+    case Kind::not_reached_onward: return with_key(Anyway::without_key);
+    // Something else is there, or its key has to be answered for first.
+    case Kind::not_ssh:
+    case Kind::nothing_in_common:
+    case Kind::host_key_untrusted:
+    case Kind::host_key_changed:
+    case Kind::host_key_unsupported:
+    // What was typed can't log in, whatever the server says: the form's to put right.
+    case Kind::no_secret:
+    case Kind::key_unreadable:
+    case Kind::key_public:
+    case Kind::key_on_device:
+    case Kind::key_unusable:
+    case Kind::passphrase_needed:
+    case Kind::passphrase_wrong: return Anyway::no;
+    // The agent, which may hold the key tomorrow; the login; SFTP and the listing; the link lost meanwhile. All of
+    // it came after the address's key was trusted.
+    case Kind::agent_unreachable:
+    case Kind::agent_empty:
+    case Kind::agent_key_missing:
+    case Kind::agent_wont_sign:
+    case Kind::password_refused:
+    case Kind::password_expired:
+    case Kind::more_than_password:
+    case Kind::key_refused:
+    case Kind::agent_keys_refused:
+    case Kind::too_many_tries:
+    case Kind::no_password_method:
+    case Kind::no_sftp:
+    case Kind::home_unreadable:
+    case Kind::other: break;
+    }
+    return with_key(Anyway::no);
+}
+
+std::expected<Tried, std::string> try_login(const Env& env, Save save, const servers::NewServer& wanted,
+                                            const std::optional<std::string>& secret, const std::optional<HostKeys>& keys,
+                                            const ssh::Watch& watch, const TakeSeat& seat) {
+    auto made = unsaved(env, save, wanted, secret, keys);
+    if (!made) return util::fail(made.error());
+    engine::Context& ctx = *made;
+    const auto& c = ctx.connection;
+    Tried out;
+    const auto ended = [&](std::optional<ssh::Problem> why) {
+        out.problem = std::move(why);
+        if (out.problem) {
+            out.read_keys = read_keys_after(*out.problem);
+            out.anyway = may_save_anyway(*out.problem, engine::check_pinned(ctx).has_value());
+        }
+        log_test("tried", wanted.name, out.result);
+    };
+    // The words are a form's: the host as typed. (check_pinned's name Trust on a card this server has none of yet.)
+    const auto pinned = engine::check_pinned(ctx);
+    const bool jump_first = ctx.jump && !engine::check_jump_pinned(*ctx.jump, wanted.name);
+    if (stopped_first(ctx, pinned ? std::string() : std::format("{}'s host key isn't trusted yet", c.host), out.result)) {
+        if (!out.result.unusable.empty()) {
+            ended(ssh::Problem{.stage = ssh::Stage::this_pc, .kind = ssh::Kind::other, .what = out.result.unusable});
+            return out;
+        }
+        out.result.grab_kind = ssh::Kind::host_key_untrusted;
+        ended(ssh::Problem{.stage = ssh::Stage::reach,
+                           .kind = ssh::Kind::host_key_untrusted,
+                           .what = out.result.grab_error,
+                           .field = jump_first ? "jump" : "",
+                           .jump = jump_first ? out.result.jump : ""});
+        return out;
+    }
+    const auto target = engine::ssh_target(ctx);
+    if (!target) {
+        const auto why = nothing_to_try(ctx, target.error());
+        out.result.grab_ok = false;
+        out.result.grab_error = why.what;
+        out.result.grab_kind = why.kind;
+        ended(why);
+        return out;
+    }
+    std::shared_ptr<void> held;
+    if (seat) {
+        auto got = seat(watch.stop);
+        if (!got) return util::fail(got.error());
+        if (!*got) return util::fail("cancelled"); // stopped while waiting for it
+        held = std::move(*got);
+    }
+    begin_test(*target, out.result);
+    ssh::Pool pool(ssh::Pool::StoppableConnect([&](const std::stop_token& cancel) {
+                       return ssh::open_session(*target, {},
+                                                ssh::Watch{.stop = cancel, .trying = watch.trying, .once = true, .known_hosts = ctx.known_hosts},
+                                                wanted.name);
+                   }),
+                   one_connection());
+    Findings found{.login = {.user = c.user, .host = c.host, .port = c.port}, .commands = {}, .find = {}};
+    const Learn learn{.commands = [&](const ssh::ServerCommands& learned) { found.commands = learned; },
+                      .find = [&](const std::optional<ssh::FindCheck>& check) { found.find = check; },
+                      .one_login = true};
+    const auto error = run_test(ctx, pool, watch.stop, learn, out.result);
+    if (watch.stop.stop_requested()) return util::fail("cancelled");
+    if (out.result.ok()) {
+        out.found = std::move(found);
+        ended(std::nullopt);
+        return out;
+    }
+    if (!error) {
+        ended(ssh::Problem{.stage = ssh::Stage::after_login, .kind = ssh::Kind::other, .what = out.result.grab_error});
+        return out;
+    }
+    ended(ssh::problem_of(*error));
+    // (A jump host's own refusal is jump.cpp's to keep, where the jump host's Test, Trust or Edit ends it.)
+    if (ssh::held(error->problem) && error->problem.jump.empty() && out.anyway != Anyway::no) {
+        const ssh::About about{.server = wanted.name, .user = c.user, .host = c.host, .port = c.port,
+                               .direct = target->proxy.kind == proxy::Kind::none && !target->jump};
+        out.refused = ssh::Pool::Remembered{.error = ssh::said_for(about, *error),
+                                            .at = error->refused_at.value_or(std::chrono::system_clock::now())};
+    }
+    return out;
+}
+
+std::expected<std::string, std::string> save_anyway(const Env& env, Save save, const servers::NewServer& wanted,
+                                                    const std::optional<std::string>& secret, const std::optional<HostKeys>& keys,
+                                                    const ssh::Problem& why) {
+    if (may_save_anyway(why, !must_read_keys(env, wanted.host, wanted.port, keys)) == Anyway::no) {
+        return util::failf("not saved: {}", why.what);
+    }
+    if (const auto bad = check_key(env, wanted, secret.value_or(""))) return util::failf("not saved: {}", bad->what);
+    const bool jumps_too = why.jump.empty();
+    return save == Save::add ? save_new(env, wanted, secret, keys, {}, jumps_too) : save_edit(env, wanted, secret, keys, {}, jumps_too);
 }
 
 std::vector<std::string> test_lines(const TestResult& t) {

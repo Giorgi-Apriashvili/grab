@@ -25,19 +25,34 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
+#include <filesystem>
 #include <format>
 #include <map>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
 
 namespace grab::engine {
 
+namespace {
+
+// grab's store for the context: as a save will leave it (Context::store), else as the file has it.
+std::expected<passwords::Store, std::string> store_of(const Context& ctx) {
+    if (ctx.store) return *ctx.store;
+    return passwords::load(ctx.passwords);
+}
+
+} // namespace
+
 Context make_context(GrabConfig config, RemoteSettings settings, server_conf::Connection connection,
-                     const std::filesystem::path& grab_conf, const ini::Document* doc) {
+                     const std::filesystem::path& grab_conf, const ini::Document* doc,
+                     std::shared_ptr<const passwords::Store> unsaved) {
     Context ctx;
+    ctx.store = std::move(unsaved);
     ctx.remote = server_conf::to_remote(settings.rclone_remote, connection, grab_known_hosts_path());
     ctx.grab_method = resolve_grab_method(settings, ctx.remote);
     ctx.config = std::move(config);
@@ -52,7 +67,7 @@ Context make_context(GrabConfig config, RemoteSettings settings, server_conf::Co
     // 3.3); one it uses is ssh_target's.
     std::vector<std::pair<std::string, std::string>> extras;
     const passwords::Binding login{.user = ctx.connection.user, .host = ctx.connection.host, .port = ctx.connection.port};
-    const auto store = passwords::load(ctx.passwords);
+    const auto store = store_of(ctx);
     if (store) extras = guard::store_extras(*store, ctx.settings.name, login);
     // grab's copy of a jump host saved for this login (JUMPHOSTS.md 3.9): a jump host was chosen.
     const bool copy_saved = std::ranges::any_of(
@@ -89,7 +104,7 @@ Context make_context(GrabConfig config, RemoteSettings settings, server_conf::Co
                                                name, name, jump, jump);
             } else if (kept_proxy) {
                 ctx.jump_refused = server_conf::jump_and_proxy_text(name);
-            } else if (auto via = jump_context(ctx.config, *doc, name, jump, grab_conf, copy_saved); !via) {
+            } else if (auto via = jump_context(ctx.config, *doc, name, jump, grab_conf, copy_saved, ctx.store); !via) {
                 ctx.jump_refused = std::move(via.error());
             } else {
                 ctx.jump = std::move(*via);
@@ -101,7 +116,7 @@ Context make_context(GrabConfig config, RemoteSettings settings, server_conf::Co
 
 std::expected<std::shared_ptr<const Context>, std::string>
 jump_context(const GrabConfig& config, const ini::Document& doc, std::string_view server, std::string_view jump,
-             const std::filesystem::path& grab_conf, bool saved) {
+             const std::filesystem::path& grab_conf, bool saved, std::shared_ptr<const passwords::Store> store) {
     if (server_conf::same_ignoring_case(jump, server)) return util::fail(server_conf::jump_itself_text(server, jump));
     // Names match as section names do: written as the section is, else ignoring case (no two
     // sections may differ only in case, server_conf::check_new_name).
@@ -139,7 +154,8 @@ jump_context(const GrabConfig& config, const ini::Document& doc, std::string_vie
                            "or connect {} directly",
                            server, name, name, further, further, server, name);
     }
-    auto via = std::make_shared<const Context>(make_context(config, *found, std::move(**details), grab_conf, &doc));
+    auto via = std::make_shared<const Context>(
+        make_context(config, *found, std::move(**details), grab_conf, &doc, std::move(store)));
     if (const auto blocked = grab_blockers(*via); !blocked.empty()) return refused(guard::text(name, blocked));
     if (auto reach = connect_settings(via->settings, {}, config.defaults); !reach) return refused(reach.error());
     return via;
@@ -191,8 +207,9 @@ std::expected<Context, std::string> load_context(const std::filesystem::path& co
 
 namespace {
 
-// Whether grab's known_hosts pins the context's [host]:port, read now.
+// Whether grab's known_hosts pins the context's [host]:port, read now, or as a save will leave it.
 std::expected<bool, std::string> pinned_now(const Context& ctx) {
+    if (ctx.known_hosts) return server_conf::pinned(*ctx.known_hosts, ctx.remote.host, ctx.remote.port);
     const auto file = ctx.remote.known_hosts_file ? util::path_from_utf8(*ctx.remote.known_hosts_file)
                                                   : grab_known_hosts_path();
     auto text = util::read_file_if_exists(file);
@@ -226,8 +243,8 @@ namespace {
 // server the guard's refusal. (The guard refuses every server of a store that can't be read before
 // this: guard::add_unreadable_store.)
 std::expected<passwords::Store, std::string> server_secrets(const Context& ctx) {
-    if (ctx.passwords.empty()) return passwords::Store{};
-    auto store = passwords::load(ctx.passwords);
+    if (ctx.passwords.empty() && !ctx.store) return passwords::Store{};
+    auto store = store_of(ctx);
     if (store) return store;
     const std::string& server = ctx.settings.name;
     const std::string edit = std::format("with Edit (Settings → Edit in grab's window, or `grab server edit {}`)", server);

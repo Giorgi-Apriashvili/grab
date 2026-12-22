@@ -4,6 +4,7 @@
 #include "quote.hpp"
 #include "rclone_encoding.hpp"
 #include "sftp.hpp"
+#include "ssh_pool.hpp"
 #include "util.hpp"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <format>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <thread>
 #include <utility>
 
@@ -50,7 +52,7 @@ HashCheck login_failed(const Error& e) {
 }
 
 // The check (hash_check), asked on the pool's connections.
-std::optional<HashCheck> ask(Pool& pool, const std::stop_token& stop, Retry retry) {
+std::optional<HashCheck> ask(Pool& pool, const std::stop_token& stop, Retry retry, bool new_login) {
     std::string home;   // the login folder, once known
     bool fresh = false;   // asking on a new login after a refusal
     bool retried = false; // a reused connection broke and the next one was tried
@@ -95,7 +97,7 @@ std::optional<HashCheck> ask(Pool& pool, const std::stop_token& stop, Retry retr
         try {
             auto ran = run_probe(**lease, hash_probe, stop, out);
             if (!ran && ran.error().kind == ExecFailure::stopped) return std::nullopt;
-            if (!ran && ran.error().kind == ExecFailure::refused && !fresh) {
+            if (!ran && ran.error().kind == ExecFailure::refused && !fresh && new_login) {
                 fresh = true;
                 continue;
             }
@@ -224,8 +226,8 @@ HashCheck read_hash_probe(const std::expected<ExecResult, ExecError>& ran, std::
     return not_working(std::format("\"{}\", {}", said, status), HashFailure::no_checksums, lasting);
 }
 
-std::optional<HashCheck> hash_check(Pool& pool, std::stop_token stop, Retry retry) {
-    return pool.hash_check(stop, [&] { return ask(pool, stop, retry); });
+std::optional<HashCheck> hash_check(Pool& pool, std::stop_token stop, Retry retry, bool new_login) {
+    return pool.hash_check(stop, [&] { return ask(pool, stop, retry, new_login); });
 }
 
 HashFailed hash_check_failed(const HashCheck& check) {

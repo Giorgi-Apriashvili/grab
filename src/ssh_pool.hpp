@@ -105,9 +105,10 @@ struct Report {
 // route (directly, or through which proxy: never its password), what it agreed to and its time,
 // or why it failed and the failure's kind. The pools of both programs log in through this one, so a login
 // refused on one path of the program isn't made on another (Watch::once), and nothing is logged of it.
-// `watch`: whoever waits for it.
+// `watch`: whoever waits for it. `logged`: the name in the log where the words don't say one, as a login test
+// of a form's details, whose server isn't saved so (server_ops::try_login); empty: `server`.
 [[nodiscard]] std::unique_ptr<Session> open_session(const Target& target, std::string_view server,
-                                                    const Watch& watch = {});
+                                                    const Watch& watch = {}, std::string_view logged = {});
 
 // What a server answered grab's find check (ssh_find.hpp): whether its GNU find works as grab
 // needs it, and what it said, in a few words for -v and errors.

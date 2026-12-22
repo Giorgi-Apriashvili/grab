@@ -43,6 +43,9 @@ struct Check {
 // lines to write in place of that address's: the trusted keys the server showed, never the ones `beside` them.
 // Empty: a login takes them as they are.
 [[nodiscard]] std::vector<std::string> mended(std::string_view host, int port, std::string_view known_hosts, const Check& check);
+// Whether `known_hosts` pins host:port with keys a login takes as they are written there (nothing would be
+// mended): the login then goes by them, with no reading of the server's keys before it.
+[[nodiscard]] bool usable(std::string_view host, int port, std::string_view known_hosts);
 
 // One line of the changed warning, in both programs: the trusted key of a type, then under it the one shown
 // now, so that a difference is easy to see.

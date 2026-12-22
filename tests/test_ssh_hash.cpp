@@ -509,6 +509,19 @@ TEST_CASE("ssh hash: MaxSessions 1: a command refused beside SFTP goes once to a
     CHECK(full.logins == 2);
     CHECK(one->open() == 1);
 
+    // A login test before a save costs one login: refused is the answer then.
+    Box once;
+    once.one_channel = true;
+    auto one_login = once.pool(1);
+    {
+        auto lease = one_login->acquire();
+        REQUIRE(lease);
+        [[maybe_unused]] auto& s = (*lease)->sftp();
+    }
+    const auto check = ssh::hash_check(*one_login, {}, std::nullopt, false);
+    CHECK(check.value_or(ssh::HashCheck{}).failure == ssh::HashFailure::refused);
+    CHECK(once.logins == 1);
+
     // Refused on the batch's reused connection too: once more on a new login.
     Box later;
     std::vector<ssh::HashFile> files2{later.file("a.txt", "a")};

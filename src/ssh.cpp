@@ -52,9 +52,7 @@
 #include <cstring>
 #include <expected>
 #include <format>
-#include <fstream>
 #include <ios>
-#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1393,7 +1391,8 @@ std::expected<std::string, ShakeError> read_host_key(const Target& t, const Abou
             } else if (wire.lost && routed(t) && wire.received.load(std::memory_order_relaxed) == 0) {
                 // Through a proxy or a jump host, closed before the server's hello (a scan is the first
                 // contact).
-                result = failed(closed_before_banner(t));
+                result = std::unexpected(ShakeError{
+                    .no_match = false, .lost = false, .problem = {.kind = Kind::not_reached_onward, .what = closed_before_banner(t)}});
             } else if (!hello_came(session, wire)) {
                 result = std::unexpected(
                     ShakeError{.no_match = false, .lost = false, .problem = no_hello(session, wire, t, about)});
@@ -1473,8 +1472,8 @@ std::expected<std::vector<HostKey>, Problem> scan_host_keys(const Shake& shake, 
                 rest(pauses[again++], stop);
                 continue;
             }
-            // libssh2's own words, or a proxy's, say what failed only with this before them.
-            if (why.kind == Kind::other && why.detail.empty()) why.what = std::format("can't read the host keys of {}: {}", where, why.what);
+            // libssh2's own words, or a proxy's or jump host's, say what failed only with this before them.
+            if ((why.kind == Kind::other || why.kind == Kind::not_reached_onward) && why.detail.empty()) why.what = std::format("can't read the host keys of {}: {}", where, why.what);
             return std::unexpected(std::move(why));
         }
         auto key = host_key(*blob);
@@ -1577,10 +1576,11 @@ void Connection::open(const Target& target, std::string_view server, const Watch
     // The server's pin is checked before anything is dialled (JUMPHOSTS.md 3.1): a server grab
     // would refuse costs no TCP connection, and through a jump host no login there and no channel.
     // Only a route that can't be taken is said first. known_hosts is read here (libssh2's own
-    // reader takes a narrow path).
+    // reader takes a narrow path), unless whoever connects brings its text (a login test before a save).
     check_route(target);
     std::string text;
-    if (std::ifstream in{target.known_hosts, std::ios::binary}) text.assign(std::istreambuf_iterator<char>(in), {});
+    if (watch.known_hosts) text = *watch.known_hosts;
+    else text = util::read_file_if_exists(target.known_hosts).value_or(std::nullopt).value_or(""); // (another grab may be writing it)
     std::string hostkeys = pinned_algorithms(text, target.host, target.port);
     if (hostkeys.empty()) {
         throw with_problem(Error(budget::Failure::fatal, std::format("{}'s host key isn't trusted yet", target.host),
@@ -1627,12 +1627,14 @@ void Connection::open(const Target& target, std::string_view server, const Watch
         bool slow = rc == LIBSSH2_ERROR_TIMEOUT;
         const auto kind = hopeless ? budget::Failure::fatal : slow ? budget::Failure::other : budget::Failure::refused;
         const std::string what = "SSH handshake with " + target.host + " failed";
-        Error e = lost && routed(target) && wire_.received.load(std::memory_order_relaxed) == 0
+        const bool behind = lost && routed(target) && wire_.received.load(std::memory_order_relaxed) == 0;
+        Error e = behind
                       ? Error(budget::Failure::refused, closed_before_banner(target), budget::Failure::other)
                   : !hello_came(session_, wire_) ? Error(kind, no_hello(session_, wire_, target, about))
                   // Closed after its hello: the server's doing, never "nothing in common", as libssh2 has it.
                   : lost ? Error(kind, handshake_closed_problem(about, wire_.error, library_text(session_), wire_.ended))
                          : failure(kind, what);
+        if (behind) e.problem.kind = Kind::not_reached_onward; // (ssh -D answers success before it has reached the server)
         if (hopeless) {
             // Its keys may be of other kinds than the pinned ones, the only ones offered: the changed key's
             // advice (ADD-SERVER.md 5.4), though nothing here says it is that.
@@ -1658,6 +1660,8 @@ void Connection::open(const Target& target, std::string_view server, const Watch
     }
     try {
         check_host_key(target, about, text);
+        // The trusted key was met there. Keys that only a login test trusts so far say nothing of known_hosts'.
+        if (!watch.known_hosts) key_check::forget_changed(target.host, target.port);
         // The last look: from here on what the server answers counts there, so it is waited for.
         check_wanted(watch.stop);
         std::optional<LoginTurn> turn;
@@ -1712,11 +1716,11 @@ void Connection::check_host_key(const Target& target, const About& about, std::s
         throw e;
     }
     }
-    // known_hosts was read by open() (libssh2's own reader takes a narrow path).
+    // known_hosts was read by open() (libssh2's own reader takes a narrow path), or brought by whoever connects.
     // What it showed is on record for the window's cards (key_check.hpp), whatever way it was reached.
     const std::string_view blob(key, len);
     switch (check_known(session_, known_hosts_text, target.host, target.port, blob)) {
-    case KnownHost::match: key_check::forget_changed(target.host, target.port); return;
+    case KnownHost::match: return;
     case KnownHost::mismatch: {
         std::vector<HostKey> shown;
         if (auto k = host_key(blob)) shown.push_back(std::move(*k));

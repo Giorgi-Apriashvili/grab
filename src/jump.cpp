@@ -262,6 +262,11 @@ std::string lost_text(const ssh::Jump& jump) {
 ssh::Error open_refused(const ssh::Jump& jump, std::string_view host, int port, std::string_view refusal) {
     const std::string at = proxy::address(host, port);
     const std::string& j = jump.name;
+    // The jump host is there, the server behind it isn't: down, or away right now.
+    const auto not_reached = [](std::string what) {
+        return ssh::Error(budget::Failure::other,
+                          ssh::Problem{.stage = ssh::Stage::reach, .kind = ssh::Kind::not_reached_onward, .what = std::move(what)});
+    };
     if (refusal.find("administratively prohibited") != std::string_view::npos) {
         return {budget::Failure::fatal,
                 std::format("{} doesn't let grab connect onward to {} (forwarding is off for this login there: "
@@ -270,15 +275,14 @@ ssh::Error open_refused(const ssh::Jump& jump, std::string_view host, int port, 
                             j, at)};
     }
     if (refusal.find("connect failed") != std::string_view::npos) {
-        return {budget::Failure::other,
-                std::format("{} couldn't reach {} (is the server up, and is that its address as {} sees it?)", j, at, j)};
+        return not_reached(std::format("{} couldn't reach {} (is the server up, and is that its address as {} sees it?)", j, at, j));
     }
     if (refusal.find("unknown channel type") != std::string_view::npos) {
         return {budget::Failure::fatal,
                 std::format("{} can't be a jump host: it doesn't forward connections (SFTP-only servers can't)", j)};
     }
     if (refusal == open_not_answered) {
-        return {budget::Failure::other, std::format("{} didn't answer grab's request to connect onward to {}", j, at)};
+        return not_reached(std::format("{} didn't answer grab's request to connect onward to {}", j, at));
     }
     if (refusal.find("resource shortage") != std::string_view::npos) {
         // A cap only beside a working connection to the server (Pool::beside_working).

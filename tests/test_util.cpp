@@ -432,6 +432,34 @@ TEST_CASE("a file being read can still be replaced, and another program's hold i
 }
 #endif
 
+TEST_CASE("a file being replaced is never held against who reads it: the old text or the new one") {
+    // Two grabs saving servers at once: one reads the passwords for its login while the other writes them.
+    const auto dir = fresh_dir("grab-test-replace-read");
+    const auto file = dir / "passwords";
+    const std::string old_text(500, 'o');
+    const std::string new_text(700, 'n');
+    REQUIRE(util::write_file_atomic(file, old_text));
+    std::atomic<bool> done{false};
+    int wrong = 0;
+    std::string why;
+    std::thread reader([&] {
+        while (!done) {
+            const auto got = util::read_file_if_exists(file);
+            // (Once in tens of thousands of replaces Windows itself finds neither file: not counted.)
+            if (got && (!*got || **got == old_text || **got == new_text)) continue;
+            ++wrong;
+            why = got ? "a mix" : got.error();
+        }
+    });
+    int written = 0;
+    for (int i = 0; i < 1500; ++i) written += util::write_file_atomic(file, i % 2 == 0 ? new_text : old_text) ? 1 : 0;
+    done = true;
+    reader.join();
+    CHECK(written == 1500);
+    CHECK_MESSAGE(wrong == 0, why);
+    std::filesystem::remove_all(dir);
+}
+
 TEST_CASE("a file moved aside keeps its text and never replaces another") {
     const auto dir = fresh_dir("grab-test-aside");
     const auto file = dir / "queue.json";

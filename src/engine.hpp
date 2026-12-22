@@ -8,6 +8,7 @@
 #include "guard.hpp"
 #include "ini.hpp"
 #include "local_name.hpp"
+#include "passwords.hpp"
 #include "process.hpp"
 #include "remote.hpp"
 #include "server_conf.hpp"
@@ -57,6 +58,11 @@ struct Context {
     // "[Box] jump = Mian: there's no server called Mian: ..."). Neither without a `jump` line.
     std::shared_ptr<const Context> jump;
     std::string jump_refused;
+    // For a login test before a save (server_ops::try_login): grab's store as the save will leave it, in place
+    // of the file at `passwords` (the jump host's Context has it too); and known_hosts' text with the keys just
+    // trusted, for whether this server's key is trusted (its jump host's: as the file has it). Unset: the files.
+    std::shared_ptr<const grab::passwords::Store> store;
+    std::optional<std::string> known_hosts;
 };
 
 // The Context of `settings`, a server of `config` whose grab.conf section holds `connection`, in
@@ -65,9 +71,11 @@ struct Context {
 // wherever grab would connect to it (ssh_target), as there is nothing left to send it to. A `jump`
 // line's jump host comes from `doc`, grab.conf as the caller read it (nullptr: read from
 // grab_conf now), through jump_context; the server's own section mustn't set what the jump host
-// does instead (a bind: the first hop's; a proxy grab's store keeps for it).
+// does instead (a bind: the first hop's; a proxy grab's store keeps for it). `store`: grab's store as a
+// save will leave it (Context::store); nullptr: the file.
 [[nodiscard]] Context make_context(GrabConfig config, RemoteSettings settings, server_conf::Connection connection,
-                                   const std::filesystem::path& grab_conf, const ini::Document* doc = nullptr);
+                                   const std::filesystem::path& grab_conf, const ini::Document* doc = nullptr,
+                                   std::shared_ptr<const passwords::Store> store = nullptr);
 
 // The jump host called `jump` of server `server` (its `jump` line, JUMPHOSTS.md 3.9), as grab.conf
 // (`config`, `doc`) has it: the saved server of that name (as section names match: no two differ
@@ -79,7 +87,8 @@ struct Context {
 // guard, a bind left in an old key).
 [[nodiscard]] std::expected<std::shared_ptr<const Context>, std::string>
 jump_context(const GrabConfig& config, const ini::Document& doc, std::string_view server, std::string_view jump,
-             const std::filesystem::path& grab_conf, bool saved = false);
+             const std::filesystem::path& grab_conf, bool saved = false,
+             std::shared_ptr<const passwords::Store> store = nullptr);
 
 // grab.conf + the selected server's section. Errors are ready to show. With `import`, first the
 // one-time move of servers from rclone.conf into grab.conf (rclone_import::apply), which takes

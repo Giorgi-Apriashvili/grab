@@ -3366,7 +3366,7 @@ void App::save_server(const Value& msg) {
         p.keys = std::move(read->keys);
         p.check = std::move(read->check);
         p.sharing = std::move(read->servers);
-        // The key trusted there already: no question. (It is still read; chunk 5 skips that too.)
+        // The key trusted there already: no question. (It is still read: this form saves first and tests after.)
         if (p.check.is == key_check::Case::same) {
             post_known_keys(p, key_check::same_text(p.sharing, s.host, s.port));
             return apply_pending(std::move(p), stop);

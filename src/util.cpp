@@ -311,9 +311,11 @@ std::expected<void, std::string> write_file_atomic(const std::filesystem::path& 
     HANDLE h = INVALID_HANDLE_VALUE;
     for (int attempt = 0; attempt < 8 && h == INVALID_HANDLE_VALUE; ++attempt) {
         // A short name beside it: `p`'s own name plus a suffix could pass Windows' 255 for a name,
-        // and a download's progress then never got saved (review G70).
+        // and a download's progress then never got saved (review G70). Shared: it is still open here for a
+        // moment once it has p's name (replace_with), when another grab may read p or replace it in turn.
         tmp = p.parent_path() / ("~grab-" + random_suffix() + ".tmp");
-        h = CreateFileW(tmp.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        h = CreateFileW(tmp.c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, CREATE_NEW,
+                        FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_EXISTS) return failed(GetLastError());
     }
     if (h == INVALID_HANDLE_VALUE) return failed(ERROR_FILE_EXISTS);

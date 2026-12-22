@@ -270,6 +270,11 @@ std::optional<std::string_view> tor_reply(unsigned char rep) {
     }
 }
 
+// The proxy answered, but couldn't reach the server: down, or away right now.
+ssh::Error not_reached(std::string what) {
+    return {Failure::other, ssh::Problem{.stage = ssh::Stage::reach, .kind = ssh::Kind::not_reached_onward, .what = std::move(what)}};
+}
+
 // A SOCKS5 CONNECT reply other than success.
 [[noreturn]] void socks_refusal(unsigned char rep, unsigned char atyp, std::string_view host, int port) {
     const std::string hp = address(host, port);
@@ -281,12 +286,11 @@ std::optional<std::string_view> tor_reply(unsigned char rep) {
                          Failure::fatal);
     case 0x03:
     case 0x04:
-        throw ssh::Error(Failure::other, atyp == 0x03
-                                             ? std::format("the proxy can't reach {} (or couldn't look the name up)", host)
-                                             : std::format("the proxy can't reach {}", host));
+        throw not_reached(atyp == 0x03 ? std::format("the proxy can't reach {} (or couldn't look the name up)", host)
+                                       : std::format("the proxy can't reach {}", host));
     case 0x05:
-        throw ssh::Error(Failure::other, std::format("{} refused the connection on port {} (is SSH on that port?)", host, port));
-    case 0x06: throw ssh::Error(Failure::other, std::format("the proxy gave up reaching {} (timed out)", hp));
+        throw not_reached(std::format("{} refused the connection on port {} (is SSH on that port?)", host, port));
+    case 0x06: throw not_reached(std::format("the proxy gave up reaching {} (timed out)", hp));
     case 0x07: throw ssh::Error(Failure::fatal, "the proxy doesn't allow connections through it");
     case 0x08:
         throw ssh::Error(Failure::fatal, atyp == 0x03 ? std::string("the proxy can't take a server name: write the server's IP "
@@ -357,8 +361,8 @@ void schemes_of(std::string_view value, std::vector<std::string>& out) {
                                                : "the proxy wants a user name and password");
     }
     if (code == 502 || code == 503)
-        throw ssh::Error(Failure::other, std::format("the proxy couldn't reach {} ({})", hp, status));
-    if (code == 504) throw ssh::Error(Failure::other, std::format("the proxy gave up reaching {} (timed out)", hp));
+        throw not_reached(std::format("the proxy couldn't reach {} ({})", hp, status));
+    if (code == 504) throw not_reached(std::format("the proxy gave up reaching {} (timed out)", hp));
     throw ssh::Error(Failure::other, std::format("the proxy answered {}", status));
 }
 

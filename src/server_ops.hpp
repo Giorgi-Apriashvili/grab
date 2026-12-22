@@ -15,6 +15,8 @@
 #include "proxy.hpp"
 #include "servers.hpp"
 #include "ssh.hpp"
+#include "ssh_hash.hpp"
+#include "ssh_pool.hpp"
 
 #include <chrono>
 #include <expected>
@@ -26,10 +28,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-namespace grab::ssh {
-class Pool;
-} // namespace grab::ssh
 
 namespace grab::server_ops {
 
@@ -67,6 +65,7 @@ struct ServerInfo {
     int port = 22;
     servers::Auth auth = servers::Auth::password;
     std::string key_file;
+    std::string agent_key;          // Auth::agent: only this key of the agent's; "" any
     std::string search;             // search_method(): "find", "walk", "probe"
     bool host_key_pinned = false;   // grab's known_hosts has a key for [host]:port, read now (G209)
     // Pinned, and the address showed another key in this run (key_check::changed): a login, or a reading of
@@ -133,14 +132,26 @@ struct HostKeys {
 // scan_host_keys, and how the keys stand beside those pinned for the address in `env`'s known_hosts: what Add,
 // Edit, Trust and Host key… ask, or don't. A changed key goes to grab.log with both fingerprints, and on
 // record for the servers there (key_check::note_changed); one that is trusted already ends that record.
+// `kept`: the keys this form or run trusted for the address and hasn't saved yet, read again after a login that
+// met others (read_keys_after): they count as pinned there, so another key is a changed one, never a new one.
+// (An address's pinned keys come first: shown again, they are the trusted ones, whatever `kept` holds.)
 struct ReadKeys {
-    HostKeys keys;
+    HostKeys keys; // as a save takes them; `kept` itself, and nothing shown beside it, when that is what was shown
     key_check::Check check;
     std::vector<std::string> servers; // servers_at that address
 };
 [[nodiscard]] std::expected<ReadKeys, ssh::Problem> read_host_keys(const Env& env, const std::string& host, int port,
                                                                    const ssh::Watch& watch = {},
-                                                                   const ssh::Reach& reach = {});
+                                                                   const ssh::Reach& reach = {},
+                                                                   const std::optional<HostKeys>& kept = {});
+// read_host_keys' comparison of the keys just read (`shown`) with known_hosts' text `known` and `kept`.
+struct ComparedKeys {
+    HostKeys keys;
+    key_check::Check check;
+    bool pinned = false; // `known` itself has them: not `kept` alone
+};
+[[nodiscard]] ComparedKeys compare_keys(std::string_view host, int port, std::string_view known, HostKeys shown,
+                                        const std::optional<HostKeys>& kept);
 // The saved servers at host:port, in grab.conf's order, whatever their route: they share its pinned keys, so
 // trusting another key there replaces it for each. Host names as written, as known_hosts compares them.
 [[nodiscard]] std::vector<std::string> servers_at(const Env& env, std::string_view host, int port);
@@ -176,6 +187,18 @@ enum class Purpose { trust, edit };
 // line grab can't read: the save replaces them with `wanted.proxy`. A new server has only the
 // environment's guard settings.
 [[nodiscard]] std::expected<ssh::Reach, std::string> reach_for_save(const Env& env, const servers::NewServer& wanted);
+
+// Whether host:port's keys have to be read (read_host_keys) and asked about before a login there. Not when
+// `kept`, the ones trusted in this form or this run, still stand beside known_hosts as they were answered (another
+// grab may have pinned one there since: read again); nor, without any for this address, when known_hosts pins it
+// with keys a login takes as they are written (key_check::usable). The login's own check refuses any other key
+// before a secret is sent (ADD-SERVER.md 5.1).
+[[nodiscard]] bool must_read_keys(const Env& env, std::string_view host, int port,
+                                  const std::optional<HostKeys>& kept = {});
+// Whether a login that failed with `why` has the server's keys read after all, for the changed warning, as they
+// weren't read before it: it showed another key than the trusted one, or had nothing in common with grab, which
+// offers only the trusted kinds of key; or nothing was trusted there any more. Never for its jump host's.
+[[nodiscard]] bool read_keys_after(const ssh::Problem& why);
 
 // Pins `lines` for host:port in known_hosts, in place of every key it held for host:port before
 // (servers::forget_host; review G87). Each line has to be one for host:port. Under the settings
@@ -227,9 +250,20 @@ struct Problem {
 // here is plain: grab's store keeps it encrypted (passwords.hpp), bound to the server's
 // user@host:port.
 
-// Pins `keys` (in place of any for the server's host and port), saves the password (Auth::password)
-// or the key's passphrase (Auth::key) in the store, appends the grab.conf section and makes it the
-// default when there is none. A proxy (s.proxy) goes into the section's `proxy` line, its password
+// What a login test of a server that isn't saved so yet learned (try_login), for the save to write with it. A
+// save takes it for the login that answered only.
+struct Findings {
+    passwords::Binding login;
+    ssh::ServerCommands commands;       // its shell and sum commands, for its section
+    std::optional<ssh::FindCheck> find; // its answer to the find check, for limits.json; none: not asked
+};
+
+// Saves the password (Auth::password) or the key's passphrase (Auth::key) in the store, appends the
+// grab.conf section (with the commands `found` has) and makes it the default when there is none,
+// writes the find answer of `found` to limits.json, then pins `keys`, last (in place of any for the
+// server's host and port; none given: known_hosts stays as it is, and a server it doesn't pin isn't
+// connected to until Trust). Any of these failing puts the ones before it back, to the byte: nothing
+// is left of the save (ADD-SERVER.md 5.5). A proxy (s.proxy) goes into the section's `proxy` line, its password
 // into the store bound to the proxy's own user@host:port, and a copy of it in rclone's form
 // (rclone.socks_proxy or rclone.http_proxy, bound to the server's login), which grab 0.21-0.25
 // refuse the server for rather than connect directly past it (PROXIES.md decision 6). A jump host
@@ -237,13 +271,13 @@ struct Problem {
 // goes into the `jump` line as that server's name is spelled, and grab's copy of it for older grabs
 // (guard::jump_copy) into the store as rclone.ssh, bound to the server's login; servers whose `jump`
 // line already names the new one (a jump host removed and added again) get theirs rewritten.
-// `jump_only` as s.jump_only says; such a server never becomes the default. If writing grab.conf
-// fails, the store goes back to what it was, so the name stays free. Pins, save-to rules and a
+// `jump_only` as s.jump_only says; such a server never becomes the default. Pins, save-to rules and a
 // Save-to folder an older grab's Remove left under its name (the window's Quick access, pins.hpp;
 // saveto.hpp; gui.json's `destinations`) go: a new server starts with none. Returns a note, or "".
 [[nodiscard]] std::expected<std::string, std::string> add_server(const Env& env, const servers::NewServer& s,
                                                                  const std::optional<std::string>& secret,
-                                                                 const HostKeys& keys);
+                                                                 const std::optional<HostKeys>& keys,
+                                                                 const Findings& found = {});
 
 // The answers an edit of `current` starts from (`grab server edit`'s defaults): its details as
 // they are, its search folders, depth and connection limit. A section without details (or with
@@ -312,13 +346,20 @@ struct JumpOffer {
 // over the window could otherwise send it anywhere; the store's binding enforces it below the
 // window too).
 [[nodiscard]] bool edit_needs_password(const ServerInfo& current, const servers::NewServer& wanted);
+// Whether an edit from `current` to `wanted` logs in before it is saved (ADD-SERVER.md 5.5): its host, port,
+// user, login method, secret (`secret`, or the proxy's, typed), key file, agent key, route (proxy or jump host)
+// or bind changed, or the section had no details to compare with. Any other change saves with no login. What
+// `wanted` leaves unset, and a secret left blank, keeps the server's.
+[[nodiscard]] bool edit_needs_login(const ServerInfo& current, const servers::NewServer& wanted,
+                                    const std::optional<std::string>& secret);
 
 // Applies an edit of server `wanted.name` (the name itself cannot change): the section's keys
 // with set_value, each only when it changes, search_roots, max_depth and the lead-in comment.
 // The store changes only when the login method or the secret changes (G85), or the login moves
 // to another user, host or port: the key's passphrase, an imported key and rclone extras move
 // with it, a password has to be typed again (G40). A stored_key server keeps its key; no other
-// can get one here. `keys`, when given, are pinned (in place of any for the new host and port).
+// can get one here. `keys`, when given, are pinned (in place of any for the new host and port), and
+// `found` written, in add_server's order and with its way back.
 // A new user, host or port drops what the old one told grab (shell_type and the sum commands,
 // asked again by the next Test), the learned connection limit and timings (G122), and the old
 // address's keys unless another server is there (review G87), and the login folder kept for its
@@ -340,7 +381,8 @@ struct JumpOffer {
 // moves to the next server, as Remove moves it. Returns a note, or "".
 [[nodiscard]] std::expected<std::string, std::string> update_server(const Env& env, const servers::NewServer& wanted,
                                                                     const std::optional<std::string>& secret,
-                                                                    const std::optional<HostKeys>& keys);
+                                                                    const std::optional<HostKeys>& keys,
+                                                                    const Findings& found = {});
 
 // Pins `keys` for an existing server, in place of those it had (review G87). A refused login of it as
 // a jump host, or of its jump host, that the jump-host registry keeps is tried again. Keys that are the ones
@@ -483,6 +525,76 @@ using TestOn = std::function<std::expected<TestSeat, std::string>(const std::sto
 // being made too ("cancelled"); a login already begun is waited for, as what it comes to counts.
 [[nodiscard]] std::expected<TestResult, std::string> test_connection(const Env& env, std::string_view name,
                                                                      std::stop_token stop = {}, const TestOn& on = {});
+
+// ---- a login before the save (ADD-SERVER.md 5.1, 5.5) ------------------------------------------
+
+// Which save the details typed are for: a new server's (add_server) or a saved one's Edit (update_server).
+enum class Save { add, edit };
+
+// The server as that save would leave it, for a login: worked out by what the save writes from, so what is tested
+// is what is saved. An Edit's typed values are among the ones it keeps (the saved password, a passphrase, a
+// stored key, the proxy and its password, the agent's key, the jump host, the bind and the times), as
+// engine::ssh_target gives them after it. `keys`: the ones just trusted, checked beside known_hosts as the save
+// checks them; none: known_hosts' own. Nothing is written. The error is the save's own, or why grab wouldn't
+// connect (guard::text, a jump host that isn't trusted yet, no key trusted for the address).
+[[nodiscard]] std::expected<ssh::Target, std::string> target_after(const Env& env, Save save,
+                                                                   const servers::NewServer& wanted,
+                                                                   const std::optional<std::string>& secret,
+                                                                   const std::optional<HostKeys>& keys);
+
+// Whether what is typed can be saved although it couldn't be shown to work (Save anyway).
+enum class Anyway {
+    no,          // something to put right first: not an SSH server, a changed key nobody answered for, a bad key file
+    yes,         // with the keys trusted for the address
+    without_key, // it can't be reached and nothing is trusted there: saved with no key, so grab doesn't connect until Trust
+};
+// `why`: what the login, or the reading of the keys before it, failed with; `trusted`: the address's keys are
+// (in this form or run, or by known_hosts).
+[[nodiscard]] Anyway may_save_anyway(const ssh::Problem& why, bool trusted);
+
+// What a login test came to. Nothing was written by it.
+struct Tried {
+    // As Test has it, for its line (test_lines): what it agreed to, its search and checksums, or what failed.
+    TestResult result;
+    // For the save (add_server, update_server), once it worked.
+    Findings found;
+    // Why it failed, with its stage and kind, and the form's field it is about; nullopt when it worked.
+    std::optional<ssh::Problem> problem;
+    bool read_keys = false;    // read_keys_after(problem)
+    Anyway anyway = Anyway::no; // may_save_anyway(problem)
+    // The refusal to give the new server's pool with a Save anyway, in the words of the server saved, so that
+    // nothing logs in with what was just refused until someone acts (ADD-SERVER.md 5.5). Not a jump host's own
+    // refusal: that is kept with the jump host (jump.hpp), whose Test, Trust or Edit ends it, and save_anyway
+    // leaves it there.
+    std::optional<ssh::Pool::Remembered> refused;
+    [[nodiscard]] bool ok() const { return !problem; }
+};
+// A seat of the saved server's own connections for an Edit's login test, as Test takes one (TestSeat): held for
+// the whole of it. Null: stopped while waiting for it. Empty: none to take (a new server, the command).
+// The login test connects by itself, not through the saved server's pool, so whoever gives the seat also makes room
+// for the connection: once the seat is granted, that pool's idle connections are closed (Pool::trim_idle) down to
+// one less than its limit with those in use, or the server sees one more than its limit.
+using TakeSeat = std::function<std::expected<std::shared_ptr<void>, std::string>(const std::stop_token& stop)>;
+// Logs in once with the details typed, before anything is saved: as target_after has them, `keys` in memory only
+// (Watch::known_hosts) and checked as known_hosts' are, before anything secret is sent; then does what Test does:
+// its SFTP and home folder, the shell and sum commands, the find check, the checksum check. Nothing is written,
+// whatever comes of it (grab.log aside): what the save would write is in Tried::found. A login refused before is
+// tried again, as by Test. The words are a form's: they name the host as typed, no saved server. `watch`: whoever
+// waits for it; cancelled, the error is "cancelled". Any other error is `seat`'s, or the save's own (a name taken, a
+// bad field, a file that can't be read): there was nothing to try. A login there is nothing to make with, as when
+// grab's store lost the password an Edit keeps, is a Tried whose problem names the field to fill in.
+[[nodiscard]] std::expected<Tried, std::string> try_login(const Env& env, Save save, const servers::NewServer& wanted,
+                                                          const std::optional<std::string>& secret,
+                                                          const std::optional<HostKeys>& keys, const ssh::Watch& watch = {},
+                                                          const TakeSeat& seat = {});
+// Save anyway: the save, after a login test or a reading of the keys that failed with `why`, with `keys` as they
+// were trusted, or none for a server that couldn't be reached. Refused, with nothing written, where
+// may_save_anyway says no, and for a key file that can't log in (check_key). When `why` is the jump host's own
+// refused login, that stays kept (jump::kept_failure), where any other save has it tried again. Returns the save's
+// note.
+[[nodiscard]] std::expected<std::string, std::string> save_anyway(const Env& env, Save save, const servers::NewServer& wanted,
+                                                                  const std::optional<std::string>& secret,
+                                                                  const std::optional<HostKeys>& keys, const ssh::Problem& why);
 
 // A test's result as `grab server add | edit | test` print it, one line, and a failure's hint on its own:
 //   grab: OK, home folder listed, searches with find (GNU find), checksums: md5sum, agreed:

@@ -196,6 +196,7 @@ enum class Kind {
     closed_early, // it closed before a word
     silent,       // it took the connection and said nothing
     turned_away,  // it said why and closed (OpenSSH's login gate)
+    not_reached_onward, // the proxy or the jump host was reached, but not the server behind it
     nothing_in_common, // no host key type, key exchange or cipher both sides know
     // Reaching the server: its host key.
     host_key_untrusted,
@@ -243,6 +244,11 @@ struct Watch {
     // A login of the program's own: one refused in this run, on whatever path, isn't made again until someone
     // acts, and two with the same details aren't refused beside each other (login_turn.hpp).
     bool once = false;
+    // The keys trusted for the server, as known_hosts' text in place of Target::known_hosts' file: a login test
+    // before a save goes by the ones just trusted, which nothing has written yet (server_ops::try_login). They
+    // are checked as the file's are. An argument of the open rather than a field of Target, whose equality picks
+    // a server's pool (Pools::get); a jump host's own login goes by the file, never by these.
+    std::optional<std::string> known_hosts{};
 };
 
 // How the login sends a password (5.9: once): by "password" when the server lists it, else by

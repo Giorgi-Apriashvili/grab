@@ -36,8 +36,9 @@ namespace {
 // client, channel, login.
 class SshSession : public Session {
 public:
-    explicit SshSession(const Target& target, std::string_view server = {}, const Watch& watch = {})
-        : connection_(target, server, watch), server_(local::shown(server)), who_(login_said(target)), route_(route_said(target)) {}
+    explicit SshSession(const Target& target, std::string_view server = {}, const Watch& watch = {}, std::string_view logged = {})
+        : connection_(target, server, watch), server_(local::shown(logged.empty() ? server : logged)), who_(login_said(target)),
+          route_(route_said(target)) {}
     [[nodiscard]] std::optional<Problem> trouble() override { return trouble_; }
     sftp::Client& sftp() override {
         if (!client_) start_sftp();
@@ -100,16 +101,16 @@ std::expected<ExecResult, ExecError> Session::exec(std::string_view /*command*/,
 
 std::unique_ptr<Session> open_session(const Target& target) { return std::make_unique<SshSession>(target); }
 
-std::unique_ptr<Session> open_session(const Target& target, std::string_view server, const Watch& watch) {
+std::unique_ptr<Session> open_session(const Target& target, std::string_view server, const Watch& watch, std::string_view logged) {
     // Plain parts only: the login (no secret in user@host:port) and the route as route_said says
     // it (never the proxy's password; a jump host by its name and login).
-    const std::string name = local::shown(server);
+    const std::string name = local::shown(logged.empty() ? server : logged);
     const std::string who = login_said(target);
     const std::string route = route_said(target);
     try {
         Watch own = watch;
         own.once = true;
-        std::unique_ptr<Session> session = std::make_unique<SshSession>(target, server, own);
+        std::unique_ptr<Session> session = std::make_unique<SshSession>(target, server, own, logged);
         std::string agreed;
         std::string how = "ok";
         std::chrono::milliseconds took{0};

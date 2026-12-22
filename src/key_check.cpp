@@ -131,6 +131,13 @@ std::vector<std::string> mended(std::string_view host, int port, std::string_vie
     return out;
 }
 
+bool usable(std::string_view host, int port, std::string_view known_hosts) {
+    std::vector<std::string> lines; // as if the server showed every pinned key
+    for (const auto& key : pinned(host, port, known_hosts)) lines.push_back(ssh::known_host_line(host, port, key));
+    const auto check = compare(host, port, known_hosts, lines);
+    return check.is == Case::same && mended(host, port, known_hosts, check).empty();
+}
+
 std::vector<Row> rows(const Check& check) {
     std::vector<std::string> types; // the trusted ones first
     for (const auto* keys : {&check.trusted, &check.shown}) {

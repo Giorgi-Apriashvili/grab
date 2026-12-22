@@ -55,8 +55,10 @@ inline constexpr std::chrono::seconds hash_probe_deadline{10};
 // allows no command beside SFTP) is asked once more on a new login (Pool::acquire_new). A login
 // that fails is the answer (HashFailure::login), so a program tries one, never one per file:
 // failed logins count with fail2ban. nullopt when stopped. The caller holds none of the pool's
-// leases.
-[[nodiscard]] std::optional<HashCheck> hash_check(Pool& pool, std::stop_token stop, Retry retry = std::nullopt);
+// leases. `new_login` false: a probe refused beside SFTP is the answer, with no login more (a login
+// test before a save costs one, server_ops::try_login).
+[[nodiscard]] std::optional<HashCheck> hash_check(Pool& pool, std::stop_token stop, Retry retry = std::nullopt,
+                                                  bool new_login = true);
 
 // Why a file has no server sum, in a few words for "not verified: <why>".
 struct HashFailed {

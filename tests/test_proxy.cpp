@@ -309,6 +309,7 @@ struct Ended {
     std::chrono::milliseconds took{0};
     budget::From from = budget::From::server; // who turned grab away (LIMITS.md 3.3)
     bool before_hello = false;
+    ssh::Kind problem = ssh::Kind::other;
 };
 
 // A login to host:port through `via`, a key pinned for it in a known_hosts of its own.
@@ -335,7 +336,7 @@ Ended log_in(const proxy::Proxy& via, const std::string& host = "x.invalid", int
         out.what = "logged in";
     } catch (const ssh::Error& e) {
         out = Ended{.kind = e.kind, .proxied = e.proxied, .what = e.what(), .took = {}, .from = e.from,
-                    .before_hello = e.before_hello};
+                    .before_hello = e.before_hello, .problem = e.problem.kind};
     }
     out.took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
     std::filesystem::remove(known_hosts);
@@ -488,6 +489,8 @@ TEST_CASE("proxy: each SOCKS5 refusal has its text and kind") {
         script.rep = r.rep;
         test::FakeProxy fake(script);
         const auto ended = log_in(fake.proxy(), r.host);
+        // The server is down, or away, behind a proxy that works: Save anyway goes by it (ADD-SERVER.md 5.5).
+        CHECK((ended.problem == ssh::Kind::not_reached_onward) == (r.rep >= 0x03 && r.rep <= 0x06));
         CHECK(ended.kind == r.kind);
         CHECK(ended.proxied == r.proxied);
         CHECK(ended.what == r.what);
@@ -645,6 +648,8 @@ TEST_CASE("proxy: each HTTP refusal has its text and kind; a redirect isn't foll
         script.answer = a.answer;
         test::FakeProxy fake(script);
         const auto ended = log_in(fake.proxy());
+        const auto code = a.answer.substr(9, 3);
+        CHECK((ended.problem == ssh::Kind::not_reached_onward) == (code == "502" || code == "503" || code == "504"));
         CHECK(ended.kind == a.kind);
         CHECK(ended.proxied == a.proxied);
         CHECK(ended.what == a.what);
@@ -832,6 +837,7 @@ TEST_CASE("proxy: a proxy closing before it answers, or the tunnel before the se
         // The tunnel closing before the server's first byte is the server's drop, before its hello.
         CHECK(dropped.from == budget::From::server);
         CHECK(dropped.before_hello);
+        CHECK(dropped.problem == ssh::Kind::not_reached_onward);
         CHECK(dropped.what ==
               "the proxy connected, then the connection closed before x.invalid said anything: is the server up on port 2222?");
         // Trust's host-key scan, the first contact with a new server, says the same.

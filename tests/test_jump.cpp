@@ -259,6 +259,8 @@ TEST_CASE("jump: a channel refused, a login failing and a lost login are said in
     CHECK(failed.kind == budget::Failure::other);
     CHECK(std::string(failed.what()) ==
           "Main couldn't reach 10.0.0.5:22 (is the server up, and is that its address as Main sees it?)");
+    CHECK(failed.problem.kind == ssh::Kind::not_reached_onward); // down behind it: Save anyway goes by it
+    CHECK(prohibited.problem.kind == ssh::Kind::other);
     const auto unknown = said("Channel open failure (unknown channel type)");
     CHECK(unknown.kind == budget::Failure::fatal);
     CHECK(std::string(unknown.what()) ==
@@ -270,6 +272,7 @@ TEST_CASE("jump: a channel refused, a login failing and a lost login are said in
     CHECK(said("Channel open failure").kind == budget::Failure::other);
     const auto unanswered = said(jump::open_not_answered);
     CHECK(unanswered.kind == budget::Failure::other);
+    CHECK(unanswered.problem.kind == ssh::Kind::not_reached_onward);
     CHECK(std::string(unanswered.what()) == "Main didn't answer grab's request to connect onward to 10.0.0.5:22");
     CHECK(std::string(jump::open_refused(j, "::1", 22, "x").what()).find("[::1]:22") != std::string::npos);
 
@@ -1495,6 +1498,7 @@ TEST_CASE("jump: through the pump, the closed-before-the-banner rule names the j
             // The server's drop before its hello, never the jump host's (LIMITS.md 3.3, 3.7).
             CHECK(e.from == budget::From::server);
             CHECK(e.before_hello);
+            CHECK(e.problem.kind == ssh::Kind::not_reached_onward);
         }
     }
     {
