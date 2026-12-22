@@ -191,10 +191,11 @@ TEST_CASE("jump: a socket whose number close_all_connections closed before is cl
     const auto old = jump::make_pair({});
     ssh::close_all_connections(); // both numbers closed, and nobody comes to close them again
     ssh::allow_connections();
-    // Windows gives a closed number out again to the next sockets.
+    // Windows gives a closed number out again to the next sockets, after the others free then: many, when the
+    // cases before this one closed much.
     std::vector<jump::Pair> pairs;
     bool again = false;
-    while (!again && pairs.size() < 64) {
+    while (!again && pairs.size() < 2000) {
         const auto p = pairs.emplace_back(jump::make_pair({}));
         again = p.conn_end == old.conn_end || p.conn_end == old.pump_end;
     }
@@ -273,19 +274,37 @@ TEST_CASE("jump: a channel refused, a login failing and a lost login are said in
     CHECK(std::string(jump::open_refused(j, "::1", 22, "x").what()).find("[::1]:22") != std::string::npos);
 
     const auto login = [&](ssh::Error e) { return jump::login_failed(j, e); };
-    const auto untrusted = login(ssh::Error(budget::Failure::fatal, "jump.invalid's host key isn't trusted yet",
-                                            std::nullopt, ssh::LoginStep::host_key));
+    const auto not_trusted = [](std::string_view host) {
+        ssh::Error e(budget::Failure::fatal, std::format("{}'s host key isn't trusted yet", host), std::nullopt,
+                     ssh::LoginStep::host_key);
+        e.problem = {.stage = ssh::Stage::reach, .kind = ssh::Kind::host_key_untrusted};
+        return e;
+    };
+    const auto untrusted = login(not_trusted("jump.invalid"));
     CHECK(untrusted.kind == budget::Failure::fatal);
     CHECK(std::string(untrusted.what()) == "the jump host Main's host key isn't trusted yet: trust Main first (Trust "
                                            "on Main's card, or grab server trust Main)");
-    const auto changed = login(ssh::Error(budget::Failure::fatal, "jump.invalid's host key has changed: x",
-                                          std::nullopt, ssh::LoginStep::host_key));
-    CHECK(std::string(changed.what()).starts_with("the jump host Main's host key has changed"));
-    const auto refused = login(ssh::Error(budget::Failure::fatal,
-                                          "jump.invalid refused the login: it accepted none of ssh-agent's keys",
-                                          std::nullopt, ssh::LoginStep::login));
+    // Changed: what to do is the hint, with the command that shows the key (ADD-SERVER.md 5.11 item 3).
+    const ssh::About gate_login{.server = {}, .user = "u", .host = "jump.invalid", .port = 22, .edit = "Main"};
+    const auto changed = login(ssh::Error(budget::Failure::fatal, ssh::changed_key_problem(gate_login)));
+    CHECK(std::string(changed.what()) ==
+          "the jump host Main's host key has changed: grab won't log in to it until you trust it again");
+    CHECK(changed.problem.hint == "Check it with `grab server trust Main`.");
+    CHECK(changed.problem.kind == ssh::Kind::host_key_changed);
+    CHECK(changed.problem.field == "jump");
+    ssh::LoginFacts none;
+    none.ways.push_back({.kind = ssh::Kind::agent_keys_refused, .with = ssh::LoginWay::With::agent, .key = "k2", .holds = 2, .offered = 2});
+    const auto refused = login(test::failed_login(none));
     CHECK(refused.kind == budget::Failure::fatal);
-    CHECK(std::string(refused.what()) == "the jump host Main refused the login (u): it accepted none of ssh-agent's keys");
+    CHECK(std::string(refused.what()) == "the jump host Main: jump.invalid accepted none of ssh-agent's 2 keys for u");
+    CHECK(refused.problem.what == refused.what());
+    CHECK(refused.problem.kind == ssh::Kind::agent_keys_refused);
+    CHECK(refused.problem.field == "jump"); // not the form's own Log in with
+    CHECK(refused.problem.hint.starts_with("Add the key the server knows with ssh-add"));
+    // A refused password's hint names the jump host: its Edit puts it right, not the server's behind it.
+    const auto password = login(test::refused_login());
+    CHECK(std::string(password.what()) == "the jump host Main: jump.invalid didn't accept this user name and password");
+    CHECK(password.problem.hint.ends_with(" Edit Main to change them."));
     // Turned away before the login: never a cap of the server behind it.
     const auto away = login(ssh::Error(budget::Failure::refused, "SSH handshake with jump.invalid failed: x"));
     CHECK(away.kind == budget::Failure::other);
@@ -315,12 +334,36 @@ TEST_CASE("jump: a channel refused, a login failing and a lost login are said in
     // With the server going through it named (a Target made for a saved server has it).
     auto boxed = j;
     boxed.server = "Box";
-    CHECK(std::string(jump::login_failed(boxed, ssh::Error(budget::Failure::fatal, "x's host key isn't trusted yet",
-                                                           std::nullopt, ssh::LoginStep::host_key))
-                          .what()) == "[Box] goes through Main, whose host key isn't trusted yet: trust Main first (Trust "
+    CHECK(std::string(jump::login_failed(boxed, not_trusted("x")).what()) == "[Box] goes through Main, whose host key isn't trusted yet: trust Main first (Trust "
                                       "on Main's card, or grab server trust Main)");
     CHECK(jump::untrusted_text("Main", "") == "the jump host Main's host key isn't trusted yet: trust Main first (Trust "
                                               "on Main's card, or grab server trust Main)");
+}
+
+TEST_CASE("jump: a jump host that ends its login itself: grab.log says it was lost, and with which words") {
+    auto host = std::make_shared<test::FakeJumpHost>();
+    JumpOptions o(fake_options(host));
+    const auto log_dir = std::filesystem::temp_directory_path() / "grab-test-jump-ended-log";
+    std::error_code ec;
+    std::filesystem::remove_all(log_dir, ec);
+    std::filesystem::create_directories(log_dir);
+    struct Off {
+        log::Settings before = log::settings();
+        ~Off() { log::configure(before, {}); }
+    } const off;
+    log::configure({.on = true, .file = log_dir / "grab.log", .keep = 1}, log_dir / "grab.conf");
+    const auto end = jump::tunnel(fake_jump(), "server.invalid", 22, 5s);
+    host->with([](test::FakeJumpHost& h) {
+        h.ended = ssh::Disconnect{.reason = 11, .words = "Going down\r\nfor\x1b[2J maintenance"};
+        h.lost = true;
+    });
+    host->poke();
+    CHECK(reads_end(end, 5s));
+    CHECK(eventually([] { return jump::running() == 0; }, 5s));
+    close_end(end);
+    const std::string text = util::read_file(log_dir / "grab.log").value_or("");
+    CHECK_MESSAGE(text.contains("\tlost\tdetails: disconnect 11: Going down for [2J maintenance\n"), text);
+    std::filesystem::remove_all(log_dir, ec);
 }
 
 TEST_CASE("jump: a jump host that refuses the connection says so as a direct server does, with its hint") {
@@ -1049,8 +1092,7 @@ TEST_CASE("jump: requests during the login wait for that one login; a refused lo
     // Refused: every request gets it without logging in again, until a Test, Trust or save.
     host->with([](test::FakeJumpHost& h) {
         h.login_delay = 0ms;
-        h.login_errors = {ssh::Error(budget::Failure::fatal, "jump.invalid refused the login: it refused the password",
-                                     std::nullopt, ssh::LoginStep::login)};
+        h.login_errors = {test::refused_login()};
     });
     for (int i = 0; i < 3; ++i) {
         try {
@@ -1058,7 +1100,7 @@ TEST_CASE("jump: requests during the login wait for that one login; a refused lo
             FAIL("logged in");
         } catch (const ssh::Error& e) {
             CHECK(e.kind == budget::Failure::fatal);
-            CHECK(std::string(e.what()) == "the jump host Main refused the login (u): it refused the password");
+            CHECK(std::string(e.what()) == "the jump host Main: jump.invalid didn't accept this user name and password");
         }
     }
     host->with([](test::FakeJumpHost& h) { CHECK(h.logins == 2); });
@@ -1083,21 +1125,19 @@ TEST_CASE("jump: a jump host's login failing on this PC is never kept: the next 
     auto host = std::make_shared<test::FakeJumpHost>();
     JumpOptions o(fake_options(host));
     const auto j = fake_jump();
-    auto failing = [](ssh::Stage stage, ssh::Kind kind) {
-        ssh::Error e(budget::Failure::fatal, "jump.invalid refused the login: no SSH agent answered", std::nullopt,
-                     ssh::LoginStep::login);
-        e.problem = {.stage = stage, .kind = kind};
-        return e;
-    };
     // The agent unreachable: said with its kind, not kept.
-    host->with([&](test::FakeJumpHost& h) {
-        h.login_errors = {failing(ssh::Stage::this_pc, ssh::Kind::agent_unreachable)};
+    host->with([](test::FakeJumpHost& h) {
+        ssh::LoginFacts no_agent;
+        no_agent.here.push_back(ssh::agent_unreachable_problem());
+        h.login_errors = {test::failed_login(no_agent)};
     });
     try {
         (void)jump::tunnel(j, "server.invalid", 22, 5s);
         FAIL("logged in");
     } catch (const ssh::Error& e) {
-        CHECK(e.problem == ssh::Problem{.stage = ssh::Stage::this_pc, .kind = ssh::Kind::agent_unreachable});
+        CHECK(e.problem.stage == ssh::Stage::this_pc);
+        CHECK(e.problem.kind == ssh::Kind::agent_unreachable);
+        CHECK(std::string(e.what()) == "the jump host Main: grab can't reach an SSH agent on this PC");
     }
     CHECK(jump::logins() == 0); // nothing kept
     const auto ok = jump::tunnel(j, "server.invalid", 22, 5s); // the agent back: it logs in
@@ -1106,15 +1146,14 @@ TEST_CASE("jump: a jump host's login failing on this PC is never kept: the next 
     jump::stop_all();
 
     // The server's no is still kept, with its kind.
-    host->with([&](test::FakeJumpHost& h) {
-        h.login_errors = {failing(ssh::Stage::login, ssh::Kind::password_refused)};
-    });
+    host->with([](test::FakeJumpHost& h) { h.login_errors = {test::refused_login()}; });
     for (int i = 0; i < 2; ++i) {
         try {
             (void)jump::tunnel(j, "server.invalid", 22, 5s);
             FAIL("logged in");
         } catch (const ssh::Error& e) {
-            CHECK(e.problem == ssh::Problem{.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused});
+            CHECK(e.problem.stage == ssh::Stage::login);
+            CHECK(e.problem.kind == ssh::Kind::password_refused);
         }
     }
     host->with([](test::FakeJumpHost& h) { CHECK(h.logins == 3); });
@@ -1163,8 +1202,9 @@ TEST_CASE("jump: a refused login of the jump host is kept for every server behin
     auto lab = fake_jump();
     lab.server = "Lab";
     host->with([](test::FakeJumpHost& h) {
-        h.login_errors = {ssh::Error(budget::Failure::fatal, "jump.invalid's host key isn't trusted yet", std::nullopt,
-                                     ssh::LoginStep::host_key)};
+        ssh::Error e(budget::Failure::fatal, "jump.invalid's host key isn't trusted yet", std::nullopt, ssh::LoginStep::host_key);
+        e.problem = {.stage = ssh::Stage::reach, .kind = ssh::Kind::host_key_untrusted};
+        h.login_errors = {e};
     });
     const auto said = [](const ssh::Jump& j, std::string_view host_name) {
         try {
@@ -1191,8 +1231,7 @@ TEST_CASE("jump: servers that start during one refused login of the jump host sh
     host->login_delay = 300ms;
     JumpOptions o(fake_options(host));
     host->with([](test::FakeJumpHost& h) {
-        h.login_errors = {ssh::Error(budget::Failure::fatal, "jump.invalid refused the login: it refused the password",
-                                     std::nullopt, ssh::LoginStep::login)};
+        h.login_errors = {test::refused_login()};
     });
     const std::vector<std::string> servers = {"10.0.0.5", "10.0.0.6", "10.0.0.7"};
     std::vector<std::string> said(servers.size());
@@ -1210,7 +1249,7 @@ TEST_CASE("jump: servers that start during one refused login of the jump host sh
             });
         }
     }
-    for (const auto& s : said) CHECK(s == "the jump host Main refused the login (u): it refused the password");
+    for (const auto& s : said) CHECK(s == "the jump host Main: jump.invalid didn't accept this user name and password");
     host->with([](test::FakeJumpHost& h) {
         CHECK(h.logins == 1);
         CHECK(h.most_logging_in == 1);

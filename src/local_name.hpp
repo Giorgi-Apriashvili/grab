@@ -58,13 +58,14 @@ struct Mapping {
 [[nodiscard]] bool is_device(std::string_view local_name);
 // Whether a name (as name() makes it) could be a file's 8.3 short name ("REPORT~1.DOC").
 [[nodiscard]] bool is_short_name(std::string_view local_name);
-// `text` with each bidi control shown as "⟨U+202E⟩", so a server's name can't read backwards on
-// screen (the window does the same, app.js).
+// `text` with each bidi control shown as "⟨U+202E⟩", so a server's name can't read backwards on screen, and
+// so the characters that only make a name look like another (U+200B, U+2060, U+FEFF, the soft hyphen). The
+// window does the same (app.js).
 [[nodiscard]] std::string bidi_visible(std::string_view text);
-// `text` for a line of grab's log (log.hpp): the bidi controls as bidi_visible shows them, and so
-// the C1 controls (U+0080 to U+009F, NEL among them) and the line and paragraph separators (U+2028,
-// U+2029), which many readers break a line at; a byte that isn't UTF-8 as \xNN, so the file stays
-// UTF-8 whatever a server's name holds.
+// `text` for a line of grab's log (log.hpp), and for a message of the command that may hold a server's
+// name: as bidi_visible shows it, and the same for the C1 controls (U+0080 to U+009F, NEL among them) and
+// the line and paragraph separators (U+2028, U+2029), which many readers break a line at; a byte that isn't
+// UTF-8 as \xNN, so the file stays UTF-8 whatever a server's name holds.
 [[nodiscard]] std::string log_visible(std::string_view text);
 // `text` as a message may quote it when it comes from outside grab: what a server said before its
 // hello, an agent's comment, a prompt (ADD-SERVER.md 5.6). Printable characters only: control
@@ -75,6 +76,9 @@ struct Mapping {
 // The first character of `typed` (a name, a host, a user) that can't be told from what is around it, as
 // "U+200B": one that shows nothing, a bidi control, a space that isn't the plain one. "" for none.
 [[nodiscard]] std::string hidden_character(std::string_view typed);
+// A saved server's name or user as grab prints it: each character hidden_character finds shown as
+// "⟨U+200B⟩", control characters and line separators too, so two names that look the same can be told apart.
+[[nodiscard]] std::string shown(std::string_view text);
 
 // A local path as Windows compares names (ignoring case), for sets of paths.
 [[nodiscard]] std::filesystem::path::string_type key(const std::filesystem::path& p);

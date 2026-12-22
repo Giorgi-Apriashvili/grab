@@ -180,8 +180,18 @@ TEST_CASE("server_conf: a host or user with a character that doesn't show says w
     using server_conf::check_host;
     CHECK(check_host("box.\u200Bexample") == "the host holds an invisible character (U+200B)");
     CHECK(check_host("box\u00A0.example") == "the host holds an invisible character (U+00A0)");
-    CHECK(server_conf::check_user("u1\uFEFF") == "the user holds an invisible character (U+FEFF)");
-    CHECK_FALSE(server_conf::check_user("\u10E1\u10D4\u10E0"));
+    // In a user only where it is typed or changed: one saved before works on, and an Edit that leaves it
+    // alone saves.
+    CHECK(server_conf::check_typed_user("u1\uFEFF") == "the user holds an invisible character (U+FEFF)");
+    CHECK(server_conf::check_typed_user("u1\uFEFF", "u1") == "the user holds an invisible character (U+FEFF)");
+    CHECK(server_conf::check_typed_user("u2\uFEFF", "u1\uFEFF") == "the user holds an invisible character (U+FEFF)");
+    CHECK_FALSE(server_conf::check_typed_user("u1\uFEFF", "u1\uFEFF"));
+    CHECK_FALSE(server_conf::check_user("u1\uFEFF"));
+    CHECK_FALSE(server_conf::check_typed_user("\u10E1\u10D4\u10E0"));
+    CHECK(server_conf::check_typed_user("-oProxyCommand", "-oProxyCommand") == "the user can't start with -");
+    const auto saved = parse_section("[s]\nhost = box.example\nuser = u\u200B1\nauth = agent\n");
+    REQUIRE_MESSAGE(saved.has_value(), saved.error_or(""));
+    CHECK(saved->value_or(Connection{}).user == "u\u200B1");
     const std::vector<std::string> none;
     CHECK(server_conf::check_new_name("b\u200Box", none) == "the name holds an invisible character (U+200B)");
 }

@@ -29,7 +29,7 @@ namespace {
 
 // A connection's failure, as the dialog says it: naming the server.
 std::string unreached(std::string_view server, std::string why) {
-    if (why.starts_with(server)) return why;
+    if (why.starts_with(local::shown(server))) return why; // as grab's own words name it (ssh_words.cpp)
     return std::format("Couldn't reach {}: {}", server, why);
 }
 
@@ -147,6 +147,11 @@ bool look_files(Check& check, ssh::Pool& pool, const std::stop_token& stop) {
         check.writable.reset();
         check.why = unreached(check.server, e.what());
         return false;
+    } catch (const sftp::Unavailable& e) { // reached, and logged in to: the words say what is missing
+        if (lease) lease->broken();
+        check.writable.reset();
+        check.why = e.what();
+        return false;
     } catch (const sftp::Broken& e) {
         if (lease) lease->broken();
         check.writable.reset();
@@ -198,7 +203,9 @@ void look_server(Check& check, const std::shared_ptr<ssh::Pool>& pool, fetch::Co
         if (stop.stop_requested()) return;
         if (!probed) {
             check.writable.reset();
-            check.why = unreached(check.server, probed.error());
+            // Logged in to, but without SFTP: its own words. Else it wasn't reached.
+            const auto met = pool->trouble(probed.error());
+            check.why = met && met->kind == ssh::Kind::no_sftp ? probed.error() : unreached(check.server, probed.error());
             return;
         }
         check.free = probed->free;

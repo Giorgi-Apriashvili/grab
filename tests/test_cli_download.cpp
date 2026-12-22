@@ -11,6 +11,7 @@
 #include "config.hpp"
 #include "engine.hpp"
 #include "gui_state.hpp"
+#include "login_turn.hpp"
 #include "passwords.hpp"
 #include "rclone_serve.hpp"
 #include "ssh_pool.hpp"
@@ -138,6 +139,13 @@ Ran run(const Configured& c, const std::vector<std::string>& paths, bool folders
     return ran;
 }
 
+// Another run of the command is another process: nothing of a login refused in the last one.
+void next_run(const test::SftpServe& serve, const std::string& password) {
+    auto target = serve.target();
+    target.password = password;
+    ssh::forget_refusal(target);
+}
+
 } // namespace
 
 TEST_CASE("grab: a refused login ends the run's other picks: 8 files are one failed login, one error, and 7 not tried (rclone serve sftp)") {
@@ -151,7 +159,8 @@ TEST_CASE("grab: a refused login ends the run's other picks: 8 files are one fai
         files.push_back(std::format("f{}.bin", i));
         REQUIRE(util::write_file_atomic(serve.served() / files.back(), std::string(100, 'x')));
     }
-    const std::string refused = "grab: error: 127.0.0.1 refused the login: it refused the password";
+    const std::string refused = std::format("grab: error: Box (tester@127.0.0.1:{}) didn't accept this user name and password",
+                                            serve.target().port);
     {
         const Configured wrong(serve, "fake-wrong-pw");
         const auto r = run(wrong, files);
@@ -171,14 +180,16 @@ TEST_CASE("grab: a refused login ends the run's other picks: 8 files are one fai
             REQUIRE(util::write_file_atomic(serve.served() / d / "sub" / "a.bin", "a"));
         }
         const int before = serve.password_attempts();
+        next_run(serve, "fake-wrong-pw");
         const auto folders = run(wrong, {"d1", "d2", "d3"}, true);
         CHECK_MESSAGE(serve.password_attempts() == before + 1, serve.log());
-        CHECK_MESSAGE(folders.said.contains("grab: error: cannot list the folder: 127.0.0.1 refused the login: it refused "
-                                            "the password; the other 2 folders were not tried\n"),
+        CHECK_MESSAGE(folders.said.contains("grab: error: cannot list the folder: " + refused.substr(refused.find("Box")) +
+                                            "; the other 2 folders were not tried\n"),
                       folders.said);
         CHECK(folders.tally.not_started == 2);
         CHECK(folders.tally.code == 6);
         // One pick: nothing to add.
+        next_run(serve, "fake-wrong-pw");
         const auto alone = run(wrong, {"f0.bin"});
         CHECK_MESSAGE(alone.said.contains(refused + "\n"), alone.said);
         CHECK(alone.tally.not_started == 0);

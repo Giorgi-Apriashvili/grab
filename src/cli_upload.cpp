@@ -72,7 +72,7 @@ double seconds_since(Clock::time_point start) {
 
 // "Main:/srv/photos"; "Main:~" for the login folder.
 std::string shown(std::string_view server, std::string_view path) {
-    return std::format("{}:{}", server, path.empty() ? std::string_view("~") : path);
+    return std::format("{}:{}", local::shown(server), path.empty() ? std::string_view("~") : path);
 }
 
 // "2026-11-24 14:03", this PC's time.
@@ -302,7 +302,8 @@ struct DirLook {
 };
 // Why the server couldn't be reached, naming it (the words of a connection often do already).
 std::string unreached(std::string_view server, std::string_view why) {
-    return why.starts_with(server) ? std::string(why) : std::format("Couldn't reach {}: {}", server, why);
+    const std::string name = local::shown(server);
+    return why.starts_with(name) ? std::string(why) : std::format("Couldn't reach {}: {}", name, why);
 }
 
 // "grab: error: <why>", and what to check when the server couldn't be reached (once a run).
@@ -324,14 +325,18 @@ DirLook look_dir(UploadSetup& s, std::string_view dir) {
         const std::string raw = rclone_enc::raw_path(dir);
         const auto there = sftp::stat((*lease)->sftp(), raw.empty() ? std::string(".") : raw);
         if (there && there->is_dir()) return {.folder = true, .missing = false, .why = {}};
-        if (there) return {.folder = false, .missing = true, .why = std::format("{} on {} is a file, not a folder", where, s.server)};
+        const std::string server = local::shown(s.server);
+        if (there) return {.folder = false, .missing = true, .why = std::format("{} on {} is a file, not a folder", where, server)};
         if (there.error().code == sftp::Code::no_such_file) {
-            return {.folder = false, .missing = true, .why = std::format("there is no folder {} on {}", where, s.server)};
+            return {.folder = false, .missing = true, .why = std::format("there is no folder {} on {}", where, server)};
         }
         return {.folder = false, .missing = false,
-                .why = std::format("cannot look at {} on {}: {}", where, s.server, sftp::describe(there.error()))};
+                .why = std::format("cannot look at {} on {}: {}", where, local::shown(s.server), sftp::describe(there.error()))};
     } catch (const ssh::Error& e) {
         return {.folder = false, .missing = false, .why = unreached(s.server, e.what())};
+    } catch (const sftp::Unavailable& e) { // reached, and logged in to: the words say what is missing
+        if (lease) lease->broken();
+        return {.folder = false, .missing = false, .why = e.what()};
     } catch (const sftp::Broken& e) {
         if (lease) lease->broken();
         return {.folder = false, .missing = false, .why = unreached(s.server, e.what())};
@@ -343,7 +348,7 @@ DirLook look_dir(UploadSetup& s, std::string_view dir) {
 void drop_temp(UploadSetup& s, const std::string& temp) {
     if (temp.empty()) return;
     if (auto gone = upload::remove_temp(*s.pool, temp); !gone) {
-        s.line->message(std::format("grab: note: the temp file {} stays on {}: {}", temp, s.server, gone.error()));
+        s.line->message(std::format("grab: note: the temp file {} stays on {}: {}", temp, local::shown(s.server), gone.error()));
     }
 }
 
@@ -494,7 +499,7 @@ void say_differs(const UploadSetup& s, const std::vector<Differs>& files) {
         const Differs& f = files[k];
         if (f.placed == f.target) {
             const std::string into = upload::split_remote(f.target).first;
-            line.message(std::format("  grab upload \"{}\" -r {} \"{}\" --existing replace", util::path_to_utf8(f.local), s.server,
+            line.message(std::format("  grab upload \"{}\" -r {} \"{}\" --existing replace", util::path_to_utf8(f.local), local::shown(s.server),
                                      into.empty() ? std::string(".") : into));
         } else {
             line.message(std::format("  {} (a second copy, Keep both): no rerun can replace that name, and --existing replace "
@@ -524,7 +529,7 @@ int send_file(UploadSetup& s, const upload::Check& check, std::size_t k, upload:
     std::atomic<std::uint64_t> sent{0};
     u.on_sent = [&sent](std::uint64_t n) { sent += n; };
     const auto start = Clock::now();
-    log::write("upload", {"start", s.server, util::path_to_utf8(p.source), p.target});
+    log::write("upload", {"start", local::shown(s.server), util::path_to_utf8(p.source), p.target});
     upload::Result r;
     for (;;) {
         r = upload::run(u, *s.connections, [&](const fetch::Progress& pr) {
@@ -542,7 +547,7 @@ int send_file(UploadSetup& s, const upload::Check& check, std::size_t k, upload:
         // was touched.
         line.clear();
         if (!r.clash) {
-            line.message(std::format("grab: error: a file of that name is already on {}; {}", s.server, existing_hint));
+            line.message(std::format("grab: error: a file of that name is already on {}; {}", local::shown(s.server), existing_hint));
             return exit_upload_failed;
         }
         const auto given = ask_about(s, {Asked{.name = p.name, .clash = *r.clash}}, shown(s.server, check.dir), run.busy);
@@ -556,7 +561,7 @@ int send_file(UploadSetup& s, const upload::Check& check, std::size_t k, upload:
                                    : r.outcome == upload::Outcome::skipped ? "skipped"
                                    : r.outcome == upload::Outcome::stopped ? "stopped"
                                                                            : "failed",
-                                   s.server, p.target, std::format("{:.1f} s", secs)};
+                                   local::shown(s.server), p.target, std::format("{:.1f} s", secs)};
     if ((r.outcome == upload::Outcome::failed || r.outcome == upload::Outcome::exists) && !r.error.empty()) ended.push_back(r.error);
     log::write("upload", ended);
 
@@ -608,7 +613,7 @@ int send_file(UploadSetup& s, const upload::Check& check, std::size_t k, upload:
     line.clear();
     say_error(s, line, r.error + not_tried(s, run, r.login_refused));
     if (upload::saved_progress(s.records_dir, s.server, p.target)) {
-        line.message(std::format("grab: what was sent is kept on {}; {}", s.server, go_on(run, 0)));
+        line.message(std::format("grab: what was sent is kept on {}; {}", local::shown(s.server), go_on(run, 0)));
     } else if (run.sent > 0) {
         line.message("grab: " + go_on(run, 0, "retry"));
     }
@@ -753,7 +758,7 @@ int send_tree(UploadSetup& s, upload::Tree& tree, const Bundle& b, upload::Exist
         if (!left.empty()) {
             const auto still = upload::clean(*s.pool, s.records_dir, s.server, std::move(left));
             for (const auto& temp : still.temps) {
-                line.message(std::format("grab: note: the temp file {} stays on {}", temp, s.server));
+                line.message(std::format("grab: note: the temp file {} stays on {}", temp, local::shown(s.server)));
             }
         }
         line.finish(std::format("stopped with {} of {} files done; {}", t.files_done, t.files, go_on(run, sent_here)));
@@ -806,8 +811,8 @@ int send_tree(UploadSetup& s, upload::Tree& tree, const Bundle& b, upload::Exist
         if (unanswered) line.message("grab: " + std::string(existing_hint));
         if (!differs.empty()) say_differs(s, differs);
         line.message(static_cast<std::size_t>(o.failed) > differs.size()
-                         ? std::format("grab: the other files are on {}; {}", s.server, go_on(run, files_sent, "retry"))
-                         : std::format("grab: the other files are on {}", s.server));
+                         ? std::format("grab: the other files are on {}; {}", local::shown(s.server), go_on(run, files_sent, "retry"))
+                         : std::format("grab: the other files are on {}", local::shown(s.server)));
         run.sent += files_sent;
         return exit_upload_failed;
     }
@@ -815,9 +820,9 @@ int send_tree(UploadSetup& s, upload::Tree& tree, const Bundle& b, upload::Exist
     if (files_sent == 0) {
         line.finish(skipped > 0 ? std::format("nothing uploaded: {} already on {}, skipped",
                                               skipped == 1 ? std::string("its file is") : std::format("all {} files are", progress::count(skipped)),
-                                              s.server)
+                                              local::shown(s.server))
                                 : std::format("nothing to send: the folder has no files ({})",
-                                              b.merging ? "the folder there is as it was" : "made on " + s.server));
+                                              b.merging ? "the folder there is as it was" : "made on " + local::shown(s.server)));
         return 0;
     }
     std::string text = progress::uploaded(files_sent, bytes_sent, sent.load(), place, seconds_since(start));
@@ -1035,7 +1040,7 @@ int run_upload(const Options& opts, const std::vector<fs::path>& locals, UploadS
     if (refused == check.items.size()) return exit_upload_failed;
     if (upload::short_of_space(check)) {
         line.message(std::format("grab: note: {} to send, {} free on {}: it may not all fit", util::format_size(check.bytes),
-                                 util::format_size(check.free.value_or(0)), s.server));
+                                 util::format_size(check.free.value_or(0)), local::shown(s.server)));
     }
 
     // The files already there: --existing, the window's setting, or the console's answer.
@@ -1190,11 +1195,11 @@ int upload_with_grab(const engine::Context& ctx, const Options& opts, cli_then::
     const ssh::Pools::Hooked hooked(pools, [&](const std::string& name, const ssh::Report& report) {
         connections.refused(name, report.verdict);
         if (name == server && !run.refused(report.verdict, learned::now())) {
-            if (opts.verbose) line.message("grab: " + learned::unsaved_text(name, report.verdict));
+            if (opts.verbose) line.message("grab: " + learned::unsaved_text(local::shown(name), report.verdict));
         } else if ((report.verdict.lowered && report.verdict.lesson == budget::Lesson::confirmed) || opts.verbose) {
-            line.message("grab: " + budget::told(name, report.refusal, report.verdict));
+            line.message("grab: " + budget::told(local::shown(name), report.refusal, report.verdict));
         }
-        if (report.verdict.lasting) line.message("grab: " + budget::still_text(name, report.refusal.open));
+        if (report.verdict.lasting) line.message("grab: " + budget::still_text(local::shown(name), report.refusal.open));
         for (const auto& why : run.take_errors()) line.message("grab: " + why);
     });
     StopOnCtrlC ctrl_c;
@@ -1224,9 +1229,9 @@ int upload_with_grab(const engine::Context& ctx, const Options& opts, cli_then::
     s.stop = ctrl_c.token();
     if (opts.verbose) {
         s.trace = [&line](const std::vector<std::string>& argv) { line.message("+ " + quote::display_cmdline(argv)); };
-        std::println(stderr, "grab: {}", run.start_text());
-        std::println(stderr, "grab: {} through grab's own SSH client{}: {}", server, engine::route_text(*target),
-                     engine::times_text(*target, s.retries));
+        std::println(stderr, "grab: {}", local::log_visible(run.start_text()));
+        std::println(stderr, "grab: {} through grab's own SSH client{}: {}", local::shown(server),
+                     local::log_visible(engine::route_text(*target)), engine::times_text(*target, s.retries));
     }
     const int code = run_upload(opts, *locals, s);
     if (ended != nullptr) *ended = s.ended;

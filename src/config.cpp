@@ -403,7 +403,7 @@ SettingsLock::~SettingsLock() {
 }
 
 std::expected<const RemoteSettings*, std::string>
-GrabConfig::select(const std::optional<std::string>& name) const {
+GrabConfig::select(const std::optional<std::string>& name, bool jump_only) const {
     auto find = [&](std::string_view n) -> const RemoteSettings* {
         for (const auto& r : remotes) {
             if (r.name == n) return &r;
@@ -419,7 +419,7 @@ GrabConfig::select(const std::optional<std::string>& name) const {
     if (remotes.empty()) return util::fail("no servers configured yet; add one with `grab server add`");
     if (name) {
         if (const auto* r = find(*name)) {
-            if (r->jump_only) return util::fail(jump_only_text(r->name));
+            if (r->jump_only && !jump_only) return util::fail(jump_only_text(r->name));
             return r;
         }
         return util::failf("remote '{}' is not defined in grab.conf (available: {})", *name,
@@ -698,7 +698,7 @@ std::string describe_remote(const RcloneRemote& remote, std::string_view method,
                                   : remote.key_use_agent ? "ssh-agent"
                                   : remote.key_file      ? "key file"
                                                          : "password";
-    return std::format("{}@{}, {}, lookup {}", remote.user, proxy::address(remote.host, remote.port), auth, lookup);
+    return std::format("{}@{}, {}, lookup {}", local::shown(remote.user), proxy::address(remote.host, remote.port), auth, lookup);
 }
 
 std::string lead_in(std::string_view name, std::string_view description) {

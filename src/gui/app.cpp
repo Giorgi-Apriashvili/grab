@@ -3140,8 +3140,9 @@ void App::servers_changed() {
 void App::save_server(const Value& msg) {
     const bool editing = bool_of(msg, "editing");
     servers::NewServer s;
-    // Typed or pasted: one trim for the window and `grab server` (never for a password).
-    s.name = std::string(util::trim_typed(msg.string_of("name").value_or("")));
+    // Typed or pasted: one trim for the window and `grab server` (never for a password). A saved server's
+    // name, an Edit's or the jump host's, comes as grab.conf has it, whatever it begins or ends with.
+    s.name = server_ops::form_name(msg.string_of("name").value_or(""), editing);
     s.host = std::string(util::trim_typed(msg.string_of("host").value_or("")));
     s.user = std::string(util::trim_typed(msg.string_of("user").value_or("")));
     s.port = int_of(msg, "port");
@@ -3162,7 +3163,7 @@ void App::save_server(const Value& msg) {
     // "jump", another saved server as the jump host (JUMPHOSTS.md decision 4; "" none). The proxy's
     // password apart from `s`, which is copied around.
     const bool through = msg.string_of("proxyKind") == "jump";
-    const std::string jump = through ? std::string(util::trim_typed(msg.string_of("jump").value_or(""))) : std::string();
+    const std::string jump = through ? server_ops::form_name(msg.string_of("jump").value_or(""), true) : std::string();
     s.proxy = through ? std::optional(proxy::Proxy{}) : proxy_of(msg);
     s.jump = jump;
     // Used only as a jump host (decision 5), always given by the form.
@@ -3225,7 +3226,10 @@ void App::save_server(const Value& msg) {
     }
     // The checks grab.conf's details get everywhere (G5, G28), the proxy's password's length and
     // the Connection group's address included: after it is read, so a bad one is said under its field.
-    if (auto problem = server_ops::check_server(WithProxyPassword(s, proxy_secret->value()).get())) {
+    // An Edit's user is compared with the saved one below: one left as it was isn't refused for a character
+    // that doesn't show.
+    if (auto problem = server_ops::check_server(WithProxyPassword(s, proxy_secret->value()).get(),
+                                                editing ? std::string_view(s.user) : std::string_view())) {
         return wrong({.what = problem->why, .hint = problem->hint, .field = problem->field});
     }
 
@@ -3242,6 +3246,9 @@ void App::save_server(const Value& msg) {
             const auto list = server_ops::list_servers(*env);
             auto it = std::ranges::find(list, s.name, &server_ops::ServerInfo::name);
             if (it == list.end()) return settings_error("no server called " + s.name);
+            if (auto problem = server_ops::check_server(s, it->user)) {
+                return wrong({.what = problem->why, .hint = problem->hint, .field = problem->field});
+            }
             if (p.secret.empty() && server_ops::edit_needs_password(*it, s)) {
                 const bool saved = it->error.empty() && it->auth == servers::Auth::password && it->secret_saved == true;
                 return invalid("secret", saved ? "enter the password again for the new user, host or port"
@@ -3431,6 +3438,10 @@ bool App::test_server(const std::string& name, std::stop_token stop) {
         v.set("through", str(!result->jump.empty() ? result->jump : proxy::said(result->proxy)));
         // A server used only as a jump host (decision 5): its Test only logged in.
         v.set("loginOnly", Value::make_bool(result->login_only));
+        // It logged in with nothing sent, as the server asks for none; and the search folder listed in place
+        // of a home folder that can't be.
+        if (result->without_password) v.set("withoutPassword", Value::make_bool(true));
+        if (!result->listed.empty()) v.set("listed", str(result->listed));
         // What the server agreed to (decision 3): its key exchange, host key, cipher and MAC
         // ("" where the cipher carries its own integrity).
         if (!result->agreed.kex.empty()) {
@@ -5182,8 +5193,9 @@ void App::worker_loop(std::stop_token stop) {
             where = is_up(*item) ? item->into : util::path_to_utf8(item->dest);
             if (!is_up(*item) && !item->rule.empty()) rule = "rule=" + item->rule;
         }
-        if (rule.empty()) log::write(kind, {"start", server, what, where});
-        else log::write(kind, {"start", server, what, where, rule});
+        const std::string named = local::shown(server);
+        if (rule.empty()) log::write(kind, {"start", named, what, where});
+        else log::write(kind, {"start", named, what, where, rule});
         run_item(item, stop);
         wake_.notify_all(); // a slot is free for the next queued download
         request_save(true); // soon: a download ended
@@ -5394,7 +5406,7 @@ server_ops::TestOn App::test_seat(const std::string& name) {
     return [this, named = std::make_shared<const std::string>(name)](
                const std::stop_token& stop) -> std::expected<server_ops::TestSeat, std::string> {
         const std::string& server = *named;
-        auto ctx = engine::load_context(config_path_, server);
+        auto ctx = engine::load_context(config_path_, server, true, true); // a jump-only one too: its Test logs in
         if (!ctx) return util::fail(ctx.error());
         auto target = engine::ssh_target(*ctx);
         if (!target) return util::fail(target.error());

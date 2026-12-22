@@ -54,6 +54,7 @@ struct FakePool {
     std::optional<budget::Failure> login_fails;    // every login fails so
     ssh::Problem login_problem;                    // ...with this stage and kind, and its words if any (ADD-SERVER.md 5.6)
     budget::From login_from = budget::From::server; // ...and whose login it was
+    std::optional<ssh::Problem> no_sftp; // the logins work, but no session has SFTP: these words (as SshSession's)
     // > 0: logins from this one on are refused for good (the password changed on the server), those
     // before it still open.
     std::atomic<int> refuse_login_from{0};
@@ -212,7 +213,12 @@ struct FakePool {
         }
         Session(const Session&) = delete;
         Session& operator=(const Session&) = delete;
+        std::optional<ssh::Problem> trouble() override { return asked_sftp ? fake.no_sftp : std::nullopt; }
         sftp::Client& sftp() override {
+            if (fake.no_sftp) {
+                asked_sftp = true;
+                throw sftp::Unavailable(fake.no_sftp->what);
+            }
             if (login <= fake.closed) server.dropped = true; // found out at the next read
             if (const int ms = fake.slow_from_now; ms >= 0) server.delay = std::chrono::milliseconds(ms);
             if (const std::size_t n = fake.slice_from_now; n > 0) server.slice = n;
@@ -227,6 +233,7 @@ struct FakePool {
         int login;
         test::FakeServer server;
         sftp::Client client;
+        bool asked_sftp = false;
     };
 
     // `clock`: the pool rule's (empty: the real one).

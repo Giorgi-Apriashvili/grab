@@ -33,6 +33,7 @@ struct Server {
     std::map<std::string, std::uint64_t> claimed; // sizes STAT claims instead
     std::set<std::string> fifos, no_size;
     std::optional<budget::Failure> login_fails;
+    std::string no_sftp; // the logins work, but there is no SFTP, in these words
     std::string login_error = "Fake refused the login: the key was refused";
     ssh::Problem login_problem;
     budget::From login_from = budget::From::server;
@@ -52,7 +53,10 @@ struct Server {
         }
         Session(const Session&) = delete;
         Session& operator=(const Session&) = delete;
-        sftp::Client& sftp() override { return client; }
+        sftp::Client& sftp() override {
+            if (!owner.no_sftp.empty()) throw sftp::Unavailable(owner.no_sftp);
+            return client;
+        }
         bool reusable() override { return client.pending() == 0; }
         Server& owner;
         test::FakeServer server;
@@ -91,6 +95,15 @@ preview::Answer ok(std::string body) {
 }
 
 } // namespace
+
+TEST_CASE("preview fetch: a server without SFTP is said in its own words, not as a lost connection (ADD-SERVER.md 5.6)") {
+    Server s;
+    s.files["/p/a.png"] = test::pattern(3'000);
+    s.no_sftp = "u can log in to Main (u@h:22), but the server has no SFTP for that account";
+    const auto got = s.fetch("/p/a.png");
+    CHECK(got.answer.status == 502);
+    CHECK(text(got.answer) == "u can log in to Main (u@h:22), but the server has no SFTP for that account.");
+}
 
 TEST_CASE("preview fetch: images and PDFs whole, within their caps; over a cap refused before anything is read") {
     Server s;

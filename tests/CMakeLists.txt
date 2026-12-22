@@ -104,6 +104,7 @@ add_executable(grab_tests
     test_ssh_agent.cpp
     test_ssh_keys.cpp
     test_ssh_login.cpp
+    test_login_turn.cpp
     test_after_done.cpp
     test_move_to.cpp
     test_queue_end.cpp

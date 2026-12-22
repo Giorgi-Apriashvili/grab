@@ -1,18 +1,21 @@
 #pragma once
 
-// The words of a failure (ADD-SERVER.md 5.6), on this PC (a key file, the SSH agent) or reaching the
-// server: what happened in one sentence, one hint of what to check or do, and the library's own text for
-// grab.log and the window's Details. Pure functions of what the key file, the agent, the lookup, the
-// connects or the server's first bytes came to, so the window, the command, the queue and the log say the
-// same. Every address with its port has IPv6 in brackets, and what comes from outside grab (a server's
-// words, a file's name, a key's comment) is quoted through local::outside_text.
+// The words of a failure (ADD-SERVER.md 5.6), on this PC (a key file, the SSH agent), reaching the
+// server, in the login or right after it: what happened in one sentence, one hint of what to check or do,
+// and the library's own text for grab.log and the window's Details. Pure functions of what the key file,
+// the agent, the lookup, the connects, the server's first bytes or its answers to the login came to, so
+// the window, the command, the queue and the log say the same. Every address with its port has IPv6 in
+// brackets, and what comes from outside grab (a server's words, a prompt, a file's name, a key's comment)
+// is quoted through local::outside_text.
 
 #include "key_file.hpp"
 #include "ssh.hpp"
 #include "ssh_agent.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -31,6 +34,8 @@ struct About {
     // The saved server whose Edit puts its login right, where the words name it otherwise: a jump host's own
     // login, whose name its caller says first (jump::login_failed). Empty: `server`.
     std::string_view edit{};
+    // Whether this PC connects to it straight, so that a plain ssh command from here reaches it too.
+    bool direct = true;
 };
 // "box.example"; a saved server's name, then its address in brackets: "Box (u123@box.example:23)".
 [[nodiscard]] std::string named(const About& a);
@@ -58,6 +63,12 @@ struct About {
 [[nodiscard]] std::string add_command(const std::filesystem::path& key);
 // The hint beside "the host holds an invisible character (U+200B)" (local::hidden_character).
 inline constexpr std::string_view retype_hint = "Type it again rather than pasting it.";
+
+// How a server ended the connection, for the details and the log: "disconnect 2: Too many authentication
+// failures", its reason code first.
+[[nodiscard]] std::string disconnect_detail(const Disconnect& d);
+// "the server ended the connection ("Server shutting down")": inside a sentence of what failed for it.
+[[nodiscard]] std::string ended_connection(const Disconnect& d);
 
 // ---- reaching the server --------------------------------------------------------------------------
 
@@ -91,10 +102,68 @@ struct NoHello {
 // the server closing.
 [[nodiscard]] Problem no_hello_problem(const About& a, const NoHello& n,
                                        const std::optional<std::chrono::system_clock::time_point>& refused_at);
-// The link ended after the server's hello, before it showed a host key: closed by the server, lost by the
-// socket error `error` (as NoHello's), or ended by 10053, which can be either (closed_early, without
-// saying who). Never "nothing in common", as libssh2 reports it.
-[[nodiscard]] Problem handshake_closed_problem(const About& a, int error, std::string_view library);
+// The link ended after the server's hello, before it showed a host key: closed by the server, by itself with
+// words (`ended`), lost by the socket error `error` (as NoHello's), or ended by 10053, which can be either
+// (closed_early, without saying who). Never "nothing in common", as libssh2 reports it.
+[[nodiscard]] Problem handshake_closed_problem(const About& a, int error, std::string_view library,
+                                               const std::optional<Disconnect>& ended = std::nullopt);
+
+// ---- the login -------------------------------------------------------------------------------------
+
+inline constexpr std::size_t prompt_most = 120; // characters quoted of a prompt, the methods or a key's name
+
+// One way to log in that the server had its say on, or that ended with the link.
+struct LoginWay {
+    Kind kind = Kind::other;
+    enum class With { password, key_file, stored_key, agent } with = With::password;
+    // The key: its file's name, or the agent's comment for it (its fingerprint when it has none).
+    std::string key{};
+    // Of the agent's keys: how many it holds, how many were offered, and why only one was, where the
+    // server's details name it (agent_key, or the key_file whose public half it is).
+    std::size_t holds = 0;
+    std::size_t offered = 0;
+    enum class Only { no, agent_key, key_file } only = Only::no;
+    std::vector<std::string> prompts{}; // of the round that didn't get the password, as the server sent them
+    std::string methods{};              // what the server takes, as it lists it ("publickey,password")
+    std::string library{};              // libssh2's code and words, and which key it is about
+};
+
+// What a login that didn't work came to.
+struct LoginFacts {
+    std::vector<LoginWay> ways{};    // in the order tried
+    std::vector<Problem> here{};     // the ways that ended on this PC: nothing was asked of the server for them
+    std::optional<Disconnect> ended{}; // the server ended the connection itself, with these words
+    bool lost = false;               // the link went meanwhile, or the server closed it
+    int error = 0;                   // ... with this socket code (0: a clean close)
+    std::string banner{};            // what the server shows whoever logs in, for the details only
+    bool space_first = false;        // the password typed starts with a space
+    bool space_last = false;         // ... ends with one
+};
+// The kind of the whole: the first way the server counted (server_counted; holding it keeps the next callers
+// from trying that way again), too_many_tries when the server then ended the login for it, else the first
+// way that failed, else what this PC lacks.
+[[nodiscard]] Problem login_problem(const About& a, const LoginFacts& f);
+// The error a login that failed ends with: login_problem's words, and the facts for who shares it.
+[[nodiscard]] Error login_error(const About& a, std::shared_ptr<const LoginFacts> f);
+// `e`, a login's error made for another path to the same server, in the words of `a`.
+[[nodiscard]] Error said_for(const About& a, const Error& e);
+
+// ---- after the login ---------------------------------------------------------------------------------
+
+// The server refused its SFTP subsystem.
+[[nodiscard]] Problem no_sftp_problem(const About& a, std::string detail = {});
+// A Test's listing of the home folder failed with `reason`.
+[[nodiscard]] Problem home_problem(std::string_view reason);
+
+// ---- its host key -------------------------------------------------------------------------------------
+
+// It isn't the pinned one. The hint says where to look at it and take it (server test's advice, previews and
+// Play say it too).
+[[nodiscard]] Problem changed_key_problem(const About& a);
+// `kinds`: the pinned ones, when the server showed none of them that grab checks; empty: not known.
+[[nodiscard]] Problem unsupported_key_problem(const About& a, std::string_view kinds, std::string detail = {});
+
+// ---- the logins refused in this run ------------------------------------------------------------------
 
 // This run's refused logins, by host:port with their time (ADD-SERVER.md 5.6): after a few, a server
 // often holds the PC's address off for a while, and that looks like a network failure. Written for

@@ -42,6 +42,7 @@ Answer read_failed(const ssh::ReadError& e, std::string_view remote, std::string
         if (e.code == sftp::Code::no_such_file) return failed(404, std::format("Not found on {}.", remote));
         return failed(502, std::format("Can't read {} on {}: {}.", name, remote, e.message));
     case ssh::ReadFailure::not_file: return failed(415, std::format("{} on {} isn't a regular file.", name, remote));
+    case ssh::ReadFailure::no_sftp: return failed(502, e.message + "."); // it names the server
     case ssh::ReadFailure::lost: break;
     }
     return failed(502, std::format("Lost the connection to {}: {}.", remote, e.message));

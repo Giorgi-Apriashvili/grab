@@ -122,6 +122,9 @@ enum class Asked { form, command };
 [[nodiscard]] std::optional<std::string> check_bind(std::string_view address);
 // A user name, not starting with '-' (G5).
 [[nodiscard]] std::optional<std::string> check_user(std::string_view user);
+// One typed or changed in a form or a prompt: also none with a character that doesn't show
+// (local::hidden_character). `saved`: the edited server's, which stays as it is when it is left alone.
+[[nodiscard]] std::optional<std::string> check_typed_user(std::string_view user, std::string_view saved = {});
 // A server's proxy as grab.conf can hold it: what proxy::parse reads back from its line
 // (proxy::text), so a form's or a prompt's fields get the line's checks; `server` names the
 // server in the reason ("Edit Box"). Its password isn't looked at: grab.conf never holds it.

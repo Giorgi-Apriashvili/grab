@@ -9,6 +9,7 @@
 #ifdef _WIN32
 #include "jump.hpp"
 #include "ssh.hpp"
+#include "ssh_words.hpp"
 
 #include <winsock2.h> // IWYU pragma: keep (the socket API)
 
@@ -109,6 +110,7 @@ public:
     std::chrono::milliseconds login_delay{0};
     bool login_until_closing = false;   // a login that only ends when grab closes
     std::vector<ssh::Error> login_errors; // the next logins throw these, in turn
+    std::optional<ssh::Disconnect> ended; // the words it ended its connection with, beside `lost`
     std::string refuse;                 // the opens' answer: "Channel open failure (...)"
     Clock::time_point open_after{};     // the opens answer `again` until then
     bool open_never = false;            // the opens never answer
@@ -164,6 +166,10 @@ public:
     [[nodiscard]] bool lost() const override {
         std::scoped_lock lock(host_->mutex);
         return host_->lost;
+    }
+    [[nodiscard]] std::optional<ssh::Disconnect> ended() const override {
+        std::scoped_lock lock(host_->mutex);
+        return host_->ended;
     }
     [[nodiscard]] bool wants_write() const override { return false; }
     [[nodiscard]] bool backlogged() const override { return false; }
@@ -440,6 +446,18 @@ inline std::function<std::unique_ptr<jump::Session>(const ssh::Jump&)> FakeJumpH
         if (error) throw *error;
         return std::make_unique<FakeJumpSession>(host);
     };
+}
+
+// A login of the jump host (jump.invalid, as `user`) that ended as `facts` say, as grab's client throws it.
+inline ssh::Error failed_login(ssh::LoginFacts facts, std::string_view user = "u") {
+    return ssh::login_error({.server = {}, .user = user, .host = "jump.invalid", .port = 22, .edit = "Main"},
+                            std::make_shared<const ssh::LoginFacts>(std::move(facts)));
+}
+// ... that refused its password.
+inline ssh::Error refused_login(std::string_view user = "u") {
+    ssh::LoginFacts facts;
+    facts.ways.push_back({.kind = ssh::Kind::password_refused});
+    return failed_login(std::move(facts), user);
 }
 
 // The relay's own thread: what the real sockets bring goes to their channels' inboxes (at most a

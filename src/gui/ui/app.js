@@ -146,13 +146,34 @@ function send(msg) { if (webview) webview.postMessage(msg); }
 
 // Bidi controls in a server's text shown as marks, so a name can't read backwards:
 // "invoice⟨U+202E⟩fdp.exe", not "invoiceexe.pdf" (review G51; the tray does the same).
-const BIDI = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+// So are the characters that only make a name look like another: the zero-width space, the word joiner and
+// the invisible operators, the BOM, the soft hyphen. Not the joiners and variation selectors, which Persian and
+// Indic words and emoji are written with (local_name.cpp's zero_width).
+const HIDDEN = /[\u00AD\u061C\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g;
+const hiddenMark = (c) => `⟨U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}⟩`;
 function bidiVisible(s) {
-  return String(s).replace(BIDI, (c) => `⟨U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}⟩`);
+  return String(s).replace(HIDDEN, hiddenMark);
+}
+
+// Text as an attribute's value, exactly as it is: a server's name to find it by (data-name, an option's value).
+function escAttr(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 function esc(s) {
-  return bidiVisible(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  return escAttr(bidiVisible(s));
+}
+
+// A server's name or user shown by itself: every character that shows nothing and every space that isn't the plain
+// one marked, as Add refuses them. The same ones as local::shown's (local_name.cpp: invisible, is_bidi and
+// hidden's spaces): change both together.
+const UNSEEN = new RegExp('[\\u00A0\\u00AD\\u034F\\u061C\\u115F\\u1160\\u1680\\u17B4\\u17B5\\u180B-\\u180E\\u2000-\\u200F\\u2028-\\u202F' +
+  '\\u205F-\\u206F\\u3000\\u3164\\uFE00-\\uFE0F\\uFEFF\\uFFA0\\uFFF9-\\uFFFB\\u{E0000}-\\u{E007F}\\u{E0100}-\\u{E01EF}]', 'gu');
+function nameVisible(s) {
+  return String(s).replace(UNSEEN, hiddenMark);
+}
+function escName(s) {
+  return escAttr(nameVisible(s));
 }
 
 // ---- formats: Settings → Interface's dates and sizes (SETTINGS.md 3.6) ----------------------
@@ -290,7 +311,7 @@ function renderRemotes() {
   const all = state.remotes.length > 1
     ? `<option value="${ALL}"${state.remote === ALL ? ' selected' : ''}>All servers</option>` : '';
   sel.innerHTML = all + state.remotes.map((r) =>
-    `<option value="${esc(r.name)}"${r.name === state.remote ? ' selected' : ''}>${esc(r.name)}</option>`).join('');
+    `<option value="${escAttr(r.name)}"${r.name === state.remote ? ' selected' : ''}>${escName(r.name)}</option>`).join('');
   renderRemoteInfo();
 }
 
@@ -308,7 +329,7 @@ function renderRemoteInfo() {
   if (!r) { info.hidden = true; return; }
   info.hidden = false;
   info.classList.toggle('error', !!r.error);
-  info.textContent = r.error ? 'misconfigured' : `${r.user}@${r.host} · ${SEARCH_TEXT[r.method] || SEARCH_TEXT.probe}`;
+  info.textContent = r.error ? 'misconfigured' : `${nameVisible(r.user)}@${bidiVisible(r.host)} · ${SEARCH_TEXT[r.method] || SEARCH_TEXT.probe}`;
   info.title = r.error || '';
 }
 
@@ -316,7 +337,8 @@ function renderRemoteInfo() {
 // a search running, and a spinner while one runs.
 function renderSearchBox() {
   const q = $('#query');
-  q.placeholder = `Search ${browseHere()}`;
+  const top = state.browse.server && !state.browse.crumbs.length; // a server's name, else a folder's
+  q.placeholder = `Search ${top ? nameVisible(browseHere()) : bidiVisible(browseHere())}`;
   q.title = 'Typing filters this folder. Enter searches it and every folder below it; Esc goes back.';
   $('#search-clear').hidden = !q.value && !state.browse.under && !state.searching;
   $('#search-spin').hidden = !state.searching;
@@ -2316,8 +2338,8 @@ function navGo(dir) {
 // the server added when it isn't the one on screen.
 function placeName(p) {
   if (!p.server) return 'All servers';
-  const name = p.top ? p.server : (p.path.split('/').filter(Boolean).pop() || '/');
-  return p.server === state.browse.server || p.top ? name : `${name} on ${p.server}`;
+  const name = p.top ? nameVisible(p.server) : bidiVisible(p.path.split('/').filter(Boolean).pop() || '/');
+  return p.server === state.browse.server || p.top ? name : `${name} on ${nameVisible(p.server)}`;
 }
 
 function openRow(h) {
@@ -2428,12 +2450,13 @@ function renderBrowseBar() {
   // Search results end the path, as in Explorer.
   if (b.under) steps.push({ name: `Search results for “${b.under.query}”`, results: true });
   b.steps = steps;
+  const said = (s) => (s.top ? escName(s.name) : esc(s.name));
   // `data-menu`: each step's right-click menu (crumbMenu).
   $('#crumbs').innerHTML = steps.map((s, i) => (s.results
     ? `<button type="button" class="crumb here results" data-edit data-menu="${i}" tabindex="-1">${esc(s.name)}</button>`
     : i === steps.length - 1
-    ? `<button type="button" class="crumb here" data-edit data-menu="${i}" tabindex="-1" title="${esc(s.path ?? s.name)}">${esc(s.name)}</button>`
-    : `<button type="button" class="crumb" data-step="${i}" data-menu="${i}" title="${esc(s.path ?? s.name)}">${esc(s.name)}</button>`))
+    ? `<button type="button" class="crumb here" data-edit data-menu="${i}" tabindex="-1" title="${s.path == null ? said(s) : esc(s.path)}">${said(s)}</button>`
+    : `<button type="button" class="crumb" data-step="${i}" data-menu="${i}" title="${s.path == null ? said(s) : esc(s.path)}">${said(s)}</button>`))
     .join('<span class="sep">›</span>');
   $('#browse-up').disabled = !b.under && (!b.server || (b.top && state.remote !== ALL));
   const n = state.nav;
@@ -11357,9 +11380,11 @@ function testLine(t, route = '') {
   // A server grab doesn't connect to: why, and nothing tried.
   if (t.unusable) return `<span><span class="bad">✗ Not usable:</span> <span class="detail">${esc(t.unusable)}</span></span>`;
   const via = t.through ? ` through ${esc(t.through)}` : '';
-  // As `grab server test` says it: grab's login listed the home folder.
+  // As `grab server test` says it: grab's login listed the home folder, or a search folder in its place
+  // (`listed`), and whether the server let it in with no password.
   if (t.ok) {
-    const how = (t.loginOnly ? ' · logged in (used only as a jump host)' : ' · home folder listed') +
+    const how = (t.withoutPassword ? ' · logged in without a password (the server asks for none)' : t.loginOnly ? ' · logged in' : '') +
+      (t.loginOnly ? ' (used only as a jump host)' : ` · ${t.listed ? esc(t.listed) : 'home folder'} listed`) +
       (t.grabSearch ? ` · searches ${esc(t.grabSearch)}` : '') +
       (t.checksums ? ` · ${esc(t.checksums)}` : '') + agreedText(t.agreed);
     return `<span class="good">✓ Connection OK${via}</span><span class="muted">${how}</span>`;
@@ -11423,7 +11448,8 @@ function learnedWhen(l) {
 // The Forget beside a learned limit (LIMITS.md 3.2): what grab learned of the server's connections
 // goes, so it tries its ceiling again.
 function forgetButton(s) {
-  return `<button type="button" class="link" data-act="forget-limit" data-name="${esc(s.name)}"${settings.busy ? ' disabled' : ''}>Forget</button>`;
+  return `<button type="button" class="link" data-act="forget-limit" data-name="${escAttr(s.name)}"` +
+    `${settings.busy ? ' disabled' : ''}>Forget</button>`;
 }
 
 // The connections grab goes by for a server, on its card (LIMITS.md 3.9): "up to 12 download
@@ -11487,7 +11513,7 @@ function onSettingsBusy(msg) {
 
 function serverCard(s) {
   const btn = (act, label, cls = '') =>
-    `<button type="button" class="${cls}" data-act="${act}" data-name="${esc(s.name)}"${settings.busy ? ' disabled' : ''}>${label}</button>`;
+    `<button type="button" class="${cls}" data-act="${act}" data-name="${escAttr(s.name)}"${settings.busy ? ' disabled' : ''}>${label}</button>`;
   const actions = [];
   if (!s.error) {
     actions.push(btn('test', 'Test'));
@@ -11504,7 +11530,7 @@ function serverCard(s) {
   // A jump-only server's searches and downloads aren't said: it has none.
   const meta = s.error
     ? `<span class="bad">${esc(s.error)}</span>`
-    : `${esc(s.user)}@${esc(hostPort(s.host, s.port))}${routeText(s)}${jumpForText(s)} · ${loginText(s)}` +
+    : `${escName(s.user)}@${esc(hostPort(s.host, s.port))}${routeText(s)}${jumpForText(s)} · ${loginText(s)}` +
       (s.jumpOnly ? '' : ` · searched ${SEARCHED_TEXT[s.search] || SEARCHED_TEXT.probe} in ${esc(where)}, depth ${s.depth}` +
         ` · ${connsText(s)}`) +
       (s.connectionKeys ? ` · ${esc(s.connectionKeys)}` : '');
@@ -11524,7 +11550,7 @@ function serverCard(s) {
   if (!s.error && s.guard) status.push(`<span class="bad">✗ Not usable: ${esc(s.guard)}</span>`);
   const test = testLine(settings.tests[s.name], s.route || s.jump);
   return `<div class="server">` +
-    `<div class="server-top"><span class="server-name">${esc(s.name)}</span>` +
+    `<div class="server-top"><span class="server-name">${escName(s.name)}</span>` +
     `${s.isDefault ? '<span class="badge">default</span>' : ''}` +
     `${s.jumpOnly ? '<span class="badge">jump host only</span>' : ''}` +
     `<span class="server-actions">${actions.join('')}</span></div>` +
@@ -11693,11 +11719,11 @@ function renderJumpList(chosen) {
   const options = [];
   if (!chosen) options.push('<option value="" disabled selected>Choose a server…</option>');
   if (chosen && !choices.some((c) => c.name === chosen)) {
-    options.push(`<option value="${esc(chosen)}" disabled selected>${esc(chosen)} (not one to go through)</option>`);
+    options.push(`<option value="${escAttr(chosen)}" disabled selected>${escName(chosen)} (not one to go through)</option>`);
   }
   for (const c of choices) {
-    options.push(`<option value="${esc(c.name)}"${c.via ? ' disabled' : ''}${c.name === chosen ? ' selected' : ''}>` +
-      `${esc(c.name)}${c.via ? ` (goes through ${esc(c.via)})` : ''}</option>`);
+    options.push(`<option value="${escAttr(c.name)}"${c.via ? ' disabled' : ''}${c.name === chosen ? ' selected' : ''}>` +
+      `${escName(c.name)}${c.via ? ` (goes through ${escName(c.via)})` : ''}</option>`);
   }
   $('#f-jump').innerHTML = options.join('');
 }
@@ -11810,7 +11836,7 @@ function openForm(name) {
     jumpOffer: s ? s.jumpOffer || '' : '', routeWhy: '',
     // Connect from and the jump-only switch as they were before Another server was chosen.
     held: null };
-  $('#form-title').textContent = s ? (known ? `Edit ${s.name}` : `Fill in ${s.name}'s connection details`) : 'Add a server';
+  $('#form-title').textContent = s ? (known ? `Edit ${nameVisible(s.name)}` : `Fill in ${nameVisible(s.name)}'s connection details`) : 'Add a server';
   $('#f-name').value = s ? s.name : '';
   $('#f-name').disabled = !!s;
   $('#f-host').value = known ? s.host : '';

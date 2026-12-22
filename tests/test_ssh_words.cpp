@@ -8,6 +8,7 @@
 #include "key_file.hpp"
 #include "local_name.hpp"
 #include "log.hpp"
+#include "login_turn.hpp"
 #include "proxy.hpp"
 #include "refusal.hpp"
 #include "ssh.hpp"
@@ -20,9 +21,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -33,6 +37,7 @@
 #include <vector>
 
 #ifdef _WIN32
+#include "fake_agent.hpp"
 #include "fake_proxy.hpp"
 #include "one_shot_server.hpp"
 #include "rclone_serve.hpp"
@@ -521,15 +526,362 @@ TEST_CASE("ssh words: this run's refused logins are kept by host and port for 15
     CHECK(ssh::no_hello_problem(typed, {.head = "HTTP/1.1 400 x", .closed = true, .library = ""}, at).what.starts_with("box.example:23 answered"));
 }
 
+// ---- the login (chunk 3b) --------------------------------------------------------------------------------
+
+namespace {
+
+using With = ssh::LoginWay::With;
+
+constexpr std::string_view for_that_user = "~/.ssh/authorized_keys for that user on the server.";
+
+// The words of a login that ended with `ways` alone.
+ssh::Problem said_of(std::vector<ssh::LoginWay> ways, const ssh::About& about = typed) {
+    return ssh::login_problem(about, ssh::LoginFacts{.ways = std::move(ways)});
+}
+
+ssh::LoginWay agent_way(std::size_t offered, std::string key = "work@pc", ssh::LoginWay::Only only = ssh::LoginWay::Only::no,
+                        std::size_t holds = 0) {
+    return {.kind = Kind::agent_keys_refused, .with = With::agent, .key = std::move(key), .holds = std::max<std::size_t>(holds, offered), .offered = offered, .only = only};
+}
+
+} // namespace
+
+TEST_CASE("ssh words: a refused password says to check both, names a space at its ends and nothing else of it (ADD-SERVER.md 5.6)") {
+    const std::string check = "Check both; they are case-sensitive. Servers don't say which of the two is wrong.";
+    const std::string second = " A server that also asks for a second step looks the same: grab can't answer two-step logins.";
+    ssh::LoginFacts facts;
+    facts.ways.push_back({.kind = Kind::password_refused, .methods = "password", .library = "libssh2 -18: Authentication failed"});
+    auto p = ssh::login_problem(typed, facts);
+    CHECK(p.what == "box.example didn't accept this user name and password");
+    CHECK(p.hint == check + second);
+    CHECK(p.field == "secret");
+    CHECK(p.stage == ssh::Stage::login);
+    CHECK(p.kind == Kind::password_refused);
+    CHECK(p.detail == "libssh2 -18: Authentication failed");
+    CHECK(ssh::held(p));
+    // A saved server's, met far from the form.
+    p = ssh::login_problem(saved, facts);
+    CHECK(p.what == "Box (u123@box.example:23) didn't accept this user name and password");
+    CHECK(p.hint == check + second + " Edit Box to change them.");
+    struct Row {
+        bool first;
+        bool last;
+        std::string_view said;
+    };
+    for (const auto& row : {Row{.first = true, .last = false, .said = "starts"}, Row{.first = false, .last = true, .said = "ends"},
+                            Row{.first = true, .last = true, .said = "starts and ends"}}) {
+        facts.space_first = row.first;
+        facts.space_last = row.last;
+        CHECK(ssh::login_problem(typed, facts).hint == check + std::format(" The password you typed {} with a space.", row.said) + second);
+    }
+}
+
+TEST_CASE("ssh words: a login the server takes no password for, asks more for, or whose password has expired (ADD-SERVER.md 5.6)") {
+    // The methods are the server's own words: printable, on one line, capped.
+    auto p = said_of({{.kind = Kind::no_password_method, .methods = "publickey,hostbased"}});
+    CHECK(p.what == "box.example doesn't take passwords for u: it offers publickey, hostbased");
+    CHECK(p.hint == "Log in with a key file or ssh-agent instead. The password was not sent.");
+    CHECK(p.field == "auth");
+    CHECK(p.kind == Kind::no_password_method);
+    CHECK(ssh::held(p));
+    CHECK_FALSE(ssh::server_counted(p.kind)); // nothing was refused: the network words never blame it
+    p = said_of({{.kind = Kind::no_password_method, .methods = "hostbased"}});
+    CHECK(p.hint == "grab logs in with a password or a key, and the server offers neither. The password was not sent.");
+    CHECK(said_of({{.kind = Kind::no_password_method}}).what == "box.example doesn't take passwords for u");
+    p = said_of({{.kind = Kind::no_password_method, .methods = "a\x1b[31m\r\nb," + std::string(500, 'x')}});
+    CHECK(p.what == "box.example doesn't take passwords for u: it offers a [31m b, " + std::string(ssh::prompt_most - 10, 'x'));
+
+    p = said_of({{.kind = Kind::more_than_password, .prompts = {"Verification code: "}}});
+    CHECK(p.what == "box.example asks for more than a password (\"Verification code:\")");
+    CHECK(p.hint == "grab can't answer two-step logins. Use a key file or ssh-agent if the server allows.");
+    CHECK(p.field == "auth");
+    CHECK(p.kind == Kind::more_than_password);
+    CHECK(said_of({{.kind = Kind::more_than_password, .prompts = {"Password: ", "Code\x07\n: "}}}).what ==
+          "box.example asks for more than a password (\"Password:\", \"Code :\")");
+    CHECK(said_of({{.kind = Kind::more_than_password, .prompts = {"\r\n\x1b", " "}}}).what ==
+          "box.example asks for more than a password"); // prompts that say nothing
+    // Capped over all of them, in characters.
+    p = said_of({{.kind = Kind::more_than_password, .prompts = {"\u10D0" + std::string(100, 'a'), std::string(100, 'b'), "c"}}});
+    CHECK(p.what == std::format("box.example asks for more than a password (\"\u10D0{}\", \"{}\")", std::string(100, 'a'),
+                                std::string(ssh::prompt_most - 101, 'b')));
+
+    p = said_of({{.kind = Kind::password_expired}});
+    CHECK(p.what == "box.example says the password of u has expired");
+    CHECK(p.hint == "Change it on a terminal (`ssh -p 23 u@box.example`), then enter the new one here.");
+    CHECK(p.field == "secret");
+    CHECK(ssh::held(p));
+    CHECK(said_of({{.kind = Kind::password_expired}}, saved).hint ==
+          "Change it on a terminal (`ssh -p 23 u123@box.example`), then edit Box and enter the new one.");
+    // No command to copy where it could mean something else in a console, or wouldn't reach the server.
+    for (const std::string_view user : {"-oProxyCommand=x", "a b", "a;b", "$(x)", "u\u200B", ""}) {
+        CAPTURE(user);
+        auto odd = typed;
+        odd.user = user;
+        CHECK(said_of({{.kind = Kind::password_expired}}, odd).hint == "Change it in a terminal on the server, then enter the new one here.");
+    }
+    auto behind = typed;
+    behind.direct = false;
+    CHECK(said_of({{.kind = Kind::password_expired}}, behind).hint == "Change it in a terminal on the server, then enter the new one here.");
+}
+
+TEST_CASE("ssh words: a refused key names the key and where its public half goes; the agent's, how many or which (ADD-SERVER.md 5.6)") {
+    auto p = said_of({{.kind = Kind::key_refused, .with = With::key_file, .key = "id_ed25519"}});
+    CHECK(p.what == "box.example didn't accept the key id_ed25519 for u");
+    CHECK(p.hint == std::format("Its public half (id_ed25519.pub) must be in {}", for_that_user));
+    CHECK(p.field == "keyFile");
+    CHECK(p.kind == Kind::key_refused);
+    CHECK(ssh::held(p));
+    p = said_of({{.kind = Kind::key_refused, .with = With::stored_key}});
+    CHECK(p.what == "box.example didn't accept the key kept in grab's store for u");
+    CHECK(p.hint == std::format("Its public half must be in {}", for_that_user));
+
+    // The number offered, and never one of a key kept back (agent_key, key_file).
+    p = said_of({agent_way(3)});
+    CHECK(p.what == "box.example accepted none of ssh-agent's 3 keys for u");
+    CHECK(p.hint == std::format("Add the key the server knows with ssh-add, or put the public half of one of these in {}", for_that_user));
+    CHECK(p.field == "auth");
+    CHECK(p.kind == Kind::agent_keys_refused);
+    p = said_of({agent_way(1)});
+    CHECK(p.what == "box.example didn't accept ssh-agent's only key, work@pc, for u");
+    CHECK(p.hint == std::format("Add the key the server knows with ssh-add, or put the public half of this one in {}", for_that_user));
+    for (const auto& [only, name] : {std::pair{ssh::LoginWay::Only::agent_key, "agent_key"}, std::pair{ssh::LoginWay::Only::key_file, "key_file"}}) {
+        p = said_of({agent_way(1, "SHA256:abc", only)});
+        CHECK(p.what == "box.example didn't accept ssh-agent's key SHA256:abc for u");
+        CHECK(p.hint == std::format("Only this key was offered, the one the server's {} names. Its public half must be in {}", name, for_that_user));
+    }
+    // The connection ended before the others had their turn: never "only", nor as if there were no more.
+    ssh::LoginFacts cut{.ways = {agent_way(1, "work@pc", ssh::LoginWay::Only::no, 3)}, .lost = true};
+    p = ssh::login_problem(typed, cut);
+    CHECK(p.what == "box.example didn't accept the first of ssh-agent's 3 keys, work@pc, for u; it closed the connection during the login");
+    CHECK(p.hint == "The login ended before the other keys were offered. Name the right one in grab.conf, as agent_key = SHA256:... "
+                    "(`ssh-add -l` lists them).");
+    cut.ways = {agent_way(2, "work@pc", ssh::LoginWay::Only::no, 7)};
+    CHECK(ssh::login_problem(typed, cut).what ==
+          "box.example accepted none of the first 2 of ssh-agent's 7 keys for u; it closed the connection during the login");
+    // A key's comment is whatever made the key: quoted like a server's words. So is a file's name.
+    CHECK(said_of({agent_way(1, "a\x1b]0;x\x07\nb\u202Ec")}).what == "box.example didn't accept ssh-agent's only key, a ]0;x b c, for u");
+    CHECK(said_of({{.kind = Kind::key_refused, .with = With::key_file, .key = std::string(300, 'k')}}).what ==
+          std::format("box.example didn't accept the key {} for u", std::string(ssh::prompt_most, 'k')));
+}
+
+TEST_CASE("ssh words: a login the server ends after too many tries, several ways that failed, and any other end of it (ADD-SERVER.md 5.6)") {
+    const ssh::Disconnect many{.reason = 2, .words = "Too many authentication failures"};
+    ssh::LoginFacts facts;
+    facts.ways.push_back(agent_way(6));
+    facts.ways.back().holds = 7;
+    facts.ways.back().library = "ssh-ed25519 SHA256:x: libssh2 -13: socket disconnect";
+    facts.ended = many;
+    facts.lost = true; // the socket went with it
+    auto p = ssh::login_problem(typed, facts);
+    CHECK(p.what == "box.example ended the login after too many tries (\"Too many authentication failures\")");
+    CHECK(p.hint == "ssh-agent holds 7 keys, and the server counts each one it is offered. Name the right one in grab.conf, as "
+                    "agent_key = SHA256:... (`ssh-add -l` lists them).");
+    CHECK(p.field == "auth");
+    CHECK(p.kind == Kind::too_many_tries);
+    CHECK(ssh::held(p));
+    CHECK(p.detail == "ssh-ed25519 SHA256:x: libssh2 -13: socket disconnect; disconnect 2: Too many authentication failures");
+    // A second key it takes no try of.
+    facts.ways = {agent_way(1, "k", ssh::LoginWay::Only::no, 2)};
+    CHECK(ssh::login_problem(typed, facts).hint.starts_with("ssh-agent holds 2 keys, and"));
+    // More than one way, none of them an agent's with keys to choose from.
+    facts.ways = {{.kind = Kind::key_refused, .with = With::key_file, .key = "id_x"}, {.kind = Kind::password_refused}};
+    p = ssh::login_problem(typed, facts);
+    CHECK(p.what == "box.example ended the login after too many tries (\"Too many authentication failures\")");
+    CHECK(p.hint == "It allows few tries in one login: keep only the way to log in that it takes.");
+    // The only try there was (a server's MaxAuthTries of 1): its own words, hint and field, and that the login ended.
+    const std::string ending = "; it ended the login (\"Too many authentication failures\")";
+    struct One {
+        ssh::LoginWay way;
+        std::string_view what;
+        std::string_view hint;
+        std::string_view field;
+    };
+    for (const auto& one : {One{.way = {.kind = Kind::password_refused}, .what = "didn't accept this user name and password",
+                                .hint = "Check both;", .field = "secret"},
+                            One{.way = {.kind = Kind::key_refused, .with = With::key_file, .key = "id_x"},
+                                .what = "didn't accept the key id_x for u", .hint = "Its public half (id_x.pub)", .field = "keyFile"},
+                            One{.way = {.kind = Kind::key_refused, .with = With::stored_key},
+                                .what = "didn't accept the key kept in grab's store for u", .hint = "Its public half", .field = "auth"},
+                            One{.way = agent_way(1), .what = "didn't accept ssh-agent's only key, work@pc, for u",
+                                .hint = "Add the key the server knows", .field = "auth"},
+                            One{.way = agent_way(1, "k", ssh::LoginWay::Only::agent_key, 7), .what = "didn't accept ssh-agent's key k for u",
+                                .hint = "Only this key was offered", .field = "auth"}}) {
+        facts.ways = {one.way};
+        p = ssh::login_problem(typed, facts);
+        CHECK(p.what == "box.example " + std::string(one.what) + ending);
+        CHECK_MESSAGE(p.hint.starts_with(one.hint), p.hint);
+        CHECK(p.field == one.field);
+        CHECK(p.kind == one.way.kind);
+        CHECK(ssh::held(p)); // refused all the same
+        CHECK(ssh::server_counted(p.kind));
+    }
+    // The words alone, with nothing refused before them, are no refused login: nothing keeps the next caller.
+    facts.ways = {{.kind = Kind::other}};
+    p = ssh::login_problem(typed, facts);
+    CHECK(p.what == "box.example ended the login (\"Too many authentication failures\")");
+    CHECK(p.kind == Kind::other);
+    CHECK_FALSE(ssh::held(p));
+
+    // Several ways: each its sentence, the first one's hint and field; the first the server counted is kept.
+    facts = {};
+    facts.ways = {agent_way(2), {.kind = Kind::key_refused, .with = With::key_file, .key = "id_x"}, {.kind = Kind::password_refused}};
+    p = ssh::login_problem(saved, facts);
+    CHECK(p.what == "Box (u123@box.example:23) accepted none of ssh-agent's 2 keys for u123; it didn't accept the key id_x for u123; "
+                    "it didn't accept this user name and password");
+    CHECK(p.hint.starts_with("Add the key the server knows with ssh-add"));
+    CHECK(p.field == "auth");
+    CHECK(p.kind == Kind::agent_keys_refused);
+    facts.ways = {{.kind = Kind::key_refused, .with = With::key_file, .key = "id_x"}, {.kind = Kind::no_password_method, .methods = "publickey"}};
+    CHECK(ssh::login_problem(typed, facts).kind == Kind::key_refused);
+    // What ended on this PC is told apart from what the server answered.
+    facts = {};
+    facts.ways = {{.kind = Kind::password_refused}};
+    facts.here = {ssh::agent_unreachable_problem("no pipe")};
+    p = ssh::login_problem(typed, facts);
+    CHECK(p.what == "box.example didn't accept this user name and password; on this PC: grab can't reach an SSH agent on this PC");
+    CHECK(p.detail == "no pipe");
+    facts.ways.clear();
+    p = ssh::login_problem(typed, facts);
+    CHECK(p == ssh::agent_unreachable_problem("no pipe")); // nothing was asked of the server
+
+    // Ended with other words, closed, or the link lost: never said as refused.
+    const ssh::LoginWay cut{.kind = Kind::other, .library = "libssh2 -13: socket disconnect"};
+    p = ssh::login_problem(typed, {.ways = {cut}, .ended = ssh::Disconnect{.reason = 11, .words = "Bye\r\n\x1b[2J\u202E" + std::string(100, 'z')}});
+    CHECK(p.what == std::format("box.example ended the login (\"Bye [2J {}\")", std::string(52, 'z')));
+    CHECK(p.detail == "libssh2 -13: socket disconnect; disconnect 11: Bye [2J " + std::string(100, 'z'));
+    CHECK(ssh::login_problem(typed, {.ways = {cut}, .ended = ssh::Disconnect{.reason = 11}}).what == "box.example ended the login");
+    // After the login, inside the words of what failed for it.
+    CHECK(ssh::ended_connection({.reason = 11, .words = "Going\r\ndown\x07"}) == "the server ended the connection (\"Going down\")");
+    CHECK(ssh::ended_connection({.reason = 11}) == "the server ended the connection");
+    p = ssh::login_problem(typed, {.ways = {cut}, .lost = true});
+    CHECK(p.what == "box.example closed the connection during the login");
+    p = ssh::login_problem(typed, {.ways = {cut}, .lost = true, .error = WSAENETRESET});
+    CHECK_MESSAGE(p.what.starts_with("the connection to box.example:23 was lost during the login ("), p.what);
+    CHECK(p.hint == "Check this PC's network, then try again.");
+    for (const auto& way : {cut, ssh::LoginWay{.kind = Kind::other, .with = With::key_file, .key = "id_x"}}) {
+        CHECK_FALSE(ssh::held(ssh::login_problem(typed, {.ways = {way}, .lost = true})));
+    }
+}
+
+TEST_CASE("ssh words: a login's banner and the server's last words go to the details only, on one line (ADD-SERVER.md 5.6)") {
+    ssh::LoginFacts facts;
+    facts.ways.push_back({.kind = Kind::password_refused, .library = "libssh2 -18: x"});
+    facts.banner = "Welcome\r\n\x1b[2J\x9b" "31m to \u202Ebox\n" + std::string(3000, 'w');
+    const auto p = ssh::login_problem(typed, facts);
+    CHECK(p.what == "box.example didn't accept this user name and password");
+    CHECK_FALSE(p.hint.contains("Welcome"));
+    const std::string start = "libssh2 -18: x; the server's banner: Welcome [2J";
+    CHECK_MESSAGE(p.detail.starts_with(start), p.detail);
+    CHECK(p.detail.size() < 1100);
+    CHECK_FALSE(p.detail.contains('\n'));
+    CHECK_FALSE(p.detail.contains('\x1b'));
+    CHECK_FALSE(p.detail.contains("\u202E"));
+    facts.banner = "\r\n \x07";
+    CHECK(ssh::login_problem(typed, facts).detail == "libssh2 -18: x"); // one that says nothing
+}
+
+TEST_CASE("ssh words: a login's error is said again for another path to the same server, in that one's words (ADD-SERVER.md 5.9)") {
+    auto facts = std::make_shared<ssh::LoginFacts>();
+    facts->ways.push_back({.kind = Kind::password_refused});
+    auto e = ssh::login_error(typed, facts);
+    CHECK(e.kind == budget::Failure::fatal);
+    CHECK(e.step == ssh::LoginStep::login);
+    CHECK(std::string_view(e.what()) == "box.example didn't accept this user name and password");
+    e.refused_at = system_clock::now();
+    e.remembered = true;
+    const auto again = ssh::said_for(saved, e);
+    CHECK(std::string_view(again.what()) == "Box (u123@box.example:23) didn't accept this user name and password");
+    CHECK(again.problem.hint.ends_with(" Edit Box to change them."));
+    CHECK(again.remembered);
+    CHECK(again.refused_at == e.refused_at);
+    const ssh::Error other(budget::Failure::other, "can't open a channel"); // not a login's: as it is
+    CHECK(std::string_view(ssh::said_for(saved, other).what()) == "can't open a channel");
+}
+
+TEST_CASE("ssh words: after the login, no SFTP and a home folder that can't be listed; a changed host key says what shows it (ADD-SERVER.md 5.6, 5.11)") {
+    auto p = ssh::no_sftp_problem(typed, "libssh2 -22: x");
+    CHECK(p.what == "u can log in to box.example, but the server has no SFTP for that account");
+    CHECK(p.hint == "The server's SFTP subsystem is off, or the account is shell-only or restricted. Ask the server's owner.");
+    CHECK(p.field.empty());
+    CHECK(p.stage == ssh::Stage::after_login);
+    CHECK(p.kind == Kind::no_sftp);
+    CHECK(p.detail == "libssh2 -22: x");
+    CHECK_FALSE(ssh::held(p));
+    CHECK(ssh::no_sftp_problem(saved).what == "u123 can log in to Box (u123@box.example:23), but the server has no SFTP for that account");
+    p = ssh::home_problem("permission denied");
+    CHECK(p.what == "logged in, but the home folder can't be listed: permission denied");
+    CHECK(p.hint == "Set Search in to folders this user can read.");
+    CHECK(p.field == "roots");
+    CHECK(p.kind == Kind::home_unreadable);
+    CHECK_FALSE(ssh::held(p));
+
+    p = ssh::changed_key_problem(saved);
+    CHECK(p.what == "Box (u123@box.example:23)'s host key has changed: grab won't log in until you trust it again");
+    CHECK(p.hint == "Check it with `grab server trust Box`.");
+    CHECK(p.stage == ssh::Stage::reach);
+    CHECK(p.kind == Kind::host_key_changed);
+    CHECK(ssh::changed_key_problem({.server = "My Box", .user = "u", .host = "h", .port = 22}).hint ==
+          "Check it with `grab server trust \"My Box\"`.");
+    CHECK(ssh::changed_key_problem(typed).hint == "Compare it with the server's own before you trust it."); // not saved: no command for it
+    CHECK(ssh::unsupported_key_problem(saved, "ssh-dss").what == "grab can't check the kind of host key trusted for Box (u123@box.example:23) (ssh-dss)");
+    CHECK(ssh::unsupported_key_problem(typed, "").what == "box.example offered a host key grab can't check");
+}
+
+TEST_CASE("ssh words: a saved name or user with a character that doesn't show is said with it marked, never raw") {
+    const ssh::About odd{.server = "Bo\u200Bx", .user = "u\u202E1", .host = "box.example", .port = 23};
+    const std::string name = "Bo\u27E8U+200B\u27E9x (u\u27E8U+202E\u27E91@box.example:23)";
+    CHECK(ssh::named(odd) == name);
+    const auto p = said_of({agent_way(2)}, odd);
+    CHECK(p.what == name + " accepted none of ssh-agent's 2 keys for u\u27E8U+202E\u27E91");
+    CHECK(said_of({{.kind = Kind::password_refused}}, odd).hint.ends_with(" Edit Bo\u27E8U+200B\u27E9x to change them."));
+    CHECK(ssh::changed_key_problem(odd).hint == "Check it with `grab server trust Bo\u27E8U+200B\u27E9x`.");
+}
+
+TEST_CASE("ssh reach: a server that ends the connection itself during the handshake is quoted, in a login and in a scan (a fake server)") {
+    // SSH_MSG_DISCONNECT, not encrypted yet: after the server's hello, in place of its KEXINIT.
+    const auto disconnect = [](std::uint32_t reason, std::string_view words) {
+        std::string payload(1, '\x01');
+        test::put_u32(payload, reason);
+        test::put_string(payload, words);
+        test::put_string(payload, "");
+        std::size_t pad = 8 - (payload.size() + 5) % 8;
+        if (pad < 4) pad += 8;
+        std::string packet;
+        test::put_u32(packet, static_cast<std::uint32_t>(1 + payload.size() + pad));
+        packet += static_cast<char>(pad);
+        return packet + payload + std::string(pad, '\0');
+    };
+    const std::string packet = disconnect(12, "Too many users\r\n\x1b[2J");
+    for (const bool scan : {false, true}) {
+        CAPTURE(scan);
+        const OneShotServer server(packet, Shot::banner_then_close);
+        ssh::Problem p;
+        if (scan) {
+            p = scanned("127.0.0.1", unrefused(server.port));
+        } else {
+            const auto e = refused_by("127.0.0.1", unrefused(server.port));
+            p = e.problem;
+            // For the pool's rule: the server's own end, with its words.
+            CHECK(e.ended);
+            CHECK_FALSE(e.before_hello);
+            CHECK(e.said == "Too many users [2J");
+        }
+        CHECK(p.what == std::format("127.0.0.1:{} closed the connection during the SSH handshake (\"Too many users [2J\")", server.port));
+        CHECK(p.kind == Kind::closed_early);
+        CHECK_MESSAGE(p.detail.ends_with("; disconnect 12: Too many users [2J"), p.detail);
+        CHECK_FALSE(ssh::held(p));
+    }
+}
+
 TEST_CASE("ssh words: a line of grab.log has what happened, the hint and the details; the command prints the first two") {
     const ssh::Problem p{.what = "x refused", .hint = "Check the port.", .field = "port", .detail = "1.2.3.4:1: 10061"};
     CHECK(ssh::log_fields("failed (other): ", p) ==
           std::vector<std::string>{"failed (other): x refused", "hint: Check the port.", "details: 1.2.3.4:1: 10061"});
     CHECK(ssh::error_lines(p) == std::vector<std::string>{"grab: error: x refused", "hint: Check the port."});
-    // A failure without them (a login's, for now): its words alone.
-    const auto bare = ssh::problem_of(ssh::Error(budget::Failure::fatal, "x refused the login: it refused the password"));
-    CHECK(ssh::log_fields("failed (fatal): ", bare) == std::vector<std::string>{"failed (fatal): x refused the login: it refused the password"});
-    CHECK(ssh::error_lines(bare) == std::vector<std::string>{"grab: error: x refused the login: it refused the password"});
+    // A failure without them: its words alone.
+    const auto bare = ssh::problem_of(ssh::Error(budget::Failure::fatal, "can't open a channel"));
+    CHECK(ssh::log_fields("failed (fatal): ", bare) == std::vector<std::string>{"failed (fatal): can't open a channel"});
+    CHECK(ssh::error_lines(bare) == std::vector<std::string>{"grab: error: can't open a channel"});
 }
 
 TEST_CASE("ssh reach: a name's lookup and the connects end in the same words in a login and in a scan (injected, no network)") {
@@ -779,6 +1131,7 @@ TEST_CASE("ssh reach: after a refused login, a server that stops answering says 
     const auto login = [&](const std::string& password) -> std::optional<ssh::Error> {
         auto t = target; // no pool at all, as Add's login test will be
         t.password = password;
+        ssh::forget_refusal(t); // each a click of its own
         try {
             const auto session = ssh::open_session(t, "Fake");
             return std::nullopt;
@@ -803,6 +1156,7 @@ TEST_CASE("ssh reach: after a refused login, a server that stops answering says 
     for (const std::string password : {"fake-wrong-pw", "fake-edited-pw"}) {
         auto t = target;
         t.password = password;
+        ssh::forget_refusal(t);
         ssh::Pools pools;
         try {
             (void)pools.get("Fake", t, 4)->acquire();

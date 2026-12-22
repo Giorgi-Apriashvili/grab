@@ -130,12 +130,14 @@ struct Refusal {
     bool before_hello = false; // the server sent no hello (its "SSH-" line) first
     std::string hello;         // the server's software, as its last login that worked said it
     std::string said;          // the server's words before it closed, plain text ("Not allowed at this time")
+    bool ended = false;        // the server ended the handshake itself, with a message of SSH's own (`said`: its words)
     [[nodiscard]] bool alone() const { return others == 0; }
 };
 
 // What a refusal teaches, by LIMITS.md 3.3's rules in order.
 enum class Lesson {
-    gate,         // the server's login gate (its words; an OpenSSH server dropping before its hello): never a cap
+    gate,         // the server's login gate (its words; an OpenSSH server dropping before its hello; an end of its own
+                  // to the handshake): never a cap
     crowd,        // other logins were connecting meanwhile: not a cap by itself
     nothing_open, // none of the program's connections were open: the server is full of others' (G10)
     candidate,    // alone with some open: a cap at that number if the next refusal confirms it

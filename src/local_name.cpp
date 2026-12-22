@@ -121,6 +121,12 @@ bool invisible(char32_t r) {
            (r >= 0xE0100 && r <= 0xE01EF);
 }
 
+// Those of them no script or emoji needs, so that a name with one only looks like another: the zero-width
+// space, the word joiner and the invisible operators, the BOM, the soft hyphen. Not the joiners and variation
+// selectors, which Persian and Indic words and emoji are written with. The window marks the same ones (app.js,
+// HIDDEN).
+bool zero_width(char32_t r) { return r == 0x00AD || r == 0x200B || (r >= 0x2060 && r <= 0x2064) || r == 0xFEFF; }
+
 // Combining marks: one alone merges into the letter before it (a:b with U+0301 would be "áb").
 bool combining(char32_t r) {
     return (r >= 0x0300 && r <= 0x036F) || (r >= 0x1AB0 && r <= 0x1AFF) || (r >= 0x1DC0 && r <= 0x1DFF) ||
@@ -217,7 +223,7 @@ std::string bidi_visible(std::string_view text) {
     out.reserve(text.size());
     for (const auto& p : pieces(text)) {
         if (p.bad >= 0) out += static_cast<char>(p.bad);
-        else if (is_bidi(p.rune)) out += std::format("⟨U+{:04X}⟩", static_cast<std::uint32_t>(p.rune));
+        else if (is_bidi(p.rune) || zero_width(p.rune)) out += std::format("⟨U+{:04X}⟩", static_cast<std::uint32_t>(p.rune));
         else append_utf8(out, p.rune);
     }
     return out;
@@ -228,8 +234,9 @@ std::string log_visible(std::string_view text) {
     out.reserve(text.size());
     for (const auto& p : pieces(text)) {
         const auto r = static_cast<std::uint32_t>(p.rune);
+        const bool breaks = (r >= 0x80 && r <= 0x9F) || r == 0x2028 || r == 0x2029;
         if (p.bad >= 0) out += std::format("\\x{:02x}", p.bad);
-        else if (is_bidi(p.rune) || (r >= 0x80 && r <= 0x9F) || r == 0x2028 || r == 0x2029) out += std::format("⟨U+{:04X}⟩", r);
+        else if (is_bidi(p.rune) || zero_width(p.rune) || breaks) out += std::format("⟨U+{:04X}⟩", r);
         else append_utf8(out, p.rune);
     }
     return out;
@@ -257,13 +264,35 @@ std::string outside_text(std::string_view text, std::size_t most) {
     return out;
 }
 
+namespace {
+
+// Whether `r` can't be told from what is around it: it shows nothing, or is a space that isn't the plain one. The
+// window marks the same ones in a server's name (app.js, UNSEEN): change both together.
+bool hidden(char32_t r) {
+    const bool space = r == 0x00A0 || r == 0x1680 || (r >= 0x2000 && r <= 0x200A) || r == 0x202F || r == 0x205F || r == 0x3000;
+    return space || is_bidi(r) || invisible(r);
+}
+
+} // namespace
+
 std::string hidden_character(std::string_view typed) {
     for (const auto& p : pieces(typed)) {
-        const char32_t r = p.rune;
-        const bool space = r == 0x00A0 || r == 0x1680 || (r >= 0x2000 && r <= 0x200A) || r == 0x202F || r == 0x205F || r == 0x3000;
-        if (p.bad < 0 && (space || is_bidi(r) || invisible(r))) return std::format("U+{:04X}", static_cast<std::uint32_t>(r));
+        if (p.bad < 0 && hidden(p.rune)) return std::format("U+{:04X}", static_cast<std::uint32_t>(p.rune));
     }
     return {};
+}
+
+std::string shown(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const auto& p : pieces(text)) {
+        const auto r = static_cast<std::uint32_t>(p.rune);
+        const bool control = r < 0x20 || (r >= 0x7F && r <= 0x9F) || r == 0x2028 || r == 0x2029;
+        if (p.bad >= 0) out += std::format("\\x{:02x}", p.bad);
+        else if (control || hidden(p.rune)) out += std::format("⟨U+{:04X}⟩", r);
+        else append_utf8(out, p.rune);
+    }
+    return out;
 }
 
 std::filesystem::path::string_type key(const std::filesystem::path& p) {

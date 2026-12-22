@@ -99,7 +99,7 @@ std::string not_tried(const Session& s, const std::optional<ssh::Refused>& r) {
 
 // Under the error of a pick whose server can't be reached: what to check, once a run (Pool::take_hint).
 void print_hint(const Session& s, std::string_view error) {
-    if (const auto hint = s.pool->take_hint(error); !hint.empty()) std::println(stderr, "hint: {}", hint);
+    if (const auto hint = s.pool->take_hint(error); !hint.empty()) std::println(stderr, "hint: {}", local::log_visible(hint));
 }
 
 // Keeps `text` for the log's end line of the pick being fetched.
@@ -276,7 +276,7 @@ int fetch_file(const Session& s, const std::string& path, int id, std::filesyste
         break;
     }
     s.line.clear();
-    std::println(stderr, "grab: error: {}{}", result.error, not_tried(s, result.login_refused));
+    std::println(stderr, "grab: error: {}{}", local::log_visible(result.error), not_tried(s, result.login_refused));
     print_hint(s, result.error);
     say(s, result.error);
     if (fetch::saved_progress(target, path, {}, rclone_remote)) {
@@ -334,7 +334,7 @@ int fetch_folder(const Session& s, const std::string& path, int id, const PickDe
     s.line.show("listing the folder...", true);
     if (auto listed = folder::list(job, tree, m, s.stop); !listed) {
         s.line.clear();
-        std::println(stderr, "grab: error: {}{}", listed.error(), not_tried(s, tree.login_refused));
+        std::println(stderr, "grab: error: {}{}", local::log_visible(listed.error()), not_tried(s, tree.login_refused));
         print_hint(s, listed.error());
         say(s, listed.error());
         return exit_download_failed;
@@ -500,7 +500,7 @@ void describe(const Session& s, const std::string& path, std::optional<std::uint
     }
     const std::string why = why_text(into); // a save-to rule's, or none in a run by rules
     std::println(stderr, "grab: would fetch {}{} {}{}  ->  {}  ({}up to {} connections)", mode_noun(s.opts.mode), position,
-                 remote_spec(s.ctx.settings.rclone_remote, path), what, local, why.empty() ? std::string() : why + "; ", budget);
+                 remote_spec(local::shown(s.ctx.settings.rclone_remote), path), what, local, why.empty() ? std::string() : why + "; ", budget);
     for (const auto& line : renamed) std::println(stderr, "{}", line);
 }
 
@@ -555,7 +555,7 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
     // The command's --bind, --contimeout and --timeout apply to grab's connections.
     auto target = engine::ssh_target(ctx, opts.connect);
     if (!target) {
-        std::println(stderr, "grab: {}", target.error());
+        std::println(stderr, "grab: {}", local::log_visible(target.error()));
         tally.code = exit_download_failed;
         tally.failed = paths;
         return tally;
@@ -586,14 +586,14 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
     const ssh::Pools::Hooked hooked(pools, [&](const std::string& name, const ssh::Report& report) {
         connections.refused(name, report.verdict);
         if (name == server && !run.refused(report.verdict, learned::now())) {
-            if (opts.verbose) line.message("grab: " + learned::unsaved_text(name, report.verdict));
+            if (opts.verbose) line.message("grab: " + learned::unsaved_text(local::shown(name), report.verdict));
         } else if ((report.verdict.lowered && report.verdict.lesson == budget::Lesson::confirmed) || opts.verbose) {
-            line.message("grab: " + budget::told(name, report.refusal, report.verdict));
+            line.message("grab: " + budget::told(local::shown(name), report.refusal, report.verdict));
         }
-        if (report.verdict.lasting) line.message("grab: " + budget::still_text(name, report.refusal.open));
+        if (report.verdict.lasting) line.message("grab: " + budget::still_text(local::shown(name), report.refusal.open));
         for (const auto& why : run.take_errors()) line.message("grab: " + why);
     });
-    for (const auto& why : run.take_errors()) std::println(stderr, "grab: {}", why);
+    for (const auto& why : run.take_errors()) std::println(stderr, "grab: {}", local::log_visible(why));
     int budget = run.budget();
     // A limit the search before learned but didn't save (another grab connected there) holds for
     // this run too: its pool went by it already.
@@ -649,7 +649,7 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
     s.ends_run = &ends_run;
     if (opts.verbose) {
         s.trace = [&line](const std::vector<std::string>& argv) { line.message("+ " + quote::display_cmdline(argv)); };
-        std::println(stderr, "grab: {}", run.start_text());
+        std::println(stderr, "grab: {}", local::log_visible(run.start_text()));
     }
 
     // The route and the times once per command: a search or file list before this said them on
@@ -659,8 +659,8 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
     if (run.trying()) s.pool->probe(*run.trying());
     const auto pool_before = s.pool->usage();
     if (opts.verbose && !said) {
-        std::println(stderr, "grab: {} through grab's own SSH client{}: {}", server, engine::route_text(*target),
-                     engine::times_text(*target, engine::retries(ctx)));
+        std::println(stderr, "grab: {} through grab's own SSH client{}: {}", local::shown(server),
+                     local::log_visible(engine::route_text(*target)), engine::times_text(*target, engine::retries(ctx)));
     }
     // The run's end, however it ends: a try's verdict, or its claim given back; and full use (every
     // connection in use with more wanted, the pool with its whole limit logged in, nothing turned
@@ -669,9 +669,9 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
         const bool full = tally.done > 0 && connections.full_uses(server) > 0 && connections.refusals(server) == 0 &&
                           s.pool->usage().full_since(pool_before);
         for (const auto& text : run.finish(s.pool->probing(), full, learned::now())) {
-            if (opts.verbose) std::println(stderr, "grab: {}", text);
+            if (opts.verbose) std::println(stderr, "grab: {}", local::log_visible(text));
         }
-        for (const auto& why : run.take_errors()) std::println(stderr, "grab: {}", why);
+        for (const auto& why : run.take_errors()) std::println(stderr, "grab: {}", local::log_visible(why));
     };
     const std::size_t total = std::min(paths.size(), into.size()); // one folder per pick
     // Where each lands in its folder, numbered when another pick lands there too.
@@ -760,14 +760,14 @@ DownloadTally download_with_grab(const engine::Context& ctx, const Options& opts
             continue;
         }
         std::println(stderr, "grab: {}{} {}  ->  {}{}", mode_noun(opts.mode), position,
-                     remote_spec(ctx.settings.rclone_remote, path), util::path_to_utf8(targets[i]),
+                     remote_spec(local::shown(ctx.settings.rclone_remote), path), util::path_to_utf8(targets[i]),
                      renamed ? "  (another pick has that name)" : "");
         // The log (log.hpp): the transfer's start and its end, by the server, the path and where it
         // went; then its time and, when there is something to say, the words of a failure as
         // stderr had them or what verifying found. [q]uit at a question is "quit", not a failure.
         // The save-to rule that chose its folder, as the window's line names it.
-        if (d.rule.empty()) log::write("download", {"start", server, path, util::path_to_utf8(targets[i])});
-        else log::write("download", {"start", server, path, util::path_to_utf8(targets[i]), "rule=" + d.rule});
+        if (d.rule.empty()) log::write("download", {"start", local::shown(server), path, util::path_to_utf8(targets[i])});
+        else log::write("download", {"start", local::shown(server), path, util::path_to_utf8(targets[i]), "rule=" + d.rule});
         logged.clear();
         s.left = total - i - 1;
         const auto started = std::chrono::steady_clock::now();

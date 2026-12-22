@@ -17,6 +17,7 @@
 #include "jump.hpp"
 #include "learned_limit.hpp"
 #include "limit_mark.hpp"
+#include "local_name.hpp"
 #include "log.hpp"
 #include "match.hpp"
 #include "notices.hpp"
@@ -50,6 +51,7 @@
 #include <print>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
@@ -72,7 +74,9 @@ constexpr int exit_config = 2;
 constexpr int exit_not_found = 3;
 constexpr int exit_lookup = 4; // the search or the file list failed
 
-void error(std::string_view msg) { std::println(stderr, "grab: error: {}", msg); }
+// A server's name in them can't hold a character that doesn't show (local::log_visible).
+void error(std::string_view msg) { std::println(stderr, "grab: error: {}", local::log_visible(msg)); }
+void note(std::string_view text) { std::println(stderr, "grab: note: {}", local::log_visible(text)); }
 
 std::vector<std::string> collect_args([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
     std::vector<std::string> args;
@@ -175,15 +179,15 @@ int do_init(const std::filesystem::path& path) {
     std::println("wrote {} with {} server(s) imported from rclone.conf:", shown, remotes.size());
     for (const auto& r : remotes) {
         const auto found = searches.find(section_name_for(r.name));
-        std::println("  [{}]  {}", r.name, describe_remote(r, found != searches.end() ? found->second : ""));
+        std::println("  [{}]  {}", local::shown(r.name), describe_remote(r, found != searches.end() ? found->second : ""));
     }
     if (applied) {
-        for (const auto& note : applied->notes) std::println("  note: [{}] {}", note.server, note.text);
+        for (const auto& note : applied->notes) std::println("  note: [{}] {}", local::shown(note.server), local::log_visible(note.text));
         // grab's own old files deleted (or not): recorded, the note is a notice, said here with
         // the configuration's others so that it isn't said again.
-        if (!applied->old_files.empty() && !applied->old_files_recorded) std::println("  note: {}", applied->old_files);
+        if (!applied->old_files.empty() && !applied->old_files_recorded) std::println("  note: {}", local::log_visible(applied->old_files));
         if (applied->old_files_recorded) {
-            for (const auto& n : notices::take_fresh(path)) std::println("  note: {}", n.text);
+            for (const auto& n : notices::take_fresh(path)) std::println("  note: {}", local::log_visible(n.text));
         }
     }
     std::println("ready: grab NAME [DEST]   (search_roots is blank = login home; narrow it with "
@@ -254,7 +258,7 @@ std::expected<engine::GrabSide, std::string> grab_side(const engine::Context& ct
     }, old_limits);
     if (opts.verbose) {
         // The route and the times once per command: a download after it shares the pool.
-        std::println(stderr, "grab: {} through grab's own SSH client{}: {}", ctx.settings.name, engine::route_text(*target),
+        std::println(stderr, "grab: {} through grab's own SSH client{}: {}", local::shown(ctx.settings.name), engine::route_text(*target),
                      engine::times_text(*target, engine::retries(ctx)));
         side.on_lookup = [&ctx, said = std::move(said)](const ssh::Lookup& way) {
             std::println(stderr, "grab: {} {}", said, engine::lookup_text(ctx, way));
@@ -269,11 +273,11 @@ std::expected<engine::SearchResult, std::string> search(const engine::Context& c
                                                         const Options& opts, const engine::CommandHook& trace,
                                                         ssh::Pools& pools) {
     if (!file_list::can_answer(ctx, req)) {
-        auto side = grab_side(ctx, opts, pools, std::format("looking up '{}' on {}", opts.target, ctx.settings.name));
+        auto side = grab_side(ctx, opts, pools, std::format("looking up '{}' on {}", opts.target, local::shown(ctx.settings.name)));
         if (!side) return util::fail(side.error());
         req.grab = std::move(*side);
         if (opts.verbose && is_path_target(req.target)) {
-            std::println(stderr, "grab: looking up '{}' on {} with one SFTP stat", opts.target, ctx.settings.name);
+            std::println(stderr, "grab: looking up '{}' on {} with one SFTP stat", opts.target, local::shown(ctx.settings.name));
         }
         return engine::search(ctx, req, {}, trace);
     }
@@ -284,13 +288,13 @@ std::expected<engine::SearchResult, std::string> search(const engine::Context& c
     auto list = opts.fresh ? std::nullopt : file_list::load(file);
     if (list && list->fingerprint == file_list::fingerprint(ctx) && file_list::fresh(*list, now)) {
         if (opts.verbose) {
-            std::println(stderr, "grab: searching the file list of {} ({} old, {} entries)", ctx.settings.name,
+            std::println(stderr, "grab: searching the file list of {} ({} old, {} entries)", local::shown(ctx.settings.name),
                          age_text(now - list->fetched), list->entries.size());
         }
         return file_list::search(ctx, *list, req);
     }
-    std::println(stderr, "grab: fetching the file list of {}...", ctx.settings.name);
-    auto side = grab_side(ctx, opts, pools, std::format("the file list of {} comes", ctx.settings.name));
+    std::println(stderr, "grab: fetching the file list of {}...", local::shown(ctx.settings.name));
+    auto side = grab_side(ctx, opts, pools, std::format("the file list of {} comes", local::shown(ctx.settings.name)));
     if (!side) return util::fail(side.error());
     auto fetched = file_list::fetch(ctx, now, {}, trace, *side);
     if (!fetched) return util::fail(fetched.error());
@@ -316,19 +320,19 @@ std::expected<engine::Context, int> configure(const Options& opts) {
     }
     if (!ctx->imported.empty()) {
         std::println(stderr, "grab: moved the connection details of {} from rclone.conf into {} (one time)",
-                     util::join(ctx->imported, ", "), util::path_to_utf8(cfg_path));
+                     local::log_visible(util::join(ctx->imported, ", ")), util::path_to_utf8(cfg_path));
     }
-    for (const auto& note : ctx->import_notes) std::println(stderr, "grab: note: {}", note);
+    for (const auto& text : ctx->import_notes) note(text);
     // The settings' notices this configuration hasn't shown yet (notices.hpp); -v repeats the
     // server's. They name settings, never print a value (a proxy can hold a password).
     if (auto all = notices::for_config(cfg_path)) {
         auto fresh = notices::take_new(notices::path_in(state_dir(cfg_path)), *all);
         const auto& shown = fresh ? *fresh : *all; // unsaved: said every time rather than never
-        for (const auto& n : shown) std::println(stderr, "grab: note: {}", n.text);
+        for (const auto& n : shown) note(n.text);
         if (opts.verbose) {
             for (const auto& n : *all) {
                 if (n.server == ctx->settings.name && !std::ranges::contains(shown, n)) {
-                    std::println(stderr, "grab: note: {}", n.text);
+                    note(n.text);
                 }
             }
         }
@@ -392,12 +396,12 @@ int run(const Options& opts, cli_then::RunEnd& ended) {
     const ssh::Pools::Hooked hooked(pools, [&](const std::string& name, const ssh::Report& report) {
         const bool learned_now = report.verdict.lowered && report.verdict.lesson == budget::Lesson::confirmed;
         if (learned_now && marks->others(limit_mark::Place{.address = address, .server = name})) {
-            log::write("connections", {name, "not remembered", learned::unsaved_text(name, report.verdict)});
-            if (opts.verbose) std::println(stderr, "grab: {}", learned::unsaved_text(name, report.verdict));
+            log::write("connections", {local::shown(name), "not remembered", learned::unsaved_text(local::shown(name), report.verdict)});
+            if (opts.verbose) std::println(stderr, "grab: {}", learned::unsaved_text(local::shown(name), report.verdict));
             return;
         }
-        if (learned_now || opts.verbose) std::println(stderr, "grab: {}", budget::told(name, report.refusal, report.verdict));
-        if (report.verdict.lasting) std::println(stderr, "grab: {}", budget::still_text(name, report.refusal.open));
+        if (learned_now || opts.verbose) std::println(stderr, "grab: {}", budget::told(local::shown(name), report.refusal, report.verdict));
+        if (report.verdict.lasting) std::println(stderr, "grab: {}", budget::still_text(local::shown(name), report.refusal.open));
         if (!learned_now) return;
         // gui.json's limits from grab 0.17 and older, while limits.json doesn't exist yet (grab_side).
         const auto gui = read_gui_state(limits_file.parent_path() / "gui.json");
@@ -415,13 +419,13 @@ int run(const Options& opts, cli_then::RunEnd& ended) {
         error(found.error());
         // A server that can't be reached: what to check (ssh::Problem).
         if (const auto pool = pools.current(ctx->settings.name)) {
-            if (const auto hint = pool->take_hint(found.error()); !hint.empty()) std::println(stderr, "hint: {}", hint);
+            if (const auto hint = pool->take_hint(found.error()); !hint.empty()) std::println(stderr, "hint: {}", local::log_visible(hint));
         }
         return exit_lookup;
     }
     // What the lookup couldn't look at, in one line however many (review G55).
     if (const auto& notes = found->notes; !notes.empty()) {
-        std::println(stderr, "grab: not searched: {}{}", notes.front(),
+        std::println(stderr, "grab: not searched: {}{}", local::log_visible(notes.front()),
                      notes.size() > 1 ? std::format(" (and {} more)", notes.size() - 1) : std::string());
     }
 

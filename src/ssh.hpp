@@ -124,6 +124,8 @@ inline bool JumpRef::operator==(const JumpRef& other) const {
 // Whether `t` goes through anything (a proxy or a jump host) rather than straight to the server:
 // the handshake's "closed before the banner" rule and the login log's route (JUMPHOSTS.md 3.1).
 [[nodiscard]] bool routed(const Target& t);
+// The login for the log and the texts beside a server's name: "dragon@65.21.224.123:39909".
+[[nodiscard]] std::string login_said(const Target& t);
 // The route for the log and -v, never a password: "directly", "through the SOCKS5 proxy
 // alice@127.0.0.1:9050", "through the jump host Main (dragon@65.21.224.123:39909)".
 [[nodiscard]] std::string route_said(const Target& t);
@@ -149,10 +151,11 @@ struct Agreed {
 enum class LoginStep { other, host_key, login };
 
 // Where a failure is (ADD-SERVER.md 5.6): on this PC (nothing reached the server's login: the agent,
-// a key file), reaching the server (the connection, its hello, its host key), or the login itself.
-enum class Stage { this_pc, reach, login };
+// a key file), reaching the server (the connection, its hello, its host key), the login itself, or what
+// grab needs once it is logged in (SFTP, a folder it can list).
+enum class Stage { this_pc, reach, login, after_login };
 
-// What failed, as far as grab tells it apart (5.6's rows; their words come in later chunks). A pool
+// What failed, as far as grab tells it apart (5.6's rows; ssh_words.hpp has their words). A pool
 // reads it (5.9): what the server counted, and what it answers every try with, are remembered for
 // every caller (held); a failure on this PC never is, so the next try works once the agent holds keys
 // or the key file is there.
@@ -171,13 +174,17 @@ enum class Kind {
     passphrase_needed, // the key is protected, and no passphrase was given
     passphrase_wrong,  // the passphrase doesn't open the key
     // The login: the server said no, and may count it toward a ban (fail2ban, MaxAuthTries).
-    password_refused,   // also an expired one, for now
+    password_refused,
+    password_expired,   // right, but it has to be changed before it logs in
     more_than_password, // keyboard-interactive asked more than one hidden prompt: those got empty answers
     key_refused,        // the key file's or the stored key's
     agent_keys_refused,
-    too_many_tries, // the server ended the login after too many tries (its words: chunk 3)
+    too_many_tries, // the server ended the login itself after refusing in it (too_many)
     // The login, with nothing the server counts.
     no_password_method, // the server lists neither "password" nor keyboard-interactive: none was sent
+    // After the login.
+    no_sftp,         // the server refused its SFTP subsystem to the account
+    home_unreadable, // a Test couldn't list the home folder
     // Reaching the server: the connection (ssh_words.hpp has the words of these).
     no_such_name,       // the server's name isn't known
     lookup_failed,      // its name couldn't be looked up: this PC's DNS didn't answer, or there is no network
@@ -199,8 +206,7 @@ enum class Kind {
 // A failure (5.6), carried in an Error and by a host-key scan: its stage and kind, and its words
 // where grab has them: `what` happened in one sentence, a `hint` of what to check or do, the form's
 // `field` it is about ("host", "port", "jump"; "" none), and in `detail` the library's or Windows'
-// own text and codes, for grab.log and the window's Details line. A login's failure has only its
-// stage and kind for now: its words are the Error's (problem_of).
+// own text and codes, for grab.log and the window's Details line.
 struct Problem {
     Stage stage = Stage::reach;
     Kind kind = Kind::other;
@@ -211,8 +217,8 @@ struct Problem {
     bool operator==(const Problem&) const = default;
 };
 
-// Whether the server saw a failed login it may count toward a ban: a refused password, key or agent
-// keys, too many tries, or prompts answered empty.
+// Whether the server saw a failed login it may count toward a ban: a refused or expired password, a
+// refused key or agent keys, too many tries, or prompts answered empty.
 [[nodiscard]] bool server_counted(Kind kind);
 // Whether a pool remembers it for every caller until a Test logs in, a click asks for one more login
 // (Pool::try_again), Trust or a save (5.9): what the server counted, and what it answers every try
@@ -229,6 +235,9 @@ struct Watch {
     std::stop_token stop;
     // Told on the connecting thread which address, as numbers, is tried now, when the name has several.
     std::function<void(const std::string& address)> trying;
+    // A login of the program's own: one refused in this run, on whatever path, isn't made again until someone
+    // acts, and two with the same details aren't refused beside each other (login_turn.hpp).
+    bool once = false;
 };
 
 // How the login sends a password (5.9: once): by "password" when the server lists it, else by
@@ -253,6 +262,24 @@ struct Prompt {
 // The kind of a failed password try (`keyboard_interactive`: that way; `asked_more`: a prompt got an
 // empty answer), from libssh2's code and words: the server's no, else other (the link failed).
 [[nodiscard]] Kind password_failure(int rc, std::string_view message, bool keyboard_interactive, bool asked_more);
+
+// How a server ended a connection by itself, with SSH's own message for it (SSH_MSG_DISCONNECT): its
+// reason code and its words, as it sent them but cut at disconnect_most bytes. From outside grab: said
+// through local::outside_text only (ssh_words.hpp).
+struct Disconnect {
+    int reason = 0;
+    std::string words{};
+    bool operator==(const Disconnect&) const = default;
+};
+inline constexpr std::size_t disconnect_most = 512;
+// What libssh2's disconnect callback was given; `message` may be null.
+[[nodiscard]] Disconnect disconnect_of(int reason, const char* message, int length);
+// Whether it is a server's end of a login with too many tries: "Too many authentication failures"
+// (OpenSSH's MaxAuthTries), whatever its case.
+[[nodiscard]] bool too_many(const Disconnect& d);
+
+// What a login that failed came to, before it is words (ssh_words.hpp).
+struct LoginFacts;
 
 // Why a connection failed, in the terms conn_budget uses: refused (the server turned it away
 // before the login: MaxStartups, a full Storage Box; try again later), fatal (trying again can't
@@ -281,6 +308,7 @@ struct Error : std::runtime_error {
     budget::From from = budget::From::server;
     bool before_hello = false;
     std::string said;
+    bool ended = false; // the server ended the handshake itself, by SSH's own message: `said` are its words
     // A pool's own "not now" (Pool::acquire): no login was made, the pool holds its logins back for a
     // while (after a refusal, or over a limit it just learned). A caller treats it as a refusal; it is
     // never reported or counted as one.
@@ -297,6 +325,9 @@ struct Error : std::runtime_error {
     bool remembered = false;
     // Nobody waits for it any more (Watch::stop): nothing failed, so nothing is learned from it.
     bool cancelled = false;
+    // On a login the server ended: what it came to, so that another path to the same server (a jump host's
+    // own login, and the server's) says the one refusal in its own words (login_error).
+    std::shared_ptr<const LoginFacts> login;
     // When the login was refused, on a failure that is remembered (held): the login's own error and
     // each one thrown from memory say the same time, which tells one refusal from the next.
     std::optional<std::chrono::system_clock::time_point> refused_at;
@@ -410,6 +441,9 @@ public:
     // The server's hello, its first line: "SSH-2.0-OpenSSH_10.6p1 Debian-5" (plain text, for the
     // log and a pool's rule, LIMITS.md 3.3).
     [[nodiscard]] const std::string& hello() const { return hello_; }
+    // The server let grab in when it was only asked which ways to log in it takes (SSH's "none"): the
+    // password wasn't sent.
+    [[nodiscard]] bool without_password() const { return without_password_; }
 
     // For a jump host's pump (jump.cpp): the login's session and socket, which the caller then
     // owns, drives from the thread that logged in (it repoints the session's callbacks and their
@@ -446,6 +480,7 @@ public:
         // max: no limit).
         std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max();
         std::stop_token stop; // Watch's: such a read gives up then too
+        std::optional<Disconnect> ended; // the server's own end of the connection, once it came
         HeadRead* first = nullptr; // Windows: the first read, posted before grab's hello went out
         // The socket call that just failed: -EAGAIN when it only has to wait, else the link is lost.
         long long failed();
@@ -458,7 +493,7 @@ private:
     [[noreturn]] void fail(budget::Failure kind, std::string_view what) const;
     // Error: `what`, then libssh2's last error.
     [[nodiscard]] Error failure(budget::Failure kind, std::string_view what) const;
-    void check_host_key(const Target& target, std::string_view known_hosts_text);
+    void check_host_key(const Target& target, const About& about, std::string_view known_hosts_text);
     void log_in(const Target& target, const About& about, AgentKeys& agent, LoginKeys& keys, const std::stop_token& stop);
 
     std::uintptr_t socket_ = ~std::uintptr_t{0};
@@ -468,9 +503,16 @@ private:
     // (password_answers).
     int kbdint_rounds_ = 0;
     bool kbdint_more_ = false;
+    std::vector<std::string> kbdint_prompts_; // that round's, as the server sent them
+    bool without_password_ = false;
     Wire wire_;
     std::chrono::milliseconds login_time_{0};
     std::string hello_;
+    // The server as its messages name it after the login (About).
+    std::string server_;
+    std::string user_;
+    std::string host_;
+    int port_ = 22;
     bool dropped_ = false;
     bool jumped_ = false; // the socket is a tunnel's near end (jump::ended knows why it ended)
     // Through a jump host, what its channels and commands say when that login was lost

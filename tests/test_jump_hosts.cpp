@@ -751,14 +751,11 @@ TEST_CASE("jump hosts: a refused jump-host login kept for its servers is tried a
             return std::string(e.what());
         }
     };
-    const std::string refused = "the jump host Main refused the login (dragon): it refused the password";
+    const std::string refused = "the jump host Main: jump.invalid didn't accept this user name and password";
     // Main's login refused once: kept, every request gets it without a login of its own.
     const auto refuse_once = [&] {
         jump::stop_all();
-        host->with([](test::FakeJumpHost& h) {
-            h.login_errors = {ssh::Error(budget::Failure::fatal, "jump.invalid refused the login: it refused the password",
-                                         std::nullopt, ssh::LoginStep::login)};
-        });
+        host->with([](test::FakeJumpHost& h) { h.login_errors = {test::refused_login("dragon")}; });
         const int before = logins_now();
         CHECK(ask() == refused);
         CHECK(ask() == refused);
@@ -811,12 +808,7 @@ TEST_CASE("jump hosts: a server's click tries its jump host's refused login once
         return n;
     };
     jump::stop_all();
-    host->with([](test::FakeJumpHost& h) {
-        ssh::Error no(budget::Failure::fatal, "jump.invalid refused the login: it refused the password", std::nullopt,
-                      ssh::LoginStep::login);
-        no.problem = {.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused};
-        h.login_errors = {no};
-    });
+    host->with([](test::FakeJumpHost& h) { h.login_errors = {test::refused_login("dragon")}; });
     const auto ctx = engine::load_context(s.conf, std::string("Box"), false);
     REQUIRE_MESSAGE(ctx.has_value(), ctx.error_or(""));
     const auto target = engine::ssh_target(*ctx);
@@ -835,7 +827,7 @@ TEST_CASE("jump hosts: a server's click tries its jump host's refused login once
     };
     const int before = logins_now();
     const auto first = ask();
-    CHECK(std::string(first.what()) == "the jump host Main refused the login (dragon): it refused the password");
+    CHECK(std::string(first.what()) == "the jump host Main: jump.invalid didn't accept this user name and password");
     CHECK_FALSE(first.remembered);
     // Kept by the jump host, not by the server's pool, and told as the jump host's, with its one time.
     CHECK_FALSE(pool->remembered());

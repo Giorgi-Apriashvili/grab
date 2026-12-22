@@ -146,7 +146,7 @@ jump_context(const GrabConfig& config, const ini::Document& doc, std::string_vie
 }
 
 std::expected<Context, std::string> load_context(const std::filesystem::path& config_path,
-                                                 const std::optional<std::string>& remote_name, bool import) {
+                                                 const std::optional<std::string>& remote_name, bool import, bool jump_only) {
     // grab 0.19's servers move from rclone.conf into grab.conf once.
     std::optional<std::expected<rclone_import::Result, std::string>> applied;
     if (import) applied = rclone_import::apply(rclone_import::files_for(config_path));
@@ -155,7 +155,7 @@ std::expected<Context, std::string> load_context(const std::filesystem::path& co
     if (!doc) return util::fail(doc.error());
     auto cfg = parse_grab_config(*doc);
     if (!cfg) return util::failf("{}: {}", util::path_to_utf8(config_path), cfg.error());
-    auto selected = cfg->select(remote_name);
+    auto selected = cfg->select(remote_name, jump_only);
     if (!selected) return util::fail(selected.error());
     RemoteSettings settings = **selected;
     std::expected<std::optional<server_conf::Connection>, std::string> connection;
@@ -172,7 +172,7 @@ std::expected<Context, std::string> load_context(const std::filesystem::path& co
         }
         return util::failf("[{}] has no connection details (host, port, user, auth) in grab.conf{}. Add them with "
                            "`grab server edit {}` or Edit in grab's Settings",
-                           settings.name, why.empty() ? std::string() : " (" + why + ")", settings.name);
+                           local::shown(settings.name), why.empty() ? std::string() : " (" + why + ")", local::shown(settings.name));
     }
 
     Context ctx = make_context(std::move(*cfg), std::move(settings), std::move(**connection), config_path, &*doc);
@@ -208,7 +208,7 @@ std::expected<void, std::string> check_pinned(const Context& ctx) {
     if (*pinned) return {};
     return util::failf("{}: host key not trusted: use Trust (Settings → Trust in grab's window, or `grab server trust "
                        "{}`), which shows the key's fingerprints to compare",
-                       ctx.settings.name, ctx.settings.name);
+                       local::shown(ctx.settings.name), local::shown(ctx.settings.name));
 }
 
 std::expected<void, std::string> check_jump_pinned(const Context& jump_host, std::string_view server) {
@@ -332,11 +332,11 @@ std::expected<ssh::Target, std::string> ssh_target(const Context& ctx, const Con
         // The jump host as it connects on its own; the command's --bind is the first hop's.
         auto via = ssh_target(*ctx.jump, given);
         if (!via) {
-            return util::failf("[{}] goes through {}, which grab doesn't connect to: {}", ctx.settings.name,
-                               ctx.jump->settings.name, via.error());
+            return util::failf("[{}] goes through {}, which grab doesn't connect to: {}", local::shown(ctx.settings.name),
+                               local::shown(ctx.jump->settings.name), via.error());
         }
         target->jump = ssh::JumpRef(
-            ssh::Jump{.name = ctx.jump->settings.name, .target = std::move(*via), .server = ctx.settings.name});
+            ssh::Jump{.name = local::shown(ctx.jump->settings.name), .target = std::move(*via), .server = local::shown(ctx.settings.name)});
     } else if (reach->bind) {
         target->bind = *reach->bind;
         target->bind_from = reach->bind_from;

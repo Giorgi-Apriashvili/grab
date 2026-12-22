@@ -340,7 +340,7 @@ TEST_CASE("ssh login: a failed try's kind from libssh2's code and words: the ser
     CHECK(ssh::password_failure(LIBSSH2_ERROR_AUTHENTICATION_FAILED, "Authentication failed (username/password)", false,
                                 false) == K::password_refused);
     CHECK(ssh::password_failure(LIBSSH2_ERROR_PASSWORD_EXPIRED, "Password Expired, and no callback specified", false,
-                                false) == K::password_refused);
+                                false) == K::password_expired);
     CHECK(ssh::password_failure(LIBSSH2_ERROR_SOCKET_DISCONNECT, "Waiting for password response", false, false) == K::other);
     CHECK(ssh::password_failure(LIBSSH2_ERROR_AUTHENTICATION_FAILED, "Authentication failed (keyboard-interactive)", true,
                                 false) == K::password_refused);
@@ -348,6 +348,22 @@ TEST_CASE("ssh login: a failed try's kind from libssh2's code and words: the ser
                                 true) == K::more_than_password);
     CHECK(ssh::password_failure(LIBSSH2_ERROR_AUTHENTICATION_FAILED, "Waiting for keyboard USERAUTH response", true,
                                 false) == K::other);
+}
+
+TEST_CASE("ssh login: how a server ended the connection: its code and words, capped; too many tries matched in any case (ADD-SERVER.md 5.6)") {
+    const std::string words = "Too many authentication failures";
+    const auto d = ssh::disconnect_of(2, words.data(), static_cast<int>(words.size()));
+    CHECK(d.reason == 2);
+    CHECK(d.words == words);
+    CHECK(ssh::too_many(d));
+    CHECK(ssh::too_many({.reason = 14, .words = "ssh: disconnect, TOO MANY authentication Failures"})); // OpenSSH's, Go's
+    CHECK_FALSE(ssh::too_many({.reason = 2, .words = "Too many logins"}));
+    CHECK_FALSE(ssh::too_many({.reason = 2, .words = {}}));
+    CHECK(ssh::disconnect_of(11, nullptr, 5).words.empty());
+    CHECK(ssh::disconnect_of(11, words.data(), 0).words.empty());
+    CHECK(ssh::disconnect_of(11, words.data(), -1).words.empty());
+    const std::string long_words(100'000, 'x');
+    CHECK(ssh::disconnect_of(11, long_words.data(), static_cast<int>(long_words.size())).words.size() == ssh::disconnect_most);
 }
 
 TEST_CASE("ssh: times as rclone wrote them, which grab.conf and --timeout take (G189)") {

@@ -5,6 +5,7 @@
 #include "fake_sftp.hpp"
 #include "fetch.hpp"
 #include "sftp.hpp"
+#include "ssh.hpp"
 #include "ssh_pool.hpp"
 #include "ssh_read.hpp"
 
@@ -248,6 +249,18 @@ TEST_CASE("ssh read: a reused connection the server closed meanwhile is dropped 
         REQUIRE(body);
         CHECK(*body == fake.files["/f"]);
     }
+    CHECK(fake.logins == 2);
+
+    // A server without SFTP: told apart from a lost connection, in its own words.
+    fake.no_sftp = ssh::Problem{.stage = ssh::Stage::after_login, .kind = ssh::Kind::no_sftp, .what = "u can log in to x, but no SFTP"};
+    {
+        ssh::Reader none(pool, "/f", {});
+        const auto st = none.stat();
+        REQUIRE_FALSE(st);
+        CHECK(st.error().kind == ssh::ReadFailure::no_sftp);
+        CHECK(st.error().message == "u can log in to x, but no SFTP");
+    }
+    fake.no_sftp.reset();
     CHECK(fake.logins == 2);
 
     // A new connection that breaks isn't tried again.

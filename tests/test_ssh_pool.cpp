@@ -46,6 +46,7 @@ struct Logins {
     int gate = 0;
     std::string said;
     bool before_hello = false;
+    bool ended = false; // it ends the handshake itself (ssh::Error::ended)
     budget::From from = budget::From::server;
     std::string hello;
     std::mutex mutex; // the cap's check and the login's place among the alive, together
@@ -74,6 +75,7 @@ struct Logins {
         e.from = from;
         e.before_hello = before_hello;
         e.said = said;
+        e.ended = ended;
         return e;
     }
 
@@ -315,6 +317,35 @@ TEST_CASE("ssh pool: logins at once are capped, whatever the limit") {
     CHECK(logins.made == 8);
     CHECK(logins.most_at_once <= 3);
     CHECK(logins.most_at_once >= 2);
+}
+
+TEST_CASE("ssh pool: a handshake the server ends itself beside idle connections teaches no limit, and its words are the answer (ADD-SERVER.md 5.6)") {
+    Logins logins;
+    const Hands hands;
+    auto o = options(12);
+    o.clock = hands.clock();
+    o.retry_refused.clear(); // one try each time
+    ssh::Pool pool(logins.connect(), o);
+    {
+        auto a = pool.acquire();
+        auto b = pool.acquire_new();
+        REQUIRE((a && b));
+    }
+    REQUIRE(pool.idle() == 2); // which the server may have closed long ago
+    logins.refuse_first = 100;
+    logins.ended = true;
+    logins.said = "Shutting down";
+    for (int i = 0; i < 3; ++i) {
+        try {
+            (void)pool.acquire_new({}, std::nullopt, true);
+            FAIL("no error");
+        } catch (const ssh::Error& e) {
+            CHECK(std::string_view(e.what()) == "Failed getting banner"); // the server's, not a limit's
+        }
+        hands.move(10s); // past the pause after a refusal
+        CHECK(pool.limit() == 12);
+    }
+    CHECK(logins.made == 5); // each asked the server
 }
 
 TEST_CASE("ssh pool: a turned-away login is tried again; a refused one isn't") {
@@ -1779,6 +1810,45 @@ TEST_CASE("ssh pool: a refusal the server counted is remembered for every caller
     CHECK_FALSE(pool.remembered());
     CHECK(error_of([&] { return pool.acquire(); }));
     CHECK(logins.made == 4);
+}
+
+TEST_CASE("ssh pool: a login refused on another path of the program is kept with the time it was refused there") {
+    const auto then = std::chrono::system_clock::now() - 5min;
+    ssh::Pool pool([then]() -> std::unique_ptr<ssh::Session> {
+        ssh::Error e(budget::Failure::fatal, refused_password);
+        e.remembered = true; // no login was made (login_turn.hpp)
+        e.refused_at = then;
+        throw e;
+    }, program_options(4));
+    const auto told = refusal_of([&] { return pool.acquire(); });
+    CHECK(told.remembered);
+    CHECK(told.refused_at == then);
+    CHECK(kept_by(pool).at == then);
+}
+
+TEST_CASE("ssh pool: a server without SFTP: what to do is kept after the login that worked, and given once, for its own words only") {
+    // As SshSession's when the subsystem is refused.
+    struct NoSftp final : Logins::Fake {
+        using Logins::Fake::Fake;
+        std::optional<ssh::Problem> trouble() override {
+            return ssh::Problem{.stage = ssh::Stage::after_login, .kind = ssh::Kind::no_sftp, .what = "u can log in to x, but no SFTP", .hint = "Ask the server's owner."};
+        }
+    };
+    Logins logins;
+    std::atomic<int> made{0};
+    ssh::Pool pool([&]() -> std::unique_ptr<ssh::Session> { return std::make_unique<NoSftp>(logins, ++made); }, program_options(4));
+    for (int i = 0; i < 2; ++i) {
+        {
+            auto lease = pool.acquire_new(); // a login that works
+            REQUIRE(lease);
+        }
+        const auto why = pool.trouble("cannot look at a: u can log in to x, but no SFTP").value_or(ssh::Problem{});
+        CHECK(why.hint == "Ask the server's owner.");
+        // Once, though each later login works too.
+        CHECK(pool.take_hint("cannot look at a: u can log in to x, but no SFTP") == (i == 0 ? "Ask the server's owner." : ""));
+    }
+    CHECK(made == 2);
+    CHECK_FALSE(pool.trouble("cannot look at a: no such file").has_value());
 }
 
 TEST_CASE("ssh pool: a Test that fails on this PC keeps the refusal remembered, and its time") {

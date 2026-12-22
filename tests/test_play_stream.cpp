@@ -775,6 +775,13 @@ TEST_CASE("play: a failed login is tried once for several Plays, and a stopped P
     }
     {
         Played t(10 * mib);
+        t.fake.no_sftp = ssh::Problem{.what = "u can log in to Main (u@h:22), but the server has no SFTP for that account"};
+        const auto none = t.start(t.file(2));
+        REQUIRE_FALSE(none);
+        CHECK(none.error() == t.fake.no_sftp->what);
+    }
+    {
+        Played t(10 * mib);
         const auto missing = t.start(t.file(2, "/v/none.mp4", "none.mp4"));
         REQUIRE_FALSE(missing);
         CHECK(missing.error() == "not found on Main");

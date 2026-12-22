@@ -129,9 +129,10 @@ struct GrabConfig {
     std::vector<std::pair<std::string, std::string>> unknown_keys;
 
     // The server `name` names (-r), else default_remote, else the only one: never a jump-only one
-    // (RemoteSettings::jump_only), which no search, download or list goes to.
+    // (RemoteSettings::jump_only), which no search, download or list goes to, unless `jump_only` and it is
+    // the one named.
     [[nodiscard]] std::expected<const RemoteSettings*, std::string>
-    select(const std::optional<std::string>& name) const;
+    select(const std::optional<std::string>& name, bool jump_only = false) const;
     // The servers the window lists (its server picker, Browse, All servers, their searches, list
     // refreshes and Quick access): every one but those used only as a jump host (JUMPHOSTS.md
     // decision 5), in grab.conf's order.

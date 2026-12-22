@@ -347,6 +347,17 @@ TEST_CASE("grab upload: a server that can't be reached is said once, by its name
         CHECK_MESSAGE(has(said, "grab: error: Couldn't reach Fake: this PC has no route to it"), said);
         CHECK(lines_with(said, "hint:") == 0);
     }
+    {
+        // Reached and logged in to, but without SFTP.
+        srv.fake.login_fails.reset();
+        srv.fake.no_sftp = {.stage = ssh::Stage::after_login, .kind = ssh::Kind::no_sftp,
+                            .what = "u can log in to Fake (u@h:22), but the server has no SFTP for that account", .hint = "Ask."};
+        Run run(srv, d, "bare.txt");
+        CHECK(run({"upload", text(local), "Fake:/up"}) == exit_upload_failed);
+        const auto said = run.said();
+        CHECK_MESSAGE(has(said, "grab: error: u can log in to Fake (u@h:22), but the server has no SFTP for that account"), said);
+        CHECK(lines_with(said, "hint: Ask.") == 1);
+    }
 }
 
 TEST_CASE("grab upload: the answers typed at the question about files already there") {

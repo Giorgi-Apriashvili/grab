@@ -276,7 +276,7 @@ std::expected<FileStat, ReadError> Reader::stat() {
         } catch (const sftp::Unavailable& e) {
             lease_->broken();
             lease_.reset();
-            return std::unexpected(lost(e.what()));
+            return std::unexpected(ReadError{.kind = ReadFailure::no_sftp, .message = e.what()});
         } catch (const sftp::Broken& e) {
             // A reused connection the server closed while it sat idle: the next one, once.
             lease_->broken();

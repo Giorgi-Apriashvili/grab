@@ -3,6 +3,7 @@
 #include "conn_budget.hpp"
 #include "jump.hpp"
 #include "limit_mark.hpp"
+#include "local_name.hpp"
 #include "log.hpp"
 #include "proxy.hpp"
 #include "ssh.hpp"
@@ -36,7 +37,8 @@ namespace {
 class SshSession : public Session {
 public:
     explicit SshSession(const Target& target, std::string_view server = {}, const Watch& watch = {})
-        : connection_(target, server, watch) {}
+        : connection_(target, server, watch), server_(local::shown(server)), who_(login_said(target)), route_(route_said(target)) {}
+    [[nodiscard]] std::optional<Problem> trouble() override { return trouble_; }
     sftp::Client& sftp() override {
         if (!client_) start_sftp();
         return *client_;
@@ -62,8 +64,16 @@ private:
             client_->start();
         } catch (const Error& e) {
             reset();
+            if (!e.problem.what.empty()) { // the login's own line said it worked
+                std::vector<std::string> line{server_, who_, route_};
+                for (auto& field : log_fields("failed (fatal): ", e.problem)) line.push_back(std::move(field));
+                log::write("login", line);
+            }
             // A server that refuses SFTP refuses it on every connection: no retries.
-            if (e.kind == budget::Failure::fatal) throw sftp::Unavailable(e.what());
+            if (e.kind == budget::Failure::fatal) {
+                trouble_ = problem_of(e);
+                throw sftp::Unavailable(e.what());
+            }
             throw sftp::Broken(e.what());
         } catch (const sftp::Broken& e) {
             reset();
@@ -72,6 +82,11 @@ private:
     }
 
     Connection connection_;
+    // For the log, as open_session writes its login's line.
+    std::string server_;
+    std::string who_;
+    std::string route_;
+    std::optional<Problem> trouble_;
     std::unique_ptr<sftp::Channel> channel_;
     std::optional<sftp::Client> client_;
     bool sftp_failed_ = false; // it couldn't start: the session isn't reused
@@ -88,30 +103,36 @@ std::unique_ptr<Session> open_session(const Target& target) { return std::make_u
 std::unique_ptr<Session> open_session(const Target& target, std::string_view server, const Watch& watch) {
     // Plain parts only: the login (no secret in user@host:port) and the route as route_said says
     // it (never the proxy's password; a jump host by its name and login).
-    const std::string who = std::format("{}@{}", target.user, proxy::address(target.host, target.port));
+    const std::string name = local::shown(server);
+    const std::string who = login_said(target);
     const std::string route = route_said(target);
     try {
-        std::unique_ptr<Session> session = std::make_unique<SshSession>(target, server, watch);
+        Watch own = watch;
+        own.once = true;
+        std::unique_ptr<Session> session = std::make_unique<SshSession>(target, server, own);
         std::string agreed;
+        std::string how = "ok";
         std::chrono::milliseconds took{0};
         if (const Connection* c = session->connection()) {
             const Agreed a = c->agreed();
             agreed = std::format("{} · {} · {}{}", a.kex, a.host_key, a.cipher, a.mac.empty() ? "" : " · " + a.mac);
             took = c->login_time();
+            if (c->without_password()) how = "ok without a password (the server asks for none)";
         }
         // The server's hello too: what each server says is on record (LIMITS.md 3.3).
-        log::write("login", {server, who, route, std::format("ok in {:.1f} s", static_cast<double>(took.count()) / 1000), agreed,
+        log::write("login", {name, who, route, std::format("{} in {:.1f} s", how, static_cast<double>(took.count()) / 1000), agreed,
                              session->hello()});
         return session;
     } catch (const Error& e) {
+        if (e.remembered) throw; // no login was made: the one that was refused has its line
         if (e.cancelled) {
-            log::write("login", {server, who, route, "cancelled"});
+            log::write("login", {name, who, route, "cancelled"});
             throw;
         }
         const char* kind = e.kind == budget::Failure::refused ? "refused"
                            : e.kind == budget::Failure::fatal ? "fatal"
                                                               : "other";
-        std::vector<std::string> line{std::string(server), who, route};
+        std::vector<std::string> line{name, who, route};
         // Its hint and the library's own words too, where it has them.
         for (auto& field : log_fields(std::format("failed ({}): ", kind), problem_of(e))) line.push_back(std::move(field));
         log::write("login", line);
@@ -509,7 +530,8 @@ void Pool::report(const Error& e, Try& t, bool end) {
                                     .from = e.from,
                                     .before_hello = e.before_hello,
                                     .hello = hello_,
-                                    .said = e.said};
+                                    .said = e.said,
+                                    .ended = e.ended};
         r.verdict = rule_.refused(r.refusal, t.started, options_.limit, now());
         ++usage_.refusals;
         if (r.verdict.lowered) {
@@ -580,7 +602,8 @@ std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, cons
                     try_open = true;
                     // Not the jump host's own: jump.cpp remembers that, and its Trust or save ends it.
                     if (held(e.problem) && e.from != budget::From::jump_host) {
-                        e.refused_at = std::chrono::system_clock::now();
+                        // One another path of the program met (login_turn.hpp) keeps its time.
+                        if (!e.refused_at) e.refused_at = std::chrono::system_clock::now();
                         refused.emplace(e);
                     }
                     failed = std::current_exception();
@@ -645,8 +668,10 @@ std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, cons
         refused_.reset();
         login_failure_.reset();
         login_works_ = true;
-        trouble_.reset();
-        hint_given_.clear();
+        if (!trouble_ || trouble_->stage != Stage::after_login) {
+            trouble_.reset();
+            hint_given_.clear();
+        }
         rule_.worked(logged_in_locked());
         handed_out_locked();
         if (!hello.empty()) hello_ = std::move(hello);
@@ -709,6 +734,7 @@ void Pool::give_back(std::unique_ptr<Session> session, bool broken) {
     {
         std::lock_guard lock(mutex_);
         --leased_;
+        if (auto why = session->trouble()) trouble_ = std::move(why);
         // Over the limit with the logins connecting now (they will be open): closed. Logins waiting
         // their turn don't count: one over a limit lowered meanwhile isn't made, and takes this
         // one instead of a login of its own (begin_try's `over`).
@@ -967,8 +993,9 @@ std::vector<std::string> refusal_logged(std::string_view server, const Report& r
                                                                             : "confirmed";
     // A limit learned while another grab is connected there isn't remembered (decision 5): the line
     // says so, as the program's own "not remembered" line after it does.
-    return {std::string(server), std::format("turned away: {}", lesson),
-            budget::told(server, r.refusal, r.verdict, !r.others), budget::evidence(r.refusal), r.what};
+    const std::string named = local::shown(server);
+    return {named, std::format("turned away: {}", lesson),
+            budget::told(named, r.refusal, r.verdict, !r.others), budget::evidence(r.refusal), r.what};
 }
 
 std::shared_ptr<Pool> Pools::get(const std::string& server, const Target& target, int limit) {
@@ -988,7 +1015,7 @@ std::shared_ptr<Pool> Pools::get(const std::string& server, const Target& target
     // Each refusal once in the log, by the pool where it happened, then to the program's hook.
     pool->on_refusal([hook = hook_, name = std::make_shared<const std::string>(server)](const Report& r) {
         log::write("connections", refusal_logged(*name, r));
-        if (r.verdict.lasting) log::write("connections", {*name, "still turned away", budget::still_text(*name, r.refusal.open)});
+        if (r.verdict.lasting) log::write("connections", {local::shown(*name), "still turned away", budget::still_text(local::shown(*name), r.refusal.open)});
         OnRefusal h;
         {
             std::scoped_lock held(hook->mutex);
@@ -1047,22 +1074,34 @@ void Pools::forget_hash_check(const std::string& server) {
 }
 
 void Pools::forget_login_failure(const std::string& server) {
-    std::scoped_lock lock(mutex_);
-    if (const auto it = pools_.find(server); it != pools_.end() && it->second.pool) it->second.pool->forget_login_failure();
-}
-
-void Pools::try_again(const std::string& server) {
     std::shared_ptr<Pool> pool;
-    JumpRef jump;
+    Target own;
     {
         std::scoped_lock lock(mutex_);
         const auto it = pools_.find(server);
         if (it == pools_.end()) return;
         pool = it->second.pool;
-        jump = it->second.target.jump;
+        own = it->second.target;
     }
-    if (jump) jump::forget_failure(jump->target);
-    if (pool) pool->try_again();
+    jump::forget_failure(own); // as a jump host of others, and any login of it
+    if (pool) pool->forget_login_failure();
+}
+
+void Pools::try_again(const std::string& server) {
+    std::vector<std::shared_ptr<Pool>> pools; // the server's, and its jump host's own
+    Target own;
+    {
+        std::scoped_lock lock(mutex_);
+        const auto it = pools_.find(server);
+        if (it == pools_.end()) return;
+        own = it->second.target;
+        for (const auto& [name, entry] : pools_) {
+            if (entry.pool && (name == server || (own.jump && entry.target == own.jump->target))) pools.push_back(entry.pool);
+        }
+    }
+    jump::forget_failure(own);
+    if (own.jump) jump::forget_failure(own.jump->target);
+    for (const auto& pool : pools) pool->try_again();
 }
 
 std::optional<Refused> Pools::refused(const std::string& server) {
@@ -1086,13 +1125,16 @@ std::optional<Refused> Pools::refused(const std::string& server) {
 
 void Pools::forget(const std::string& server) {
     std::shared_ptr<Pool> pool;
+    Target own;
     {
         std::scoped_lock lock(mutex_);
         const auto it = pools_.find(server);
         if (it == pools_.end()) return;
         pool = std::move(it->second.pool);
+        own = std::move(it->second.target);
         pools_.erase(it);
     }
+    jump::forget_failure(own);
     if (!pool) return;
     pool->trim_idle(0);
     pool->forget_find_check();

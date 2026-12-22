@@ -28,6 +28,7 @@
 #include "sftp.hpp"
 #include "ssh.hpp"
 #include "ssh_pool.hpp"
+#include "ssh_words.hpp"
 #include "throwaway_key.hpp"
 #include "util.hpp"
 
@@ -669,6 +670,32 @@ TEST_CASE("check: an invisible character in the host or the user comes with what
     CHECK(server_ops::check_server(s).value_or(server_ops::Problem{}).field == "agentKey");
     s.agent_key = "";
     CHECK_FALSE(server_ops::check_server(s));
+}
+
+TEST_CASE("a saved user with a character that doesn't show works on: read, edited around and saved; only a new one is refused") {
+    Scratch s;
+    s.write("grab.conf", "[grab]\ndefault_remote = b\u200Box\n\n[b\u200Box]\nhost = box.example\nport = 23\nuser = u\u200B1\n" + s.key_login());
+    Scratch::pins("[box.example]:23 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n");
+    const auto env = s.env();
+    const auto list = server_ops::list_servers(env);
+    REQUIRE(list.size() == 1);
+    CHECK_MESSAGE(list[0].error.empty(), list[0].error);
+    CHECK(list[0].name == "b\u200Box");
+    CHECK(list[0].user == "u\u200B1");
+    // An Edit that leaves both alone saves, and they stay as they were.
+    auto wanted = server_ops::edit_defaults(list[0]);
+    wanted.max_depth = 7;
+    const auto saved = server_ops::update_server(env, wanted, std::nullopt, std::nullopt);
+    REQUIRE_MESSAGE(saved.has_value(), saved.error_or(""));
+    const auto text = s.read("grab.conf");
+    CHECK(text.contains("user = u\u200B1\n"));
+    CHECK(text.contains("max_depth = 7\n"));
+    // Another one typed with such a character isn't.
+    wanted.user = "u\u200B2";
+    const auto changed = server_ops::update_server(s.env(), wanted, std::nullopt, std::nullopt);
+    CHECK(changed.error_or("saved") == "user: the user holds an invisible character (U+200B)");
+    CHECK(server_ops::check_server(wanted, "u\u200B1").value_or(server_ops::Problem{}).hint == "Type it again rather than pasting it.");
+    CHECK(s.read("grab.conf") == text);
 }
 
 TEST_CASE("check: a key file is looked at before a save, with the passphrase typed or the one a save keeps (ADD-SERVER.md 5.2)") {
@@ -1736,6 +1763,21 @@ TEST_CASE("a test's lines as the command prints them: one grab line, or why the 
     t.agreed.cipher = "chacha20-poly1305@openssh.com";
     t.agreed.mac.clear();
     CHECK(server_ops::test_lines(t).front().ends_with(", agreed: curve25519-sha256 ssh-ed25519 chacha20-poly1305@openssh.com"));
+    // Let in without its password being asked for, and a search folder that could be listed in place of the home.
+    auto open = t;
+    open.agreed = {};
+    open.checksums.clear();
+    open.without_password = true;
+    CHECK(server_ops::test_lines(open) == std::vector<std::string>{"grab: OK, logged in without a password (the server asks for none), "
+                                                                   "home folder listed, searches with find (GNU find)"});
+    open.without_password = false;
+    open.listed = "/sr\u202Ev";
+    CHECK(server_ops::test_lines(open) == std::vector<std::string>{"grab: OK, /sr\u27E8U+202E\u27E9v listed, searches with find (GNU find)"});
+    open.listed.clear();
+    open.grab_search.clear();
+    open.login_only = open.without_password = true;
+    CHECK(server_ops::test_lines(open) == std::vector<std::string>{"grab: OK, logged in without a password (the server asks for none) "
+                                                                   "(used only as a jump host)"});
     CHECK(ssh::aead_cipher("chacha20-poly1305@openssh.com"));
     CHECK(ssh::aead_cipher("aes128-gcm@openssh.com"));
     CHECK_FALSE(ssh::aead_cipher("aes256-ctr"));
@@ -2760,6 +2802,82 @@ TEST_CASE("the window's Test logs in past a refusal the server's pool remembers,
     CHECK_FALSE(t.pool->remembered());
     CHECK(t.pool->acquire().has_value()); // the Test's connection, left for the next user
     CHECK(t.fake.logins == 2);
+}
+
+TEST_CASE("a Test whose home folder can't be listed says so, unless a Search in folder can be; one without SFTP says that (ADD-SERVER.md 5.6)") {
+    {
+        Seated t;
+        t.fake.denied = {"/home/me"};
+        const auto r = server_ops::test_connection(t.s.env(), "m", {}, t.on());
+        REQUIRE_MESSAGE(r.has_value(), r.error_or(""));
+        CHECK(r->grab_ok == std::optional<bool>(false));
+        CHECK(r->grab_kind == ssh::Kind::home_unreadable);
+        CHECK_MESSAGE(r->grab_error.starts_with("logged in, but the home folder can't be listed: "), r->grab_error);
+        CHECK(r->grab_hint == "Set Search in to folders this user can read.");
+        CHECK(r->listed.empty());
+    }
+    {
+        // The first of the folders to search that lists stands for it: not one that can't be either.
+        Seated t;
+        t.fake.denied = {"/home/me", "/no"};
+        t.fake.dirs = {"/home/me", "/no", "/srv", "/more"};
+        auto text = t.s.read("grab.conf");
+        t.s.write("grab.conf", text + "search_roots = ~, /no, /srv, /more\n");
+        const auto r = server_ops::test_connection(t.s.env(), "m", {}, t.on());
+        REQUIRE_MESSAGE(r.has_value(), r.error_or(""));
+        CHECK_MESSAGE(r->grab_ok == std::optional<bool>(true), r->grab_error);
+        CHECK(r->listed == "/srv");
+    }
+    {
+        Seated t;
+        t.fake.no_sftp = ssh::no_sftp_problem({.server = "m", .user = "me", .host = "127.0.0.1", .port = 1}, "libssh2 -22: denied");
+        const auto r = server_ops::test_connection(t.s.env(), "m", {}, t.on());
+        REQUIRE_MESSAGE(r.has_value(), r.error_or(""));
+        CHECK(r->grab_ok == std::optional<bool>(false));
+        CHECK(r->grab_kind == ssh::Kind::no_sftp);
+        CHECK(r->grab_error == "me can log in to m (me@127.0.0.1:1), but the server has no SFTP for that account");
+        CHECK(r->grab_hint.starts_with("The server's SFTP subsystem is off"));
+        CHECK(r->grab_detail == "libssh2 -22: denied");
+    }
+}
+
+TEST_CASE("the window's form: a saved server's name is taken as it is, one typed loses the spaces around it") {
+    const std::string odd = "Box\u00A0";
+    CHECK(server_ops::form_name(odd, true) == odd);
+    CHECK(server_ops::form_name("\uFEFFJ\u3000", true) == "\uFEFFJ\u3000");
+    CHECK(server_ops::form_name(" \u00A0Box\uFEFF ", false) == "Box");
+}
+
+TEST_CASE("a server saved with a name that ends in a space that isn't the plain one is edited, also through a jump host of such a name; marked wherever it is said") {
+    Scratch s;
+    s.write("grab.conf", "[grab]\n\n[J\u3000]\nhost = jump.example\nport = 22\nuser = j\nauth = agent\n\n[Box\u00A0]\nhost = box.example\n"
+                         "port = 23\nuser = u\u00A01\nauth = agent\njump = J\u3000\n");
+    Scratch::pins("[box.example]:23 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n");
+    struct Off {
+        log::Settings before = log::settings();
+        ~Off() { log::configure(before, {}); }
+    } const off;
+    log::configure({.on = true, .file = s.dir / "grab.log", .keep = 1}, s.dir / "grab.conf");
+    const auto list = server_ops::list_servers(s.env());
+    REQUIRE(list.size() == 2);
+    CHECK(list[1].name == "Box\u00A0");
+    CHECK(server_ops::host_key_text(list[0]) == "host key not trusted (grab server trust J\u27E8U+3000\u27E9)");
+    CHECK(server_ops::test_route_text(list, list[1]) == "through the jump host J\u27E8U+3000\u27E9 (j@jump.example:22)");
+    CHECK(server_ops::jump_host_text(list[0]) == "jump host for Box\u27E8U+00A0\u27E9");
+    // As the window's Edit sends it, its form's fields left alone.
+    auto wanted = server_ops::edit_defaults(list[1]);
+    wanted.name = server_ops::form_name("Box\u00A0", true);
+    wanted.jump = server_ops::form_name("J\u3000", true);
+    wanted.max_depth = 7;
+    const auto saved = server_ops::update_server(s.env(), wanted, std::nullopt, std::nullopt);
+    REQUIRE_MESSAGE(saved.has_value(), saved.error_or(""));
+    CHECK(s.read("grab.conf").contains("[Box\u00A0]\n"));
+    CHECK(s.read("grab.conf").contains("jump = J\u3000\n"));
+    CHECK(s.read("grab.conf").contains("max_depth = 7\n"));
+    const auto logged = s.read("grab.log");
+    CHECK_MESSAGE(logged.contains("Box\u27E8U+00A0\u27E9"), logged);
+    CHECK_MESSAGE(logged.contains("u\u27E8U+00A0\u27E91@box.example:23"), logged);
+    CHECK_FALSE(logged.contains("\u00A0"));
 }
 
 TEST_CASE("the window's Test pressed while transfers hold every seat waits for one, and logs in only then") {

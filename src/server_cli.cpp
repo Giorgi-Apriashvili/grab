@@ -28,6 +28,7 @@
 #include <iostream>
 #include <print>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -43,16 +44,18 @@ constexpr int exit_usage = 1;
 constexpr int exit_config = 2;
 constexpr int exit_not_found = 3;
 
-void error(std::string_view msg) { std::println(stderr, "grab: error: {}", msg); }
+// A server's name in them can't hold a character that doesn't show (local::log_visible).
+void error(std::string_view msg) { std::println(stderr, "grab: error: {}", local::log_visible(msg)); }
+void note(std::string_view text) { std::println(stderr, "grab: note: {}", local::log_visible(text)); }
 // A server that can't be reached: what happened, and a hint of what to check.
 void error(const ssh::Problem& why) {
-    for (const auto& line : ssh::error_lines(why)) std::println(stderr, "{}", line);
+    for (const auto& line : ssh::error_lines(why)) std::println(stderr, "{}", local::log_visible(line));
 }
 
 // Prompts on stderr; Enter keeps `def`. nullopt at end of input.
 std::optional<std::string> ask(std::string_view prompt, std::string_view def = {}) {
     if (def.empty()) std::print(stderr, "{}: ", prompt);
-    else std::print(stderr, "{} [{}]: ", prompt, def);
+    else std::print(stderr, "{} [{}]: ", prompt, local::shown(def));
     std::fflush(stderr);
     std::string line;
     if (!std::getline(std::cin, line)) return std::nullopt;
@@ -81,7 +84,7 @@ std::string through(const proxy::Proxy& p) {
 std::expected<server_ops::HostKeys, int> fetch_host_key(const Env& env, const std::string& host, int port,
                                                         const ssh::Reach& reach, std::string_view nothing) {
     std::println(stderr, "Connecting to {}{} ...", proxy::address(host, port),
-                 reach.jump ? " through the jump host " + reach.jump->name : through(reach.proxy));
+                 reach.jump ? " through the jump host " + local::shown(reach.jump->name) : through(reach.proxy));
     std::expected<server_ops::HostKeys, ssh::Problem> keys;
     {
         const StopOnCtrlC ctrl_c;
@@ -120,7 +123,7 @@ std::optional<server_ops::ServerInfo> server_named(const Env& env, std::string_v
     auto list = server_ops::list_servers(env);
     const auto s = std::ranges::find(list, name, &server_ops::ServerInfo::name);
     if (s == list.end()) {
-        error(std::format("no server called {} in grab.conf", name));
+        error(std::format("no server called {} in grab.conf", local::shown(name)));
         return std::nullopt;
     }
     server_ops::ServerInfo found = *s;
@@ -147,7 +150,7 @@ int server_list(const Env& env) {
     for (const auto& s : server_ops::list_servers(env)) {
         const std::string mark = s.is_default ? "*" : " ";
         if (!s.error.empty()) {
-            std::println("{} {:<14} not usable: {}", mark, s.name, s.error);
+            std::println("{} {:<14} not usable: {}", mark, local::shown(s.name), local::log_visible(s.error));
             rules_line(s.name);
             continue;
         }
@@ -156,17 +159,17 @@ int server_list(const Env& env) {
         const char* search = s.search == "find"   ? "search with find"
                              : s.search == "walk" ? "search by listing folders"
                                                   : "search with find or by listing folders";
-        const std::string route = server_ops::route_text(s);
+        const std::string route = local::log_visible(server_ops::route_text(s));
         // What it is to the servers that go through it (JUMPHOSTS.md 3.12).
-        const std::string jump_host = server_ops::jump_host_text(s);
+        const std::string jump_host = local::log_visible(server_ops::jump_host_text(s));
         // A connection limit grab learned, only while it applies (LIMITS.md 3.9).
         const auto learned = server_ops::learned_limit(env, s);
-        std::println("{} {:<14} {}@{}  {}, {}, {}{}{}{}{}", mark, s.name, s.user, proxy::address(s.host, s.port),
+        std::println("{} {:<14} {}@{}  {}, {}, {}{}{}{}{}", mark, local::shown(s.name), local::shown(s.user), proxy::address(s.host, s.port),
                      server_ops::login_text(s), search, server_ops::host_key_text(s),
                      s.connection_keys.empty() ? std::string() : ", " + s.connection_keys,
                      route.empty() ? std::string() : ", " + route, jump_host.empty() ? std::string() : ", " + jump_host,
                      learned ? learned::list_text(*learned) : std::string());
-        if (!s.unusable.empty()) std::println("  {:<14} not usable: {}", "", s.unusable);
+        if (!s.unusable.empty()) std::println("  {:<14} not usable: {}", "", local::log_visible(s.unusable));
         rules_line(s.name);
     }
     return exit_ok;
@@ -208,7 +211,7 @@ server_prompt::Console console() {
     return server_prompt::Console{
         .ask = [](std::string_view prompt, std::string_view def) { return ask(prompt, def); },
         .secret = [](std::string_view prompt) { return ask_secret(prompt); },
-        .say = [](std::string_view line) { std::println(stderr, "{}", line); },
+        .say = [](std::string_view line) { std::println(stderr, "{}", local::log_visible(line)); },
     };
 }
 
@@ -234,7 +237,11 @@ bool ask_details(const Env& env, servers::NewServer& s, std::optional<std::strin
     });
     if (!port) return false;
     s.port = *parse_int(*port, 1, 65535);
-    auto user = ask_until("User name", s.user, [](const std::string& v) { return server_conf::check_user(v); });
+    // An Edit's user left as it was stays, whatever it holds: only what is typed is looked at for characters
+    // that don't show.
+    auto user = ask_until("User name", s.user, [&](const std::string& v) {
+        return server_conf::check_typed_user(v, current != nullptr ? std::string_view(current->user) : std::string_view());
+    });
     if (!user) return false;
     s.user = *user;
 
@@ -325,7 +332,9 @@ bool key_refused(const Env& env, const servers::NewServer& s, const std::optiona
 
 // The connection test, printed: the same path searches, downloads, previews, Play and
 // verification use. exit_ok when it passed, exit_stopped when Ctrl+C ended it.
-int print_test(const Env& env, const std::string& name) {
+// `trust`: set when the server's host key, or its jump host's, is what failed: `grab server edit` doesn't put
+// that right, and the hint says what does.
+int print_test(const Env& env, const std::string& name, bool& trust) {
     const StopOnCtrlC ctrl_c;
     auto test = [&] {
         const StillStopping said(ctrl_c.token(), [] {
@@ -338,7 +347,8 @@ int print_test(const Env& env, const std::string& name) {
         error(test.error());
         return exit_config;
     }
-    for (const auto& line : server_ops::test_lines(*test)) std::println(stderr, "  {}", line);
+    for (const auto& line : server_ops::test_lines(*test)) std::println(stderr, "  {}", local::log_visible(line));
+    trust = test->grab_kind == ssh::Kind::host_key_changed || test->grab_kind == ssh::Kind::host_key_unsupported;
     return test->ok() ? exit_ok : exit_config;
 }
 
@@ -353,27 +363,27 @@ int test_saved(const Env& env, const std::string& name) {
     const auto saved = server_ops::list_servers(*fresh);
     const auto s = std::ranges::find(saved, name, &server_ops::ServerInfo::name);
     const std::string route = s == saved.end() ? std::string() : server_ops::test_route_text(saved, *s);
-    std::println(stderr, "Testing the connection{} ...", route.empty() ? std::string() : " " + route);
+    std::println(stderr, "Testing the connection{} ...", route.empty() ? std::string() : " " + local::log_visible(route));
     // The change may have let grab delete its own old files (the last password saved): said now.
     if (!fresh->old_files.empty()) {
-        if (!fresh->old_files_recorded) std::println(stderr, "grab: note: {}", fresh->old_files);
-        for (const auto& n : notices::take_fresh(fresh->grab_conf)) std::println(stderr, "grab: note: {}", n.text);
+        if (!fresh->old_files_recorded) note(fresh->old_files);
+        for (const auto& n : notices::take_fresh(fresh->grab_conf)) note(n.text);
     }
-    const int rc = print_test(*fresh, name);
+    bool trust = false;
+    const int rc = print_test(*fresh, name, trust);
+    const std::string said = local::shown(name);
     if (rc == proc::exit_stopped) {
-        std::println(stderr, "\nThe test was stopped; {} is saved. Test it with: grab server test {}", name, name);
+        std::println(stderr, "\nThe test was stopped; {} is saved. Test it with: grab server test {}", said, said);
         return rc;
     }
     if (rc == exit_ok) {
         // A jump-only server is never searched or downloaded from (-r refuses it).
-        if (s != saved.end() && s->jump_only) std::println(stderr, "\nReady: other servers can go through {}.", name);
-        else std::println(stderr, "\nReady:  grab -r {} WORDS [DEST]", name);
+        if (s != saved.end() && s->jump_only) std::println(stderr, "\nReady: other servers can go through {}.", said);
+        else std::println(stderr, "\nReady:  grab -r {} WORDS [DEST]", said);
         return exit_ok;
     }
-    std::println(stderr,
-                 "\nThe server is saved; fix the problem above with `grab server edit {}`, or remove it with: grab "
-                 "server remove {}",
-                 name, name);
+    std::println(stderr, "\nThe server is saved; fix the problem above{}, or remove it with: grab server remove {}",
+                 trust ? std::string() : std::format(" with `grab server edit {}`", said), said);
     return exit_config;
 }
 
@@ -414,7 +424,7 @@ int server_add(const Env& env, const std::string& prefill) {
         error(added.error());
         return exit_config;
     }
-    if (!added->empty()) std::println(stderr, "note: {}", *added);
+    if (!added->empty()) std::println(stderr, "note: {}", local::log_visible(*added));
     std::println(stderr, "\nSaved {} to {}.", s.name, util::path_to_utf8(env.grab_conf));
     return test_saved(env, s.name);
 }
@@ -425,8 +435,8 @@ int server_add(const Env& env, const std::string& prefill) {
 int server_edit(const Env& env, const std::string& name) {
     const auto current = server_named(env, name);
     if (!current) return exit_not_found;
-    std::println(stderr, "Edit {} (Enter keeps the value in brackets, Ctrl+C cancels).\n", name);
-    if (!current->error.empty()) std::println(stderr, "{}\n", current->error);
+    std::println(stderr, "Edit {} (Enter keeps the value in brackets, Ctrl+C cancels).\n", local::shown(name));
+    if (!current->error.empty()) std::println(stderr, "{}\n", local::log_visible(current->error));
     servers::NewServer s = server_ops::edit_defaults(*current);
     std::optional<std::string> secret;
     if (!ask_details(env, s, secret, &*current, server_ops::edit_proxy(env, name), server_ops::edit_jump(env, name))) {
@@ -453,8 +463,8 @@ int server_edit(const Env& env, const std::string& name) {
         error(done.error());
         return exit_config;
     }
-    if (!done->empty()) std::println(stderr, "note: {}", *done);
-    std::println(stderr, "\nSaved {} in {}.", name, util::path_to_utf8(env.grab_conf));
+    if (!done->empty()) std::println(stderr, "note: {}", local::log_visible(*done));
+    std::println(stderr, "\nSaved {} in {}.", local::shown(name), util::path_to_utf8(env.grab_conf));
     return test_saved(env, name);
 }
 
@@ -469,20 +479,23 @@ int server_test(const Env& env, const std::string& name, const std::vector<std::
     }
     // Its route as the test takes it; a jump-only server's test only logs in (decision 5).
     const std::string route = server_ops::test_route_text(all, *s);
-    std::println(stderr, "Testing {} ({}@{}){}{} ...", name, s->user, proxy::address(s->host, s->port),
+    const std::string said = local::shown(name);
+    std::println(stderr, "Testing {} ({}@{}){}{} ...", said, local::shown(s->user), proxy::address(s->host, s->port),
                  route.empty() ? std::string() : " " + route, s->jump_only ? ", used only as a jump host: the login" : "");
-    const int rc = print_test(env, name);
+    bool trust = false;
+    const int rc = print_test(env, name, trust);
     if (rc == proc::exit_stopped) {
         std::println(stderr, "\nThe test was stopped.");
         return rc;
     }
     // A connection limit grab learned, only while it applies (LIMITS.md 3.9).
     if (const auto learned = server_ops::learned_limit(env, *s)) {
-        std::println(stderr, "  {}", learned::test_text(name, *learned, s->max_connections.has_value()));
+        std::println(stderr, "  {}", learned::test_text(said, *learned, s->max_connections.has_value()));
     }
-    for (const auto& text : again) std::println(stderr, "  note: {}", text);
-    if (rc == exit_ok) std::println(stderr, "\n{} works.", name);
-    else std::println(stderr, "\n{} has a problem: see above (grab server edit {} changes it).", name, name);
+    for (const auto& text : again) std::println(stderr, "  note: {}", local::log_visible(text));
+    if (rc == exit_ok) std::println(stderr, "\n{} works.", said);
+    else if (trust) std::println(stderr, "\n{} has a problem: see above.", said);
+    else std::println(stderr, "\n{} has a problem: see above (grab server edit {} changes it).", said, said);
     return rc;
 }
 
@@ -514,7 +527,7 @@ int server_trust(const Env& env, const std::string& name) {
     }
     std::println(stderr, "Pinned the host key of {} in place of any it had; grab now refuses a server that presents "
                          "another.",
-                 name);
+                 local::shown(name));
     return exit_ok;
 }
 
@@ -527,22 +540,22 @@ int server_forget_limit(const Env& env, const std::string& name) {
         error(forgot.error());
         return exit_config;
     }
-    std::println(stderr, "{}", learned::forgot_text(name, budget::ceiling(s->max_connections, s->default_connections),
+    std::println(stderr, "{}", learned::forgot_text(local::shown(name), budget::ceiling(s->max_connections, s->default_connections),
                                                     *forgot));
     return exit_ok;
 }
 
 int server_remove(const Env& env, const std::string& name) {
     if (server_ops::find_server(env.cfg, name) == nullptr) {
-        error(std::format("no server called {} in grab.conf", name));
+        error(std::format("no server called {} in grab.conf", local::shown(name)));
         return exit_not_found;
     }
     // The servers that go through it, and what becomes of them, before the question (JUMPHOSTS.md
     // 3.11): they keep their jump line and are refused until Edit, never connected to directly.
-    if (const auto warning = server_ops::remove_warning(env, name); !warning.empty()) std::println(stderr, "{}", warning);
+    if (const auto warning = server_ops::remove_warning(env, name); !warning.empty()) std::println(stderr, "{}", local::log_visible(warning));
     // Confirmation comes from the console or piped stdin (`echo y | grab server remove NAME`);
     // no answer at all means no.
-    if (!confirm(std::format("Remove {} from grab.conf, with its saved password, host keys and file list?", name))) {
+    if (!confirm(std::format("Remove {} from grab.conf, with its saved password, host keys and file list?", local::shown(name)))) {
         std::println(stderr, "Nothing removed.");
         return exit_ok;
     }
@@ -551,8 +564,8 @@ int server_remove(const Env& env, const std::string& name) {
         error(removed.error());
         return exit_config;
     }
-    if (!removed->empty()) std::println(stderr, "note: {}", *removed);
-    std::println(stderr, "Removed {}.", name);
+    if (!removed->empty()) std::println(stderr, "note: {}", local::log_visible(*removed));
+    std::println(stderr, "Removed {}.", local::shown(name));
     return exit_ok;
 }
 
@@ -568,9 +581,9 @@ int run_server_command(const Options& opts) {
         std::println(stderr, "grab: moved the connection details of {} from rclone.conf into {} (one time)",
                      util::join(env->imported, ", "), util::path_to_utf8(env->grab_conf));
     }
-    for (const auto& note : env->import_notes) std::println(stderr, "grab: note: {}", note);
+    for (const auto& text : env->import_notes) note(text);
     // Recorded, the note on grab's own old files comes with the notices below.
-    if (!env->old_files.empty() && !env->old_files_recorded) std::println(stderr, "grab: note: {}", env->old_files);
+    if (!env->old_files.empty() && !env->old_files_recorded) note(env->old_files);
     const std::string& sub = opts.server_args.at(0);
     const std::string arg = opts.server_args.size() > 1 ? opts.server_args[1] : std::string{};
     // The settings' notices this configuration hasn't shown yet; a test repeats its server's, but
@@ -579,7 +592,7 @@ int run_server_command(const Options& opts) {
     if (auto all = notices::for_config(env->grab_conf)) {
         auto fresh = notices::take_new(notices::path_in(state_dir(env->grab_conf)), *all);
         const auto& shown = fresh ? *fresh : *all; // unsaved: said every time rather than never
-        for (const auto& n : notices::before_server_command(sub, shown)) std::println(stderr, "grab: note: {}", n.text);
+        for (const auto& n : notices::before_server_command(sub, shown)) note(n.text);
         for (const auto& n : *all) {
             if (n.server == arg && n.key != "guard" && !std::ranges::contains(shown, n)) again.push_back(n.text);
         }

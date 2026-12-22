@@ -10,6 +10,7 @@
 #include "local_walk.hpp"
 #include "rclone_encoding.hpp"
 #include "sftp.hpp"
+#include "ssh.hpp"
 #include "upload_check.hpp"
 #include "upload_existing.hpp"
 #include "upload_folder.hpp"
@@ -383,6 +384,15 @@ TEST_CASE("upload check: a read-only server (Box.Guest) says so plainly, and not
     upload::look_server(c, pool, connections);
     CHECK_FALSE(c.writable);
     CHECK(c.why == "Fake refused the login: the key was refused");
+    // Reached, but without SFTP: its own words, never "Couldn't reach".
+    Server bare;
+    const std::string says = "u can log in to Fake (u@h:22), but the server has no SFTP for that account";
+    bare.fake.no_sftp = ssh::Problem{.stage = ssh::Stage::after_login, .kind = ssh::Kind::no_sftp, .what = says};
+    auto none = local_check({a});
+    auto its = bare.fake.pool(2);
+    upload::look_server(none, its, connections);
+    CHECK_FALSE(none.writable);
+    CHECK(none.why == says);
 }
 
 TEST_CASE("upload check: a picked folder whose name is a file on the server can't go, the rest can") {

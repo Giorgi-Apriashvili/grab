@@ -13,6 +13,7 @@
 #include "passwords.hpp"
 #include "pins.hpp"
 #include "proxy.hpp"
+#include "rclone_encoding.hpp"
 #include "rclone_import.hpp"
 #include "saveto.hpp"
 #include "server_conf.hpp"
@@ -924,7 +925,7 @@ std::expected<ssh::JumpRef, std::string> fetch_jump(const Env& env, std::string_
         return util::failf("[{}] goes through {}, which grab doesn't connect to: {}", name, host.settings.name,
                            target.error());
     }
-    return ssh::JumpRef(ssh::Jump{.name = host.settings.name, .target = std::move(*target), .server = std::string(name)});
+    return ssh::JumpRef(ssh::Jump{.name = local::shown(host.settings.name), .target = std::move(*target), .server = local::shown(name)});
 }
 
 // "[Box] bind: Box's connections leave this PC through Main: set bind on Main instead".
@@ -1155,13 +1156,17 @@ std::optional<Problem> check_proxy_fields(const proxy::Proxy& p, std::string_vie
 
 } // namespace
 
-std::optional<Problem> check_server(const servers::NewServer& s) {
+std::string form_name(std::string_view sent, bool saved) { return std::string(saved ? util::trim(sent) : util::trim_typed(sent)); }
+
+std::optional<Problem> check_server(const servers::NewServer& s, std::string_view saved_user) {
     const auto hint = [](std::string_view typed) {
         return local::hidden_character(typed).empty() ? std::string() : std::string(ssh::retype_hint);
     };
     if (auto why = server_conf::check_host(s.host)) return Problem{.field = "host", .why = std::move(*why), .hint = hint(s.host)};
     if (auto why = server_conf::check_port(s.port)) return Problem{.field = "port", .why = std::move(*why)};
-    if (auto why = server_conf::check_user(s.user)) return Problem{.field = "user", .why = std::move(*why), .hint = hint(s.user)};
+    if (auto why = server_conf::check_typed_user(s.user, saved_user)) {
+        return Problem{.field = "user", .why = std::move(*why), .hint = hint(s.user)};
+    }
     if (s.auth == servers::Auth::key || (s.auth == servers::Auth::agent && !s.key_file.empty())) {
         std::error_code ec;
         const bool there = std::filesystem::is_regular_file(util::path_from_utf8(s.key_file), ec);
@@ -1375,7 +1380,7 @@ std::expected<std::string, std::string> add_server(const Env& loaded, const serv
     }
     if (!set) return undo(set.error());
     if (auto written = write_grab_conf(env, *set); !written) return undo(written.error());
-    log::write("server", {"added", s.name, std::format("{}@{}", c.user, proxy::address(c.host, c.port)), login_logged(c.auth)});
+    log::write("server", {"added", local::shown(s.name), std::format("{}@{}", local::shown(c.user), proxy::address(c.host, c.port)), login_logged(c.auth)});
     // A new server starts with no pins, save-to rules or Save-to folder, whatever was left under
     // its name.
     std::vector<std::string> notes;
@@ -1523,11 +1528,13 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
     const Env& env = locked->env;
     const auto* settings = find_server(env.cfg, wanted.name);
     if (settings == nullptr) return util::failf("no server called {} in grab.conf", wanted.name);
-    if (auto problem = check_server(wanted)) return util::failf("{}: {}", problem->field, problem->why);
     // Details that can't be read are replaced, as if there were none; those only the `jump` line
     // keeps from being read are what the save compares with (the password, key and agent key kept).
     const auto read = details_in(env.grab_text, wanted.name).connection;
     const std::optional<server_conf::Connection> current = read ? *read : std::nullopt;
+    if (auto problem = check_server(wanted, current ? std::string_view(current->user) : std::string_view())) {
+        return util::failf("{}: {}", problem->field, problem->why);
+    }
     const bool typed = secret && !secret->empty();
     // The `proxy` line, read whatever else of the section can't be: one grab can't read stops the
     // save unless it sets another, rather than blank it (the server would connect directly).
@@ -1707,7 +1714,7 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
     const std::string described = servers::replace_lead_in(
         *text, wanted.name, lead_in(wanted.name, describe_remote(remote, resolved.search, login_said(next))));
     if (auto written = write_grab_conf(env, described); !written) return undo(written.error());
-    log::write("server", {"edited", wanted.name, std::format("{}@{}", next.user, proxy::address(next.host, next.port)),
+    log::write("server", {"edited", local::shown(wanted.name), std::format("{}@{}", local::shown(next.user), proxy::address(next.host, next.port)),
                           login_logged(next.auth)});
 
     std::vector<std::string> notes;
@@ -1741,11 +1748,11 @@ std::expected<void, std::string> trust_server(const Env& loaded, std::string_vie
     if (!c) return util::fail(c.error());
     if (!*c) {
         return util::failf("[{}] has no connection details in grab.conf: fill them in with Edit (grab server edit {})",
-                           name, name);
+                           local::shown(name), local::shown(name));
     }
     auto pinned = pin_host_keys(env.known_hosts, (*c)->host, (*c)->port, keys.lines);
     if (pinned) {
-        log::write("server", {"trusted", std::string(name), proxy::address((*c)->host, (*c)->port)});
+        log::write("server", {"trusted", local::shown(name), proxy::address((*c)->host, (*c)->port)});
         forget_refused_logins(env, name);
     }
     return pinned;
@@ -1764,7 +1771,7 @@ std::expected<std::string, std::string> remove_server(const Env& loaded, std::st
     }
     if (!text) return util::fail(text.error());
     if (auto written = write_grab_conf(env, *text); !written) return util::fail(written.error());
-    log::write("server", {"removed", std::string(name)});
+    log::write("server", {"removed", local::shown(name)});
 
     // The server is gone from grab either way; what couldn't be cleaned up is said.
     const std::string server(name);
@@ -1807,7 +1814,7 @@ std::expected<void, std::string> set_default(const Env& loaded, std::string_view
     auto text = servers::set_value(env.grab_text, "grab", "default_remote", name);
     if (!text) return util::fail(text.error());
     auto written = write_grab_conf(env, *text);
-    if (written) log::write("server", {"default", std::string(name)});
+    if (written) log::write("server", {"default", local::shown(name)});
     return written;
 }
 
@@ -1880,15 +1887,15 @@ std::string login_text(const ServerInfo& s) {
     case Auth::key: return *s.secret_saved ? "key file, passphrase saved" : "key file";
     case Auth::stored_key:
         return *s.secret_saved ? std::string("key in grab's store")
-                               : std::format("no key in grab's store (grab server edit {})", s.name);
+                               : std::format("no key in grab's store (grab server edit {})", local::shown(s.name));
     default: break;
     }
-    return *s.secret_saved ? std::string("password saved") : std::format("no password saved (grab server edit {})", s.name);
+    return *s.secret_saved ? std::string("password saved") : std::format("no password saved (grab server edit {})", local::shown(s.name));
 }
 
 std::string host_key_text(const ServerInfo& s) {
     return s.host_key_pinned ? std::string("host key pinned")
-                             : std::format("host key not trusted (grab server trust {})", s.name);
+                             : std::format("host key not trusted (grab server trust {})", local::shown(s.name));
 }
 
 budget::Under limit_under(const ServerInfo& s) {
@@ -1919,17 +1926,17 @@ std::string route_text(const ServerInfo& s) {
     if (s.proxy.kind != proxy::Kind::none && s.proxy_from == guard::ProxyFrom::kept) {
         parts.push_back(std::format("through {} (kept in grab's store: from rclone, or a proxy line since removed; grab "
                                     "server edit {} writes it into grab.conf)",
-                                    proxy::said(s.proxy), s.name));
+                                    proxy::said(s.proxy), local::shown(s.name)));
     } else if (s.proxy.kind != proxy::Kind::none) {
         parts.push_back(std::format("through {} (in grab.conf)", proxy::said(s.proxy)));
     }
-    if (!s.jump.empty()) parts.push_back("through the jump host " + s.jump);
+    if (!s.jump.empty()) parts.push_back("through the jump host " + local::shown(s.jump));
     return util::join(parts, ", ");
 }
 
 std::string jump_host_text(const ServerInfo& s) {
     if (s.jump_for.empty()) return s.jump_only ? "jump host only" : "";
-    return std::format("jump host for {}{}", util::join(s.jump_for, ", "), s.jump_only ? " (jump host only)" : "");
+    return std::format("jump host for {}{}", local::shown(util::join(s.jump_for, ", ")), s.jump_only ? " (jump host only)" : "");
 }
 
 std::string test_route_text(const std::vector<ServerInfo>& all, const ServerInfo& s) {
@@ -1940,8 +1947,8 @@ std::string test_route_text(const std::vector<ServerInfo>& all, const ServerInfo
         if (j == all.end()) {
             j = std::ranges::find_if(all, [&](const ServerInfo& i) { return server_conf::same_ignoring_case(i.name, s.jump); });
         }
-        if (j == all.end() || !j->error.empty()) return "through the jump host " + s.jump;
-        return std::format("through the jump host {} ({}@{})", j->name, j->user, proxy::address(j->host, j->port));
+        if (j == all.end() || !j->error.empty()) return "through the jump host " + local::shown(s.jump);
+        return std::format("through the jump host {} ({}@{})", local::shown(j->name), local::shown(j->user), proxy::address(j->host, j->port));
     }
     return s.proxy.kind == proxy::Kind::none ? std::string() : "through " + proxy::said(s.proxy);
 }
@@ -1953,12 +1960,12 @@ std::string remove_warning(const Env& env, std::string_view name) {
     std::string who;
     for (std::size_t i = 0; i < others.size(); ++i) {
         if (i > 0) who += i + 1 == others.size() ? " and " : ", ";
-        who += others[i];
+        who += local::shown(others[i]);
     }
     const bool one = others.size() == 1;
     return std::format("{} {} through {}. After removing {} {} won't connect until you choose another way for {} in "
                        "Edit.",
-                       who, one ? "goes" : "go", name, name, one ? "it" : "they", one ? "it" : "them");
+                       who, one ? "goes" : "go", local::shown(name), local::shown(name), one ? "it" : "they", one ? "it" : "them");
 }
 
 namespace {
@@ -2108,9 +2115,9 @@ void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path
         result.grab_ok = false;
         result.grab_error = std::move(why);
     };
-    // The connection's failure, with its hint and the library's own text.
-    auto failed_by = [&](const ssh::Error& e) {
-        ssh::Problem p = ssh::problem_of(e);
+    // A failure with its hint and the library's own text.
+    auto failed_by = [&](ssh::Problem p) {
+        result.grab_kind = p.kind;
         result.grab_hint = std::move(p.hint);
         result.grab_detail = std::move(p.detail);
         failed(std::move(p.what));
@@ -2153,7 +2160,10 @@ void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path
         auto lease = pool.acquire_new(stop, ssh::interactive_retry, true);
         if (!lease) return;
         // What it agreed to (decision 3), for the window's line.
-        if (const auto* c = (*lease)->connection()) result.agreed = c->agreed();
+        if (const auto* c = (*lease)->connection()) {
+            result.agreed = c->agreed();
+            result.without_password = c->without_password();
+        }
         // A jump-only server's Test only logs in (decision 5): such bastions often allow forwarding
         // and nothing else.
         if (ctx.settings.jump_only) {
@@ -2161,13 +2171,20 @@ void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path
             result.grab_ok = true;
             return;
         }
-        // Its login folder listed (phase 7 step 8).
-        if (auto listed = sftp::list((*lease)->sftp(), "."); !listed) {
-            return failed("its home folder can't be listed: " + sftp::describe(listed.error()));
+        // Its login folder listed (phase 7 step 8). One that can't be isn't needed where Search in names other
+        // folders, as its hint says to do: the first of those that lists stands for it.
+        auto& client = (*lease)->sftp();
+        if (auto home = sftp::list(client, "."); !home) {
+            const auto& roots = ctx.settings.search_roots;
+            const auto other = std::ranges::find_if(
+                roots, [&](const std::string& r) { return !r.empty() && sftp::list(client, rclone_enc::raw_path(r)).has_value(); });
+            if (other == roots.end()) return failed_by(ssh::home_problem(sftp::describe(home.error())));
+            result.listed = *other;
         }
     } catch (const ssh::Error& e) {
-        return failed_by(e);
+        return failed_by(ssh::problem_of(e));
     } catch (const sftp::Broken& e) {
+        if (auto why = pool.trouble(e.what())) return failed_by(std::move(*why)); // the server has no SFTP for the account
         return failed(e.what());
     }
     // Once per server (and again after its login moves): verification needn't ask on every run.
@@ -2225,7 +2242,7 @@ std::expected<TestResult, std::string> test_connection(const Env& env, std::stri
     if (!c) return util::fail(c.error());
     if (!*c) {
         return util::failf("[{}] has no connection details in grab.conf: fill them in with Edit (grab server edit {})",
-                           name, name);
+                           local::shown(name), local::shown(name));
     }
 
     const auto doc = ini::parse(env.grab_text);
@@ -2249,7 +2266,7 @@ std::expected<TestResult, std::string> test_connection(const Env& env, std::stri
     // handshake cut short); so is one behind a jump host that has none (trusted first, 3.4), its
     // route said with the refusal (the window's "through Main").
     if (ctx.jump) {
-        result.jump = ctx.jump->settings.name;
+        result.jump = local::shown(ctx.jump->settings.name);
         if (auto pinned = engine::check_jump_pinned(*ctx.jump, name); !pinned) {
             result.grab_ok = false;
             result.grab_error = pinned.error();
@@ -2264,9 +2281,11 @@ std::expected<TestResult, std::string> test_connection(const Env& env, std::stri
     test_grab(env, ctx, learned_limits_path(env.grab_conf), stop, on, result);
     if (stop.stop_requested()) return util::fail("cancelled");
     // The test's own line beside its login's (the pool's open_session wrote that one).
-    log::write("server", {"tested", std::string(name), result.ok() ? "ok" : "failed",
-                          result.ok() ? result.grab_search + (result.checksums.empty() ? "" : ", " + result.checksums)
-                                      : result.grab_error});
+    std::vector<std::string> line{"tested", local::shown(name), result.ok() ? "ok" : "failed",
+                                  result.ok() ? result.grab_search + (result.checksums.empty() ? "" : ", " + result.checksums)
+                                              : result.grab_error};
+    if (result.grab_kind == ssh::Kind::home_unreadable) line.push_back("hint: " + result.grab_hint);
+    log::write("server", line);
     return result;
 }
 
@@ -2278,7 +2297,12 @@ std::vector<std::string> test_lines(const TestResult& t) {
         if (!t.grab_hint.empty()) out.push_back("hint: " + t.grab_hint);
         return out;
     }
-    std::string how = t.login_only ? "grab: OK, logged in (used only as a jump host)" : "grab: OK, home folder listed";
+    std::string how = "grab: OK, ";
+    if (t.without_password) how += "logged in without a password (the server asks for none)";
+    else if (t.login_only) how += "logged in";
+    const std::string listed = t.listed.empty() ? std::string("home folder") : local::shown(t.listed);
+    if (t.login_only) how += " (used only as a jump host)";
+    else how += std::format("{}{} listed", t.without_password ? ", " : "", listed);
     if (!t.grab_search.empty()) how += ", searches " + t.grab_search;
     if (!t.checksums.empty()) how += ", " + t.checksums;
     // What the server agreed to (decision 3), as the window's Test says it.

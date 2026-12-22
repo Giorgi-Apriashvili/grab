@@ -9,6 +9,7 @@
 #include "fetch.hpp"
 #include "ssh.hpp"
 #include "ssh_pool.hpp"
+#include "ssh_words.hpp"
 
 #include <doctest/doctest.h>
 
@@ -49,7 +50,7 @@ ssh::Refused refused_password(std::chrono::system_clock::time_point at) {
     return ssh::Refused{.problem = {.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused},
                         .from = budget::From::server,
                         .at = at,
-                        .what = "box.example refused the login: it refused the password",
+                        .what = "Box (u1@box.example:22) didn't accept this user name and password",
                         .remembered = true};
 }
 
@@ -83,9 +84,9 @@ TEST_CASE("refusal: a queue's other items say they weren't tried, when the login
     CHECK(refusal::not_tried("Box", key) == "not tried: " + key.what);
     auto jump = refused_password(at);
     jump.from = budget::From::jump_host;
-    jump.what = "the jump host Main refused the login (dragon): it refused the password";
+    jump.what = "the jump host Main: jump.invalid didn't accept this user name and password";
     CHECK(refusal::not_tried("Box", jump) ==
-          "not tried: the jump host Main refused the login (dragon): it refused the password: Edit the jump host, then Retry");
+          "not tried: the jump host Main: jump.invalid didn't accept this user name and password: Edit the jump host, then Retry");
     auto jump_key = key;
     jump_key.from = budget::From::jump_host;
     CHECK(refusal::not_tried("Box", jump_key) == "not tried: " + jump_key.what);
@@ -118,11 +119,19 @@ TEST_CASE("refusal: previews and Play say which server to edit: the one whose lo
     }
     CHECK(refusal::advice(budget::Failure::other, {}, From::server).empty());
     using ssh::Kind;
-    for (const auto kind : {Kind::host_key_untrusted, Kind::host_key_changed, Kind::host_key_unsupported}) {
-        for (const auto from : {From::server, From::jump_host}) {
-            CHECK(refusal::advice(fatal, {.stage = ssh::Stage::reach, .kind = kind}, from) ==
-                  ". If the key is right, use Trust… in Settings");
-        }
+    const ssh::About box{.server = "Box", .user = "u1", .host = "box.example", .port = 22};
+    const ssh::About gate_of{.server = {}, .user = "u", .host = "jump.invalid", .port = 22, .edit = "Main"};
+    for (const auto from : {From::server, From::jump_host}) {
+        // Not trusted yet: Trust… is on its card.
+        CHECK(refusal::advice(fatal, {.stage = ssh::Stage::reach, .kind = Kind::host_key_untrusted}, from) ==
+              ". If the key is right, use Trust… in Settings");
+        // Pinned, and another now: its card has no Trust… button, so the words name what shows the key
+        // (ADD-SERVER.md 5.11 item 2), for the server whose key it is.
+        const auto& at = from == From::server ? box : gate_of;
+        const std::string_view name = from == From::server ? "Box" : "Main";
+        const std::string look = std::format(". Check it with `grab server trust {}`", name);
+        CHECK(refusal::advice(fatal, ssh::changed_key_problem(at), from) == look);
+        CHECK(refusal::advice(fatal, ssh::unsupported_key_problem(at, "ssh-dss"), from) == look);
     }
     // By the kind, never by the words: a server's own are quoted in some.
     const ssh::Problem gate{.kind = Kind::turned_away, .what = "x turned grab away: it said \"host key\""};

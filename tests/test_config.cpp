@@ -145,6 +145,11 @@ TEST_CASE("jump_only: a server used only as a jump host is never selected, by -r
     const std::string said = "[Main] is used only as a jump host (jump_only in [Main]), so grab doesn't search, list or "
                              "download there";
     CHECK(cfg.select(std::string("Main")).error_or("") == said);
+    // Named for its Test, which only logs in there: given; never chosen without a name.
+    const auto tested = cfg.select(std::string("Main"), true);
+    REQUIRE_MESSAGE(tested.has_value(), tested.error_or(""));
+    CHECK((*tested)->name == "Main");
+    CHECK_FALSE(parse_ok("[grab]\ndefault_remote = Main\n[Main]\njump_only = yes\n[Box]\n").select(std::nullopt, true).has_value());
     CHECK(parse_ok("[grab]\ndefault_remote = Main\n[Main]\njump_only = yes\n[Box]\n").select(std::nullopt).error_or("") ==
           said + ": pass -r NAME, or set default_remote to another server");
     CHECK(parse_ok("[Main]\njump_only = true\n").select(std::nullopt).error_or("").starts_with(

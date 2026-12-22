@@ -43,6 +43,7 @@ enum class ReadFailure {
     login,    // no login to the server (Pool::acquire_remembered: maybe one that failed before)
     status,   // the server answered with an error: no such file, permission denied
     not_file, // a folder, a named pipe, a device: never opened
+    no_sftp,  // the login works, but the server has no SFTP: the message says all of it
     lost,     // the connection broke, or the server sent less than the file holds
 };
 struct ReadError {

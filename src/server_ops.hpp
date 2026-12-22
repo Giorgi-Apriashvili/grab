@@ -185,7 +185,11 @@ struct Problem {
     std::string why;
     std::string hint{}; // what to do about it, where the words don't say ("Type it again rather than pasting it.")
 };
-[[nodiscard]] std::optional<Problem> check_server(const servers::NewServer& s);
+// A server's name as the window's form sends it: typed for a new server; exactly grab.conf's for a `saved` one (an
+// Edit's, the jump host chosen), which may begin or end with a space that isn't the plain one.
+[[nodiscard]] std::string form_name(std::string_view sent, bool saved);
+// `saved_user`: an Edit's, as it was (server_conf::check_typed_user).
+[[nodiscard]] std::optional<Problem> check_server(const servers::NewServer& s, std::string_view saved_user = {});
 // Why the key file of `s` (Auth::key) can't log in, looked at on this PC before anything is asked of the
 // server (ADD-SERVER.md 5.2; key_file::look): not a private key grab reads, or its passphrase missing or
 // wrong. `typed`: the passphrase typed; "" stands for the one a save would keep for the server `env`
@@ -351,6 +355,11 @@ struct TestResult {
     std::string grab_error;
     std::string grab_hint;
     std::string grab_detail;
+    ssh::Kind grab_kind = ssh::Kind::other; // what failed, for whoever adds advice of its own
+    // It logged in with nothing: the server asks for no password, and none was sent.
+    bool without_password = false;
+    // The search folder listed in place of a home folder that can't be; "": the home folder.
+    std::string listed;
     // Why grab doesn't connect to the server at all (guard::text, or a bind left in an old key):
     // nothing was tried.
     std::string unusable;

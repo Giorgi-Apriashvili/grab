@@ -138,6 +138,24 @@ TEST_CASE("connection limits: a login gate teaches nothing, from its words or an
             CHECK(v.pause > 0ms); // connections are open: new logins wait
         }
     }
+    // The server's own end to the handshake, whatever it says and whatever server it is: what is open here may be
+    // idle connections it closed long ago (ADD-SERVER.md 5.6).
+    for (const char* words : {"Go away", ""}) {
+        CAPTURE(words);
+        budget::Rule rule;
+        auto r = turned_away(2);
+        r.said = words;
+        r.ended = true;
+        for (int i = 0; i < 3; ++i) {
+            const auto v = rule.refused(r, t0 + i * 20s, 12, t0 + i * 20s);
+            CHECK(v.lesson == budget::Lesson::gate);
+            CHECK(v.limit == 12);
+        }
+        CHECK_FALSE(rule.candidate(t0 + 41s).has_value());
+        CHECK(budget::evidence(r).contains("ended by the server"));
+        r.from = budget::From::jump_host; // not the server's word
+        CHECK(rule.refused(r, t0 + 60s, 12, t0 + 60s).lesson == budget::Lesson::candidate);
+    }
     // An OpenSSH server dropping a connection before its hello: its gate or its penalties, never a
     // cap, however often and however alone.
     {

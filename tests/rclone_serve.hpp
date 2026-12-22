@@ -154,6 +154,7 @@ public:
         std::string user = "tester";
         std::string password;   // "": no password login
         std::string authorized; // authorized_keys text
+        bool no_auth = false;   // whoever connects is let in, and asked for nothing
     };
     SftpServe(const std::string& name, const Login& login) : user_(login.user) {
         const auto rclone = test_rclone();
@@ -168,6 +169,7 @@ public:
         std::vector<std::string> args{"serve", "sftp", util::path_to_utf8(dir_ / "served"), "--addr", "127.0.0.1:0",
                                       "--key", util::path_to_utf8(dir_ / "host"), "--authorized-keys",
                                       util::path_to_utf8(dir_ / "authorized_keys"), "--config", "NUL", "-vv"};
+        if (login.no_auth) args.emplace_back("--no-auth");
         if (!login.password.empty()) args.insert(args.end(), {"--user", login.user, "--pass", login.password});
         server_.emplace(*rclone, args, dir_);
         REQUIRE(server_->started());

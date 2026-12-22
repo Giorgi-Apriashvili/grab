@@ -83,10 +83,11 @@ jump_context(const GrabConfig& config, const ini::Document& doc, std::string_vie
 
 // grab.conf + the selected server's section. Errors are ready to show. With `import`, first the
 // one-time move of servers from rclone.conf into grab.conf (rclone_import::apply), which takes
-// the settings lock when a section waits for it; the window's UI thread passes false.
+// the settings lock when a section waits for it; the window's UI thread passes false. `jump_only`: a
+// server named that is used only as a jump host is given too (a Test, which only logs in there).
 [[nodiscard]] std::expected<Context, std::string>
 load_context(const std::filesystem::path& config_path, const std::optional<std::string>& remote_name,
-             bool import = true);
+             bool import = true, bool jump_only = false);
 
 // Whether grab may reach the context's server: grab's known_hosts has a key for its [host]:port
 // (server_conf::pinned, read now). Else "host key not trusted: use Trust", before grab's client

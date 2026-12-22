@@ -100,6 +100,7 @@ add_library(grab_core STATIC
     src/ssh.cpp
     src/ssh_agent.cpp
     src/ssh_words.cpp
+    src/login_turn.cpp
     src/ssh_pool.cpp
     src/refusal.cpp
     src/ssh_find.cpp

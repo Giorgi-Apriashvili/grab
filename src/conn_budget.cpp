@@ -189,6 +189,7 @@ std::string evidence(const Refusal& refusal) {
            : refusal.from == From::jump_host ? " · the jump host"
                                              : " · the server";
     if (refusal.from == From::server && refusal.before_hello) out += " · before its hello";
+    if (refusal.from == From::server && refusal.ended) out += " · ended by the server";
     if (!refusal.said.empty()) out += std::format(" · said \"{}\"", refusal.said);
     if (!refusal.hello.empty()) out += " · " + refusal.hello;
     return out;
@@ -212,9 +213,11 @@ Verdict Rule::refused(const Refusal& refusal, Clock::time_point started, int lim
               .lasting = false};
     // 1. A login gate, never a cap: its words from any server; an OpenSSH server dropping a connection
     // before its hello (decision 6: OpenSSH holds back only logins in progress and penalised addresses
-    // there, never open sessions). Neither is the proxy's or the jump host's own answer.
+    // there, never open sessions). Nor an end the server gives the handshake itself, by SSH's own message, which
+    // it does for reasons of its own: the connections open here may be idle ones it closed long ago (ADD-SERVER.md
+    // 5.6). Neither is the proxy's or the jump host's own answer.
     const bool from_server = refusal.from == From::server;
-    if (from_server && (gate_words(refusal.said) || (refusal.before_hello && openssh(refusal.hello)))) {
+    if (from_server && (refusal.ended || gate_words(refusal.said) || (refusal.before_hello && openssh(refusal.hello)))) {
         v.lesson = Lesson::gate;
     } else if (!refusal.alone()) {
         v.lesson = Lesson::crowd; // 2. MaxStartups counts logins in progress: the next one, alone, decides

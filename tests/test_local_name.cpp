@@ -111,6 +111,7 @@ TEST_CASE("bidi controls are dropped from a saved name and shown as marks (G51)"
     CHECK(local::bidi_visible("invoice\u202Efdp.exe") == "invoice⟨U+202E⟩fdp.exe");
     CHECK(local::bidi_visible("a\u200Eb\xFF") == "a⟨U+200E⟩b\xFF");
     CHECK(local::bidi_visible("plain ✓") == "plain ✓");
+    CHECK(local::bidi_visible("Bo\u200Bx \uFEFF\u200C") == "Bo\u27E8U+200B\u27E9x \u27E8U+FEFF\u27E9\u200C");
 }
 
 TEST_CASE("local paths compared as Windows does") {
@@ -229,6 +230,22 @@ TEST_CASE("a character typed that can't be told from what is around it is named 
     CHECK(local::hidden_character("b\u3000ox") == "U+3000");
     CHECK(local::hidden_character("\u202Ebox") == "U+202E");
     CHECK(local::hidden_character("box\uFEFF") == "U+FEFF");
+}
+
+TEST_CASE("a server's name or user as grab says it: what doesn't show, or shows as something else, is marked") {
+    for (const std::string plain : {"", "Box", "u 1", "\u10E1\u10D4\u10E0", "h\u00F6st", "\U0001F600"}) {
+        CAPTURE(plain);
+        CHECK(local::shown(plain) == plain);
+    }
+    CHECK(local::shown("Bo\u200Bx") == "Bo\u27E8U+200B\u27E9x");
+    CHECK(local::shown("a\u00A0b\u202Ec\u200Dd") == "a\u27E8U+00A0\u27E9b\u27E8U+202E\u27E9c\u27E8U+200D\u27E9d");
+    CHECK(local::shown("a\r\n\x1b[2J\u0085\u2028") == "a\u27E8U+000D\u27E9\u27E8U+000A\u27E9\u27E8U+001B\u27E9[2J\u27E8U+0085\u27E9\u27E8U+2028\u27E9");
+    CHECK(local::shown("bad\xFF") == "bad\\xff");
+}
+
+TEST_CASE("grab.log's lines mark the characters that only make a name look like another; what words and emoji are written with stays") {
+    CHECK(local::log_visible("Bo\u200Bx \u2060\uFEFF\u00AD") == "Bo\u27E8U+200B\u27E9x \u27E8U+2060\u27E9\u27E8U+FEFF\u27E9\u27E8U+00AD\u27E9");
+    CHECK(local::log_visible("\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645 \u2764\uFE0F") == "\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645 \u2764\uFE0F");
 }
 
 TEST_CASE("the replacement characters allowed, and why the others aren't") {

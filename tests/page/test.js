@@ -2824,6 +2824,67 @@ try {
       ['✓ Host key pinned✗ Connection failed: plain (u@x.example:22) answered, but not as an SSH server: it said "<b>hi</b>"' +
         'Check the <port>.Details: libssh2 -13: ⟨U+202E⟩banner', 0, ['block', 'block']]);
     settings.tests = {};
+    // A saved name or user with a character that doesn't show (3b): marked wherever it is shown, exact where it
+    // is what the buttons and the Server box send.
+    {
+      const odd = 'Bo\u200Bx';
+      settings.servers = [...settings.servers, { ...settings.servers.find((s) => s.name === 'plain'), name: odd, user: 'u\u200D\u00A01' }];
+      renderServers();
+      const oddCard = card('Bo⟨U+200B⟩x');
+      check('card: a character that doesn\'t show in a saved name or user is marked', [!!oddCard,
+        oddCard && oddCard.textContent.includes('u⟨U+200D⟩⟨U+00A0⟩1@')], [true, true]);
+      const before = sent.length;
+      // The whole set the program marks (local::shown), what looks like nothing or like a plain space.
+      check('names: what a server\'s name can hide is marked, above U+FFFF too',
+        ['\u3164', '\uFE0F', '\u034F', '\u180B', '\u2028', '\u206A', '\uFFA0', '\u{E0061}', '\u202E', '\u3000', 'é 中😀'].map(nameVisible),
+        ['⟨U+3164⟩', '⟨U+FE0F⟩', '⟨U+034F⟩', '⟨U+180B⟩', '⟨U+2028⟩', '⟨U+206A⟩', '⟨U+FFA0⟩', '⟨U+E0061⟩', '⟨U+202E⟩', '⟨U+3000⟩', 'é 中😀']);
+      if (oddCard) oddCard.querySelector('[data-act="test"]').click();
+      check('card: its buttons send the name exactly as it is saved', sent.slice(before).map((m) => m.name), [odd]);
+      settings.tests = {};
+      // Its Edit: marked in the title, sent exactly, a space at its end that isn't the plain one included.
+      const edged = 'Box\u3164\u00A0';
+      settings.servers = settings.servers.map((s) => (s.name === odd ? { ...s, name: edged } : s));
+      renderServers();
+      openForm(edged);
+      check('form: such a name is marked in the title', $('#form-title').textContent, 'Edit Box⟨U+3164⟩⟨U+00A0⟩');
+      const asked = sent.length;
+      $('#server-form').requestSubmit();
+      check('form: an Edit sends the name exactly as it is saved',
+        sent.slice(asked).filter((m) => m.type === 'serverSave').map((m) => m.name), [edged]);
+      closeForm();
+      settings.servers = settings.servers.filter((s) => s.name !== edged);
+      renderServers();
+      const browseNow = { ...state.browse };
+      Object.assign(state.browse, { server: edged, path: '', top: true, crumbs: [], under: null });
+      renderSearchBox();
+      renderBrowseBar();
+      check('browse: such a server\'s name is marked in the search box and the path', [$('#query').placeholder,
+        [...document.querySelectorAll('#crumbs .crumb')].pop().textContent],
+      ['Search Box⟨U+3164⟩⟨U+00A0⟩', 'Box⟨U+3164⟩⟨U+00A0⟩']);
+      Object.assign(state.browse, { crumbs: [{ name: 'a\u200Bb', path: 'a\u200Bb' }] });
+      renderSearchBox();
+      check('browse: a folder\'s name too', $('#query').placeholder, 'Search a⟨U+200B⟩b');
+      state.browse.server = 'plain';
+      check('browse: Back\'s and Forward\'s words too', [{ server: edged, path: '', top: true }, { server: edged, path: 'x/a\u200Bb' }].map(placeName),
+        ['Box⟨U+3164⟩⟨U+00A0⟩', 'a⟨U+200B⟩b on Box⟨U+3164⟩⟨U+00A0⟩']);
+      Object.assign(state.browse, browseNow);
+      renderSearchBox();
+      renderBrowseBar();
+      const remotesNow = state.remotes;
+      const chosen = state.remote;
+      state.remotes = [...remotesNow, { name: odd, host: 'o', user: 'u\u200B', method: 'probe' }];
+      state.remote = odd;
+      renderRemotes();
+      check('server box: a character that doesn\'t show in a name is marked, the value exact',
+        [$('#remote').selectedOptions[0].textContent, $('#remote').value === odd, $('#remote-info').textContent.includes('u⟨U+200B⟩@o')],
+        ['Bo⟨U+200B⟩x', true, true]);
+      state.remotes = remotesNow;
+      state.remote = chosen;
+      renderRemotes();
+      check('names: joiners and variation selectors stay in a file\'s name (words and emoji are written with them)',
+        [esc('\u0645\u06CC\u200C\u062E.txt'), esc('\u2764\uFE0F\u200D'), esc('a\u200B\uFEFF<b>')],
+        ['\u0645\u06CC\u200C\u062E.txt', '\u2764\uFE0F\u200D', 'a⟨U+200B⟩⟨U+FEFF⟩&lt;b&gt;']);
+    }
 
     // An IPv6 address with its port, in brackets: on the card and in the host-key question.
     const plainHost = settings.servers.find((s) => s.name === 'plain').host;
@@ -4035,6 +4096,13 @@ try {
       line({ ...ok, agreed: undefined }).includes('agreed')],
     ['✓ Connection OK · home folder listed · searches with find (GNU find) · checksums: md5sum · agreed: curve25519-sha256 · ssh-ed25519 · ' +
       'chacha20-poly1305@openssh.com', true, false]);
+    // Let in without its password being asked for; a search folder listed where the home folder can't be (3b).
+    const bare = { ...ok, agreed: undefined, checksums: '', grabSearch: '' };
+    check('test: says a login without a password, and which folder was listed in place of the home one',
+      [line({ ...bare, withoutPassword: true }), line({ ...bare, listed: '/srv/<b>' }), line({ ...bare, withoutPassword: true, loginOnly: true })],
+      ['✓ Connection OK · logged in without a password (the server asks for none) · home folder listed',
+        '✓ Connection OK · /srv/<b> listed',
+        '✓ Connection OK · logged in without a password (the server asks for none) (used only as a jump host)']);
 
     // The server form's Connection group: its own values, blank as in Connection.
     settings.servers = [{ name: 'Main', isDefault: true, roots: [], depth: 4, maxConnections: null, autoConnections: 2, error: '',

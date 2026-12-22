@@ -1,6 +1,7 @@
 #include "refusal.hpp"
 
 #include "conn_budget.hpp"
+#include "local_name.hpp"
 #include "ssh.hpp"
 #include "ssh_pool.hpp"
 
@@ -32,7 +33,7 @@ std::string clock_time(std::chrono::system_clock::time_point at) {
 std::string not_tried(std::string_view server, const ssh::Refused& r) {
     if (r.problem.stage != ssh::Stage::login) return "not tried: " + r.what;
     if (r.from == budget::From::jump_host) return std::format("not tried: {}: Edit the jump host, then Retry", r.what);
-    return std::format("not tried: {}'s login was refused at {}: Edit the server, then Retry", server, clock_time(r.at));
+    return std::format("not tried: {}'s login was refused at {}: Edit the server, then Retry", local::shown(server), clock_time(r.at));
 }
 
 bool ends_run(const std::optional<ssh::Refused>& r, const ssh::Pool& pool) { return r.has_value() && pool.logged_in() == 0; }
@@ -50,14 +51,19 @@ std::string_view cause(const ssh::Refused& r) {
     return "login";
 }
 
-std::string_view advice(budget::Failure kind, const ssh::Problem& problem, budget::From from) {
+std::string advice(budget::Failure kind, const ssh::Problem& problem, budget::From from) {
     switch (problem.kind) {
-    case ssh::Kind::host_key_untrusted:
+    case ssh::Kind::host_key_untrusted: return ". If the key is right, use Trust… in Settings";
     case ssh::Kind::host_key_changed:
-    case ssh::Kind::host_key_unsupported: return ". If the key is right, use Trust… in Settings";
+    case ssh::Kind::host_key_unsupported: {
+        // A pinned server's card has no Trust…: its own hint names what there is (ssh_words.hpp).
+        std::string_view hint = problem.hint;
+        if (hint.ends_with('.')) hint.remove_suffix(1);
+        return hint.empty() ? std::string() : std::format(". {}", hint);
+    }
     default: break;
     }
-    const std::string_view edit = from == budget::From::jump_host ? ". Edit the jump host in Settings to try again"
+    const std::string edit = from == budget::From::jump_host ? ". Edit the jump host in Settings to try again"
                                                                   : ". Edit the server in Settings to try again";
     if (problem.stage == ssh::Stage::login && ssh::held(problem)) return edit;
     switch (problem.kind) { // what its details say, which another try finds again

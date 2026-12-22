@@ -85,6 +85,8 @@ public:
     [[nodiscard]] virtual std::uint64_t received() const = 0;
     // The link is gone: the jump host closed it, a send or a read failed.
     [[nodiscard]] virtual bool lost() const = 0;
+    // The jump host ended the login itself, with this (for the log).
+    [[nodiscard]] virtual std::optional<ssh::Disconnect> ended() const { return std::nullopt; }
     // Bytes wait for the socket to take them: the pump waits for it to be writable.
     [[nodiscard]] virtual bool wants_write() const = 0;
     // So many wait that no channel's data is added now: what the session holds stays bounded.
@@ -142,9 +144,10 @@ inline constexpr std::string_view open_not_answered = "Channel open not answered
 // refused (proxied other).
 [[nodiscard]] ssh::Error open_refused(const ssh::Jump& jump, std::string_view host, int port,
                                       std::string_view refusal);
-// The jump host's own login failing, in grab's words: its host key not trusted or changed and
-// its login refused fatal, turned away before the login other (never a cap of the server behind
-// it), anything else as it came, said to be the jump host's.
+// The jump host's own login failing, in grab's words, with its Problem (stage, kind and hint; the field is
+// the form's "jump"): its host key not trusted or changed and its login refused fatal, turned away before
+// the login other (never a cap of the server behind it), anything else as it came, said to be the jump
+// host's: "the jump host Main: gate.example didn't accept this user name and password".
 [[nodiscard]] ssh::Error login_failed(const ssh::Jump& jump, const ssh::Error& error);
 // "the connection to the jump host Main was lost".
 [[nodiscard]] std::string lost_text(const ssh::Jump& jump);

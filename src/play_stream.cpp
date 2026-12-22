@@ -92,6 +92,7 @@ std::string why(const ssh::ReadError& e, std::string_view server) {
         if (e.code == sftp::Code::no_such_file) return std::format("not found on {}", server);
         return std::format("{} answered: {}", server, e.message);
     case ssh::ReadFailure::not_file: return "not a regular file";
+    case ssh::ReadFailure::no_sftp: return e.message; // it names the server
     case ssh::ReadFailure::lost: break;
     }
     return std::format("lost the connection to {}: {}", server, e.message);
@@ -875,7 +876,7 @@ bool Server::Stream::Lane::connect(const std::stop_token& stop) {
             seat_back();
             std::scoped_lock lock(s.m);
             wait = Wait::none;
-            s.fail(std::format("{}: {}", s.file.server, e.what()));
+            s.fail(why(ssh::ReadError{.kind = ssh::ReadFailure::no_sftp, .message = e.what()}, s.file.server));
             return false;
         } catch (const sftp::Broken& e) {
             // A reused connection the server closed while it sat idle: the next one, once.

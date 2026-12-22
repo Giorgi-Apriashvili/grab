@@ -9,6 +9,7 @@
 #include "jump.hpp"
 #include "key_file.hpp"
 #include "log.hpp"
+#include "login_turn.hpp"
 #include "refusal.hpp"
 #include "sftp.hpp"
 #include "ssh.hpp"
@@ -35,6 +36,7 @@
 #include <stdexcept>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -102,6 +104,9 @@ ssh::Pool::Remembered kept_by(const ssh::Pool& pool) {
     return *kept;
 }
 
+// A refused password (ADD-SERVER.md 5.6), after the server's name.
+constexpr std::string_view didnt_accept = " didn't accept this user name and password";
+
 fetch::Download download(const fs::path& target, std::shared_ptr<ssh::Pool> pool, int id, const std::string& path) {
     fetch::Download d;
     d.source = fetch::Source{.rclone_remote = "Fake", .path = path};
@@ -137,7 +142,7 @@ TEST_CASE("ssh login: a wrong password on a cold pool is one failed login: a wal
                                  .retry_refused = std::nullopt};
     const auto walked = ssh::walk(*pool, "folder", eight, {});
     REQUIRE_FALSE(walked);
-    CHECK(walked.error().find("refused the login") != std::string::npos);
+    CHECK_MESSAGE(walked.error().contains(didnt_accept), walked.error());
     CHECK_MESSAGE(serve.password_attempts() == 1, serve.log());
     // A queue of 5 files of the server, one after another, as the window's queue runs them.
     const fs::path dest = fs::temp_directory_path() / "grab-test-login-burst-dest";
@@ -150,7 +155,7 @@ TEST_CASE("ssh login: a wrong password on a cold pool is one failed login: a wal
         const auto name = std::format("f{:02}.bin", 2 * i);
         const auto r = fetch::run(download(dest / name, pool, i + 1, "folder/" + name), connections, {}, {});
         CHECK(r.outcome == fetch::Outcome::failed);
-        CHECK_MESSAGE(r.error.find("refused the login") != std::string::npos, r.error);
+        CHECK_MESSAGE(r.error.contains(didnt_accept), r.error);
     }
     CHECK_MESSAGE(serve.password_attempts() == 1, serve.log());
     fs::remove_all(dest, ec);
@@ -169,9 +174,15 @@ TEST_CASE("ssh login: a refused password is held for every caller with its time;
     const auto before = std::chrono::system_clock::now();
     const auto first = refusal_of([&] { return pool->acquire(); });
     CHECK(first.kind == budget::Failure::fatal);
-    CHECK(first.problem == ssh::Problem{.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused});
+    CHECK(first.problem.stage == ssh::Stage::login);
+    CHECK(first.problem.kind == ssh::Kind::password_refused);
     CHECK_FALSE(first.remembered);
-    CHECK(std::string(first.what()) == "127.0.0.1 refused the login: it refused the password"); // no new words yet
+    CHECK(std::string(first.what()) == std::format("Fake (tester@127.0.0.1:{}){}", wrong.port, didnt_accept));
+    CHECK(first.problem.what == first.what());
+    CHECK(first.problem.field == "secret");
+    CHECK(first.problem.hint == "Check both; they are case-sensitive. Servers don't say which of the two is wrong. A server that "
+                                "also asks for a second step looks the same: grab can't answer two-step logins. Edit Fake to "
+                                "change them.");
     CHECK(serve.password_attempts() == 1);
     const auto kept = kept_by(*pool);
     CHECK(kept.at >= before);
@@ -185,7 +196,9 @@ TEST_CASE("ssh login: a refused password is held for every caller with its time;
         CHECK(std::string(again.what()) == first.what());
     }
     CHECK(serve.password_attempts() == 1);
-    // A Test the person asked for tries once more; refused again, it is kept with the new time.
+    // A Test the person asked for tries once more; refused again, it is kept with the new time. It clears what
+    // the program shares of that login first (server_ops::test_connection).
+    ssh::forget_refusal(wrong);
     const auto tested = refusal_of([&] { return pool->acquire_new({}, ssh::interactive_retry, true); });
     CHECK_FALSE(tested.remembered);
     CHECK(serve.password_attempts() == 2);
@@ -354,11 +367,158 @@ TEST_CASE("ssh login: an agent that can't be reached, holds no keys or won't sig
         const test::FakeAgent other(&unknown);
         const test::AgentSock sock(other.pipe());
         const auto e = refusal_of([&] { return refused.pool->acquire(); });
-        CHECK(e.problem == ssh::Problem{.stage = ssh::Stage::login, .kind = ssh::Kind::agent_keys_refused});
+        CHECK(e.problem.stage == ssh::Stage::login);
+        CHECK(e.problem.kind == ssh::Kind::agent_keys_refused);
+        CHECK(std::string(e.what()) == "127.0.0.1 didn't accept ssh-agent's only key, grab-test-agent, for tester");
+        CHECK(e.problem.hint == "Add the key the server knows with ssh-add, or put the public half of this one in "
+                                "~/.ssh/authorized_keys for that user on the server.");
         CHECK(refused.pool->remembered());
         CHECK(refusal_of([&] { return refused.pool->acquire(); }).remembered);
         CHECK(*refused.logins == 1);
     }
+}
+
+TEST_CASE("ssh login: a server that ends the login after too many keys: its words, what to do, and nothing more tried on it (fake agent, rclone serve sftp)") {
+    if (test::pageant_open()) {
+        MESSAGE("a Pageant window is open, which libssh2 asks before any agent pipe; skipped");
+        return;
+    }
+    const std::vector<test::Ed25519Key> made(9); // it ends the login at the 6th
+    const test::Ed25519Key known;
+    const test::SftpServe serve("grab-test-login-nine",
+                                {.user = "tester", .password = "fake-right-pw", .authorized = known.authorized_line()});
+    if (!serve.here()) {
+        MESSAGE(test::no_test_rclone << ", or no ssh-keygen.exe; skipped");
+        return;
+    }
+    std::vector<test::Held> held;
+    for (const auto& key : made) held.push_back({.key = &key, .comment = std::format("key {}", held.size() + 1)});
+    const test::FakeAgent agent(held);
+    const test::AgentSock sock(agent.pipe());
+    auto target = serve.target();
+    target.agent = true;
+    target.password = "fake-right-pw"; // after the agent's keys: the login has ended by then
+    Counted c(target);
+    const auto e = refusal_of([&] { return c.pool->acquire(); });
+    CHECK(e.problem.kind == ssh::Kind::too_many_tries);
+    CHECK_MESSAGE(std::string(e.what()) == "127.0.0.1 ended the login after too many tries (\"too many authentication failures\")", e.what());
+    CHECK(e.problem.hint == "ssh-agent holds 9 keys, and the server counts each one it is offered. Name the right one in grab.conf, "
+                            "as agent_key = SHA256:... (`ssh-add -l` lists them).");
+    CHECK_MESSAGE(e.problem.detail.ends_with("; disconnect 2: too many authentication failures"), e.problem.detail);
+    CHECK_MESSAGE(serve.key_attempts() == 6, serve.log());
+    CHECK(serve.password_attempts() == 0);
+    // Nothing was tried after its end: no other key (the end may be read only as the 7th is offered), no password.
+    REQUIRE(e.login);
+    CHECK(e.login->ways.size() == 1);
+    CHECK(e.login->ways.front().offered <= 7);
+    CHECK(refusal_of([&] { return c.pool->acquire(); }).remembered);
+    CHECK(*c.logins == 1);
+    // As the hint says: one key named, and the server doesn't know it either.
+    target.password.clear();
+    target.agent_key = ssh::fingerprint(made[6].blob());
+    Counted named(target);
+    const auto one = refusal_of([&] { return named.pool->acquire(); });
+    CHECK(one.problem.kind == ssh::Kind::agent_keys_refused);
+    CHECK(std::string(one.what()) == "127.0.0.1 didn't accept ssh-agent's key key 7 for tester");
+    CHECK(one.problem.hint.starts_with("Only this key was offered, the one the server's agent_key names."));
+    CHECK(serve.key_attempts() == 7);
+}
+
+TEST_CASE("ssh login: a server that asks for nothing is logged in to without the password, said so in the log (rclone serve sftp)") {
+    const test::SftpServe open("grab-test-login-no-auth", {.user = "tester", .password = {}, .authorized = {}, .no_auth = true});
+    if (!open.here()) {
+        MESSAGE(test::no_test_rclone << ", or no ssh-keygen.exe; skipped");
+        return;
+    }
+    struct Off {
+        log::Settings before = log::settings();
+        ~Off() { log::configure(before, {}); }
+    } const off;
+    log::configure({.on = true, .file = open.dir() / "grab.log", .keep = 1}, open.dir() / "grab.conf");
+    auto target = open.target();
+    target.password = "fake-pw";
+    const auto session = ssh::open_session(target, "Open");
+    REQUIRE(session->connection() != nullptr);
+    CHECK(session->connection()->without_password());
+    CHECK_MESSAGE(open.password_attempts() == 0, open.log());
+    const std::string log = util::read_file(open.dir() / "grab.log").value_or("");
+    CHECK_MESSAGE(log.contains("ok without a password (the server asks for none) in "), log);
+    CHECK_FALSE(log.contains("fake-pw"));
+}
+
+TEST_CASE("ssh login: a password with spaces at its ends and other letters works; refused, only its spaces are told (rclone serve sftp)") {
+    const std::string odd = " p\"w\u10D0 %x&\u00E9 ";
+    const test::SftpServe serve("grab-test-login-odd", {.user = "tester", .password = odd, .authorized = {}});
+    if (!serve.here()) {
+        MESSAGE(test::no_test_rclone << ", or no ssh-keygen.exe; skipped");
+        return;
+    }
+    auto target = serve.target();
+    target.password = odd;
+    {
+        const Counted right(target);
+        CHECK_FALSE(thrown([&] { return right.pool->acquire(); }));
+    }
+    target.password = "fake-odd-pw ";
+    const auto e = refusal_of([&] { return Counted(target).pool->acquire(); });
+    CHECK(e.problem.hint.contains(" The password you typed ends with a space. "));
+    CHECK_FALSE((std::string(e.what()) + e.problem.hint + e.problem.detail).contains("fake-odd"));
+}
+
+TEST_CASE("ssh login: a login refused on one path isn't made on another, and grab.log has it once; a changed host key names what shows it (rclone serve sftp)") {
+    const test::SftpServe serve("grab-test-login-once", {.user = "tester", .password = "fake-right-pw", .authorized = {}});
+    if (!serve.here()) {
+        MESSAGE(test::no_test_rclone << ", or no ssh-keygen.exe; skipped");
+        return;
+    }
+    struct Off {
+        log::Settings before = log::settings();
+        ~Off() { log::configure(before, {}); }
+    } const off;
+    log::configure({.on = true, .file = serve.dir() / "grab.log", .keep = 1}, serve.dir() / "grab.conf");
+    auto target = serve.target();
+    target.password = "fake-wrong-pw";
+    std::optional<std::chrono::system_clock::time_point> at;
+    for (int i = 0; i < 3; ++i) { // three pools: a queue's, a Test's, another one after an Edit of something else
+        ssh::Pools pools;
+        const auto e = refusal_of([&] { return pools.get("Fake", target, 4)->acquire(); });
+        CHECK(e.remembered == (i > 0));
+        CHECK(std::string(e.what()) == std::format("Fake (tester@127.0.0.1:{}){}", target.port, didnt_accept));
+        if (at) CHECK(e.refused_at == at);
+        at = e.refused_at;
+    }
+    CHECK_MESSAGE(serve.password_attempts() == 1, serve.log());
+    CHECK(test::count_lines(serve.dir() / "grab.log", "\tlogin\tFake\t") == 1);
+    // Another key than the pinned one.
+    REQUIRE(util::write_file_atomic(serve.dir() / "known_hosts",
+                                    std::format("[127.0.0.1]:{} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB6Bsa4oXG6xHsftTM6N3ppyaddx/DT22OmQ7A6jE8Tq\n",
+                                                target.port)));
+    target.password = "fake-right-pw";
+    ssh::Pools pools;
+    const auto e = refusal_of([&] { return pools.get("Fake", target, 4)->acquire(); });
+    CHECK(e.problem.kind == ssh::Kind::host_key_changed);
+    CHECK(std::string(e.what()) ==
+          std::format("Fake (tester@127.0.0.1:{})'s host key has changed: grab won't log in until you trust it again", target.port));
+    CHECK(e.problem.hint == "Check it with `grab server trust Fake`.");
+    CHECK(serve.password_attempts() == 1); // nothing sent to it
+}
+
+TEST_CASE("ssh login: a refused key file names the key and where its public half goes (rclone serve sftp)") {
+    const auto keygen = test::ssh_keygen();
+    const test::SftpServe serve("grab-test-login-key-refused", {.user = "tester", .password = "fake-right-pw", .authorized = {}});
+    if (!serve.here() || !keygen) {
+        MESSAGE(test::no_test_rclone << ", or no ssh-keygen.exe; skipped");
+        return;
+    }
+    test::make_key(*keygen, serve.dir() / "id_other", {"-t", "ed25519"}, "");
+    // Its authorized_keys is empty.
+    auto target = serve.target();
+    target.key_file = serve.dir() / "id_other";
+    const auto e = refusal_of([&] { return Counted(target).pool->acquire(); });
+    CHECK(e.problem.kind == ssh::Kind::key_refused);
+    CHECK(e.problem.field == "keyFile");
+    CHECK(std::string(e.what()) == "127.0.0.1 didn't accept the key id_other for tester");
+    CHECK(e.problem.hint == "Its public half (id_other.pub) must be in ~/.ssh/authorized_keys for that user on the server.");
 }
 
 TEST_CASE("ssh login: with several ways, what the server counted decides: no agent and a refused password are held as the password (rclone serve sftp)") {
@@ -377,9 +537,11 @@ TEST_CASE("ssh login: with several ways, what the server counted decides: no age
     const test::AgentSock none(std::format(R"(\\.\pipe\grab-test-no-agent-{})", GetCurrentProcessId()));
     Counted c(target);
     const auto e = refusal_of([&] { return c.pool->acquire(); });
-    CHECK(e.problem == ssh::Problem{.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused});
+    CHECK(e.problem.stage == ssh::Stage::login);
+    CHECK(e.problem.kind == ssh::Kind::password_refused);
     CHECK(std::string(e.what()) ==
-          "127.0.0.1 refused the login: it refused the password; on this PC: grab can't reach an SSH agent on this PC");
+          std::format("127.0.0.1{}; on this PC: grab can't reach an SSH agent on this PC", didnt_accept));
+    CHECK(e.problem.field == "secret");
     CHECK(refusal_of([&] { return c.pool->acquire(); }).remembered);
     CHECK(*c.logins == 1);
     CHECK(serve.password_attempts() == 1);
@@ -638,6 +800,57 @@ TEST_CASE("ssh login: through a jump host nothing is asked of it when the server
     CHECK(jump::logins_tried() == before + 3);
     CHECK_FALSE(jump::kept_failure(jump_login));
     CHECK_FALSE(bastion.server.accepted());
+    CHECK_FALSE(behind.server.accepted());
+    jump::stop_all();
+}
+
+TEST_CASE("ssh login: a jump host's wrong password is one refused login in all, its own pool's and three servers' behind it, and one more a click (rclone serve sftp)") {
+    const test::SftpServe serve("grab-test-login-shared", {.user = "tester", .password = "fake-right-pw", .authorized = {}});
+    if (!serve.here()) {
+        MESSAGE(test::no_test_rclone << ", or no ssh-keygen.exe; skipped");
+        return;
+    }
+    const Listening behind("grab-test-login-shared-behind"); // reached by none of them
+    auto main = serve.target();
+    main.password = "fake-wrong-pw";
+    ssh::Pools pools;
+    std::vector<std::shared_ptr<ssh::Pool>> all{pools.get("Main", main, 4)};
+    for (const char* name : {"Box", "Lab", "Nas"}) {
+        auto t = behind.target();
+        t.password = "fake-pw";
+        t.jump = ssh::JumpRef(ssh::Jump{.name = "Main", .target = main, .server = name});
+        all.push_back(pools.get(name, t, 4));
+    }
+    // All four at once, three callers each, as a queue, Browse and previews ask.
+    const auto everyone = [&] {
+        std::vector<std::string> said(all.size());
+        std::vector<std::jthread> callers;
+        for (std::size_t i = 0; i < all.size(); ++i) {
+            for (int n = 0; n < 3; ++n) {
+                callers.emplace_back([&, i, n] {
+                    const auto e = thrown([&] { return all[i]->acquire(); });
+                    if (n == 0) said[i] = e ? e->what() : "connected";
+                });
+            }
+        }
+        callers.clear();
+        return said;
+    };
+    const std::string own = std::format("Main (tester@127.0.0.1:{}){}", main.port, didnt_accept);
+    const std::string through = std::format("the jump host Main: 127.0.0.1{}", didnt_accept);
+    const std::vector<std::string> expected{own, through, through, through};
+    CHECK(everyone() == expected);
+    CHECK_MESSAGE(serve.password_attempts() == 1, serve.log());
+    CHECK(everyone() == expected);
+    CHECK(serve.password_attempts() == 1);
+    // A click on a server behind it, and one on the jump host itself: one login more each, for all.
+    int logins = 1;
+    for (const char* clicked : {"Box", "Main", "Nas"}) {
+        CAPTURE(clicked);
+        pools.try_again(clicked);
+        CHECK(everyone() == expected);
+        CHECK_MESSAGE(serve.password_attempts() == ++logins, serve.log());
+    }
     CHECK_FALSE(behind.server.accepted());
     jump::stop_all();
 }

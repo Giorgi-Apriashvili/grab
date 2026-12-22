@@ -266,11 +266,15 @@ std::optional<std::string> check_bind(std::string_view address) {
 std::optional<std::string> check_user(std::string_view user) {
     if (user.empty()) return "a user is required";
     if (auto bad = check_value(user)) return bad;
-    if (const auto hidden = local::hidden_character(user); !hidden.empty()) {
-        return std::format("the user holds an invisible character ({})", hidden);
-    }
     if (user.front() == '-') return "the user can't start with -";
     return std::nullopt;
+}
+
+std::optional<std::string> check_typed_user(std::string_view user, std::string_view saved) {
+    if (const auto hidden = local::hidden_character(user); !hidden.empty() && user != saved) {
+        return std::format("the user holds an invisible character ({})", hidden);
+    }
+    return check_user(user);
 }
 
 std::optional<std::string> check_proxy(const proxy::Proxy& p, std::string_view server) {

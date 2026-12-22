@@ -1,7 +1,9 @@
 #include "jump.hpp"
 
 #include "conn_budget.hpp"
+#include "local_name.hpp"
 #include "log.hpp"
+#include "login_turn.hpp"
 #include "proxy.hpp"
 #include "ssh.hpp"
 #include "ssh_words.hpp"
@@ -287,53 +289,36 @@ ssh::Error open_refused(const ssh::Jump& jump, std::string_view host, int port, 
 }
 
 std::string untrusted_text(std::string_view jump, std::string_view server) {
-    const std::string first = std::format("trust {} first (Trust on {}'s card, or grab server trust {})", jump, jump, jump);
-    if (server.empty()) return std::format("the jump host {}'s host key isn't trusted yet: {}", jump, first);
-    return std::format("[{}] goes through {}, whose host key isn't trusted yet: {}", server, jump, first);
+    const std::string j = local::shown(jump);
+    const std::string first = std::format("trust {} first (Trust on {}'s card, or grab server trust {})", j, j, j);
+    if (server.empty()) return std::format("the jump host {}'s host key isn't trusted yet: {}", j, first);
+    return std::format("[{}] goes through {}, whose host key isn't trusted yet: {}", local::shown(server), j, first);
 }
 
 ssh::Error login_failed(const ssh::Jump& jump, const ssh::Error& error) {
-    std::string what = error.what();
-    if (what == ssh::closing_text) return error;
+    if (std::string_view(error.what()) == ssh::closing_text) return error;
     const std::string& j = jump.name;
-    const std::string trust = std::format("(Trust on {}'s card, or grab server trust {})", j, j);
-    if (error.step == ssh::LoginStep::host_key) {
-        if (what.find("isn't trusted yet") != std::string::npos) {
-            return {budget::Failure::fatal, untrusted_text(j, jump.server), std::nullopt, ssh::LoginStep::host_key};
-        }
-        if (what.find("has changed") != std::string::npos) {
-            return {budget::Failure::fatal,
-                    std::format("the jump host {}'s host key has changed: grab won't log in to it until you trust it "
-                                "again {}",
-                                j, trust),
-                    std::nullopt, ssh::LoginStep::host_key};
-        }
-        return {budget::Failure::fatal, std::format("the jump host {}: {}", j, what), std::nullopt,
-                ssh::LoginStep::host_key};
+    // By what it is, never by its words: a server's own can be quoted in them.
+    ssh::Problem p = error.problem;
+    const bool worded = !p.what.empty();
+    auto kind = error.kind;
+    if (p.kind == ssh::Kind::host_key_untrusted) {
+        p.what = untrusted_text(j, jump.server);
+    } else if (p.kind == ssh::Kind::host_key_changed) {
+        p.what = std::format("the jump host {}'s host key has changed: grab won't log in to it until you trust it again", j);
+    } else if (worded || kind != budget::Failure::refused) {
+        // It couldn't be reached, isn't an SSH server, refused the login, or its login can't work on this PC
+        // (ssh_words.hpp): the same words, for the jump host.
+        p.what = std::format("the jump host {}: {}", j, error.what());
+    } else {
+        p.what = std::format("the jump host {} closed the connection before the login (too many connections to {}?)", j, j);
     }
-    const auto colon = what.find(" refused the login: ");
-    if (error.step == ssh::LoginStep::login && (error.problem.stage != ssh::Stage::this_pc || colon != std::string::npos)) {
-        const std::string reason = colon == std::string::npos ? what : what.substr(colon + 20);
-        return {budget::Failure::fatal,
-                std::format("the jump host {} refused the login ({}): {}", j, jump.target.user, reason), std::nullopt,
-                ssh::LoginStep::login};
-    }
-    if (!error.problem.what.empty()) {
-        // It couldn't be reached, isn't an SSH server, or its login can't work on this PC (ssh_words.hpp):
-        // the same words, for the jump host. Never a cap of the server behind it, which the server's pool
-        // would learn.
-        ssh::Problem p = error.problem;
-        p.what = std::format("the jump host {}: {}", j, p.what);
-        p.field = "jump";
-        return {error.kind == budget::Failure::fatal ? budget::Failure::fatal : budget::Failure::other, std::move(p)};
-    }
-    if (error.kind == budget::Failure::refused) {
-        // Never a cap of the server behind it, which the server's pool would learn.
-        return {budget::Failure::other,
-                std::format("the jump host {} closed the connection before the login (too many connections to {}?)", j,
-                            j)};
-    }
-    return {error.kind, std::format("the jump host {}: {}", j, what)};
+    p.field = "jump";
+    // Never a cap of the server behind it, which the server's pool would learn.
+    if (kind == budget::Failure::refused) kind = budget::Failure::other;
+    ssh::Error e(kind, std::move(p));
+    e.step = error.step;
+    return e;
 }
 
 std::optional<std::string> onward_problem(const ssh::Jump& jump, std::string_view host, int port) {
@@ -384,6 +369,7 @@ public:
         *libssh2_session_abstract(session_) = &link_;
         libssh2_session_callback_set2(session_, LIBSSH2_CALLBACK_RECV, reinterpret_cast<libssh2_cb_generic*>(&on_recv));
         libssh2_session_callback_set2(session_, LIBSSH2_CALLBACK_SEND, reinterpret_cast<libssh2_cb_generic*>(&on_send));
+        libssh2_session_callback_set2(session_, LIBSSH2_CALLBACK_DISCONNECT, reinterpret_cast<libssh2_cb_generic*>(&on_end));
         libssh2_session_set_blocking(session_, 0);
         // With want_reply; the pump decides when (a non-blocking session sends none by itself).
         libssh2_keepalive_config(session_, 1, 1);
@@ -406,6 +392,7 @@ public:
     [[nodiscard]] std::uintptr_t socket() const override { return link_.socket; }
     [[nodiscard]] std::uint64_t received() const override { return link_.received; }
     [[nodiscard]] bool lost() const override { return link_.lost; }
+    [[nodiscard]] std::optional<ssh::Disconnect> ended() const override { return link_.ended; }
     [[nodiscard]] bool wants_write() const override { return link_.out_at < link_.out.size(); }
     [[nodiscard]] bool backlogged() const override { return link_.out.size() - link_.out_at > backlog; }
     Io flush() override { return flush_out() ? Io::done : Io::failed; }
@@ -587,6 +574,7 @@ private:
         std::size_t out_at = 0;
         std::uint64_t received = 0;
         bool lost = false;
+        std::optional<ssh::Disconnect> ended; // the jump host ended the login itself
     };
 
     // libssh2's callbacks reach the Link through the session's abstract pointer.
@@ -601,6 +589,12 @@ private:
         if (n < 0 && would_block(socket_error())) return -EAGAIN;
         l->lost = true; // the jump host closed the link, or it failed
         return n == 0 ? 0 : -EIO;
+    }
+    static LIBSSH2_DISCONNECT_FUNC(on_end) {
+        (void)session, (void)language, (void)language_len;
+        auto* l = static_cast<Link*>(*abstract);
+        l->ended = ssh::disconnect_of(reason, message, message_len);
+        l->lost = true;
     }
     static LIBSSH2_SEND_FUNC(on_send) {
         auto* l = static_cast<Link*>(*abstract);
@@ -668,11 +662,11 @@ std::string logged_as(const ssh::Jump& jump) {
 // Logs in to the jump host with grab's own client, as on its own: the log says so, never a secret.
 // `stop`: given up while it is still being reached (stop_all, or nobody waits for it any more).
 std::unique_ptr<Session> log_in_with_grab(const ssh::Jump& jump, const std::stop_token& stop) {
-    const std::string who = std::format("{}@{}", jump.target.user, proxy::address(jump.target.host, jump.target.port));
+    const std::string who = ssh::login_said(jump.target);
     const std::string route = ssh::route_said(jump.target);
     const std::string server = logged_as(jump);
     try {
-        ssh::Connection c(jump.target, {}, ssh::Watch{.stop = stop, .trying = {}}, jump.name);
+        ssh::Connection c(jump.target, {}, ssh::Watch{.stop = stop, .trying = {}, .once = true}, jump.name);
         const ssh::Agreed a = c.agreed();
         log::write("login", {server, who, route,
                              std::format("ok in {:.1f} s", static_cast<double>(c.login_time().count()) / 1000),
@@ -680,7 +674,7 @@ std::unique_ptr<Session> log_in_with_grab(const ssh::Jump& jump, const std::stop
                              c.hello()});
         return std::make_unique<LibSession>(c.release());
     } catch (const ssh::Error& e) {
-        if (e.cancelled) throw; // given up: nothing failed
+        if (e.cancelled || e.remembered) throw; // given up, nothing failed; or refused on another path, and said there
         const char* kind = e.kind == budget::Failure::refused ? "refused"
                            : e.kind == budget::Failure::fatal ? "fatal"
                                                               : "other";
@@ -951,7 +945,7 @@ private:
     void answer(Request& r, std::optional<ssh::Error> error, bool again = false);
     void take_requests();
     void expire(Clock::time_point now);
-    void teardown(Ended why);
+    void teardown(Ended why, const std::optional<ssh::Disconnect>& ended = std::nullopt);
 
     // The pump's one-send-at-a-time rule (Session's): whether `c` may be made now, and what it left.
     [[nodiscard]] bool may(const Call& c) const { return !pending_ || *pending_ == c; }
@@ -1038,9 +1032,11 @@ void Bastion::run() {
                 continue;
             }
             failure = login_failed(jump_, e);
-            // Its stage and kind (ADD-SERVER.md 5.6), where login_failed kept no words of its own.
-            if (failure->problem.what.empty()) failure->problem = e.problem;
-            if (ssh::held(e.problem)) failure->refused_at = std::chrono::system_clock::now();
+            if (ssh::held(e.problem)) failure->refused_at = e.refused_at.value_or(std::chrono::system_clock::now());
+            if (e.remembered) { // the jump host's own pool met it: none was made here
+                failure->remembered = true;
+                --logins_tried_;
+            }
             // A refused login is kept: several servers' downloads must not each try it again on a
             // bastion with fail2ban (3.3), until a Test, Trust or save (forget_failure). Never one on
             // this PC (the agent, a key file, a passphrase): the next request logs in (5.9).
@@ -1500,10 +1496,10 @@ void Bastion::pump(Session& s) {
             if ((fds[first_far + i].revents & in) != 0) owners[i]->far_readable = true;
         }
     }
-    teardown(why);
+    teardown(why, s.ended());
 }
 
-void Bastion::teardown(Ended why) {
+void Bastion::teardown(Ended why, const std::optional<ssh::Disconnect>& ended) {
     {
         std::scoped_lock lock(mutex_);
         accepting_ = false;
@@ -1542,9 +1538,9 @@ void Bastion::teardown(Ended why) {
     }
     pending_.reset();
     if (why == Ended::lost) {
-        log::write("login", {logged_as(jump_),
-                             std::format("{}@{}", jump_.target.user, proxy::address(jump_.target.host, jump_.target.port)),
-                             ssh::route_said(jump_.target), "lost"});
+        std::vector<std::string> line{logged_as(jump_), ssh::login_said(jump_.target), ssh::route_said(jump_.target), "lost"};
+        if (ended) line.push_back("details: " + ssh::disconnect_detail(*ended));
+        log::write("login", line);
     }
 }
 
@@ -1732,10 +1728,12 @@ std::uintptr_t tunnel(const ssh::Jump& jump, std::string_view host, int port, mi
         return tunnel_for(jump, host, port, connect_timeout, stop);
     } catch (const ssh::Error& e) {
         // A login is shared by every request for host:port: its words name the server asking.
-        if (e.step == ssh::LoginStep::host_key && std::string_view(e.what()).contains("isn't trusted yet")) {
-            throw ssh::Error(e.kind, untrusted_text(jump.name, jump.server), e.proxied, e.step);
-        }
-        throw;
+        if (e.problem.kind != ssh::Kind::host_key_untrusted) throw;
+        ssh::Problem p = e.problem;
+        p.what = untrusted_text(jump.name, jump.server);
+        ssh::Error said(e.kind, std::move(p));
+        said.step = e.step;
+        throw said;
     }
 }
 
@@ -1753,6 +1751,7 @@ void forget(std::uintptr_t conn_end) {
 }
 
 void forget_failure(const ssh::Target& jump) {
+    ssh::forget_refusal(jump); // what its own pool, or a Test, was told too
     auto& r = registry();
     {
         // A kept refusal's thread has ended or is ending: retire joins it. Whichever server's

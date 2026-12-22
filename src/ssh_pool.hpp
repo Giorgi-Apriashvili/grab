@@ -74,6 +74,9 @@ public:
     // a request the next one never made, no command cut short on it (Connection::dropped), and
     // no SFTP that failed to start.
     [[nodiscard]] virtual bool reusable() { return true; }
+    // Why its SFTP couldn't start though the login worked (the server has none for the account), in words with
+    // their hint: a pool keeps it for Pool::trouble, as a failed login's.
+    [[nodiscard]] virtual std::optional<Problem> trouble() { return std::nullopt; }
     // The server's hello (Connection::hello); empty where there is none.
     [[nodiscard]] virtual std::string hello() { return connection() == nullptr ? std::string() : connection()->hello(); }
 };
@@ -100,7 +103,8 @@ struct Report {
 [[nodiscard]] std::unique_ptr<Session> open_session(const Target& target);
 // The same, with the login written to grab's log (log.hpp) as `server`'s: user@host:port, the
 // route (directly, or through which proxy: never its password), what it agreed to and its time,
-// or why it failed and the failure's kind. The pools of both programs log in through this one.
+// or why it failed and the failure's kind. The pools of both programs log in through this one, so a login
+// refused on one path of the program isn't made on another (Watch::once), and nothing is logged of it.
 // `watch`: whoever waits for it.
 [[nodiscard]] std::unique_ptr<Session> open_session(const Target& target, std::string_view server,
                                                     const Watch& watch = {});
@@ -558,7 +562,9 @@ private:
     // how many there were. Callers that come after it log in.
     std::optional<Error> lone_failure_;
     std::uint64_t lone_failures_ = 0;
-    std::optional<Problem> trouble_; // why the last login failed, until one works (take_hint)
+    // Why the last login failed, until one works, or what one that worked couldn't do (Session::trouble),
+    // which the next login that works doesn't put right (take_hint).
+    std::optional<Problem> trouble_;
     std::string hint_given_;
     int waiting_ = 0; // waiting()
     // acquire_remembered's: the login that failed, whether one of its logins worked since, and
@@ -639,7 +645,8 @@ public:
     // the server saved.
     void forget_login_failure(const std::string& server);
     // A click that asks for one more login to the server (Pool::try_again): its pool's remembered
-    // refusal goes, and its jump host's kept one (jump::forget_failure).
+    // refusal goes, and its jump host's kept one, wherever the program keeps it: the jump host's own pool, its
+    // logins for other servers (jump::forget_failure).
     void try_again(const std::string& server);
     // The refused login remembered for the server's pool now: its own (Pool::remembered), else its
     // jump host's (jump::kept_failure); nullopt: none.
