@@ -2062,7 +2062,14 @@ void close_all_connections() {
 #endif
 }
 
-void allow_connections() { sockets().closing = false; }
+void allow_connections() {
+    auto& all = sockets();
+    const std::scoped_lock lock(all.mutex);
+    // The numbers closed before are given out again from here on: one left here would be taken for
+    // closed already, and a new connection's socket never closed (close_tracked).
+    all.closed.clear();
+    all.closing = false;
+}
 
 Error closing_error() { return {budget::Failure::fatal, std::string(closing_text)}; }
 

@@ -182,9 +182,32 @@ TEST_CASE("jump: the loopback pair carries bytes both ways, leaves no port open 
     CHECK(::send(sock(p.conn_end), &one, 1, 0) < 0);
     CHECK(WSAGetLastError() == WSAENOTSOCK);
     CHECK(::send(sock(p.pump_end), &one, 1, 0) < 0);
-    ssh::allow_connections();
     ssh::close_tracked_socket(p.conn_end); // closed already: left alone
     ssh::close_tracked_socket(p.pump_end);
+}
+
+TEST_CASE("jump: a socket whose number close_all_connections closed before is closed like any other, once allowed again") {
+    Allow allow;
+    const auto old = jump::make_pair({});
+    ssh::close_all_connections(); // both numbers closed, and nobody comes to close them again
+    ssh::allow_connections();
+    // Windows gives a closed number out again to the next sockets.
+    std::vector<jump::Pair> pairs;
+    bool again = false;
+    while (!again && pairs.size() < 64) {
+        const auto p = pairs.emplace_back(jump::make_pair({}));
+        again = p.conn_end == old.conn_end || p.conn_end == old.pump_end;
+    }
+    REQUIRE(again);
+    const auto p = pairs.back();
+    ssh::close_tracked_socket(p.conn_end);
+    CHECK(reads_end(p.pump_end, 5s)); // closed, not taken for the one closed before
+    ssh::close_tracked_socket(p.pump_end);
+    pairs.pop_back();
+    for (const auto& q : pairs) {
+        ssh::close_tracked_socket(q.conn_end);
+        ssh::close_tracked_socket(q.pump_end);
+    }
 }
 
 TEST_CASE("jump: a stranger who connects to the pair's port first is dropped and the pair made again") {
@@ -1239,10 +1262,11 @@ TEST_CASE("jump: a login with no tunnel lingers, then ends; stop_all ends one at
     opts.linger = 400ms;
     JumpOptions o(std::move(opts));
     const auto j = fake_jump();
+    const auto host_only = ssh::open_sockets(); // the fake jump host's own
     close_end(jump::tunnel(j, "server.invalid", 22, 5s));
     CHECK(jump::logins() == 1);
     CHECK(eventually([] { return jump::logins() == 0 && jump::running() == 0; }, 2s));
-    // A long linger, stopped: at once.
+    // A long linger, stopped: at once, and no socket stays open.
     jump::set_options([&] {
         auto longer = fake_options(host);
         longer.linger = 60s;
@@ -1255,6 +1279,7 @@ TEST_CASE("jump: a login with no tunnel lingers, then ends; stop_all ends one at
     CHECK(Clock::now() - stopped < 1s);
     CHECK(jump::running() == 0);
     CHECK(jump::logins() == 0);
+    CHECK(ssh::open_sockets() == host_only);
 }
 
 // ---- quitting --------------------------------------------------------------------------------------

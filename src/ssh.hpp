@@ -647,7 +647,8 @@ void set_network(Network network); // {}: the system's own again
 // connection tried after this, with Error(fatal, closing_text). No thread is left holding the exit
 // for a server that doesn't answer: a login stuck in the handshake waited out io_timeout, and the
 // Restart Manager gave up on grab-gui meanwhile (RCLONE-REPLACEMENT.md, Phase 9 chunk E). Any
-// thread; it lasts for the rest of the program (tests end it with allow_connections).
+// thread; it lasts for the rest of the program (tests end it with allow_connections, once every
+// socket closed so was given to close_tracked_socket by its owner, or never will be).
 void close_all_connections();
 void allow_connections();
 inline constexpr std::string_view closing_text = "grab is closing";

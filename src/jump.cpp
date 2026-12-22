@@ -1795,6 +1795,9 @@ void stop_all() {
     // A login waiting for its answer looks at no flag: its socket is cut.
     if (!std::ranges::all_of(all, [](const auto& b) { return b->finished(); })) ssh::close_all_connections();
     for (const auto& b : all) b->join();
+    // Each put itself among the ended ones as its thread ended (retire), after the lists were
+    // emptied above: let go of here, their sockets with them.
+    reap();
 }
 
 void set_options(Options options) {
