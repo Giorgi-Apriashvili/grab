@@ -96,6 +96,7 @@ add_library(grab_core STATIC
     src/sftp.cpp
     src/proxy.cpp
     src/jump.cpp
+    src/key_check.cpp
     src/key_file.cpp
     src/ssh.cpp
     src/ssh_agent.cpp

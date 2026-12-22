@@ -5,6 +5,7 @@
 #include "conn_budget.hpp"
 #include "guard.hpp"
 #include "gui_state.hpp"
+#include "key_check.hpp"
 #include "learned_limit.hpp"
 #include "local_name.hpp"
 #include "notices.hpp"
@@ -75,45 +76,87 @@ std::string through(const proxy::Proxy& p) {
     return p.kind == proxy::Kind::none ? std::string() : " through " + proxy::said(p);
 }
 
+// What asks for a server's host keys: `nothing` as Ctrl+C says it ("nothing was added"), the command to run
+// again on a console ("grab server add"), and the server whose key it is, for `grab server trust`.
+struct KeyAsker {
+    std::string_view nothing;
+    std::string again;
+    std::string trusts{};
+};
+
+// A changed host key (ADD-SERVER.md 5.4): the warning, and the question a console alone can answer with the
+// full word yes. Whether it is taken; else why not is printed.
+bool take_changed_key(const std::string& host, int port, const server_ops::ReadKeys& read, const std::string& note,
+                      const KeyAsker& by) {
+    const auto whose = by.trusts.empty() ? read.servers : std::vector{by.trusts};
+    std::println(stderr, "");
+    for (const auto& line : server_prompt::changed_warning(host, port, read.check, whose, read.servers)) {
+        std::println(stderr, "{}", local::log_visible(line));
+    }
+    if (!note.empty()) std::println(stderr, "{}", note);
+    const bool console = util::stdin_is_tty();
+    if (!console) {
+        // Nothing is read from the pipe: its next line answers another question.
+        error("the host key has changed; nothing was changed");
+        const std::string run = read.servers.empty() ? by.again : ssh::trust_command(whose.front());
+        std::println(stderr, "hint: {}", local::log_visible(server_prompt::changed_piped_hint(run)));
+        return false;
+    }
+    const auto answer = ask(server_prompt::changed_question, "no");
+    if (server_prompt::accept_changed_key(console, answer.value_or(""))) return true;
+    error("host key not trusted; nothing was changed");
+    return false;
+}
+
 // Scans the server's host keys, shows their fingerprints and asks to trust them; else the exit code,
-// with why printed. Nothing is written before the yes; Ctrl+C while the server is asked says so
-// (`nothing`: "nothing was added") and is 130. `reach`: the server's bind, times and proxy
+// with why printed. Nothing is written before the yes; Ctrl+C while the server is asked says so and is 130.
+// The keys grab trusts for that address already ask nothing (HostKeys::as same: there is nothing to pin);
+// others than those are taken only through take_changed_key. `reach`: the server's bind, times and proxy
 // (server_ops::reach_for, reach_for_save, which refuse a server grab doesn't connect to), or its
 // jump host; a key read through a proxy or a jump host that grab's known_hosts doesn't hold yet
 // gets the note to compare it.
 std::expected<server_ops::HostKeys, int> fetch_host_key(const Env& env, const std::string& host, int port,
-                                                        const ssh::Reach& reach, std::string_view nothing) {
+                                                        const ssh::Reach& reach, const KeyAsker& by) {
     std::println(stderr, "Connecting to {}{} ...", proxy::address(host, port),
                  reach.jump ? " through the jump host " + local::shown(reach.jump->name) : through(reach.proxy));
-    std::expected<server_ops::HostKeys, ssh::Problem> keys;
+    std::expected<server_ops::ReadKeys, ssh::Problem> read;
     {
         const StopOnCtrlC ctrl_c;
         {
             const StillWaiting waiting([] { std::println(stderr, "still waiting (Ctrl+C stops) ..."); });
-            keys = server_ops::scan_host_keys(host, port, ssh::Watch{.stop = ctrl_c.token(), .trying = {}}, reach);
+            read = server_ops::read_host_keys(env, host, port, ssh::Watch{.stop = ctrl_c.token(), .trying = {}}, reach);
         }
         if (ctrl_c.token().stop_requested()) {
-            std::println(stderr, "\n{}", nothing);
+            std::println(stderr, "\n{}", by.nothing);
             return std::unexpected(proc::exit_stopped);
         }
     }
-    if (!keys) {
-        error(keys.error());
+    if (!read) {
+        error(read.error());
         return std::unexpected(exit_config);
+    }
+    server_ops::HostKeys& keys = read->keys;
+    const std::string note = server_ops::fetch_note(env.known_hosts, host, port, keys, reach);
+    if (read->check.is == key_check::Case::changed) {
+        if (!take_changed_key(host, port, *read, note, by)) return std::unexpected(exit_config);
+        return std::move(keys);
     }
 
     std::println(stderr, "\nThe server presents these keys:");
-    for (const auto& f : keys->fingerprints) std::println(stderr, "  {:<8} {}", f.type, f.hash);
+    for (const auto& f : keys.fingerprints) std::println(stderr, "  {:<8} {}", f.type, f.hash);
+    if (read->check.is == key_check::Case::same) {
+        std::println(stderr, "{}", local::log_visible(key_check::same_text(read->servers, host, port)));
+        if (const auto beside = key_check::beside_text(read->check); !beside.empty()) std::println(stderr, "{}", beside);
+        return std::move(keys);
+    }
     std::println(stderr, "Compare with the fingerprint your provider shows, or run on the server:");
     std::println(stderr, "  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub\n");
-    if (const auto note = server_ops::fetch_note(env.known_hosts, host, port, *keys, reach); !note.empty()) {
-        std::println(stderr, "{}\n", note);
-    }
+    if (!note.empty()) std::println(stderr, "{}\n", note);
     if (!confirm("Trust this server?")) {
         error("host key not trusted; nothing was changed");
         return std::unexpected(exit_config);
     }
-    return std::move(*keys);
+    return std::move(keys);
 }
 
 // The server called `name` as `grab server list` shows it, or nullopt with the error printed;
@@ -416,7 +459,7 @@ int server_add(const Env& env, const std::string& prefill) {
         error(reach.error());
         return exit_config;
     }
-    auto keys = fetch_host_key(env, s.host, s.port, *reach, "nothing was added");
+    auto keys = fetch_host_key(env, s.host, s.port, *reach, {.nothing = "nothing was added", .again = "grab server add"});
     if (!keys) return keys.error();
 
     auto added = server_ops::add_server(env, s, secret, *keys);
@@ -454,7 +497,8 @@ int server_edit(const Env& env, const std::string& name) {
             error(reach.error());
             return exit_config;
         }
-        auto fetched = fetch_host_key(env, s.host, s.port, *reach, "nothing was changed");
+        auto fetched = fetch_host_key(env, s.host, s.port, *reach,
+                                      {.nothing = "nothing was changed", .again = "grab server edit " + local::shown(name)});
         if (!fetched) return fetched.error();
         keys = std::move(*fetched);
     }
@@ -519,12 +563,14 @@ int server_trust(const Env& env, const std::string& name) {
         error(reach.error());
         return exit_config;
     }
-    auto keys = fetch_host_key(env, s->host, s->port, *reach, "nothing was changed");
+    auto keys = fetch_host_key(env, s->host, s->port, *reach,
+                               {.nothing = "nothing was changed", .again = ssh::trust_command(name), .trusts = name});
     if (!keys) return keys.error();
     if (auto trusted = server_ops::trust_server(env, name, *keys); !trusted) {
         error(trusted.error());
         return exit_config;
     }
+    if (keys->as == key_check::Case::same) return exit_ok; // said already; written only where a login couldn't use it
     std::println(stderr, "Pinned the host key of {} in place of any it had; grab now refuses a server that presents "
                          "another.",
                  local::shown(name));

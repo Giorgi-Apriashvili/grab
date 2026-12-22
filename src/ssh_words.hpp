@@ -157,6 +157,12 @@ struct LoginFacts {
 
 // ---- its host key -------------------------------------------------------------------------------------
 
+// `grab server trust Box`, the name as a message shows it, quoted where it has a space.
+[[nodiscard]] std::string trust_command(std::string_view server);
+// What to do when the two sides had nothing in common in the handshake of a saved server: grab offers only the
+// kinds of key trusted for it, so the server may show other ones now, which a reading of its keys finds. "" for
+// a server that isn't saved.
+[[nodiscard]] std::string other_keys_hint(const About& a);
 // It isn't the pinned one. The hint says where to look at it and take it (server test's advice, previews and
 // Play say it too).
 [[nodiscard]] Problem changed_key_problem(const About& a);

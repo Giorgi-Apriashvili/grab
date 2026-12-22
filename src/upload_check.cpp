@@ -3,6 +3,7 @@
 #include "folder_job.hpp"
 #include "local_name.hpp"
 #include "rclone_encoding.hpp"
+#include "refusal.hpp"
 #include "sftp.hpp"
 #include "ssh.hpp"
 #include "ssh_pool.hpp"
@@ -145,7 +146,7 @@ bool look_files(Check& check, ssh::Pool& pool, const std::stop_token& stop) {
         return true;
     } catch (const ssh::Error& e) {
         check.writable.reset();
-        check.why = unreached(check.server, e.what());
+        check.why = unreached(check.server, e.what()) + refusal::key_advice(e.problem);
         return false;
     } catch (const sftp::Unavailable& e) { // reached, and logged in to: the words say what is missing
         if (lease) lease->broken();
@@ -206,6 +207,7 @@ void look_server(Check& check, const std::shared_ptr<ssh::Pool>& pool, fetch::Co
             // Logged in to, but without SFTP: its own words. Else it wasn't reached.
             const auto met = pool->trouble(probed.error());
             check.why = met && met->kind == ssh::Kind::no_sftp ? probed.error() : unreached(check.server, probed.error());
+            if (met) check.why += refusal::key_advice(*met); // a host key's: where to look at it
             return;
         }
         check.free = probed->free;

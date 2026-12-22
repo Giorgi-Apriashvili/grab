@@ -4,10 +4,12 @@
 // secret is an obviously fake one.
 
 #include "guard.hpp"
+#include "key_check.hpp"
 #include "proxy.hpp"
 #include "server_ops.hpp"
 #include "server_prompt.hpp"
 #include "servers.hpp"
+#include "ssh_words.hpp"
 
 #include <doctest/doctest.h>
 
@@ -409,4 +411,47 @@ TEST_CASE("server prompt: the input running out at the jump host's question or t
     const server_ops::JumpOffer asks{
         .jump = {}, .servers = {"Main"}, .why_not = {}, .lost = {}, .asks_jump_only = true, .jump_only = false};
     CHECK_FALSE(at_only.route(directly, at_only.jumps(asks)).has_value());
+}
+
+TEST_CASE("server prompt: a changed host key is taken by the full word yes on a console alone, never from a pipe (ADD-SERVER.md 5.4)") {
+    for (const std::string_view answer : {"y", "yes", "YES", "Yes\r", ""}) {
+        CAPTURE(answer);
+        CHECK_FALSE(server_prompt::accept_changed_key(false, answer));
+    }
+    for (const std::string_view answer : {"yes", "YES", "Yes", " yes "}) {
+        CAPTURE(answer);
+        CHECK(server_prompt::accept_changed_key(true, answer));
+    }
+    for (const std::string_view answer : {"y", "Y", "", "no", "yes please", "ye", "1", "true"}) {
+        CAPTURE(answer);
+        CHECK_FALSE(server_prompt::accept_changed_key(true, answer));
+    }
+}
+
+TEST_CASE("server prompt: the changed key's warning has both fingerprints under one another and every server there") {
+    const std::string known = "[box.example]:23 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDkX3t+odDj2bCHLqEIz58w1Z/t/OL4ak5EAKnKhYIRe\n";
+    const std::string shown = "[box.example]:23 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIcfvRjeLDCODVUFjj961s567tBrFJqxX5X3c6gThli2";
+    const std::string rsa = "[box.example]:23 ssh-rsa AAAAB3NzaC1yc2EAAAABYQ==";
+    using Lines = std::vector<std::string>;
+    const auto warning = [&](const Lines& keys, const Lines& whose, const Lines& servers) {
+        return server_prompt::changed_warning("box.example", 23, key_check::compare("box.example", 23, known, keys), whose, servers);
+    };
+    CHECK(warning({shown}, {"Main"}, {"Main", "Wrong1"}) ==
+          Lines{"WARNING: box.example:23 presents a DIFFERENT host key than the one grab trusted (Main).",
+                "  trusted:  ED25519 SHA256:ywO1vGcuyWrau4ru/uJwsZ9LRq+tgqE10Pd8d0IsAU4",
+                "  now:      ED25519 SHA256:ZCom5G8qaBA9WJ9QsZNPs8koyWXQoXYylpHC8/DoVck",
+                "Either the server's keys were replaced, or something else is answering at this address.",
+                "Ask the server's owner before you trust it. Trusting replaces the old key for: Main, Wrong1."});
+    // Only another kind of key now; no server saved there any more.
+    const auto kinds = warning({rsa}, {}, {});
+    REQUIRE(kinds.size() == 7);
+    CHECK(kinds[0] == "WARNING: box.example:23 presents a DIFFERENT host key than the one grab trusted there.");
+    CHECK(kinds[1] == "  trusted:  ED25519 SHA256:ywO1vGcuyWrau4ru/uJwsZ9LRq+tgqE10Pd8d0IsAU4");
+    CHECK(kinds[2] == "  now:      no ED25519 key shown");
+    CHECK(kinds[3] == "  trusted:  no RSA key");
+    CHECK(kinds[4].starts_with("  now:      RSA     SHA256:"));
+    CHECK(kinds[6] == "Ask the server's owner before you trust it. Trusting replaces the old key.");
+    CHECK(server_prompt::changed_piped_hint(ssh::trust_command("Main")) == "check it, then run `grab server trust Main` on a console");
+    CHECK(server_prompt::changed_piped_hint(ssh::trust_command("My Box")) ==
+          "check it, then run `grab server trust \"My Box\"` on a console");
 }

@@ -1842,10 +1842,12 @@ the window is open (Servers at first).
 **Servers**
 
 - **The servers**, managed as `grab server` does: Add server (at the page's top right), and on
-  each server's card Test, Trust…, Edit, Make default and Remove (Remove drops the server's pins
+  each server's card Test, Trust… (Host key… once its key is pinned: it reads the key again and
+  says whether it is the trusted one), Edit, Make default and Remove (Remove drops the server's pins
   in Quick access and its save-to rules too, as its dialog says, and its Save-to folder; Edit
   keeps them all). Adding a server, or changing its
-  address, shows the host key fingerprints and writes nothing until you trust them. A saved
+  address, shows the host key fingerprints and writes nothing until you trust them, unless the key
+  there is one grab trusts already; a changed key gets a warning instead. A saved
   password stays with the user, host and port it was typed for: changing any of them asks for it
   again. A server without connection details (one grab couldn't import, see
   [Servers](#servers)) opens with Edit to fill them in. A server grab won't connect to says "Not
@@ -2097,7 +2099,7 @@ grab server add              # step by step: host, port, user, login, folders to
 grab server list             # each server's login, saved password, search, host key
 grab server edit NAME        # the same questions, with the current answers as defaults
 grab server test NAME        # log in as downloads, searches and verification do
-grab server trust NAME       # pin a server's host key (for servers imported without one)
+grab server trust NAME       # pin a server's host key (one imported without it, or a changed one)
 grab server remove NAME
 grab server forget-limit NAME  # forget the connection limit grab learned from its refusals
 ```
@@ -2141,7 +2143,9 @@ doesn't connect to, and why, in [Servers grab won't connect to](#servers-grab-wo
 Then it:
 - **pins the host key:** shows the server's fingerprints (ED25519, ECDSA and RSA, whichever
   it has; grab reads them itself, without logging in) and saves them to
-  `%APPDATA%\grab\known_hosts` once you confirm, in place of any it held for that address. From
+  `%APPDATA%\grab\known_hosts` once you confirm, in place of any it held for that address. The key
+  already trusted for another server there isn't asked about; one that has changed is taken only by
+  the full word `yes` typed on a console, never from a pipe. From
   then on grab refuses a server that presents a different key, and a server without a pinned key
   isn't contacted at all until you trust it. Changing a server's host or port, or removing it,
   takes its keys out again unless another server uses the same host and port. A server that
@@ -2159,7 +2163,7 @@ the window's pins and save-to rules (see [Quick access](#quick-access) and
 [Save-to rules](#save-to-rules)) go by it. Enter keeps the saved password
 only while user, host and port stay the same: for another login it asks again, so a password
 never goes to a machine or account it wasn't typed for. A new host or port shows the host key to
-trust first; a new user, host or port also drops what grab learned about the old one (its
+trust first (not one trusted there already); a new user, host or port also drops what grab learned about the old one (its
 connection limit, the window's timings, the shell and checksum commands, the login folder kept
 with its save-to rules; the rules stay). Another proxy or jump
 host drops the learned connection limit too; `max_connections` stays as it is (see Connections
@@ -3562,7 +3566,7 @@ write it, into the same file.
   exit code with its `--then`) and what grab asked of Windows (`power` lines: keep awake on and off,
   an act, waking up, why one wasn't done); servers added (with how they log in: password, ssh-agent,
   key file, key in grab's store), edited, removed, trusted and tested, and a host key that
-  couldn't be read; and update checks with what they found. The window adds servers made default,
+  couldn't be read or has changed (its fingerprints); and update checks with what they found. The window adds servers made default,
   its changes to files on servers (rename, move, copy, delete, new folder) and their results,
   a download's When done (`when done` lines: its move, from where to where and how it ended, and its open and show), file list refreshes, the
   changes to grab.conf's `[grab]` made in Settings, and what went wrong in Play (`play` lines,

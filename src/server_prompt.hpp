@@ -5,8 +5,9 @@
 // decision 5, JUMPHOSTS.md 3.12): asked as the window's form asks it, directly, through a SOCKS5
 // or an HTTP proxy (its address, its user and, with a user, its password, never shown), or through
 // another saved server, a jump host; then, of a server others go through, whether it is only a
-// jump host.
+// jump host. And a changed host key (ADD-SERVER.md 5.4), which add, edit and trust warn of alike.
 
+#include "key_check.hpp"
 #include "proxy.hpp"
 #include "server_ops.hpp"
 #include "servers.hpp"
@@ -16,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace grab::server_prompt {
 
@@ -65,5 +67,23 @@ struct Route {
 // NewServer::proxy), or nullopt when the input ran out.
 [[nodiscard]] std::optional<Route> ask_route(const Console& io, const server_ops::ProxyOffer& offer, const Jumps& jumps,
                                              const servers::NewServer& s);
+
+// ---- a changed host key ------------------------------------------------------------------------------
+
+// "WARNING: box.example:22 presents a DIFFERENT host key than the one grab trusted (Main).", the trusted and
+// the shown fingerprints one under the other, and what trusting it replaces, line by line. `whose`: the
+// servers the trusted key is named for; `servers`: every saved one at the address (server_ops::servers_at),
+// either of them empty when none is saved there.
+[[nodiscard]] std::vector<std::string> changed_warning(std::string_view host, int port, const key_check::Check& check,
+                                                       const std::vector<std::string>& whose,
+                                                       const std::vector<std::string>& servers);
+inline constexpr std::string_view changed_question = "Type yes to trust the NEW key";
+// Whether `answer` takes a changed key: the full word yes, in any case, typed on a console. Never one that
+// comes from a pipe, whatever it says: a script answers a question it was written for, not this one.
+[[nodiscard]] bool accept_changed_key(bool console, std::string_view answer);
+// What to do where no console answers, after "the host key has changed; nothing was changed": "check it, then
+// run `grab server trust Main` on a console". `command`: ssh::trust_command of a server saved at the address;
+// where none is, the command that asked ("grab server add").
+[[nodiscard]] std::string changed_piped_hint(std::string_view command);
 
 } // namespace grab::server_prompt

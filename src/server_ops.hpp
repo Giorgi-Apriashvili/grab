@@ -10,6 +10,7 @@
 #include "config.hpp"
 #include "conn_budget.hpp"
 #include "guard.hpp"
+#include "key_check.hpp"
 #include "passwords.hpp"
 #include "proxy.hpp"
 #include "servers.hpp"
@@ -68,6 +69,9 @@ struct ServerInfo {
     std::string key_file;
     std::string search;             // search_method(): "find", "walk", "probe"
     bool host_key_pinned = false;   // grab's known_hosts has a key for [host]:port, read now (G209)
+    // Pinned, and the address showed another key in this run (key_check::changed): a login, or a reading of
+    // its keys, met it, and nothing has trusted it or found the pinned one there since.
+    bool host_key_changed = false;
     // Whether grab's store has the secret this login uses, saved for this very user@host:port
     // (passwords::value_for): the password (auth = password), the key's passphrase (key, where
     // none is fine too), the imported key (stored_key). nullopt for ssh-agent, and when the store
@@ -113,6 +117,10 @@ struct ServerInfo {
 struct HostKeys {
     std::vector<std::string> lines;                  // known_hosts lines to pin
     std::vector<servers::Fingerprint> fingerprints;  // for the user to compare; may be empty
+    // What they were beside the keys pinned for the address, as the person was told before they said yes
+    // (read_host_keys). A save or Trust checks it again as it pins: a key that differs from one pinned there
+    // is taken only when the changed warning was answered, and `same` ones pin nothing new.
+    key_check::Case as = key_check::Case::fresh;
 };
 
 // The server's host keys and their fingerprints, read by grab's own client (ssh::scan_host_keys:
@@ -122,6 +130,20 @@ struct HostKeys {
 [[nodiscard]] std::expected<HostKeys, ssh::Problem> scan_host_keys(const std::string& host, int port,
                                                                    const ssh::Watch& watch = {},
                                                                    const ssh::Reach& reach = {});
+// scan_host_keys, and how the keys stand beside those pinned for the address in `env`'s known_hosts: what Add,
+// Edit, Trust and Host key… ask, or don't. A changed key goes to grab.log with both fingerprints, and on
+// record for the servers there (key_check::note_changed); one that is trusted already ends that record.
+struct ReadKeys {
+    HostKeys keys;
+    key_check::Check check;
+    std::vector<std::string> servers; // servers_at that address
+};
+[[nodiscard]] std::expected<ReadKeys, ssh::Problem> read_host_keys(const Env& env, const std::string& host, int port,
+                                                                   const ssh::Watch& watch = {},
+                                                                   const ssh::Reach& reach = {});
+// The saved servers at host:port, in grab.conf's order, whatever their route: they share its pinned keys, so
+// trusting another key there replaces it for each. Host names as written, as known_hosts compares them.
+[[nodiscard]] std::vector<std::string> servers_at(const Env& env, std::string_view host, int port);
 // How server `name`'s host-key fetch (Trust, Add, Edit) connects: its bind, connect_timeout and
 // io_timeout as every connection takes them (engine::connect_settings with [grab]'s defaults, which
 // refuses a bind left in an old key; engine::connect_time), and its proxy with the proxy's password
@@ -321,8 +343,10 @@ struct JumpOffer {
                                                                     const std::optional<HostKeys>& keys);
 
 // Pins `keys` for an existing server, in place of those it had (review G87). A refused login of it as
-// a jump host, or of its jump host, that the jump-host registry keeps is tried again.
-[[nodiscard]] std::expected<void, std::string> trust_server(const Env& env, std::string_view name,
+// a jump host, or of its jump host, that the jump-host registry keeps is tried again. Keys that are the ones
+// trusted already (HostKeys::as same) change nothing, unless a login wouldn't take them as known_hosts has them:
+// then they are written anew. Whether known_hosts was written.
+[[nodiscard]] std::expected<bool, std::string> trust_server(const Env& env, std::string_view name,
                                                             const HostKeys& keys);
 
 // Removes the grab.conf section (a default_remote pointing at it moves to the next server that

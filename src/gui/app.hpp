@@ -10,6 +10,7 @@
 #include "folder_job.hpp"
 #include "gui_state.hpp"
 #include "json.hpp"
+#include "key_check.hpp"
 #include "learned_limit.hpp"
 #include "local_name.hpp"
 #include "open_file.hpp"
@@ -316,6 +317,9 @@ private:
         Secret secret;
         Secret proxy_secret; // the proxy's password as typed in the form
         server_ops::HostKeys keys;
+        key_check::Check check;           // beside the keys trusted at that address: what the dialog shows
+        std::vector<std::string> sharing; // the saved servers there, whose key a changed one replaces
+        std::vector<std::string> stopped; // Pools::stopped_by_key before the keys were read
         // Beside the fingerprints: the keys were read through a proxy and one isn't pinned yet
         // (server_ops::fetch_note).
         std::string note;
@@ -612,6 +616,8 @@ private:
     // it works, a file list whose refresh had failed may be fetched again. Not while a login there is
     // still refused. Settings thread.
     void browse_again(const std::string& server, bool works);
+    // Its part for one server, reading no configuration. Any thread.
+    void browse_one(const std::string& server, bool works);
     // UI thread: the folder on screen, when it is `server`'s and refusal::ask_again says so, listed as it
     // was asked for; with `list_too`, that server's file list after it, or now when only the last search
     // or a folder that needs no new listing shows it. A server that isn't on screen starts nothing.
@@ -778,6 +784,17 @@ private:
     [[nodiscard]] std::expected<server_ops::Env, std::string> load_env() const;
     void post_servers(const server_ops::Env& env) const;
     void post_host_keys(const Pending& p) const;
+    // The keys read for `p` are the ones trusted already: nothing is asked (ADD-SERVER.md 5.4), and the page
+    // says `text` beside Save (Add, Edit) or the card's buttons; another kind of key shown is in the Details.
+    void post_known_keys(const Pending& p, const std::string& text) const;
+    // Trust… and Host key…: reads the keys of server `name` and says they are the ones trusted, or asks.
+    // Settings thread.
+    void read_host_key(const std::string& name, const std::stop_token& stop);
+    // The key of host:port is settled: the logins that stopped at it go on (ssh::Pools::key_settled), and the
+    // previews of those servers and of the ones in `stopped` (Pools::stopped_by_key before a save or a reading
+    // forgot what the jump-host registry kept). A login refused for another reason stays refused. The servers,
+    // for browse_again. Any thread.
+    std::vector<std::string> let_again(const std::string& host, int port, std::vector<std::string> stopped);
     // Whoever waits for the host keys of host:port, reached as `reach` says: Cancel (the task's `stop`),
     // and the page, told that it begins and which of the server's addresses is tried ("serverReaching").
     [[nodiscard]] ssh::Watch watch_reach(std::stop_token stop, const std::string& host, int port,

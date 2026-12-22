@@ -709,25 +709,36 @@ Problem home_problem(std::string_view reason) {
 namespace {
 
 // Where a key that isn't the pinned one is looked at and taken: beside "has changed", and beside a kind of key
-// grab can't check. Chunk 4 adds "Host key…" to a pinned server's card in Settings: name it here then, first.
-std::string changed_key_hint(std::string_view server) {
+// grab can't check. The window's way first, then the command's; the card is named where the words are about
+// another server (a jump host's).
+std::string changed_key_hint(const About& a) {
+    const std::string_view server = to_edit(a);
     if (server.empty()) return "Compare it with the server's own before you trust it.";
-    const std::string name = local::shown(server);
-    return std::format("Check it with `grab server trust {}`.", name.contains(' ') ? std::format("\"{}\"", name) : name);
+    return std::format("Check it with Host key… on {} card in Settings, or `{}`.",
+                       a.server.empty() ? local::shown(server) + "'s" : std::string("its"), trust_command(server));
 }
 
 } // namespace
 
+std::string trust_command(std::string_view server) {
+    const std::string name = local::shown(server);
+    return std::format("grab server trust {}", name.contains(' ') ? std::format("\"{}\"", name) : name);
+}
+
+std::string other_keys_hint(const About& a) {
+    return to_edit(a).empty() ? std::string() : "The server may have other host keys now. " + changed_key_hint(a);
+}
+
 Problem changed_key_problem(const About& a) {
     return reaching(Kind::host_key_changed, std::format("{}'s host key has changed: grab won't log in until you trust it again", named(a)),
-                    changed_key_hint(to_edit(a)), "", "");
+                    changed_key_hint(a), "", "");
 }
 
 Problem unsupported_key_problem(const About& a, std::string_view kinds, std::string detail) {
     return reaching(Kind::host_key_unsupported,
                     kinds.empty() ? std::format("{} offered a host key grab can't check", named(a))
                                   : std::format("grab can't check the kind of host key trusted for {} ({})", named(a), kinds),
-                    changed_key_hint(to_edit(a)), "", std::move(detail));
+                    changed_key_hint(a), "", std::move(detail));
 }
 
 void note_refused_login(std::string_view host, int port, system_clock::time_point at) {

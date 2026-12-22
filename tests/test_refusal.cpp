@@ -7,6 +7,7 @@
 #include "conn_budget.hpp"
 #include "fake_pool.hpp"
 #include "fetch.hpp"
+#include "jump.hpp"
 #include "ssh.hpp"
 #include "ssh_pool.hpp"
 #include "ssh_words.hpp"
@@ -77,11 +78,11 @@ TEST_CASE("refusal: a queue's other items say they weren't tried, when the login
     auto no_way = refused_password(at);
     no_way.problem.kind = ssh::Kind::no_password_method;
     CHECK(refusal::not_tried("Box", no_way) == "not tried: Box's login was refused at 19:37: Edit the server, then Retry");
-    // Not the server's login: the failure's own words, which name what is at fault.
+    // Not the server's login: its host key, short enough for a row, and the button that puts it right.
     auto key = refused_password(at);
     key.problem = {.stage = ssh::Stage::reach, .kind = ssh::Kind::host_key_changed};
     key.what = "box.example's host key has changed: grab won't log in until you trust it again";
-    CHECK(refusal::not_tried("Box", key) == "not tried: " + key.what);
+    CHECK(refusal::not_tried("Box", key) == "not tried: Box's host key has changed: Host key… on its card in Settings, then Retry");
     auto jump = refused_password(at);
     jump.from = budget::From::jump_host;
     jump.what = "the jump host Main: jump.invalid didn't accept this user name and password";
@@ -89,13 +90,50 @@ TEST_CASE("refusal: a queue's other items say they weren't tried, when the login
           "not tried: the jump host Main: jump.invalid didn't accept this user name and password: Edit the jump host, then Retry");
     auto jump_key = key;
     jump_key.from = budget::From::jump_host;
-    CHECK(refusal::not_tried("Box", jump_key) == "not tried: " + jump_key.what);
+    jump_key.problem.jump = "Main";
+    CHECK(refusal::not_tried("Box", jump_key) ==
+          "not tried: the jump host Main's host key has changed: Host key… on its card in Settings, then Retry");
+    CHECK(refusal::cause(jump_key) == "jumpKeyChanged");
+    jump_key.problem.kind = ssh::Kind::host_key_unsupported;
+    CHECK(refusal::not_tried("Box", jump_key) ==
+          "not tried: grab can't check the jump host Main's host key: Host key… on its card in Settings, then Retry");
+    CHECK(refusal::cause(jump_key) == "jumpKey");
     CHECK(refusal::cause(refused_password(at)) == "login");
     CHECK(refusal::cause(no_way) == "login");
     CHECK(refusal::cause(key) == "hostKeyChanged");
     key.problem.kind = ssh::Kind::host_key_unsupported;
     CHECK(refusal::cause(key) == "hostKey");
     CHECK(refusal::cause(jump) == "jump");
+}
+
+TEST_CASE("refusal: the row of the item that met a host key says what to do, direct and through a jump host; any other error stays as it is (ADD-SERVER.md 5.4)") {
+    ssh::Refused key = refused_password(at_19_37());
+    key.problem = ssh::changed_key_problem({.server = "Box", .user = "u1", .host = "box.example", .port = 22});
+    key.what = key.problem.what;
+    const std::string row = "Box's host key has changed: Host key… on its card in Settings, then Retry";
+    CHECK(refusal::in_row(key.what, "Box", key) == row);
+    CHECK(refusal::in_row("1 file failed. sub/a.bin: " + key.what, "Box", key) == "1 file failed. sub/a.bin: " + row);
+    CHECK(refusal::in_row("can't list /x", "Box", key) == "can't list /x; " + row);
+    CHECK(refusal::in_row("", "Box", key) == row);
+    // As jump::login_failed says it: Main's card, not Box's.
+    const auto main = jump::login_failed({.name = "Main", .target = {}, .server = {}},
+                                         ssh::Error(budget::Failure::fatal, ssh::changed_key_problem({.server = {}, .user = "u", .host = "jump.invalid",
+                                                                                                      .port = 22, .edit = "Main"})));
+    ssh::Refused through = key;
+    through.from = budget::From::jump_host;
+    through.problem = main.problem;
+    through.what = main.what();
+    CHECK(refusal::in_row(through.what, "Box", through) == "the jump host Main's host key has changed: Host key… on its card in Settings, then Retry");
+    // The hint alone, for what is said in one line elsewhere: also where only the kinds of key may have changed.
+    CHECK(refusal::key_advice(key.problem) == ". Check it with Host key… on its card in Settings, or `grab server trust Box`");
+    ssh::Problem common{.stage = ssh::Stage::reach, .kind = ssh::Kind::nothing_in_common, .what = "no", .hint = "The server may have other ones."};
+    CHECK(refusal::key_advice(common) == ". The server may have other ones");
+    CHECK(refusal::advice(budget::Failure::fatal, common, budget::From::server) == ". The server may have other ones");
+    common.hint.clear(); // a server that isn't saved
+    CHECK(refusal::advice(budget::Failure::fatal, common, budget::From::server) == ". Test the server in Settings to try again");
+    const auto password = refused_password(at_19_37());
+    CHECK(refusal::key_advice(password.problem).empty());
+    CHECK(refusal::in_row(password.what, "Box", password) == password.what);
 }
 
 TEST_CASE("refusal: previews and Play say which server to edit: the one whose login was refused, or its jump host") {
@@ -129,7 +167,8 @@ TEST_CASE("refusal: previews and Play say which server to edit: the one whose lo
         // (ADD-SERVER.md 5.11 item 2), for the server whose key it is.
         const auto& at = from == From::server ? box : gate_of;
         const std::string_view name = from == From::server ? "Box" : "Main";
-        const std::string look = std::format(". Check it with `grab server trust {}`", name);
+        const std::string look = std::format(". Check it with Host key… on {} card in Settings, or `grab server trust {}`",
+                                             from == From::server ? "its" : "Main's", name);
         CHECK(refusal::advice(fatal, ssh::changed_key_problem(at), from) == look);
         CHECK(refusal::advice(fatal, ssh::unsupported_key_problem(at, "ssh-dss"), from) == look);
     }

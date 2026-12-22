@@ -1509,6 +1509,8 @@ button.strip-x:hover:not(:disabled) { background: color-mix(in srgb, var(--text)
 .server-meta .link, #conns-hint .link { height: auto; padding: 0 2px; border: 0; background: none; color: var(--accent); font-size: inherit; line-height: inherit; cursor: pointer; }
 .server-meta .link:hover:not(:disabled), #conns-hint .link:hover:not(:disabled) { background: none; text-decoration: underline; }
 .server-meta .day, #conns-hint .day { white-space: nowrap; }
+/* What Host key… found, or a save's keys that are trusted already: under the card's buttons. */
+.key-said { margin-top: 4px; font-size: 12px; text-align: right; overflow-wrap: anywhere; user-select: text; }
 .server-status { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; }
 .good { color: var(--ok); }
 .bad { color: var(--danger); }
@@ -1672,7 +1674,16 @@ html.dropping .viewer-pdf { pointer-events: none; } /* a drag over the PDF reach
 .fingerprints { width: 100%; border-collapse: collapse; margin: 4px 0 12px; }
 .fingerprints td { padding: 5px 8px; border-top: 1px solid var(--line); vertical-align: top; }
 .fingerprints td:first-child { width: 80px; color: var(--muted); white-space: nowrap; }
-.fingerprints code { word-break: break-all; font-size: 12.5px; }
+.fingerprints code { word-break: break-all; font-size: 12.5px; font-variant-ligatures: none; }
+.copy-prints { display: block; height: 26px; margin: -4px 0 12px; padding: 0 9px; font-size: 12px; }
+/* A changed host key (ADD-SERVER.md 5.4): the trusted key of a type right above the one shown now, in one
+   column, whole on one line where the window has the room, so that a difference is easy to see. */
+.modal.alarm { width: min(660px, 100%); border-color: var(--danger); }
+.modal.alarm h2 { color: var(--danger); }
+.fingerprints.changed td { border-top: 0; padding: 2px 8px; }
+.fingerprints.changed .first td { padding-top: 6px; border-top: 1px solid var(--line); }
+.fingerprints.changed .again { color: var(--muted); }
+.fingerprints.changed td:nth-child(2) { width: 1%; white-space: nowrap; }
 /* Trust's keys read through a proxy or a jump host, one not pinned yet: compare them (PROXIES.md, "Host
    keys unchanged"; JUMPHOSTS.md 3.4); Remove of a jump host: who goes through it (3.11). */
 .proxy-note, .remove-warning {

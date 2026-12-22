@@ -3106,7 +3106,7 @@ try {
     renderServers();
     check('jump: a jump-only server says so beside its name, and says no searches, downloads or Make default',
       [badges('Main'), meta('Main'), acts('Main'), acts('Pi').includes('default')],
-      [['jump host only'], 'dragon@65.21.224.123:39909 · jump host for Box, Lab · ssh-agent', ['test', 'edit', 'remove'], true]);
+      [['jump host only'], 'dragon@65.21.224.123:39909 · jump host for Box, Lab · ssh-agent', ['test', 'host-key', 'edit', 'remove'], true]);
     settings.servers[0].jumpOnly = false;
     settings.servers[0].pinned = false;
     renderServers();
@@ -12676,6 +12676,143 @@ try {
     check('server wait: a failure or the end of the task ends it, the form\'s Cancel stops it, a stopped Test says so',
       [afterFailure, afterEnd, formCancel, testCancelled, sent, settings.wait],
       [null, null, [['serverCancel'], false, null, 'Cancelling…'], 'Test cancelled.', [{ type: 'serverTrust', name: 'Main' }], null]);
+
+    // A changed host key (ADD-SERVER.md 5.4): the cards, Host key…, its dialog, and the keys trusted already.
+    const keyServers = settings.servers;
+    const keyTests = settings.tests;
+    const box = (over) => ({ name: 'Box', host: 'box.example', port: 23, user: 'u', auth: 'agent', roots: ['~'], depth: 4, pinned: true,
+      keyChanged: false, isDefault: false, error: '', guard: '', jump: '', jumpFor: [], jumpOnly: false, route: '', search: 'find',
+      connections: null, defaultConnections: 12, connectionKeys: '', proxyOffer: null, jumpOffer: '', ...over });
+    const cardOf = (name) => [...document.querySelectorAll('#server-list .server')].find((c) => c.querySelector('.server-name').textContent === name);
+    const actsOf = (name) => [...cardOf(name).querySelectorAll('.server-actions button')].map((b) => b.textContent);
+    const statusOf = (name) => [...cardOf(name).querySelectorAll('.server-status > span')].map((x) => x.textContent);
+    settings.tests = {};
+    settings.servers = [box(), box({ name: 'New', host: 'new.example', pinned: false }), box({ name: 'Twin' }),
+      box({ name: 'Behind', host: 'in.example', jump: 'Box' }), box({ name: 'Barred', guard: 'why' })];
+    renderServers();
+    check('host key: every pinned card has Host key…, one with no key Trust…, one grab can\'t use neither',
+      ['Box', 'New', 'Barred'].map((n) => actsOf(n).filter((x) => x.startsWith('Host') || x.startsWith('Trust'))),
+      [['Host key…'], ['Trust…'], []]);
+    sent.length = 0;
+    showSettingsBanner('Box refused the connection on port 23');
+    cardOf('Box').querySelector('[data-act="host-key"]').click();
+    check('host key: the button asks the host to read that server\'s key, and the last failure\'s banner goes', [sent, $('#settings-banner').hidden],
+      [[{ type: 'serverHostKey', name: 'Box' }], true]);
+    // It is the trusted one: said under the buttons, and to a screen reader; gone with the next thing done.
+    const trustedSaid = 'The host key is the one grab trusted (ED25519 SHA256:aa).';
+    onHostKeys({ type: 'hostKeys', kind: 'trust', name: 'Box', known: true, said: trustedSaid, detail: 'It also shows RSA SHA256:<b>r</b>' });
+    const heardIt = [$('#modal').hidden, cardOf('Box').querySelector('.key-said').textContent, $('#key-said').textContent,
+      !!cardOf('Twin').querySelector('.key-said'), !!cardOf('Box').querySelector('.key-said b')];
+    onSettingsAction('test', 'Twin');
+    delete settings.tests.Twin;
+    check('host key: the trusted one is said on its card alone, with no question, until the next thing done', [heardIt, !!cardOf('Box').querySelector('.key-said'),
+      $('#key-said').textContent], [[true, `✓ ${trustedSaid}Details: It also shows RSA SHA256:<b>r</b>`, trustedSaid, false, false], false, '']);
+    // A login somewhere met another key: every card at that address, the one behind it, and nothing stale.
+    settings.tests = { Box: { ok: true, listed: '' }, Behind: { ok: false, grabError: 'x\'s host key has changed', keyFailed: true } };
+    const changedLine = '✗ The host key has changed: Host key… to check it';
+    onKeyChanged({ type: 'keyChanged', host: 'box.example', port: 23, changed: true });
+    const metChanged = [statusOf('Box'), statusOf('Twin'), statusOf('Behind').slice(0, 2), statusOf('New').length,
+      !!settings.tests.Behind, cardOf('Box').querySelector('.server-status .bad') !== null];
+    onKeyChanged({ type: 'keyChanged', host: 'box.example', port: 22, changed: false }); // another port's
+    metChanged.push(statusOf('Box'));
+    onKeyChanged({ type: 'keyChanged', host: 'box.example', port: 23, changed: false });
+    check('host key: a changed one is on every card at its address and on the one behind it, until it is over',
+      [metChanged, statusOf('Box'), statusOf('Behind'), settings.tests],
+      [[[changedLine], [changedLine], ['✓ Host key pinned', '✗ Box\'s host key has changed: Host key… on Box\'s card to check it'], 1, true, true,
+        [changedLine]], ['✓ Host key pinned'], ['✓ Host key pinned'], {}]);
+    // The dialog: what differs one under the other, every server there, and Cancel first.
+    const keyRow = (trusted, type, hash, same = false) => ({ trusted, type, hash, same });
+    const changedMsg = (over) => ({ type: 'hostKeys', kind: 'trust', name: 'Box', host: 'box.example', port: 23, case: 'changed', fingerprints: [], lines: [],
+      note: '', servers: ['Box', 'Twin'], rows: [keyRow(true, 'ED25519', 'SHA256:old'), keyRow(false, 'ED25519', 'SHA256:new'),
+        keyRow(true, 'RSA', 'SHA256:r', true), keyRow(false, 'RSA', 'SHA256:r', true), keyRow(true, 'ECDSA', ''), keyRow(false, 'ECDSA', 'SHA256:e')], ...over });
+    onHostKeys(changedMsg());
+    const lines = () => [...$('#modal-body').querySelectorAll('p')].map((p) => p.textContent);
+    const table = () => [...$('#modal-body').querySelectorAll('tr')].map((r) => [...r.cells].map((c) => c.textContent));
+    check('changed key: the dialog\'s words, its keys one under the other and every server at the address', [$('#modal-title').textContent, lines(), table()],
+      ['The host key has changed', ['box.example:23 presents a different host key than the one grab trusted for Box.',
+        'Either the server\'s keys were replaced (a reinstall, a move), or something else is answering at this address and could read what grab ' +
+          'sends. Ask the server\'s owner before you trust it.', 'Trusting replaces the old key for every server at this address: Box, Twin.'],
+      [['Trusted', 'ED25519', 'SHA256:old'], ['Now', 'ED25519', 'SHA256:new'], ['Trusted', 'RSA', 'SHA256:r'], ['Now', 'RSA', 'SHA256:r (the same)'],
+        ['Trusted', 'ECDSA', 'no key of this type'], ['Now', 'ECDSA', 'SHA256:e']]]);
+    const lefts = [...$('#modal-body').querySelectorAll('code')].map((c) => Math.round(c.getBoundingClientRect().left));
+    check('changed key: danger, its fingerprints in one column, Cancel with the focus',
+      [$('#modal .modal').classList.contains('alarm'), $('#modal-ok').classList.contains('danger'), new Set(lefts).size, document.activeElement.id,
+        $('#modal-ok').textContent], [true, true, 1, 'modal-cancel', 'Trust the new key']);
+    sent.length = 0;
+    const copy = $('#modal-body .copy-prints');
+    copy.click();
+    check('changed key: Copy fingerprints copies the address and every key, and the dialog stays', [sent, copy.textContent, $('#modal').hidden],
+      [[{ type: 'copyText', text: 'box.example:23\ntrusted: ED25519 SHA256:old\nnow: ED25519 SHA256:new\ntrusted: RSA SHA256:r\nnow: RSA SHA256:r\n' +
+        'now: ECDSA SHA256:e' }], 'Copied', false]);
+    const refusals = [];
+    for (const no of [() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), () => document.activeElement.click()]) {
+      onHostKeys(changedMsg());
+      sent.length = 0;
+      no();
+      refusals.push([sent.map((m) => [m.type, m.trust]), $('#modal').hidden]);
+    }
+    onHostKeys(changedMsg());
+    sent.length = 0;
+    $('#modal').click(); // beside the dialog
+    refusals.push([sent.length, $('#modal').hidden]);
+    $('#modal-ok').click();
+    refusals.push(sent.map((m) => [m.type, m.trust]));
+    check('changed key: Esc and the focused Cancel trust nothing, a click beside it does nothing, OK trusts', refusals,
+      [[[['serverConfirm', false]], true], [[['serverConfirm', false]], true], [0, false], [['serverConfirm', true]]]);
+    const kinds = ['add', 'edit'].map((kind) => {
+      onHostKeys(changedMsg({ kind, name: 'Fresh', note: 'Read through Main.', servers: kind === 'add' ? ['Box', '<i>T</i>'] : [] }));
+      const said = [$('#modal-ok').textContent, lines()[0], lines()[2], lines()[3], $('#modal-body').querySelectorAll('i').length];
+      closeModal(false);
+      return said;
+    });
+    check('changed key: on Add and Edit, and with no server saved there; a note stays, names are text', kinds,
+      [['Trust the new key and add', 'box.example:23 presents a different host key than the one grab trusted for Box, <i>T</i>.', 'Read through Main.',
+        'Trusting replaces the old key for every server at this address: Box, <i>T</i>.', 0],
+      ['Trust the new key and save', 'box.example:23 presents a different host key than the one grab trusted there.', 'Read through Main.',
+        'Trusting replaces the old key of this address.', 0]]);
+    // Keys that arrive while another question is open are not asked over it: its OK never trusts a key.
+    const over = [['trust', 'Box', {}], ['add', 'Fresh', {}], ['trust', 'New', { case: 'new' }]].map(([kind, name, more]) => {
+      let deleted = 0;
+      showModal({ title: 'Delete 2 downloads?', html: '<p>x</p>', ok: 'Delete', onOk: () => { deleted++; } });
+      sent.length = 0;
+      onHostKeys(changedMsg({ kind, name, ...more }));
+      const still = $('#modal-title').textContent;
+      $('#modal-ok').click();
+      const said = [still, sent.map((m) => [m.type, m.trust]), deleted, $('#modal').hidden, $('#settings-banner .banner-text').textContent];
+      showSettingsBanner('');
+      return said;
+    });
+    const wasRead = 'The host key of box.example:23 was read while another question was open: nothing was changed. Choose ';
+    check('host key: keys that come while another question is open are not asked over it, and trust nothing', over,
+      ['Host key… on Box\'s card', 'Save', 'Trust… on New\'s card'].map((x) =>
+        ['Delete 2 downloads?', [['serverConfirm', false]], 1, true, `${wasRead}${x} again.`]));
+    // A new key's dialog: not the warning's look any more, and its own Copy fingerprints.
+    onHostKeys({ type: 'hostKeys', kind: 'add', name: 'Fresh', host: '2001:db8::1', port: 22, case: 'new',
+      fingerprints: [{ type: 'ED25519', hash: 'SHA256:x' }, { type: 'RSA', hash: 'SHA256:y' }], lines: [], note: '' });
+    sent.length = 0;
+    $('#modal-body .copy-prints').click();
+    check('host key: a new key\'s dialog copies its fingerprints too, with no alarm left', [sent[0] && sent[0].text, $('#modal .modal').classList.contains('alarm'),
+      $('#modal-ok').classList.contains('danger'), $('#modal-ok').textContent], ['[2001:db8::1]:22\nED25519 SHA256:x\nRSA SHA256:y', false, false, 'Trust and add']);
+    closeModal(false);
+    // Add: the keys are trusted already for another server there: no question; beside Save, then on the card.
+    openForm(null);
+    const before = $('#form-key').textContent;
+    const sameSaid = 'Host key: the one already trusted for Box.';
+    sent.length = 0;
+    onHostKeys({ type: 'hostKeys', kind: 'add', name: 'Twin', known: true, said: sameSaid, detail: '' });
+    const besideSave = [before, $('#modal').hidden, sent.length, $('#form-key').textContent, says()];
+    onServerSaved({ type: 'serverSaved', name: 'Twin' });
+    const onCard = cardOf('Twin').querySelector('.key-said').textContent;
+    openForm(null);
+    check('host key: the same key on Add asks nothing, and is said beside Save, then on the card', [besideSave, onCard, $('#form-key').textContent],
+      [['Saving first checks the server\'s host key.', true, 0, `✓ ${sameSaid}`, 'Saving…'], `✓ ${sameSaid}`, before]);
+    closeForm();
+    check('host key: Browse names a jump host\'s key, not its login', ['jumpKeyChanged', 'jumpKey', 'jump'].map((w) => refusedWords('Box', w)),
+      ['the host key of Box’s jump host has changed', 'grab can’t check the host key of Box’s jump host', 'the login of Box’s jump host was refused']);
+    settings.servers = keyServers;
+    settings.tests = keyTests;
+    setStatus('');
+    renderServers();
     clearTimeout(settings.savedTimer);
     settings.saved = null;
     closeSettings();

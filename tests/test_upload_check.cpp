@@ -11,6 +11,7 @@
 #include "rclone_encoding.hpp"
 #include "sftp.hpp"
 #include "ssh.hpp"
+#include "ssh_words.hpp"
 #include "upload_check.hpp"
 #include "upload_existing.hpp"
 #include "upload_folder.hpp"
@@ -29,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -393,6 +395,28 @@ TEST_CASE("upload check: a read-only server (Box.Guest) says so plainly, and not
     upload::look_server(none, its, connections);
     CHECK_FALSE(none.writable);
     CHECK(none.why == says);
+}
+
+TEST_CASE("upload check: a changed host key says where to check it, the server's or its jump host's (ADD-SERVER.md 5.4)") {
+    Dir d("changed-key");
+    const fs::path a = put_local(d.path, "a.txt", "aaa");
+    const auto why = [&](ssh::Problem problem) {
+        Server srv;
+        srv.fake.login_fails = budget::Failure::fatal;
+        srv.fake.login_problem = std::move(problem);
+        auto c = local_check({a});
+        auto pool = srv.fake.pool(2);
+        fetch::Connections connections;
+        connections.configure("Fake", 2);
+        upload::look_server(c, pool, connections);
+        CHECK_FALSE(c.writable);
+        return c.why;
+    };
+    CHECK(why(ssh::changed_key_problem({.server = "Fake", .user = "u", .host = "h", .port = 23})) ==
+          "Fake (u@h:23)'s host key has changed: grab won't log in until you trust it again. "
+          "Check it with Host key… on its card in Settings, or `grab server trust Fake`");
+    CHECK(why(ssh::changed_key_problem({.server = {}, .user = "u", .host = "h", .port = 22, .edit = "Main"}))
+              .ends_with(". Check it with Host key… on Main's card in Settings, or `grab server trust Main`"));
 }
 
 TEST_CASE("upload check: a picked folder whose name is a file on the server can't go, the rest can") {

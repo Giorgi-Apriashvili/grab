@@ -648,6 +648,13 @@ public:
     // refusal goes, and its jump host's kept one, wherever the program keeps it: the jump host's own pool, its
     // logins for other servers (jump::forget_failure).
     void try_again(const std::string& server);
+    // The servers whose logins stopped at the host key of host:port, one that changed or that grab can't check:
+    // those there by their own key, those going through a jump host there by its. One that stopped at another
+    // host's key, or for another reason, isn't among them.
+    [[nodiscard]] std::vector<std::string> stopped_by_key(const std::string& host, int port);
+    // That key is settled (trusted, or the trusted one is back): those servers, whose next login goes on. Only
+    // what stopped at it is forgotten; a refused password stays, the jump host's too. No login is made here.
+    std::vector<std::string> key_settled(const std::string& host, int port);
     // The refused login remembered for the server's pool now: its own (Pool::remembered), else its
     // jump host's (jump::kept_failure); nullopt: none.
     [[nodiscard]] std::optional<Refused> refused(const std::string& server);
@@ -662,6 +669,7 @@ private:
         Target target;
         std::shared_ptr<Pool> pool;
     };
+    std::vector<std::string> stopped_at(const std::string& host, int port, bool settled);
     // The program's hook, shared with each pool's (which may outlive this).
     struct Hook {
         std::mutex mutex;

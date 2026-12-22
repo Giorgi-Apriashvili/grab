@@ -29,10 +29,17 @@ namespace grab::refusal {
 // An item of `server` that wasn't tried because of `r`: "not tried: Box's login was refused at 19:37:
 // Edit the server, then Retry". The refused login of the server's jump host is said in its own words,
 // which name it: "not tried: the jump host Main: gate.example didn't accept this user name and password:
-// Edit the jump host, then Retry". A changed host key, or one grab can't check, keeps the failure's
-// words alone: "not tried: Box (u@box.example:23)'s host key has changed: grab won't log in until you
-// trust it again".
+// Edit the jump host, then Retry". A changed host key, or one grab can't check: key_in_row's words after
+// "not tried: ".
 [[nodiscard]] std::string not_tried(std::string_view server, const ssh::Refused& r);
+// A host key grab stopped at, short enough for a queue's row, and what to do: "Box's host key has changed:
+// Host key… on its card in Settings, then Retry", "the jump host Main's host key has changed: Host key… on its
+// card in Settings, then Retry"; "grab can't check Box's host key: ..." for a kind it doesn't know.
+[[nodiscard]] std::string key_in_row(std::string_view server, const ssh::Refused& r);
+// `error`, the own words of an item of `server` that `r` ended, as its row shows them: a host key's long
+// sentence in key_in_row's ("3 files failed. a.bin: Box's host key has changed: ..."), or those after the
+// item's; any other as it is.
+[[nodiscard]] std::string in_row(std::string error, std::string_view server, const ssh::Refused& r);
 
 // Whether a command's item that failed ends its run: by a login the server refused (`r`), with no
 // connection of `pool` open that another item could still go over. Its other items are then not tried.
@@ -42,8 +49,8 @@ namespace grab::refusal {
 [[nodiscard]] std::string others_not_tried(std::size_t left, std::string_view noun);
 
 // Why Browse can't list from the server, as its messages name it for the page (app.js puts it in
-// words): "login" (its login was refused), "hostKeyChanged", "hostKey" (one grab can't check), "jump"
-// (its jump host's login).
+// words): "login" (its login was refused), "hostKeyChanged", "hostKey" (one grab can't check); "jump"
+// (its jump host's login), "jumpKeyChanged" and "jumpKey" (its jump host's host key).
 [[nodiscard]] std::string_view cause(const ssh::Refused& r);
 
 // What to do about a login that failed for a preview or Play, after its words (". Edit the server in
@@ -52,8 +59,11 @@ namespace grab::refusal {
 // put right; Test would only be one more failed login. One that failed on this PC (the agent, a key
 // file) was never refused: Test tries it again. `kind`, `problem` and `from`: the login's (ssh::Error);
 // a jump host's is put right by editing that server, not the one behind it. A host key that changed gets its
-// own hint ("Check it with `grab server trust Box`").
+// own hint ("Check it with Host key… on its card in Settings, or `grab server trust Box`").
 [[nodiscard]] std::string advice(budget::Failure kind, const ssh::Problem& problem, budget::From from);
+// Its part for a host key alone, for what else is said in one line (a change in Browse, an upload's check): the
+// hint of a key that changed, that grab can't check, or that may be of another kind now; "" for any other failure.
+[[nodiscard]] std::string key_advice(const ssh::Problem& problem);
 
 // The folder Browse shows, as its last request left it.
 struct Shown {

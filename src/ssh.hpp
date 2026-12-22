@@ -206,7 +206,8 @@ enum class Kind {
 // A failure (5.6), carried in an Error and by a host-key scan: its stage and kind, and its words
 // where grab has them: `what` happened in one sentence, a `hint` of what to check or do, the form's
 // `field` it is about ("host", "port", "jump"; "" none), and in `detail` the library's or Windows'
-// own text and codes, for grab.log and the window's Details line.
+// own text and codes, for grab.log and the window's Details line. `jump`: the saved jump host whose own
+// login it is; "" for the server's.
 struct Problem {
     Stage stage = Stage::reach;
     Kind kind = Kind::other;
@@ -214,12 +215,16 @@ struct Problem {
     std::string hint{};
     std::string field{};
     std::string detail{};
+    std::string jump{};
     bool operator==(const Problem&) const = default;
 };
 
 // Whether the server saw a failed login it may count toward a ban: a refused or expired password, a
 // refused key or agent keys, too many tries, or prompts answered empty.
 [[nodiscard]] bool server_counted(Kind kind);
+// Whether the server's key keeps grab off it: another one than the trusted one, or a kind grab can't check.
+// Host key… on its card, or `grab server trust`, puts it right.
+[[nodiscard]] bool about_host_key(Kind kind);
 // Whether a pool remembers it for every caller until a Test logs in, a click asks for one more login
 // (Pool::try_again), Trust or a save (5.9): what the server counted, and what it answers every try
 // with (no password method, a host key that changed or that grab can't check), as each try is a

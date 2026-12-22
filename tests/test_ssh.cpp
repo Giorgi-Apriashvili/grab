@@ -480,6 +480,36 @@ TEST_CASE("ssh: a handshake the two sides can't agree on is fatal with its own t
     std::filesystem::remove(known_hosts);
 }
 
+TEST_CASE("ssh: a handshake with nothing in common, as when the server shows only other kinds of key than the trusted ones, says where to look at its keys, and isn't held (ADD-SERVER.md 5.4)") {
+    const auto known_hosts = std::filesystem::temp_directory_path() / "grab-test-other-kinds-known_hosts";
+    // Only an RSA key now, where the trusted one is ED25519.
+    OneShotServer server(kexinit_packet("curve25519-sha256", "rsa-sha2-512", "aes128-ctr", "hmac-sha2-256"));
+    ssh::Target t;
+    t.host = "127.0.0.1";
+    t.port = server.port;
+    t.user = "u";
+    t.password = "fake-pw";
+    t.known_hosts = known_hosts;
+    t.connect_timeout = std::chrono::seconds(5);
+    t.timeout = std::chrono::seconds(5);
+    REQUIRE(util::write_file_atomic(known_hosts, ssh::known_host_line("127.0.0.1", server.port, key_of(ed25519_key)) + "\n"));
+    ssh::Problem met;
+    std::string said;
+    try {
+        ssh::Connection c(t, "Box");
+    } catch (const ssh::Error& e) {
+        met = e.problem;
+        said = e.what();
+    }
+    std::error_code ec;
+    std::filesystem::remove(known_hosts, ec);
+    CHECK(met.kind == ssh::Kind::nothing_in_common);
+    CHECK(said.starts_with("SSH handshake with 127.0.0.1 failed: "));
+    CHECK(met.what == said);
+    CHECK(met.hint == "The server may have other host keys now. Check it with Host key… on its card in Settings, or `grab server trust Box`.");
+    CHECK_FALSE(ssh::held(met));
+}
+
 TEST_CASE("ssh: a server's words before it turns grab away are kept, also when its close is a reset (LIMITS.md 3.3, 8)") {
     const auto known_hosts = std::filesystem::temp_directory_path() / "grab-test-gate-known_hosts";
     struct Remove {

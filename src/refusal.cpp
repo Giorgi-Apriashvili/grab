@@ -15,10 +15,6 @@
 
 namespace grab::refusal {
 
-namespace {
-
-} // namespace
-
 std::string clock_time(std::chrono::system_clock::time_point at) {
     const std::time_t t = std::chrono::system_clock::to_time_t(at);
     std::tm tm{};
@@ -31,9 +27,26 @@ std::string clock_time(std::chrono::system_clock::time_point at) {
 }
 
 std::string not_tried(std::string_view server, const ssh::Refused& r) {
+    if (ssh::about_host_key(r.problem.kind)) return "not tried: " + key_in_row(server, r);
     if (r.problem.stage != ssh::Stage::login) return "not tried: " + r.what;
     if (r.from == budget::From::jump_host) return std::format("not tried: {}: Edit the jump host, then Retry", r.what);
     return std::format("not tried: {}'s login was refused at {}: Edit the server, then Retry", local::shown(server), clock_time(r.at));
+}
+
+std::string key_in_row(std::string_view server, const ssh::Refused& r) {
+    const std::string whose = r.problem.jump.empty() ? local::shown(server) : "the jump host " + local::shown(r.problem.jump);
+    return std::format("{}: Host key… on its card in Settings, then Retry",
+                       r.problem.kind == ssh::Kind::host_key_changed ? std::format("{}'s host key has changed", whose)
+                                                                     : std::format("grab can't check {}'s host key", whose));
+}
+
+std::string in_row(std::string error, std::string_view server, const ssh::Refused& r) {
+    if (!ssh::about_host_key(r.problem.kind)) return error;
+    const std::string said = key_in_row(server, r);
+    if (const auto at = r.what.empty() ? std::string::npos : error.find(r.what); at != std::string::npos) {
+        return error.replace(at, r.what.size(), said);
+    }
+    return error.empty() ? said : std::format("{}; {}", error, said);
 }
 
 bool ends_run(const std::optional<ssh::Refused>& r, const ssh::Pool& pool) { return r.has_value() && pool.logged_in() == 0; }
@@ -45,24 +58,27 @@ std::string others_not_tried(std::size_t left, std::string_view noun) {
 }
 
 std::string_view cause(const ssh::Refused& r) {
-    if (r.from == budget::From::jump_host) return "jump";
-    if (r.problem.kind == ssh::Kind::host_key_changed) return "hostKeyChanged";
+    const bool changed = r.problem.kind == ssh::Kind::host_key_changed;
+    if (r.from == budget::From::jump_host) {
+        if (!ssh::about_host_key(r.problem.kind)) return "jump";
+        return changed ? "jumpKeyChanged" : "jumpKey";
+    }
+    if (changed) return "hostKeyChanged";
     if (r.problem.stage != ssh::Stage::login) return "hostKey";
     return "login";
 }
 
+std::string key_advice(const ssh::Problem& problem) {
+    if (!ssh::about_host_key(problem.kind) && problem.kind != ssh::Kind::nothing_in_common) return {};
+    // A pinned server's card has no Trust…: its own hint names what there is (ssh_words.hpp).
+    std::string_view hint = problem.hint;
+    if (hint.ends_with('.')) hint.remove_suffix(1);
+    return hint.empty() ? std::string() : std::format(". {}", hint);
+}
+
 std::string advice(budget::Failure kind, const ssh::Problem& problem, budget::From from) {
-    switch (problem.kind) {
-    case ssh::Kind::host_key_untrusted: return ". If the key is right, use Trust… in Settings";
-    case ssh::Kind::host_key_changed:
-    case ssh::Kind::host_key_unsupported: {
-        // A pinned server's card has no Trust…: its own hint names what there is (ssh_words.hpp).
-        std::string_view hint = problem.hint;
-        if (hint.ends_with('.')) hint.remove_suffix(1);
-        return hint.empty() ? std::string() : std::format(". {}", hint);
-    }
-    default: break;
-    }
+    if (problem.kind == ssh::Kind::host_key_untrusted) return ". If the key is right, use Trust… in Settings";
+    if (auto key = key_advice(problem); !key.empty() || ssh::about_host_key(problem.kind)) return key;
     const std::string edit = from == budget::From::jump_host ? ". Edit the jump host in Settings to try again"
                                                                   : ". Edit the server in Settings to try again";
     if (problem.stage == ssh::Stage::login && ssh::held(problem)) return edit;

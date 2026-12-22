@@ -7,6 +7,7 @@
 #include "gui_state.hpp"
 #include "ini.hpp"
 #include "jump.hpp"
+#include "key_check.hpp"
 #include "key_file.hpp"
 #include "local_name.hpp"
 #include "log.hpp"
@@ -610,6 +611,25 @@ void forget_refused_logins(const Env& env, std::string_view name) {
     }
 }
 
+// The keys of host:port are trusted (or found to be): what stopped for the changed one goes on. Its record
+// goes, and what the jump-host registry keeps of a server there as a jump host, unless that is a login refused
+// for another reason.
+void key_settled(const Env& env, std::string_view host, int port) {
+    key_check::forget_changed(host, port);
+    const auto doc = ini::parse(env.grab_text);
+    for (const auto& name : servers_at(env, host, port)) {
+        const auto* s = find_server(env.cfg, name);
+        auto c = connection_in(env.grab_text, name);
+        if (s == nullptr || !c || !*c) continue;
+        const auto ctx = engine::make_context(env.cfg, *s, std::move(**c), env.grab_conf, doc ? &*doc : nullptr);
+        const auto target = engine::ssh_target(ctx);
+        if (!target) continue;
+        if (const auto kept = jump::kept_failure(*target); kept && ssh::about_host_key(kept->problem.kind)) {
+            jump::forget_failure(*target);
+        }
+    }
+}
+
 } // namespace
 
 std::expected<Env, std::string> load_env(const std::filesystem::path& grab_conf) {
@@ -763,6 +783,7 @@ std::vector<ServerInfo> list_servers(const Env& env) {
             info.auth = conn.auth;
             info.key_file = conn.key_file.value_or("");
             info.host_key_pinned = server_conf::pinned(known, conn.host, conn.port);
+            info.host_key_changed = info.host_key_pinned && key_check::changed(conn.host, conn.port, known);
             info.default_connections = budget::default_budget(conn.host);
             const std::string_view key = conn.auth == servers::Auth::password ? passwords::password
                                          : conn.auth == servers::Auth::key    ? passwords::passphrase
@@ -815,6 +836,37 @@ std::expected<HostKeys, ssh::Problem> scan_host_keys(const std::string& host, in
         keys.fingerprints.push_back(servers::Fingerprint{.hash = key.fingerprint, .type = servers::key_label(key.type)});
     }
     return keys;
+}
+
+std::vector<std::string> servers_at(const Env& env, std::string_view host, int port) {
+    std::vector<std::string> out;
+    for (const auto& s : env.cfg.remotes) {
+        const auto c = details_in(env.grab_text, s.name).connection;
+        if (c && *c && (*c)->host == host && (*c)->port == port) out.push_back(s.name);
+    }
+    return out;
+}
+
+std::expected<ReadKeys, ssh::Problem> read_host_keys(const Env& env, const std::string& host, int port,
+                                                     const ssh::Watch& watch, const ssh::Reach& reach) {
+    auto scanned = server_ops::scan_host_keys(host, port, watch, reach);
+    if (!scanned) return std::unexpected(std::move(scanned.error()));
+    ReadKeys out{.keys = std::move(*scanned), .check = {}, .servers = servers_at(env, host, port)};
+    // A known_hosts that can't be read pins nothing here, as for every login; the save then says why.
+    const std::string known = util::read_file_if_exists(env.known_hosts).value_or(std::nullopt).value_or("");
+    out.check = key_check::compare(host, port, known, out.keys.lines);
+    out.keys.as = out.check.is;
+    if (out.check.is == key_check::Case::same) {
+        key_settled(env, host, port);
+    } else if (out.check.is == key_check::Case::changed) {
+        std::vector<std::string> line{"host key changed", proxy::address(host, port)};
+        for (const auto& r : key_check::rows(out.check)) {
+            if (!r.hash.empty()) line.push_back(std::format("{} {} {}", r.trusted ? "trusted" : "now", r.type, r.hash));
+        }
+        log::write("server", line);
+        key_check::note_changed(host, port, out.check.shown);
+    }
+    return out;
 }
 
 namespace {
@@ -1097,8 +1149,10 @@ std::expected<void, std::string> edit_known_hosts(const std::filesystem::path& k
 
 } // namespace
 
-std::expected<void, std::string> pin_host_keys(const std::filesystem::path& known_hosts, std::string_view host,
-                                               int port, const std::vector<std::string>& lines) {
+namespace {
+
+// Whether `lines` are keys read from host:port, so that nothing else is ever pinned for it.
+std::expected<void, std::string> check_key_lines(std::string_view host, int port, const std::vector<std::string>& lines) {
     if (lines.empty()) return util::failf("no host keys of {} to pin", proxy::address(host, port));
     for (const auto& line : lines) {
         const auto t = util::trim(line);
@@ -1107,6 +1161,40 @@ std::expected<void, std::string> pin_host_keys(const std::filesystem::path& know
             return util::failf("the host keys to pin aren't {}'s; read them again", proxy::address(host, port));
         }
     }
+    return {};
+}
+
+// `keys`, read from host:port and answered as `keys.as` says, into grab's known_hosts: in place of the ones
+// pinned there, whole, in one write. Under the settings lock, so the pins are looked at once more: the ones
+// trusted already stay as they are, to the byte, unless a login wouldn't take them so written
+// (key_check::mended); and another key than one that is pinned is never taken by an answer that wasn't told so
+// (another grab may have trusted or forgotten one there since). Whether known_hosts was written.
+std::expected<bool, std::string> take_keys(const Env& env, std::string_view host, int port, const HostKeys& keys) {
+    using key_check::Case;
+    if (auto ok = check_key_lines(host, port, keys.lines); !ok) return util::fail(ok.error());
+    const auto existing = util::read_file_if_exists(env.known_hosts);
+    if (!existing) return util::fail(existing.error());
+    const std::string known = existing->value_or("");
+    const auto check = key_check::compare(host, port, known, keys.lines);
+    const Case now = check.is;
+    const auto pin = [&](const std::vector<std::string>& lines) {
+        return pin_host_keys(env.known_hosts, host, port, lines).transform([] { return true; });
+    };
+    if (now == Case::same) {
+        const auto lines = key_check::mended(host, port, known, check);
+        return lines.empty() ? std::expected<bool, std::string>(false) : pin(lines);
+    }
+    if ((now == Case::changed && keys.as != Case::changed) || (now == Case::fresh && keys.as == Case::same)) {
+        return util::failf("the host key trusted for {} was changed by another grab meanwhile: try again", proxy::address(host, port));
+    }
+    return pin(keys.lines);
+}
+
+} // namespace
+
+std::expected<void, std::string> pin_host_keys(const std::filesystem::path& known_hosts, std::string_view host,
+                                               int port, const std::vector<std::string>& lines) {
+    if (auto ok = check_key_lines(host, port, lines); !ok) return ok;
     return edit_known_hosts(known_hosts, [&](std::string_view text) {
         return servers::merge_known_hosts(servers::forget_host(text, host, port), lines);
     });
@@ -1323,9 +1411,8 @@ std::expected<std::string, std::string> add_server(const Env& loaded, const serv
     }
     if (auto bad = server_conf::check(s.name, c); !bad.empty()) return util::fail(bad.front());
 
-    if (auto pinned = pin_host_keys(env.known_hosts, s.host, s.port, keys.lines); !pinned) {
-        return util::fail(pinned.error());
-    }
+    // (Before the rest: chunk 5 turns this order around, ADD-SERVER.md 5.5.)
+    if (auto pinned = take_keys(env, s.host, s.port, keys); !pinned) return util::fail(pinned.error());
     // Its secret, in place of anything a server of that name left in the store.
     auto loaded_store = load_store(env, s.name);
     if (!loaded_store) return util::fail(loaded_store.error());
@@ -1391,7 +1478,10 @@ std::expected<std::string, std::string> add_server(const Env& loaded, const serv
     }
     if (auto why = forget_save_to(env, s.name); !why.empty()) notes.push_back(std::move(why));
     // A refused login kept for it as a jump host, or for its jump host, goes with the save.
-    if (Env after = env; read_grab_conf(after)) forget_refused_logins(after, s.name);
+    if (Env after = env; read_grab_conf(after)) {
+        forget_refused_logins(after, s.name);
+        key_settled(after, s.host, s.port);
+    }
     return util::join(notes, "; ");
 }
 
@@ -1603,9 +1693,7 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
     if (auto bad = server_conf::check(wanted.name, next); !bad.empty()) return util::fail(bad.front());
 
     if (keys) {
-        if (auto pinned = pin_host_keys(env.known_hosts, wanted.host, wanted.port, keys->lines); !pinned) {
-            return util::fail(pinned.error());
-        }
+        if (auto pinned = take_keys(env, wanted.host, wanted.port, *keys); !pinned) return util::fail(pinned.error());
     }
 
     // The store, only when the login method, the secret or the login changes (G85), or when it
@@ -1735,11 +1823,14 @@ std::expected<std::string, std::string> update_server(const Env& loaded, const s
         }
     }
     // A refused login kept for it as a jump host, or for its jump host, goes with the save.
-    if (Env after = env; read_grab_conf(after)) forget_refused_logins(after, wanted.name);
+    if (Env after = env; read_grab_conf(after)) {
+        forget_refused_logins(after, wanted.name);
+        if (keys) key_settled(after, wanted.host, wanted.port);
+    }
     return util::join(notes, "; ");
 }
 
-std::expected<void, std::string> trust_server(const Env& loaded, std::string_view name, const HostKeys& keys) {
+std::expected<bool, std::string> trust_server(const Env& loaded, std::string_view name, const HostKeys& keys) {
     auto locked = lock_current(loaded);
     if (!locked) return util::fail(locked.error());
     const Env& env = locked->env;
@@ -1750,10 +1841,14 @@ std::expected<void, std::string> trust_server(const Env& loaded, std::string_vie
         return util::failf("[{}] has no connection details in grab.conf: fill them in with Edit (grab server edit {})",
                            local::shown(name), local::shown(name));
     }
-    auto pinned = pin_host_keys(env.known_hosts, (*c)->host, (*c)->port, keys.lines);
+    auto pinned = take_keys(env, (*c)->host, (*c)->port, keys);
     if (pinned) {
-        log::write("server", {"trusted", local::shown(name), proxy::address((*c)->host, (*c)->port)});
-        forget_refused_logins(env, name);
+        // Trusted already, and nothing written: a login refused for another reason stays so.
+        if (*pinned || keys.as != key_check::Case::same) {
+            log::write("server", {"trusted", local::shown(name), proxy::address((*c)->host, (*c)->port)});
+            forget_refused_logins(env, name);
+        }
+        key_settled(env, (*c)->host, (*c)->port);
     }
     return pinned;
 }
@@ -1970,37 +2065,12 @@ std::string remove_warning(const Env& env, std::string_view name) {
 
 namespace {
 
-// The keys known_hosts text `text` pins for host:port, each as "type key" (markers and comments
-// aside, as server_conf::pinned reads them).
-std::vector<std::string> pinned_keys(std::string_view host, int port, std::string_view text) {
-    std::vector<std::string> out;
-    for (const auto& raw : util::split(text, '\n')) {
-        const auto line = util::trim(raw);
-        if (line.empty() || line.front() == '#' || line.front() == '@') continue;
-        const auto names_end = line.find_first_of(" \t");
-        if (names_end == std::string_view::npos) continue;
-        const auto names = util::split(line.substr(0, names_end), ',');
-        const auto names_it = [&](const std::string& n) { return servers::names_host(n, host, port); };
-        if (std::ranges::none_of(names, names_it)) continue;
-        const auto rest = util::trim(line.substr(names_end));
-        const auto type_end = rest.find_first_of(" \t");
-        if (type_end == std::string_view::npos) continue;
-        const auto key = util::trim(rest.substr(type_end));
-        out.push_back(std::format("{} {}", rest.substr(0, type_end), key.substr(0, key.find_first_of(" \t"))));
-    }
-    return out;
-}
-
 // Whether every key in `keys` is pinned for host:port in known_hosts already (one that can't be
 // read holds none).
 bool all_pinned(const std::filesystem::path& known_hosts, std::string_view host, int port, const HostKeys& keys) {
     const std::string text = util::read_file_if_exists(known_hosts).value_or(std::nullopt).value_or("");
-    const auto pinned = pinned_keys(host, port, text);
-    // A fetched line is "name type key" (ssh::known_host_line).
-    return std::ranges::all_of(keys.lines, [&](const std::string& line) {
-        const auto read = pinned_keys(host, port, line);
-        return !read.empty() && std::ranges::contains(pinned, read.front());
-    });
+    const auto check = key_check::compare(host, port, text, keys.lines);
+    return check.shown.size() == keys.lines.size() && check.is == key_check::Case::same && check.beside.empty();
 }
 
 } // namespace

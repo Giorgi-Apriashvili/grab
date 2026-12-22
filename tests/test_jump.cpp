@@ -289,7 +289,8 @@ TEST_CASE("jump: a channel refused, a login failing and a lost login are said in
     const auto changed = login(ssh::Error(budget::Failure::fatal, ssh::changed_key_problem(gate_login)));
     CHECK(std::string(changed.what()) ==
           "the jump host Main's host key has changed: grab won't log in to it until you trust it again");
-    CHECK(changed.problem.hint == "Check it with `grab server trust Main`.");
+    CHECK(changed.problem.hint == "Check it with Host key… on Main's card in Settings, or `grab server trust Main`.");
+    CHECK(changed.problem.jump == "Main"); // whose card a queue's row names
     CHECK(changed.problem.kind == ssh::Kind::host_key_changed);
     CHECK(changed.problem.field == "jump");
     ssh::LoginFacts none;

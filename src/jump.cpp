@@ -314,6 +314,7 @@ ssh::Error login_failed(const ssh::Jump& jump, const ssh::Error& error) {
         p.what = std::format("the jump host {} closed the connection before the login (too many connections to {}?)", j, j);
     }
     p.field = "jump";
+    p.jump = j;
     // Never a cap of the server behind it, which the server's pool would learn.
     if (kind == budget::Failure::refused) kind = budget::Failure::other;
     ssh::Error e(kind, std::move(p));

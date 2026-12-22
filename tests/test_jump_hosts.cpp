@@ -14,6 +14,7 @@
 #include "guard.hpp"
 #include "gui_state.hpp"
 #include "jump.hpp"
+#include "key_check.hpp"
 #include "passwords.hpp"
 #include "play_stream.hpp"
 #include "proxy.hpp"
@@ -25,6 +26,7 @@
 #include "ssh_hash.hpp"
 #include "ssh_pool.hpp"
 #include "ssh_read.hpp"
+#include "ssh_words.hpp"
 #include "throwaway_key.hpp"
 #include "upload.hpp"
 #include "upload_check.hpp"
@@ -793,6 +795,79 @@ TEST_CASE("jump hosts: a refused jump-host login kept for its servers is tried a
         CHECK_MESSAGE(said.contains(reached), said);
         CHECK(logins_now() == before + 1);
     }
+}
+
+TEST_CASE("jump hosts: trusting the key at a jump host's address lets the servers behind it go on, whichever server it was trusted for; a refused login stays refused (ADD-SERVER.md 5.4)") {
+    auto host = std::make_shared<test::FakeJumpHost>();
+    host->refuse = "Channel open failure (connect failed)"; // once logged in: Main couldn't reach Box
+    const FakeLogins logins(host);
+    Scratch s;
+    s.write(std::string(main_conf) + "\n[Twin]\nhost = jump.invalid\nuser = other\n" + s.key_login() +
+            "\n[Box]\nhost = box.invalid\nport = 23\nuser = giorgi\n" + s.key_login() + "jump = Main\n");
+    const std::string pins = std::format("jump.invalid {}\n[box.invalid]:23 {}\n", key, key);
+    Scratch::pins(pins);
+    const auto ctx = engine::load_context(s.conf, std::string("Box"), false);
+    REQUIRE_MESSAGE(ctx.has_value(), ctx.error_or(""));
+    const auto target = engine::ssh_target(*ctx);
+    REQUIRE_MESSAGE(target.has_value(), target.error_or(""));
+    ssh::Pools pools;
+    const auto pool = pools.get("Box", *target, 4);
+    const auto ask = [&] {
+        try {
+            (void)pool->acquire();
+        } catch (const ssh::Error& e) {
+            return std::string(e.what());
+        }
+        return std::string("connected");
+    };
+    const auto refused_with = [&](ssh::Error e) {
+        jump::stop_all();
+        pools.try_again("Box");
+        host->with([&](test::FakeJumpHost& h) { h.login_errors = {std::move(e)}; });
+        const auto said = ask();
+        CHECK(ask() == said); // kept
+        return pools.refused("Box");
+    };
+    const std::string changed_line = "jump.invalid ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIcfvRjeLDCODVUFjj961s567tBrFJqxX5X3c6gThli2";
+    const auto trust_twin = [&] {
+        REQUIRE(server_ops::trust_server(s.env(), "Twin", server_ops::HostKeys{.lines = {changed_line}, .fingerprints = {},
+                                                                              .as = key_check::Case::changed}));
+    };
+    const auto key_refusal = refused_with(ssh::Error(
+        budget::Failure::fatal, ssh::changed_key_problem({.server = {}, .user = "dragon", .host = "jump.invalid", .port = 22, .edit = "Main"})));
+    REQUIRE(key_refusal.has_value());
+    if (key_refusal) {
+        CHECK(refusal::cause(*key_refusal) == "jumpKeyChanged");
+        CHECK(refusal::not_tried("Box", *key_refusal) ==
+              "not tried: the jump host Main's host key has changed: Host key… on its card in Settings, then Retry");
+    }
+    // By the jump host's key, not one at Box's own address.
+    CHECK(pools.stopped_by_key("jump.invalid", 22) == std::vector<std::string>{"Box"});
+    CHECK(pools.stopped_by_key("box.invalid", 23).empty());
+    CHECK(pools.key_settled("box.invalid", 23).empty());
+    CHECK(pools.refused("Box").has_value());
+    trust_twin();
+    CHECK_FALSE(pools.refused("Box"));
+    CHECK_MESSAGE(ask().contains("Main couldn't reach box.invalid:23"), ask());
+    // A password it refused is another matter: Main's own Edit, Test or Retry tries that again.
+    Scratch::pins(pins);
+    REQUIRE(refused_with(test::refused_login("dragon")).has_value());
+    trust_twin();
+    const auto still = pools.refused("Box");
+    REQUIRE(still.has_value());
+    if (still) CHECK(refusal::cause(*still) == "jump");
+    CHECK(pools.key_settled("jump.invalid", 22).empty());
+    CHECK(pools.refused("Box").has_value());
+    // Nor does a Trust of Main that finds the key it trusts already, and writes nothing.
+    CHECK_FALSE(server_ops::trust_server(s.env(), "Main", server_ops::HostKeys{.lines = {changed_line}, .fingerprints = {},
+                                                                               .as = key_check::Case::same}).value_or(true));
+    CHECK(pools.refused("Box").has_value());
+    // The trusted key met there again by another server's login: forgotten without a Trust, and Box logs in.
+    REQUIRE(refused_with(ssh::Error(budget::Failure::fatal, ssh::changed_key_problem({.server = {}, .user = "dragon", .host = "jump.invalid",
+                                                                                       .port = 22, .edit = "Main"}))).has_value());
+    CHECK(pools.key_settled("jump.invalid", 22) == std::vector<std::string>{"Box"});
+    CHECK_FALSE(pools.refused("Box"));
+    CHECK_MESSAGE(ask().contains("Main couldn't reach box.invalid:23"), ask());
 }
 
 TEST_CASE("jump hosts: a server's click tries its jump host's refused login once more, and what was refused is said to be the jump host's") {

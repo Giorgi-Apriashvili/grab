@@ -14,6 +14,7 @@
 #include "gui_state.hpp"
 #include "ini.hpp"
 #include "jump.hpp"
+#include "key_check.hpp"
 #include "learned_limit.hpp"
 #include "limit_mark.hpp"
 #include "listing.hpp"
@@ -264,6 +265,23 @@ App::App(Host host, std::filesystem::path config_path, std::filesystem::path sta
         connections_.refused(server, report.verdict);
         report_limits();
     });
+    // A server's changed key, met by whatever connected to it, and when it is over: its card says so
+    // (ADD-SERVER.md 5.4). On the thread that met it.
+    key_check::on_change([this](const std::string& host, int port, bool changed) {
+        Value v = Value::make_object();
+        v.set("type", str("keyChanged"));
+        v.set("host", str(host));
+        v.set("port", num(port));
+        v.set("changed", Value::make_bool(changed));
+        post(v);
+        // The trusted key was met there again: what had stopped at the other one goes on, for every server at
+        // that address and behind it, as their cards now say. Not on this thread, which is in a login.
+        if (changed) return;
+        host_.defer([this, host = std::string(host), port] {
+            if (closed_) return;
+            for (const auto& server : let_again(host, port, {})) browse_one(server, false);
+        });
+    });
     // Learned connection limits are in limits.json, shared with the command (G195); what gui.json
     // held before moves there once.
     if (std::error_code ec; !state_.server_limits.empty() && !std::filesystem::exists(limits_path_, ec)) {
@@ -424,6 +442,7 @@ void App::close() {
     closed_ = true;
     log::write("stop", {"grab-gui"});
     log::on_failure({}); // nothing deferred onto a window that is going
+    key_check::on_change({});
     busy_mark_.hold(false); // another grab's queue end no longer waits for this one
     // The mover first (section 9): no Move starts from here on. A copy running stops, its temp goes,
     // and it is saved waiting: it comes back paused, or goes on after an update's restart; the saver's
@@ -1331,32 +1350,9 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
         });
     } else if (type == "serverCancel") {
         cancel_pending();
-    } else if (type == "serverTrust") {
-        const std::string name = msg->string_of("name").value_or("");
-        settings_task([this, name](std::stop_token stop) {
-            auto env = load_env();
-            if (!env) return settings_error(env.error());
-            const auto list = server_ops::list_servers(*env);
-            auto it = std::ranges::find(list, name, &server_ops::ServerInfo::name);
-            if (it == list.end()) return settings_error("no server called " + name);
-            if (!it->error.empty()) return settings_error(it->error);
-            // Refused for a server grab doesn't connect to, before anything dials; through its
-            // proxy, if it has one.
-            auto reach = server_ops::reach_for(*env, name);
-            if (!reach) return settings_error(reach.error());
-            auto keys = server_ops::scan_host_keys(it->host, it->port, watch_reach(stop, it->host, it->port, *reach), *reach);
-            SecureZeroMemory(reach->proxy.password.data(), reach->proxy.password.size());
-            if (stop.stop_requested()) return post_cancelled();
-            if (!keys) return settings_error(keys.error());
-            Pending p;
-            p.kind = Pending::Kind::trust;
-            p.server.name = name;
-            p.server.host = it->host;
-            p.server.port = it->port;
-            p.keys = std::move(*keys);
-            p.note = server_ops::fetch_note(env->known_hosts, it->host, it->port, p.keys, *reach);
-            ask_trust(std::move(p), stop);
-        });
+    } else if (type == "serverTrust" || type == "serverHostKey") {
+        // The same reading: Trust… is on a card with no key pinned, Host key… on one with a key.
+        settings_task([this, name = msg->string_of("name").value_or("")](std::stop_token stop) { read_host_key(name, stop); });
     } else if (type == "serverTest") {
         const std::string name = msg->string_of("name").value_or("");
         settings_task([this, name = std::string(name)](std::stop_token stop) { (void)test_server(name, stop); });
@@ -2171,27 +2167,29 @@ void App::browse_again(const std::string& server, bool works) {
             servers.insert(servers.end(), it->jump_for.begin(), it->jump_for.end());
         }
     }
-    for (const auto& one : servers) {
-        if (pools_.refused(one)) continue; // nothing there gets in until someone acts
-        bool list_failed = false;
-        if (works) {
-            // What held back its next try (retry_after, the refusal) is over: its next use fetches it.
-            std::scoped_lock lock(lists_mutex_);
-            auto& s = list_slot(one);
-            list_failed = !s.refreshing && !s.error.empty();
-            if (list_failed) {
-                s.error.clear();
-                s.refused.clear();
-                s.failures = 0;
-                s.retry_after = {};
-            }
+    for (const auto& one : servers) browse_one(one, works);
+}
+
+void App::browse_one(const std::string& server, bool works) {
+    if (pools_.refused(server)) return; // nothing there gets in until someone acts
+    bool list_failed = false;
+    if (works) {
+        // What held back its next try (retry_after, the refusal) is over: its next use fetches it.
+        std::scoped_lock lock(lists_mutex_);
+        auto& s = list_slot(server);
+        list_failed = !s.refreshing && !s.error.empty();
+        if (list_failed) {
+            s.error.clear();
+            s.refused.clear();
+            s.failures = 0;
+            s.retry_after = {};
         }
-        {
-            std::scoped_lock lock(browse_mutex_);
-            unreachable_.erase(one);
-        }
-        host_.defer([this, list_failed, one = std::string(one)] { list_again(one, list_failed); });
     }
+    {
+        std::scoped_lock lock(browse_mutex_);
+        unreachable_.erase(server);
+    }
+    host_.defer([this, list_failed, server = std::string(server)] { list_again(server, list_failed); });
 }
 
 void App::list_again(const std::string& server, bool list_too) {
@@ -3030,6 +3028,8 @@ void App::post_servers(const server_ops::Env& env) const {
         v.set("keyFile", str(s.key_file));
         v.set("search", str(s.search)); // search_method(): find, walk, probe
         v.set("pinned", Value::make_bool(s.host_key_pinned));
+        // Pinned, but another key was seen there in this run ("keyChanged" says so meanwhile).
+        v.set("keyChanged", Value::make_bool(s.host_key_changed));
         // Why grab doesn't connect to it at all (Trust included), when it doesn't: the guard's
         // reason, or a bind left in an old key.
         v.set("guard", str(s.unusable));
@@ -3094,6 +3094,25 @@ void App::post_host_keys(const Pending& p) const {
     msg.set("name", str(p.server.name));
     msg.set("host", str(p.server.host));
     msg.set("port", num(p.server.port));
+    // "changed": another key than the one trusted at that address, its rows one under the other (a "hash" of
+    // "" where no key of that type is there) and the saved servers there, whose key trusting it replaces.
+    const bool changed = p.check.is == key_check::Case::changed;
+    msg.set("case", str(changed ? "changed" : "new"));
+    if (changed) {
+        Value rows = Value::make_array();
+        for (const auto& r : key_check::rows(p.check)) {
+            Value v = Value::make_object();
+            v.set("trusted", Value::make_bool(r.trusted));
+            v.set("type", str(r.type));
+            v.set("hash", str(r.hash));
+            v.set("same", Value::make_bool(r.same));
+            rows.push(std::move(v));
+        }
+        msg.set("rows", std::move(rows));
+        Value servers = Value::make_array();
+        for (const auto& s : p.sharing) servers.push(str(s));
+        msg.set("servers", std::move(servers));
+    }
     Value prints = Value::make_array();
     for (const auto& f : p.keys.fingerprints) {
         Value v = Value::make_object();
@@ -3110,6 +3129,65 @@ void App::post_host_keys(const Pending& p) const {
     // Read through a proxy, and one of them isn't pinned yet: compare them with the owner's.
     msg.set("note", str(p.note));
     post(msg);
+}
+
+void App::post_known_keys(const Pending& p, const std::string& text) const {
+    Value msg = Value::make_object();
+    msg.set("type", str("hostKeys"));
+    msg.set("kind", str(p.kind == Pending::Kind::add ? "add" : p.kind == Pending::Kind::edit ? "edit" : "trust"));
+    msg.set("name", str(p.server.name));
+    msg.set("known", Value::make_bool(true));
+    msg.set("said", str(text));
+    msg.set("detail", str(key_check::beside_text(p.check)));
+    post(msg);
+}
+
+void App::read_host_key(const std::string& name, const std::stop_token& stop) {
+    auto env = load_env();
+    if (!env) return settings_error(env.error());
+    const auto list = server_ops::list_servers(*env);
+    const auto it = std::ranges::find(list, name, &server_ops::ServerInfo::name);
+    if (it == list.end()) return settings_error("no server called " + name);
+    if (!it->error.empty()) return settings_error(it->error);
+    // Refused for a server grab doesn't connect to, before anything dials; through its
+    // proxy, if it has one.
+    auto reach = server_ops::reach_for(*env, name);
+    if (!reach) return settings_error(reach.error());
+    auto stopped = pools_.stopped_by_key(it->host, it->port);
+    auto read = server_ops::read_host_keys(*env, it->host, it->port, watch_reach(stop, it->host, it->port, *reach), *reach);
+    SecureZeroMemory(reach->proxy.password.data(), reach->proxy.password.size());
+    if (stop.stop_requested()) return post_cancelled();
+    if (!read) return settings_error(read.error());
+    Pending p;
+    p.kind = Pending::Kind::trust;
+    p.server.name = name;
+    p.server.host = it->host;
+    p.server.port = it->port;
+    p.keys = std::move(read->keys);
+    p.check = std::move(read->check);
+    p.sharing = std::move(read->servers);
+    if (p.check.is == key_check::Case::same) {
+        // Written anew where a login couldn't use it as known_hosts had it; else nothing changes.
+        const auto written = server_ops::trust_server(*env, name, p.keys);
+        if (!written) return settings_error(written.error());
+        if (*written) forget_server_previews(name);
+        post_known_keys(p, key_check::checked_text(p.check));
+        // The page may still show the card without its pin, which another grab made since: only it knows.
+        post_servers(*env);
+        for (const auto& other : let_again(it->host, it->port, std::move(stopped))) browse_again(other, false);
+        return;
+    }
+    p.stopped = std::move(stopped);
+    p.note = server_ops::fetch_note(env->known_hosts, it->host, it->port, p.keys, *reach);
+    ask_trust(std::move(p), stop);
+}
+
+std::vector<std::string> App::let_again(const std::string& host, int port, std::vector<std::string> stopped) {
+    for (auto& name : pools_.key_settled(host, port)) {
+        if (!std::ranges::contains(stopped, name)) stopped.push_back(std::move(name));
+    }
+    for (const auto& name : stopped) preview_jobs_.forget_server(name);
+    return stopped;
 }
 
 void App::servers_changed() {
@@ -3280,11 +3358,19 @@ void App::save_server(const Value& msg) {
         // unreadable store aside, so that doesn't stop its fetch.
         auto reach = server_ops::reach_for_save(*env, WithProxyPassword(p.server, p.proxy_secret.value()).get());
         if (!reach) return settings_error(reach.error());
-        auto keys = server_ops::scan_host_keys(s.host, s.port, watch_reach(stop, s.host, s.port, *reach), *reach);
+        p.stopped = pools_.stopped_by_key(s.host, s.port);
+        auto read = server_ops::read_host_keys(*env, s.host, s.port, watch_reach(stop, s.host, s.port, *reach), *reach);
         SecureZeroMemory(reach->proxy.password.data(), reach->proxy.password.size());
         if (stop.stop_requested()) return post_cancelled();
-        if (!keys) return settings_error(keys.error());
-        p.keys = std::move(*keys);
+        if (!read) return settings_error(read.error());
+        p.keys = std::move(read->keys);
+        p.check = std::move(read->check);
+        p.sharing = std::move(read->servers);
+        // The key trusted there already: no question. (It is still read; chunk 5 skips that too.)
+        if (p.check.is == key_check::Case::same) {
+            post_known_keys(p, key_check::same_text(p.sharing, s.host, s.port));
+            return apply_pending(std::move(p), stop);
+        }
         p.note = server_ops::fetch_note(env->known_hosts, s.host, s.port, p.keys, *reach);
         ask_trust(std::move(p), stop);
     });
@@ -3340,6 +3426,13 @@ void App::apply_pending(Pending p, std::stop_token stop) {
             under_before = server_ops::limit_under(*it);
         }
     }
+    // The servers a changed key at that address had stopped: they go on once it is settled.
+    std::vector<std::string> stopped = std::move(p.stopped);
+    if (!p.keys.lines.empty()) {
+        for (auto& name : pools_.stopped_by_key(p.server.host, p.server.port)) { // some while the dialog was open
+            if (!std::ranges::contains(stopped, name)) stopped.push_back(std::move(name));
+        }
+    }
     std::expected<std::string, std::string> done; // a note to show, when it worked
     {
         // The proxy's password too, typed or not: empty keeps the one saved for the same proxy
@@ -3355,7 +3448,7 @@ void App::apply_pending(Pending p, std::stop_token stop) {
                                              p.keys.lines.empty() ? std::nullopt : std::optional(p.keys));
             break;
         case Pending::Kind::trust:
-            done = server_ops::trust_server(*env, p.server.name, p.keys).transform([] { return std::string{}; });
+            done = server_ops::trust_server(*env, p.server.name, p.keys).transform([](bool) { return std::string{}; });
             break;
         }
     }
@@ -3372,6 +3465,7 @@ void App::apply_pending(Pending p, std::stop_token stop) {
     // server at another login also loses what grab learned for the old one (G122).
     if (p.moved) forget_server(p.server.name);
     else forget_server_previews(p.server.name);
+    if (!p.keys.lines.empty()) stopped = let_again(p.server.host, p.server.port, std::move(stopped));
     // What grab learned of its connections stays through a Save that keeps its number and route;
     // another number (or route) drops it, so grab tries that one (decision 1).
     if (p.kind != Pending::Kind::trust) {
@@ -3390,8 +3484,15 @@ void App::apply_pending(Pending p, std::stop_token stop) {
     v.set("name", str(p.server.name));
     post(v);
     servers_changed();
-    // An Edit may have put right what Browse shows, also where its Test then failed or was stopped.
-    if (!test_server(p.server.name, stop) && p.kind == Pending::Kind::edit) browse_again(p.server.name, false);
+    // An Edit may have put right what Browse shows, also where its Test then failed or was stopped; and so may
+    // a changed key's trust, for every server it had stopped. (A Test that worked asked for this one's.)
+    const bool worked = test_server(p.server.name, stop);
+    if (!worked && (p.kind == Pending::Kind::edit || std::ranges::contains(stopped, p.server.name))) {
+        browse_again(p.server.name, false);
+    }
+    for (const auto& name : stopped) {
+        if (name != p.server.name) browse_again(name, false);
+    }
 }
 
 bool App::test_server(const std::string& name, std::stop_token stop) {
@@ -3429,6 +3530,8 @@ bool App::test_server(const std::string& name, std::stop_token stop) {
         v.set("grabError", str(result->grab_error));
         // What to check then, and the library's own text (the card's Details line).
         v.set("grabHint", str(result->grab_hint));
+        // Its host key, or its jump host's, is what failed: the line goes once that key is settled.
+        v.set("keyFailed", Value::make_bool(result->grab_kind == ssh::Kind::host_key_changed));
         v.set("grabDetail", str(result->grab_detail));
         v.set("unusable", str(result->unusable));
         v.set("grabSearch", str(result->grab_search));
@@ -5217,7 +5320,8 @@ void App::worker_loop(std::stop_token stop) {
                 // The server's refused login ended it: the first item keeps the error and is told, the
                 // others weren't tried, and say so (ADD-SERVER.md 5.9).
                 auto end = refusals_said_.ended(item->remote, *item->login_refused, item->received != moved_before);
-                if (end.words) item->error = std::move(*end.words);
+                item->error = end.words ? std::move(*end.words)
+                                        : refusal::in_row(std::move(item->error), item->remote, *item->login_refused);
                 quiet = !end.notify;
                 dirty_ = true;
             }

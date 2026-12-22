@@ -5,6 +5,7 @@
 #include "existing.hpp"
 #include "fetch.hpp"
 #include "rclone_encoding.hpp"
+#include "refusal.hpp"
 #include "sftp.hpp"
 #include "ssh.hpp"
 #include "ssh_hash.hpp"
@@ -150,7 +151,7 @@ std::expected<T, std::string> on_connection(const Where& w, const std::stop_toke
             while (k.c->pending() > 0) k.c->pump();
             return r;
         } catch (const ssh::Error& e) {
-            return util::fail(e.what());
+            return util::fail(e.what() + refusal::key_advice(e.problem));
         } catch (const sftp::Unavailable& e) {
             if (lease) lease->broken();
             return util::fail(e.what());

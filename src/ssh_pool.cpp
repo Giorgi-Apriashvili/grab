@@ -1104,6 +1104,40 @@ void Pools::try_again(const std::string& server) {
     for (const auto& pool : pools) pool->try_again();
 }
 
+std::vector<std::string> Pools::stopped_by_key(const std::string& host, int port) { return stopped_at(host, port, false); }
+
+std::vector<std::string> Pools::key_settled(const std::string& host, int port) { return stopped_at(host, port, true); }
+
+std::vector<std::string> Pools::stopped_at(const std::string& host, int port, bool settled) {
+    std::vector<std::pair<std::string, Entry>> those;
+    {
+        std::scoped_lock lock(mutex_);
+        those.assign(pools_.begin(), pools_.end());
+    }
+    const auto there = [&](const Target& t) { return t.host == host && t.port == port; };
+    std::vector<std::string> out;
+    std::vector<Target> logins; // what the jump-host registry keeps of a login there, forgotten once all are read
+    for (const auto& [name, entry] : those) {
+        const auto& jump = entry.target.jump;
+        // A pool keeps the refusals of its server's own logins alone; a jump host's are jump.cpp's.
+        const auto kept = entry.pool ? entry.pool->remembered() : std::nullopt;
+        const bool own = kept && there(entry.target) && about_host_key(kept->error.problem.kind);
+        bool at_jump = false;
+        if (jump && there(jump->target)) {
+            const auto failure = jump::kept_failure(jump->target);
+            at_jump = failure && about_host_key(failure->problem.kind);
+            if (at_jump) logins.push_back(jump->target);
+        }
+        if (!own && !at_jump) continue;
+        out.push_back(name);
+        if (settled && own) entry.pool->try_again();
+    }
+    if (settled) {
+        for (const auto& login : logins) jump::forget_failure(login);
+    }
+    return out;
+}
+
 std::optional<Refused> Pools::refused(const std::string& server) {
     std::shared_ptr<Pool> pool;
     JumpRef jump;

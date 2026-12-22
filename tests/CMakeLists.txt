@@ -100,6 +100,7 @@ add_executable(grab_tests
     test_live_jump.cpp
     test_guard.cpp
     test_notices.cpp
+    test_key_check.cpp
     test_key_file.cpp
     test_ssh_agent.cpp
     test_ssh_keys.cpp

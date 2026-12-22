@@ -14,8 +14,10 @@
 #include "rclone_encoding.hpp"
 #include "server_files.hpp"
 #include "sftp.hpp"
+#include "ssh.hpp"
 #include "ssh_hash.hpp"
 #include "ssh_pool.hpp"
+#include "ssh_words.hpp"
 #include "upload.hpp"
 #include "upload_existing.hpp"
 #include "upload_folder.hpp"
@@ -592,6 +594,24 @@ TEST_CASE("server files: move into a subfolder; links move as themselves; into i
     CHECK(same.error.empty());
     CHECK(same.placed == std::vector<std::string>{"/srv/into/a.txt"});
     CHECK(s.snap() == want);
+}
+
+TEST_CASE("server files: a change that stops at a changed host key says where to check it, the server's or its jump host's (ADD-SERVER.md 5.4)") {
+    const std::vector<std::string> one{"/srv/a.txt"};
+    const auto said = [&](ssh::Problem problem, budget::From from) {
+        Server s;
+        s.fake.login_fails = budget::Failure::fatal;
+        s.fake.login_problem = std::move(problem);
+        s.fake.login_from = from;
+        return server_files::move(s.where(), server_files::into(one, "/srv/into"), Existing::ask).error;
+    };
+    CHECK(said(ssh::changed_key_problem({.server = "Fake", .user = "u", .host = "h", .port = 23}), budget::From::server) ==
+          "Fake (u@h:23)'s host key has changed: grab won't log in until you trust it again. "
+          "Check it with Host key… on its card in Settings, or `grab server trust Fake`");
+    CHECK(said(ssh::changed_key_problem({.server = {}, .user = "u", .host = "h", .port = 22, .edit = "Main"}), budget::From::jump_host)
+              .ends_with(". Check it with Host key… on Main's card in Settings, or `grab server trust Main`"));
+    CHECK(said({.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused, .what = "refused", .hint = "a hint"}, budget::From::server) ==
+          "refused");
 }
 
 TEST_CASE("server files: move onto a name taken, by each existing-file choice") {

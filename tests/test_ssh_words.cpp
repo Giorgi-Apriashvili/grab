@@ -817,11 +817,18 @@ TEST_CASE("ssh words: after the login, no SFTP and a home folder that can't be l
 
     p = ssh::changed_key_problem(saved);
     CHECK(p.what == "Box (u123@box.example:23)'s host key has changed: grab won't log in until you trust it again");
-    CHECK(p.hint == "Check it with `grab server trust Box`.");
+    CHECK(p.hint == "Check it with Host key… on its card in Settings, or `grab server trust Box`.");
     CHECK(p.stage == ssh::Stage::reach);
     CHECK(p.kind == Kind::host_key_changed);
     CHECK(ssh::changed_key_problem({.server = "My Box", .user = "u", .host = "h", .port = 22}).hint ==
-          "Check it with `grab server trust \"My Box\"`.");
+          "Check it with Host key… on its card in Settings, or `grab server trust \"My Box\"`.");
+    // A jump host's, said where another server is: whose card.
+    CHECK(ssh::changed_key_problem({.server = {}, .user = "u", .host = "h", .port = 22, .edit = "Main"}).hint ==
+          "Check it with Host key… on Main's card in Settings, or `grab server trust Main`.");
+    // Nothing in common: only the trusted kinds of key were offered, so it may have others now.
+    CHECK(ssh::other_keys_hint(saved) ==
+          "The server may have other host keys now. Check it with Host key… on its card in Settings, or `grab server trust Box`.");
+    CHECK(ssh::other_keys_hint(typed).empty());
     CHECK(ssh::changed_key_problem(typed).hint == "Compare it with the server's own before you trust it."); // not saved: no command for it
     CHECK(ssh::unsupported_key_problem(saved, "ssh-dss").what == "grab can't check the kind of host key trusted for Box (u123@box.example:23) (ssh-dss)");
     CHECK(ssh::unsupported_key_problem(typed, "").what == "box.example offered a host key grab can't check");
@@ -834,7 +841,8 @@ TEST_CASE("ssh words: a saved name or user with a character that doesn't show is
     const auto p = said_of({agent_way(2)}, odd);
     CHECK(p.what == name + " accepted none of ssh-agent's 2 keys for u\u27E8U+202E\u27E91");
     CHECK(said_of({{.kind = Kind::password_refused}}, odd).hint.ends_with(" Edit Bo\u27E8U+200B\u27E9x to change them."));
-    CHECK(ssh::changed_key_problem(odd).hint == "Check it with `grab server trust Bo\u27E8U+200B\u27E9x`.");
+    CHECK(ssh::changed_key_problem(odd).hint ==
+          "Check it with Host key… on its card in Settings, or `grab server trust Bo\u27E8U+200B\u27E9x`.");
 }
 
 TEST_CASE("ssh reach: a server that ends the connection itself during the handshake is quoted, in a login and in a scan (a fake server)") {

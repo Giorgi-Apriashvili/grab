@@ -12,7 +12,7 @@
 //                 Quick access: pinsAdd, pinsRemove, pinsRename, pinsMove, pinsClear,
 //                 save-to rules: saveToAdd, saveToChange, saveToRemove (Browse's menus and Settings → Transfers, SAVETO.md 3.5),
 //                 updates: updateCheckNow, setUpdateCheck, updateStart, updateRestart, updateDismiss, openReleasePage,
-//                 settings: servers, serverSave, serverConfirm, serverCancel, serverTrust,
+//                 settings: servers, serverSave, serverConfirm, serverCancel, serverTrust, serverHostKey,
 //                 serverTest, serverForgetLimit, serverRemove, serverDefault, pickFile, openConfig, setSetting,
 //                 logging: pickSaveFile, openFolder {which: 'log'}, clearLogs,
 //                 about and What's new: openLink {which}, licence {which}, copyVersionInfo, openFolder {which: 'settings'}
@@ -24,7 +24,7 @@
 //                 filesAccount, filesDone, filesProgress, pins, saveTo,
 //                 Settings' answers to its changes: verify, updateCheck, parallel, schedule, setting (and theme, uploadExisting),
 //                 locale (Windows' date patterns again, after a change in Region settings),
-//                 settings: servers, settingsBusy, serverReaching, serverCancelled, hostKeys, serverSaved,
+//                 settings: servers, settingsBusy, serverReaching, serverCancelled, hostKeys, keyChanged, serverSaved,
 //                 serverTested, limitForgotten, serverError, filePicked, importBanner,
 //                 logging: fileSaved, logStatus, logsCleared,
 //                 updates' last check: updateStatus; about: licence, versionInfoCopied
@@ -2216,6 +2216,8 @@ function refusedWords(server, why) {
     case 'hostKeyChanged': return `${server}’s host key has changed`;
     case 'hostKey': return `grab can’t check ${server}’s host key`;
     case 'jump': return `the login of ${server}’s jump host was refused`;
+    case 'jumpKeyChanged': return `the host key of ${server}’s jump host has changed`;
+    case 'jumpKey': return `grab can’t check the host key of ${server}’s jump host`;
     default: return `${server}’s login was refused`;
   }
 }
@@ -10422,6 +10424,9 @@ const settings = {
   // 'http', 'jump' (through another server), or null while an Edit has to choose (routeStart).
   proxy: 'none',
   tests: {},      // server name -> serverTested message, or { pending: true }
+  // The last reading of a server's host key that found the trusted one: { name, text, detail }, under its
+  // card's buttons until the next thing done to a server; or null.
+  keySaid: null,
   busy: false,
   status: '',
   // The server whose host keys are being read (onServerReaching), or null; `cancelling`: Cancel was
@@ -11348,6 +11353,7 @@ function closeSettings() {
   clearFind();
   clearTimeout(settings.savedTimer);
   settings.saved = null;
+  forgetKeySaid();
   renderStatus();
   document.body.classList.remove('in-settings');
   $('#settings-view').hidden = true;
@@ -11518,7 +11524,8 @@ function serverCard(s) {
   if (!s.error) {
     actions.push(btn('test', 'Test'));
     // Not for a server grab doesn't connect to (its card says why): Trust would be refused.
-    if (!s.pinned && !s.guard) actions.push(btn('trust', 'Trust…'));
+    // One with a pinned key reads it again instead: the same, or the changed one's question.
+    if (!s.guard) actions.push(s.pinned ? btn('host-key', 'Host key…') : btn('trust', 'Trust…'));
   }
   // A section without connection details (or with ones grab can't read) is filled in with Edit.
   actions.push(btn('edit', 'Edit'));
@@ -11536,24 +11543,30 @@ function serverCard(s) {
       (s.connectionKeys ? ` · ${esc(s.connectionKeys)}` : '');
   const status = [];
   if (!s.error && !s.guard) {
-    status.push(s.pinned ? '<span class="good">✓ Host key pinned</span>'
+    status.push(s.pinned && s.keyChanged ? '<span class="bad">✗ The host key has changed: Host key… to check it</span>'
+      : s.pinned ? '<span class="good">✓ Host key pinned</span>'
       : '<span class="warn">⚠ Host key not trusted yet: grab won\'t connect to this server until you pin its key with Trust….</span>');
     // Its jump host trusted first (JUMPHOSTS.md 3.4): nothing goes through one that isn't.
     const via = s.jump ? serverNamed(s.jump) : null;
     if (via && !via.error && !via.guard && !via.pinned) {
       status.push(`<span class="warn">⚠ ${esc(via.name)}'s host key isn't trusted yet: Trust ${esc(via.name)} first, ` +
         `as ${esc(s.name)} goes through it.</span>`);
+    } else if (via && !via.error && !via.guard && via.keyChanged) {
+      status.push(`<span class="bad">✗ ${esc(via.name)}'s host key has changed: Host key… on ${esc(via.name)}'s card to check it</span>`);
     }
   }
   // Why grab doesn't connect to it at all (a proxy, an ssh command, a jump host it can't go
   // through...), and how to change that.
   if (!s.error && s.guard) status.push(`<span class="bad">✗ Not usable: ${esc(s.guard)}</span>`);
   const test = testLine(settings.tests[s.name], s.route || s.jump);
+  const said = settings.keySaid && settings.keySaid.name === s.name ? settings.keySaid : null;
+  const keySaid = !said ? '' : `<div class="key-said"><span class="good">✓ ${esc(said.text)}</span>` +
+    (said.detail ? `<span class="problem-detail">Details: ${esc(said.detail)}</span>` : '') + '</div>';
   return `<div class="server">` +
     `<div class="server-top"><span class="server-name">${escName(s.name)}</span>` +
     `${s.isDefault ? '<span class="badge">default</span>' : ''}` +
     `${s.jumpOnly ? '<span class="badge">jump host only</span>' : ''}` +
-    `<span class="server-actions">${actions.join('')}</span></div>` +
+    `<span class="server-actions">${actions.join('')}</span></div>${keySaid}` +
     `<div class="server-meta">${meta}</div>` +
     `<div class="server-status">${status.map((x) => `<span>${x}</span>`).join('')}${test}</div></div>`;
 }
@@ -11824,6 +11837,7 @@ function clearFieldErrors() {
 }
 
 function openForm(name) {
+  forgetKeySaid();
   const s = name ? settings.servers.find((x) => x.name === name) : null;
   // A section without connection details (s.error) starts from a blank host and user.
   const known = s && !s.error;
@@ -11912,6 +11926,7 @@ function submitForm() {
   if (settings.busy || !settings.form) return;
   clearFieldErrors();
   showSettingsBanner('');
+  forgetKeySaid();
   if (!settings.proxy) {
     onServerError({ field: 'connect', message: 'choose how grab connects to it: Directly, SOCKS5 proxy, HTTP proxy or ' +
       'Another server' });
@@ -11964,13 +11979,15 @@ let modal = null; // { onOk, onCancel, stay }
 let modalReturn = null; // where the focus goes back to (the Downloads table after Delete's question)
 
 // `stay`: OK runs onOk and the dialog stays until it's closed (dropModal: Rename's answer came).
-// `cancel` null: no Cancel button (Properties' only button is OK, "Close").
-function showModal({ title, html, ok, cancel = 'Cancel', danger = false, onOk, onCancel, extra = [], wide = false, stay = false }) {
+// `cancel` null: no Cancel button (Properties' only button is OK, "Close"). `alarm`: a warning, its title red.
+function showModal({ title, html, ok, cancel = 'Cancel', danger = false, onOk, onCancel, extra = [], wide = false, stay = false,
+  alarm = false }) {
   if (!$('#modal').contains(document.activeElement)) modalReturn = document.activeElement;
   modal = { onOk, onCancel, stay };
   $('#modal-title').textContent = bidiVisible(title);
   $('#modal-body').innerHTML = html;
   $('#modal .modal').classList.toggle('wide', wide); // a table of files (the upload question's)
+  $('#modal .modal').classList.toggle('alarm', alarm);
   $('#modal-cancel').textContent = cancel || '';
   $('#modal-cancel').hidden = !cancel;
   const okBtn = $('#modal-ok');
@@ -12023,20 +12040,120 @@ function returnFromModal() {
   if (el && el !== document.body && el.isConnected) el.focus({ preventScroll: true });
 }
 
+// The keys read are the ones trusted already (ADD-SERVER.md 5.4): no question. Add and Edit go on by
+// themselves, so theirs is said beside Save and then on the server's card.
+const FORM_KEY = $('#form-key').textContent;
+
+function onKnownKeys(msg) {
+  settings.keySaid = { name: msg.name, text: msg.said, detail: msg.detail || '' };
+  if (msg.kind === 'trust') {
+    setStatus('');
+    $('#key-said').textContent = bidiVisible(msg.said);
+    renderServers();
+  } else {
+    setStatus('Saving…');
+    $('#form-key').textContent = bidiVisible(`✓ ${msg.said}`);
+  }
+}
+
+function forgetKeySaid() {
+  settings.keySaid = null;
+  $('#key-said').textContent = '';
+  $('#form-key').textContent = FORM_KEY;
+}
+
+// A server's key was met changed, or it is over (trusted, or the trusted one is back): "keyChanged", for
+// whatever connected there. Every server at that address has it, and those going through one of them.
+function onKeyChanged(msg) {
+  const there = settings.servers.filter((s) => s.host === msg.host && s.port === msg.port);
+  for (const s of there) {
+    s.keyChanged = !!msg.changed;
+    if (!msg.changed) continue;
+    if (settings.keySaid && settings.keySaid.name === s.name) forgetKeySaid();
+    if (settings.tests[s.name] && settings.tests[s.name].ok) delete settings.tests[s.name];
+  }
+  dropKeyTests();
+  if (there.length && !settings.form) renderServers();
+}
+
+// A Test that failed on a changed key says so on the card only while that key is in the way.
+function dropKeyTests() {
+  for (const s of settings.servers) {
+    const via = s.jump ? serverNamed(s.jump) : null;
+    const t = settings.tests[s.name];
+    if (t && t.keyFailed && !s.keyChanged && !(via && via.keyChanged)) delete settings.tests[s.name];
+  }
+}
+
+// The fingerprints as one text, for a message to the server's owner; the dialog stays.
+function copyPrints(lines) {
+  const b = $('#modal-body .copy-prints');
+  b.addEventListener('click', () => {
+    copyText(lines);
+    b.textContent = 'Copied';
+  });
+}
+const COPY_PRINTS = '<button type="button" class="copy-prints">Copy fingerprints</button>';
+
+// Another key than the one trusted for that address (ADD-SERVER.md 5.4): Cancel has the focus, so neither
+// Enter nor Esc trusts it. What it says is true of today's save, which pins the key before it logs in: with
+// chunks 5 and 6 (5.5) Add and Edit log in first and pin with the save, and OK's words and the last
+// paragraph's "Trusting replaces" change with that.
+function changedKeyDialog(msg) {
+  const at = hostPort(msg.host, msg.port);
+  const servers = msg.servers || [];
+  const whose = servers.includes(msg.name) ? [msg.name] : servers;
+  const names = (list) => list.map((n) => `<b>${escName(n)}</b>`).join(', ');
+  const cell = (r) => r.hash
+    ? `<code>${esc(r.hash)}</code>${r.same && !r.trusted ? ' (the same)' : ''}`
+    : `<span class="muted">${r.trusted ? 'no key of this type' : 'not shown'}</span>`;
+  const rows = (msg.rows || []).map((r, i, all) => {
+    const first = i === 0 || all[i - 1].type !== r.type;
+    const cls = [first ? 'first' : '', r.same ? 'again' : ''].filter(Boolean).join(' ');
+    return `<tr class="${cls}"><td>${r.trusted ? 'Trusted' : 'Now'}</td><td>${esc(r.type)}</td><td>${cell(r)}</td></tr>`;
+  });
+  showModal({
+    title: 'The host key has changed',
+    html: `<p><b>${esc(at)}</b> presents a different host key than the one grab trusted ${whose.length ? `for ${names(whose)}` : 'there'}.</p>` +
+      `<table class="fingerprints changed">${rows.join('')}</table>${COPY_PRINTS}` +
+      '<p>Either the server\'s keys were replaced (a reinstall, a move), or something else is answering at this address and ' +
+      'could read what grab sends. Ask the server\'s owner before you trust it.</p>' +
+      (msg.note ? `<p class="proxy-note">${esc(msg.note)}</p>` : '') +
+      `<p>${servers.length ? `Trusting replaces the old key for every server at this address: ${names(servers)}.`
+        : 'Trusting replaces the old key of this address.'}</p>`,
+    ok: msg.kind === 'add' ? 'Trust the new key and add' : msg.kind === 'edit' ? 'Trust the new key and save' : 'Trust the new key',
+    danger: true,
+    alarm: true,
+    onOk: () => { setStatus('Saving…'); send({ type: 'serverConfirm', trust: true }); },
+    onCancel: () => { send({ type: 'serverConfirm', trust: false }); setStatus(''); },
+  });
+  modal.keys = true;
+  copyPrints([at, ...(msg.rows || []).filter((r) => r.hash).map((r) => `${r.trusted ? 'trusted' : 'now'}: ${r.type} ${r.hash}`)]);
+}
+
 function onHostKeys(msg) {
+  if (msg.known) return onKnownKeys(msg);
   if (settings.cancelling) { // Cancel and the keys crossed on the way: the answer is no
     send({ type: 'serverConfirm', trust: false });
     onServerCancelled({});
     return;
   }
   setStatus('');
+  if (modal && !modal.keys) { // another question was opened meanwhile: this one isn't asked over it
+    send({ type: 'serverConfirm', trust: false });
+    const s = serverNamed(msg.name);
+    const again = msg.kind === 'trust' ? `${s && s.pinned ? 'Host key…' : 'Trust…'} on ${msg.name}'s card` : 'Save';
+    return showSettingsBanner(`The host key of ${hostPort(msg.host, msg.port)} was read while another question was open: ` +
+      `nothing was changed. Choose ${again} again.`);
+  }
+  if (msg.case === 'changed') return changedKeyDialog(msg);
   const rows = msg.fingerprints.length
     ? msg.fingerprints.map((f) => `<tr><td>${esc(f.type)}</td><td><code>${esc(f.hash)}</code></td></tr>`).join('')
     : msg.lines.map((l) => `<tr><td>key</td><td><code>${esc(l)}</code></td></tr>`).join('');
   showModal({
     title: msg.kind === 'trust' ? `Trust ${msg.name}?` : 'Trust this server?',
     html: `<p><b>${esc(hostPort(msg.host, msg.port))}</b> presents these host keys:</p>` +
-      `<table class="fingerprints">${rows}</table>` +
+      `<table class="fingerprints">${rows}</table>${COPY_PRINTS}` +
       '<p class="muted">Compare them with the fingerprints your provider shows, or run ' +
       '<code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code> on the server. ' +
       'If they differ, choose Cancel: something else may be answering at this address.</p>' +
@@ -12047,6 +12164,9 @@ function onHostKeys(msg) {
     onOk: () => { setStatus('Saving…'); send({ type: 'serverConfirm', trust: true }); },
     onCancel: () => { send({ type: 'serverConfirm', trust: false }); setStatus(''); },
   });
+  modal.keys = true;
+  copyPrints([hostPort(msg.host, msg.port),
+    ...(msg.fingerprints.length ? msg.fingerprints.map((f) => `${f.type} ${f.hash}`) : msg.lines)]);
 }
 
 function onServerError(msg) {
@@ -12087,6 +12207,7 @@ function onServerSaved(msg) {
 }
 
 function onSettingsAction(act, name) {
+  forgetKeySaid();
   if (act === 'add') return openForm(null);
   if (act === 'edit') return openForm(name);
   if (act === 'test') {
@@ -12095,6 +12216,10 @@ function onSettingsAction(act, name) {
     return send({ type: 'serverTest', name });
   }
   if (act === 'trust') return send({ type: 'serverTrust', name });
+  if (act === 'host-key') {
+    showSettingsBanner(''); // why the last reading failed: what this one finds is said on the card
+    return send({ type: 'serverHostKey', name });
+  }
   if (act === 'default') return send({ type: 'serverDefault', name });
   // What grab learned of its connections (LIMITS.md 3.2): answered "limitForgotten", then the list.
   if (act === 'forget-limit') return send({ type: 'serverForgetLimit', name });
@@ -12171,6 +12296,7 @@ if (webview) {
       case 'played': flash(`Playing ${msg.name} in ${msg.program}`); break;
       case 'servers':
         settings.servers = msg.items;
+        dropKeyTests(); // trusted by another grab meanwhile
         takeConnection(msg.connection);
         if (settings.form) renderConnsHint(); // a Forget from the form's hint
         renderServers();
@@ -12180,6 +12306,7 @@ if (webview) {
       case 'serverReaching': onServerReaching(msg); break;
       case 'serverCancelled': onServerCancelled(msg); break;
       case 'hostKeys': onHostKeys(msg); break;
+      case 'keyChanged': onKeyChanged(msg); break;
       case 'serverSaved': onServerSaved(msg); break;
       case 'serverTested': settings.tests[msg.name] = msg; renderServers(); break;
       case 'serverError': onServerError(msg); break;
@@ -13420,6 +13547,7 @@ $('#conns-hint').addEventListener('click', (ev) => {
 $('#server-form').addEventListener('submit', (ev) => { ev.preventDefault(); submitForm(); });
 $('#form-cancel').addEventListener('click', () => {
   if (settings.busy) cancelServer();
+  forgetKeySaid();
   closeForm();
 });
 $('#settings-cancel').addEventListener('click', cancelServer);

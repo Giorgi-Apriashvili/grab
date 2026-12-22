@@ -7,10 +7,12 @@
 #include "conn_budget.hpp"
 #include "fetch.hpp"
 #include "jump.hpp"
+#include "key_check.hpp"
 #include "key_file.hpp"
 #include "log.hpp"
 #include "login_turn.hpp"
 #include "refusal.hpp"
+#include "server_ops.hpp"
 #include "sftp.hpp"
 #include "ssh.hpp"
 #include "ssh_pool.hpp"
@@ -499,8 +501,109 @@ TEST_CASE("ssh login: a login refused on one path isn't made on another, and gra
     CHECK(e.problem.kind == ssh::Kind::host_key_changed);
     CHECK(std::string(e.what()) ==
           std::format("Fake (tester@127.0.0.1:{})'s host key has changed: grab won't log in until you trust it again", target.port));
-    CHECK(e.problem.hint == "Check it with `grab server trust Fake`.");
+    CHECK(e.problem.hint == "Check it with Host key… on its card in Settings, or `grab server trust Fake`.");
     CHECK(serve.password_attempts() == 1); // nothing sent to it
+}
+
+TEST_CASE("ssh login: once the key at an address is settled, the servers stopped at it go on, and no login stopped by anything else (rclone serve sftp)") {
+    const test::SftpServe serve("grab-test-login-key-settled", {.user = "tester", .password = "fake-right-pw", .authorized = {}});
+    if (!serve.here()) {
+        MESSAGE(test::no_test_rclone << ", or no ssh-keygen.exe; skipped");
+        return;
+    }
+    using Names = std::vector<std::string>;
+    const auto known_hosts = serve.dir() / "known_hosts";
+    const std::string right = util::read_file(known_hosts).value_or("");
+    auto target = serve.target();
+    ssh::Pools pools;
+    // Mistyped is refused its password while the key is the trusted one; then the key changes for the others.
+    target.password = "fake-wrong-pw";
+    CHECK(refusal_of([&] { return pools.get("Mistyped", target, 2)->acquire(); }).problem.kind == ssh::Kind::password_refused);
+    REQUIRE(util::write_file_atomic(known_hosts, std::format("[127.0.0.1]:{} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDkX3t+odDj2bCHLqEIz58w1Z/t/OL4ak5EAKnKhYIRe\n",
+                                                             target.port)));
+    target.password = "fake-right-pw";
+    const auto box = pools.get("Box", target, 2);
+    CHECK(refusal_of([&] { return box->acquire(); }).problem.kind == ssh::Kind::host_key_changed);
+    REQUIRE(util::write_file_atomic(known_hosts, right));
+    CHECK(refusal_of([&] { return box->acquire(); }).remembered);
+    CHECK(pools.stopped_by_key("127.0.0.1", target.port) == Names{"Box"});
+    CHECK(pools.refused("Box").has_value()); // asked only
+    // The key of another address has nothing to do with it.
+    CHECK(pools.key_settled("127.0.0.1", target.port + 1).empty());
+    CHECK(pools.key_settled("localhost", target.port).empty());
+    CHECK(pools.refused("Box").has_value());
+    CHECK(pools.key_settled("127.0.0.1", target.port) == Names{"Box"});
+    CHECK_FALSE(pools.refused("Box"));
+    CHECK_FALSE(thrown([&] { return box->acquire(); }));
+    CHECK(pools.refused("Mistyped").has_value());
+}
+
+TEST_CASE("ssh login: a connection that meets another host key puts it on record with no password sent, and one whose key matches ends that (rclone serve sftp)") {
+    const test::SftpServe serve("grab-test-login-key-record", {.user = "tester", .password = "fake-right-pw", .authorized = {}});
+    if (!serve.here()) {
+        MESSAGE(test::no_test_rclone << ", or no ssh-keygen.exe; skipped");
+        return;
+    }
+    const auto known_hosts = serve.dir() / "known_hosts";
+    const std::string right = util::read_file(known_hosts).value_or("");
+    auto target = serve.target();
+    target.password = "fake-right-pw";
+    const std::string other =
+        std::format("[127.0.0.1]:{} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDkX3t+odDj2bCHLqEIz58w1Z/t/OL4ak5EAKnKhYIRe\n", target.port);
+    REQUIRE(util::write_file_atomic(known_hosts, other));
+    CHECK_FALSE(key_check::changed("127.0.0.1", target.port, other));
+    CHECK(refusal_of([&] { return Counted(target).pool->acquire(); }).problem.kind == ssh::Kind::host_key_changed);
+    CHECK(key_check::changed("127.0.0.1", target.port, other));
+    CHECK_FALSE(key_check::changed("127.0.0.1", target.port, right)); // the key it showed, once that is trusted
+    CHECK(serve.password_attempts() == 0);
+    REQUIRE(util::write_file_atomic(known_hosts, right));
+    const Counted again(target);
+    CHECK_FALSE(thrown([&] { return again.pool->acquire(); }));
+    CHECK_FALSE(key_check::changed("127.0.0.1", target.port, other));
+}
+
+TEST_CASE("ssh login: a server's keys read for Trust are new, the same or changed beside its pins; a changed one is logged with both fingerprints (rclone serve sftp)") {
+    const test::SftpServe serve("grab-test-login-key-read", {.user = "tester", .password = "fake-right-pw", .authorized = {}});
+    if (!serve.here()) {
+        MESSAGE(test::no_test_rclone << ", or no ssh-keygen.exe; skipped");
+        return;
+    }
+    struct Off {
+        log::Settings before = log::settings();
+        ~Off() { log::configure(before, {}); }
+    } const off;
+    const auto log_file = serve.dir() / "grab.log";
+    log::configure({.on = true, .file = log_file, .keep = 1}, serve.dir() / "grab.conf");
+    const int port = serve.target().port;
+    const std::string pinned = util::read_file(serve.dir() / "known_hosts").value_or("");
+    const std::string old = std::format("[127.0.0.1]:{} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDkX3t+odDj2bCHLqEIz58w1Z/t/OL4ak5EAKnKhYIRe\n", port);
+    REQUIRE(util::write_file_atomic(serve.dir() / "grab.conf",
+                                    std::format("[grab]\n\n[Fake]\nhost = 127.0.0.1\nport = {}\nuser = tester\nauth = agent\n", port)));
+    auto env = server_ops::load_env(serve.dir() / "grab.conf");
+    REQUIRE_MESSAGE(env.has_value(), env.error_or(""));
+    env->known_hosts = serve.dir() / "known_hosts";
+    const auto read = [&](const std::string& known) {
+        REQUIRE(util::write_file_atomic(env->known_hosts, known));
+        auto r = server_ops::read_host_keys(*env, "127.0.0.1", port);
+        REQUIRE_MESSAGE(r.has_value(), r.error_or(ssh::Problem{}).what);
+        CHECK(r->keys.as == r->check.is);
+        CHECK(r->servers == std::vector<std::string>{"Fake"});
+        CHECK(util::read_file(env->known_hosts).value_or("") == known); // reading changes nothing
+        return std::move(*r);
+    };
+    CHECK(read("").check.is == key_check::Case::fresh);
+    CHECK_FALSE(key_check::changed("127.0.0.1", port, old));
+    const auto changed = read(old);
+    CHECK(changed.check.is == key_check::Case::changed);
+    CHECK(key_check::changed("127.0.0.1", port, old));
+    REQUIRE(changed.check.shown.size() == 1);
+    const std::string logged = util::read_file(log_file).value_or("");
+    CHECK(logged.contains(std::format("\tserver\thost key changed\t127.0.0.1:{}\ttrusted ED25519 SHA256:ywO1vGcuyWrau4ru/uJwsZ9LRq+tgqE10Pd8d0IsAU4\t"
+                                      "now ED25519 {}", port, changed.check.shown[0].fingerprint)));
+    // The trusted key is back (or another grab trusted this one): the record ends with it.
+    CHECK(read(pinned).check.is == key_check::Case::same);
+    CHECK_FALSE(key_check::changed("127.0.0.1", port, old));
+    CHECK(serve.password_attempts() + serve.key_attempts() == 0);
 }
 
 TEST_CASE("ssh login: a refused key file names the key and where its public half goes (rclone serve sftp)") {

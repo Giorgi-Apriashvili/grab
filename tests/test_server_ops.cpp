@@ -13,6 +13,7 @@
 #include "guard.hpp"
 #include "gui_state.hpp"
 #include "ini.hpp"
+#include "key_check.hpp"
 #include "learned_limit.hpp"
 #include "log.hpp"
 #include "notices.hpp"
@@ -1006,13 +1007,130 @@ TEST_CASE("pinning replaces a host's old keys and keeps every other line (G87)")
     CHECK_FALSE(std::filesystem::exists(s.dir / "none"));
 }
 
+TEST_CASE("the servers at an address share its key, whatever their route (ADD-SERVER.md 5.4)") {
+    Scratch s;
+    const std::string at_box = "host = box.example.com\nport = 23\nuser = ";
+    s.write("grab.conf", "[grab]\n\n[Main]\n" + at_box + "a\nauth = agent\n\n[Other port]\nhost = box.example.com\nuser = a\nauth = agent\n\n"
+                         "[Gate]\nhost = gate.example\nuser = g\nauth = agent\n\n[Second]\n" + at_box + "b\nauth = agent\njump = Gate\n\n"
+                         "[Proxied]\n" + at_box + "c\nauth = agent\nproxy = socks5://127.0.0.1:1080\n\n"
+                         "[Behind]\nhost = in.example\nuser = d\nauth = agent\njump = Main\n\n"
+                         // Its jump line can't be followed: its key is there all the same.
+                         "[Spoiled]\n" + at_box + "e\nauth = agent\njump = Spoiled\n\n[Case]\nhost = BOX.example.com\nport = 23\nuser = f\nauth = agent\n");
+    using Names = std::vector<std::string>;
+    CHECK(server_ops::servers_at(s.env(), "box.example.com", 23) == Names{"Main", "Second", "Proxied", "Spoiled"});
+    CHECK(server_ops::servers_at(s.env(), "box.example.com", 22) == Names{"Other port"});
+    CHECK(server_ops::servers_at(s.env(), "nobody.example", 22).empty());
+}
+
+TEST_CASE("a save or Trust takes the host key it asked about, and no other (ADD-SERVER.md 5.4)") {
+    using key_check::Case;
+    Scratch s;
+    s.write("grab.conf", grab_conf);
+    const std::string old = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDkX3t+odDj2bCHLqEIz58w1Z/t/OL4ak5EAKnKhYIRe";
+    const std::string pinned = "# mine\n[box.example.com]:23 " + old + "\n[box.example.com]:23 ssh-rsa OLDRSA\nh.example.com ssh-ed25519 H\n";
+    Scratch::pins(pinned);
+    const auto keys = [](std::vector<std::string> kinds, Case as) {
+        for (auto& k : kinds) k = "[box.example.com]:23 " + k;
+        return server_ops::HostKeys{.lines = std::move(kinds), .fingerprints = {}, .as = as};
+    };
+    // The keys trusted already: nothing is written, not even for one more type beside them.
+    REQUIRE(server_ops::trust_server(s.env(), "box", keys({old}, Case::same)));
+    REQUIRE(server_ops::trust_server(s.env(), "box", keys({old, "ecdsa-sha2-nistp256 MORE"}, Case::same)));
+    CHECK(Scratch::pins() == pinned);
+    // Another key than the pinned one, asked about as new or as the same: never taken.
+    for (const Case as : {Case::fresh, Case::same}) {
+        const auto refused = server_ops::trust_server(s.env(), "box", keys({"ssh-ed25519 NEW"}, as));
+        REQUIRE_FALSE(refused);
+        CHECK(refused.error() == "the host key trusted for box.example.com:23 was changed by another grab meanwhile: try again");
+        const auto added = server_ops::add_server(s.env(), server(Auth::agent, "second"), std::nullopt, keys({"ssh-ed25519 NEW"}, as));
+        CHECK(added.error_or("") == refused.error());
+        const auto edited = server_ops::update_server(s.env(), server(Auth::agent), std::nullopt, keys({"ssh-ed25519 NEW"}, as));
+        CHECK(edited.error_or("") == refused.error());
+    }
+    CHECK(Scratch::pins() == pinned);
+    CHECK(s.read("grab.conf") == grab_conf);
+    // Answered as changed: every old key of that address goes, in one write, and nobody else's.
+    REQUIRE(server_ops::trust_server(s.env(), "box", keys({"ssh-ed25519 NEW"}, Case::changed)));
+    CHECK(Scratch::pins() == "# mine\nh.example.com ssh-ed25519 H\n[box.example.com]:23 ssh-ed25519 NEW\n");
+    // Forgotten by another grab since it was found to be the same: not pinned unasked.
+    Scratch::pins("");
+    CHECK_FALSE(server_ops::trust_server(s.env(), "box", keys({"ssh-ed25519 NEW"}, Case::same)));
+    CHECK(Scratch::pins().empty());
+    // An Add at an address another server uses, with its key: no pin changes.
+    Scratch::pins(pinned);
+    const auto second = server_ops::add_server(s.env(), server(Auth::agent, "second"), std::nullopt, keys({old}, Case::same));
+    REQUIRE_MESSAGE(second.has_value(), second.error_or(""));
+    CHECK(Scratch::pins() == pinned);
+}
+
+TEST_CASE("a trusted key that a login can't use as known_hosts has it is written anew by Trust or a save, and no other key with it (ADD-SERVER.md 5.4)") {
+    using key_check::Case;
+    const std::string ed = "AAAAC3NzaC1lZDI1NTE5AAAAIDkX3t+odDj2bCHLqEIz58w1Z/t/OL4ak5EAKnKhYIRe";
+    const std::string ec = "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBN2q43As2KKawWvdBDKSn6mx2To/IhXWdmP+JOUpMfUNQ9XEchlGXIIevv8XbNVHz7F3SCcMKH2tUnDZ5s/Lauc=";
+    const std::string hashed = "|1|/APANqNITmSxsxDpKuchQQ31Zns=|ha9DcTVlj0RNK5hQkLP9MAbzNFs="; // [box.example]:23, by ssh-keygen -H
+    struct Row {
+        std::string_view what;
+        int port;
+        std::string line; // as a hand or an import left it
+        std::string type, key;
+    };
+    const std::vector<Row> rows{
+        {.what = "a hashed name", .port = 23, .line = hashed + " ssh-ed25519 " + ed, .type = "ssh-ed25519", .key = ed},
+        {.what = "port 22 in brackets", .port = 22, .line = "[box.example]:22 ssh-ed25519 " + ed, .type = "ssh-ed25519", .key = ed},
+        {.what = "no padding", .port = 23, .line = "[box.example]:23 ecdsa-sha2-nistp256 " + ec.substr(0, ec.size() - 1),
+         .type = "ecdsa-sha2-nistp256", .key = ec},
+    };
+    for (const auto& row : rows) {
+        CAPTURE(row.what);
+        Scratch s;
+        s.write("grab.conf", std::format("[grab]\n\n[Box]\nhost = box.example\nport = {}\nuser = u\nauth = agent\n", row.port));
+        Scratch::pins("# mine\n" + row.line + "\nother.example ssh-ed25519 H\n");
+        const std::string blob = util::base64_decode(row.key).value_or("");
+        const auto usable = [&] {
+            return !ssh::pinned_algorithms(Scratch::pins(), "box.example", row.port).empty() &&
+                   ssh::check_known_host(Scratch::pins(), "box.example", row.port, blob) == ssh::KnownHost::match;
+        };
+        CHECK_FALSE(usable());
+        const std::string name = row.port == 22 ? "box.example" : "[box.example]:23";
+        const std::string plain = std::format("{} {} {}", name, row.type, row.key);
+        // One more kind of key beside it is still not trusted.
+        const server_ops::HostKeys keys{.lines = {plain, name + " ssh-rsa AAAAB3NzaC1yc2EAAAABYQ=="}, .fingerprints = {}, .as = Case::same};
+        const auto trusted = server_ops::trust_server(s.env(), "Box", keys);
+        REQUIRE_MESSAGE(trusted.has_value(), trusted.error_or(""));
+        CHECK(trusted.value_or(false)); // written
+        CHECK(usable());
+        CHECK(Scratch::pins() == "# mine\nother.example ssh-ed25519 H\n" + plain + "\n");
+        CHECK_FALSE(server_ops::trust_server(s.env(), "Box", keys).value_or(true)); // nothing more to write
+    }
+}
+
+TEST_CASE("a server's list entry says its host key changed until that key is trusted (ADD-SERVER.md 5.4)") {
+    Scratch s;
+    s.write("grab.conf", grab_conf);
+    const auto changed = [&] { return server_ops::list_servers(s.env()).at(0).host_key_changed; };
+    Scratch::pins("[box.example.com]:23 ssh-ed25519 OLD\n");
+    CHECK_FALSE(changed());
+    key_check::note_changed("box.example.com", 23, {ssh::HostKey{.type = "ssh-ed25519", .key = "NEW", .fingerprint = {}}});
+    CHECK(changed());
+    Scratch::pins(""); // nothing pinned: Trust… is what its card has
+    CHECK_FALSE(changed());
+    Scratch::pins("[box.example.com]:23 ssh-ed25519 OLD\n");
+    CHECK(changed());
+    REQUIRE(server_ops::trust_server(s.env(), "box", server_ops::HostKeys{.lines = {"[box.example.com]:23 ssh-ed25519 NEW"},
+                                                                         .fingerprints = {}, .as = key_check::Case::changed}));
+    CHECK_FALSE(changed());
+    Scratch::pins("[box.example.com]:23 ssh-ed25519 OLD\n"); // the record went with the trust
+    CHECK_FALSE(changed());
+}
+
 TEST_CASE("trust pins only: grab.conf and the store stay as they are") {
     Scratch s;
     s.write("grab.conf", grab_conf);
     REQUIRE(passwords::save(s.store(), {{"box", {{"password", fake("fake-pw")}}}}));
     const auto sealed = s.store_bytes();
     Scratch::pins("[box.example.com]:23 ssh-ed25519 OLD\nh.example.com ssh-ed25519 H\n");
-    REQUIRE(server_ops::trust_server(s.env(), "box", server_ops::HostKeys{.lines = {"[box.example.com]:23 ssh-ed25519 NEW"}, .fingerprints = {}}));
+    REQUIRE(server_ops::trust_server(s.env(), "box", server_ops::HostKeys{.lines = {"[box.example.com]:23 ssh-ed25519 NEW"},
+                                                                          .fingerprints = {}, .as = key_check::Case::changed}));
     CHECK(Scratch::pins() == "h.example.com ssh-ed25519 H\n[box.example.com]:23 ssh-ed25519 NEW\n");
     CHECK(s.read("grab.conf") == grab_conf);
     CHECK(s.store_bytes() == sealed);

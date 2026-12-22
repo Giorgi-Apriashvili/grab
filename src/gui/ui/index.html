@@ -188,6 +188,7 @@
     <span class="title">Settings</span>
     <!-- What runs (a spinner and its words, Cancel), then "✓ Saved" once the backend said so. -->
     <span id="settings-status" class="muted" role="status" aria-live="polite"></span>
+    <span id="key-said" class="sr-only" role="status" aria-live="polite"></span>
     <button id="settings-cancel" type="button" class="subtle" hidden>Cancel</button>
     <span class="spacer"></span>
   </div>
@@ -368,7 +369,7 @@
             </div>
           </div>
           <div class="form-actions">
-            <span class="muted small">Saving first checks the server's host key.</span>
+            <span id="form-key" class="muted small" role="status">Saving first checks the server's host key.</span>
             <span class="spacer"></span>
             <button id="form-cancel" type="button">Cancel</button>
             <button id="form-save" type="submit" class="primary">Save</button>

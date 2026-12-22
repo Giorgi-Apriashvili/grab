@@ -2,6 +2,7 @@
 
 #include "conn_budget.hpp"
 #include "jump.hpp"
+#include "key_check.hpp"
 #include "key_file.hpp"
 #include "local_name.hpp"
 #include "log.hpp"
@@ -1632,7 +1633,11 @@ void Connection::open(const Target& target, std::string_view server, const Watch
                   // Closed after its hello: the server's doing, never "nothing in common", as libssh2 has it.
                   : lost ? Error(kind, handshake_closed_problem(about, wire_.error, library_text(session_), wire_.ended))
                          : failure(kind, what);
-        if (hopeless) e = with_problem(std::move(e), Stage::reach, Kind::nothing_in_common);
+        if (hopeless) {
+            // Its keys may be of other kinds than the pinned ones, the only ones offered: the changed key's
+            // advice (ADD-SERVER.md 5.4), though nothing here says it is that.
+            e.problem = Problem{.stage = Stage::reach, .kind = Kind::nothing_in_common, .what = e.what(), .hint = other_keys_hint(about)};
+        }
         // The server's words before it closed (OpenSSH's gate: "Not allowed at this time"), and
         // whether its hello had come, for the pool's rule (LIMITS.md 3.3).
         e.before_hello = !hello_in(wire_.kept);
@@ -1708,9 +1713,14 @@ void Connection::check_host_key(const Target& target, const About& about, std::s
     }
     }
     // known_hosts was read by open() (libssh2's own reader takes a narrow path).
-    switch (check_known(session_, known_hosts_text, target.host, target.port, std::string_view(key, len))) {
-    case KnownHost::match: return;
+    // What it showed is on record for the window's cards (key_check.hpp), whatever way it was reached.
+    const std::string_view blob(key, len);
+    switch (check_known(session_, known_hosts_text, target.host, target.port, blob)) {
+    case KnownHost::match: key_check::forget_changed(target.host, target.port); return;
     case KnownHost::mismatch: {
+        std::vector<HostKey> shown;
+        if (auto k = host_key(blob)) shown.push_back(std::move(*k));
+        key_check::note_changed(target.host, target.port, std::move(shown));
         Error e(budget::Failure::fatal, changed_key_problem(about));
         e.step = LoginStep::host_key;
         throw e;
@@ -1734,14 +1744,11 @@ bool server_counted(Kind kind) {
     }
 }
 
+bool about_host_key(Kind kind) { return kind == Kind::host_key_changed || kind == Kind::host_key_unsupported; }
+
 bool held(const Problem& problem) {
     if (problem.stage == Stage::this_pc) return false;
-    switch (problem.kind) {
-    case Kind::no_password_method:
-    case Kind::host_key_changed:
-    case Kind::host_key_unsupported: return true;
-    default: return server_counted(problem.kind);
-    }
+    return problem.kind == Kind::no_password_method || about_host_key(problem.kind) || server_counted(problem.kind);
 }
 
 std::optional<Refused> refused_login(const Error& e) {
