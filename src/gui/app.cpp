@@ -1343,9 +1343,9 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
             // proxy, if it has one.
             auto reach = server_ops::reach_for(*env, name);
             if (!reach) return settings_error(reach.error());
-            auto keys = server_ops::scan_host_keys(it->host, it->port, stop, *reach);
+            auto keys = server_ops::scan_host_keys(it->host, it->port, watch_reach(stop, it->host, it->port, *reach), *reach);
             SecureZeroMemory(reach->proxy.password.data(), reach->proxy.password.size());
-            if (stop.stop_requested()) return;
+            if (stop.stop_requested()) return post_cancelled();
             if (!keys) return settings_error(keys.error());
             Pending p;
             p.kind = Pending::Kind::trust;
@@ -1354,13 +1354,11 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
             p.server.port = it->port;
             p.keys = std::move(*keys);
             p.note = server_ops::fetch_note(env->known_hosts, it->host, it->port, p.keys, *reach);
-            post_host_keys(p);
-            std::lock_guard lock(settings_mutex_);
-            pending_ = std::move(p);
+            ask_trust(std::move(p), stop);
         });
     } else if (type == "serverTest") {
         const std::string name = msg->string_of("name").value_or("");
-        settings_task([this, name](std::stop_token stop) { test_server(name, stop); });
+        settings_task([this, name = std::string(name)](std::stop_token stop) { (void)test_server(name, stop); });
     } else if (type == "serverForgetLimit") {
         settings_task([this, name = std::make_shared<const std::string>(msg->string_of("name").value_or(""))](std::stop_token) {
             forget_limit(*name);
@@ -2163,6 +2161,63 @@ void App::on_list_refreshed(const std::string& server) {
     }
 }
 
+void App::browse_again(const std::string& server, bool works) {
+    std::vector<std::string> servers{server};
+    // A server reached through it was out of reach for the same reason.
+    if (const auto env = load_env()) {
+        const auto list = server_ops::list_servers(*env);
+        if (const auto it = std::ranges::find(list, server, &server_ops::ServerInfo::name); it != list.end()) {
+            servers.insert(servers.end(), it->jump_for.begin(), it->jump_for.end());
+        }
+    }
+    for (const auto& one : servers) {
+        if (pools_.refused(one)) continue; // nothing there gets in until someone acts
+        bool list_failed = false;
+        if (works) {
+            // What held back its next try (retry_after, the refusal) is over: its next use fetches it.
+            std::scoped_lock lock(lists_mutex_);
+            auto& s = list_slot(one);
+            list_failed = !s.refreshing && !s.error.empty();
+            if (list_failed) {
+                s.error.clear();
+                s.refused.clear();
+                s.failures = 0;
+                s.retry_after = {};
+            }
+        }
+        {
+            std::scoped_lock lock(browse_mutex_);
+            unreachable_.erase(one);
+        }
+        host_.defer([this, list_failed, one = std::string(one)] { list_again(one, list_failed); });
+    }
+}
+
+void App::list_again(const std::string& server, bool list_too) {
+    if (closed_) return;
+    const bool refused = pools_.refused(server).has_value();
+    LastBrowse browsed;
+    BrowseEnd end;
+    {
+        std::scoped_lock lock(browse_mutex_);
+        browsed = last_browse_;
+        end = browse_end_;
+    }
+    const refusal::Shown shown{.server = browsed.remote, .asked = browsed.id, .answered = end.id, .unreached = end.unreached};
+    if (refusal::ask_again(shown, server, refused)) {
+        run_browse(browsed.id, browsed.remote, browsed.path, browsed.top, end.listing, true, browsed.typed, browsed.pin, list_too);
+        return;
+    }
+    if (!list_too) return;
+    std::string searched;
+    {
+        std::scoped_lock lock(lists_mutex_);
+        if (last_search_.id != 0) searched = last_search_.remote;
+    }
+    // Only for what is on screen: a list is a whole walk of the server.
+    if (browsed.remote == server || searched == server || searched == "*") start_refresh(server);
+}
+
 void App::post_list_failed(const std::string& server) {
     Value v = Value::make_object();
     v.set("type", str("listFailed"));
@@ -2311,7 +2366,7 @@ Value item_value(const browse::Item& it) {
 } // namespace
 
 void App::run_browse(int id, const std::string& remote, const std::string& path, bool top, Listing listing, bool update,
-                     bool typed, bool pin) {
+                     bool typed, bool pin, bool list_after) {
     if (browse_thread_.joinable()) {
         browse_thread_.request_stop();
         browse_thread_.join();
@@ -2320,7 +2375,8 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
         std::lock_guard lock(browse_mutex_);
         last_browse_ = LastBrowse{.id = id, .remote = remote, .path = path, .top = top, .typed = typed, .pin = pin};
     }
-    browse_thread_ = std::jthread([this, id, remote, path, top, listing, update, typed, pin](std::stop_token stop) {
+    browse_thread_ = std::jthread([this, id, remote = std::string(remote), path = std::string(path), top, listing, update, typed, pin,
+                                  list_after](std::stop_token stop) {
         const auto t0 = std::chrono::steady_clock::now();
         // A typed address or a pin: a file's path opens its folder, and a failure leaves the
         // window where it was.
@@ -2333,7 +2389,17 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
         if (typed) v.set("typed", Value::make_bool(true));
         if (pin) v.set("pin", Value::make_bool(true));
         bool listed_too = false; // the answer says how the server's file list stands (below)
-        auto send = [&] {
+        // `unreached`: the folder on screen couldn't be listed for want of a connection (browse_again);
+        // nullopt: this answer leaves that folder as it is.
+        auto send = [&](std::optional<bool> unreached) {
+            {
+                std::scoped_lock lock(browse_mutex_);
+                browse_end_.id = id;
+                if (unreached) {
+                    browse_end_.unreached = *unreached;
+                    browse_end_.listing = listing;
+                }
+            }
             v.set("elapsedMs", num(static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                            std::chrono::steady_clock::now() - t0)
                                                            .count())));
@@ -2347,6 +2413,12 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
                 v.set("listRefused", str(s.refused));
             }
             post(v);
+            // After the folder, over the connection it was listed on: not a login more at the same time.
+            if (list_after && unreached == false) {
+                host_.defer([this, of = std::string(remote)] {
+                    if (!closed_) start_refresh(of);
+                });
+            }
         };
         // A typed path or a pin that fails leaves the window where it was, and so does a list
         // refresh after it; any other failure is shown as the folder's. `failure`: "notFound" or
@@ -2367,7 +2439,7 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
                     last_browse_.id = id;
                 }
             }
-            send();
+            send(asked ? std::nullopt : std::optional(failure.empty()));
         };
         auto ctx = engine::load_context(config_path_, remote);
         if (!ctx) return fail(ctx.error());
@@ -2597,7 +2669,7 @@ void App::run_browse(int id, const std::string& remote, const std::string& path,
         Value list = Value::make_array();
         for (const auto& it : items) list.push(item_value(it));
         v.set("items", std::move(list));
-        send();
+        send(unreached);
     });
 }
 
@@ -3189,16 +3261,48 @@ void App::save_server(const Value& msg) {
         // unreadable store aside, so that doesn't stop its fetch.
         auto reach = server_ops::reach_for_save(*env, WithProxyPassword(p.server, p.proxy_secret.value()).get());
         if (!reach) return settings_error(reach.error());
-        auto keys = server_ops::scan_host_keys(s.host, s.port, stop, *reach);
+        auto keys = server_ops::scan_host_keys(s.host, s.port, watch_reach(stop, s.host, s.port, *reach), *reach);
         SecureZeroMemory(reach->proxy.password.data(), reach->proxy.password.size());
-        if (stop.stop_requested()) return;
+        if (stop.stop_requested()) return post_cancelled();
         if (!keys) return settings_error(keys.error());
         p.keys = std::move(*keys);
         p.note = server_ops::fetch_note(env->known_hosts, s.host, s.port, p.keys, *reach);
-        post_host_keys(p);
-        std::lock_guard lock(settings_mutex_);
-        pending_ = std::move(p);
+        ask_trust(std::move(p), stop);
     });
+}
+
+ssh::Watch App::watch_reach(std::stop_token stop, const std::string& host, int port, const ssh::Reach& reach) const {
+    std::string through;
+    if (reach.jump) through = reach.jump->name;
+    else if (reach.proxy.kind != proxy::Kind::none) through = std::format("the {} proxy", proxy::kind_name(reach.proxy.kind));
+    // `address`: the one tried now, when the server's name has several.
+    auto reaching = [this, host = std::string(host), port, through = std::move(through)](const std::string& address) {
+        Value v = Value::make_object();
+        v.set("type", str("serverReaching"));
+        v.set("host", str(host));
+        v.set("port", num(port));
+        v.set("through", str(through));
+        v.set("address", str(address));
+        post(v);
+    };
+    reaching("");
+    return ssh::Watch{.stop = std::move(stop), .trying = std::move(reaching)};
+}
+
+void App::post_cancelled(bool test) const {
+    Value v = Value::make_object();
+    v.set("type", str("serverCancelled"));
+    v.set("test", Value::make_bool(test));
+    post(v);
+}
+
+void App::ask_trust(Pending pending, const std::stop_token& stop) {
+    // Under the lock cancel_pending takes after its stop: either it is seen here, or that one drops
+    // what is kept here (the page then answers no to the keys it was sent).
+    std::scoped_lock lock(settings_mutex_);
+    if (stop.stop_requested()) return post_cancelled();
+    post_host_keys(pending);
+    pending_ = std::move(pending);
 }
 
 void App::apply_pending(Pending p, std::stop_token stop) {
@@ -3267,19 +3371,26 @@ void App::apply_pending(Pending p, std::stop_token stop) {
     v.set("name", str(p.server.name));
     post(v);
     servers_changed();
-    test_server(p.server.name, stop);
+    // An Edit may have put right what Browse shows, also where its Test then failed or was stopped.
+    if (!test_server(p.server.name, stop) && p.kind == Pending::Kind::edit) browse_again(p.server.name, false);
 }
 
-void App::test_server(const std::string& name, std::stop_token stop) {
+bool App::test_server(const std::string& name, std::stop_token stop) {
     auto env = load_env();
-    if (!env) return settings_error(env.error());
+    if (!env) {
+        settings_error(env.error());
+        return false;
+    }
     Value v = Value::make_object();
     v.set("type", str("serverTested"));
     v.set("name", str(name));
     // On a seat of the server's own connections, its login left there for Browse or the account
     // check (LIMITS.md decision 4).
     auto result = server_ops::test_connection(*env, name, stop, test_seat(name));
-    if (stop.stop_requested()) return;
+    if (stop.stop_requested()) {
+        post_cancelled(true);
+        return false;
+    }
     // The test asked the find check again and saved its answer: the window's searches go by that
     // one now, not the one their pool kept. A login that works now also ends a failed login the
     // pool's hash check kept (a host key trusted since, an agent started since).
@@ -3320,10 +3431,13 @@ void App::test_server(const std::string& name, std::stop_token stop) {
         }
     }
     post(v);
+    const bool worked = result && result->ok();
+    if (worked) browse_again(name, true);
+    return worked;
 }
 
 void App::cancel_pending() {
-    if (settings_busy_) settings_thread_.request_stop(); // e.g. a host key scan
+    if (settings_busy_) settings_thread_.request_stop(); // a host key scan, a Test: they end at once
     std::lock_guard lock(settings_mutex_);
     pending_.reset(); // wipes its secret
 }

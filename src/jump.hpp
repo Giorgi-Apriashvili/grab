@@ -24,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -170,9 +171,12 @@ inline constexpr std::string_view open_not_answered = "Channel open not answered
 // (a fatal one kept until forget_failure: every request, for any server behind it, gets it without
 // a new login; an untrusted host key named for `jump.server`), the channel refused, not answered in
 // time, the login lost (a request on a login that was up before it is tried once more on a new
-// one), closing_error once the program is closing. An address with a zone is refused.
+// one), closing_error once the program is closing, cancelled_error at once on `stop`: what was opened for
+// it is closed, and a jump host's login nobody else waits for is given up within a quarter of a second
+// while that host is still being reached, else goes on for the next request. An address with a zone is
+// refused.
 [[nodiscard]] std::uintptr_t tunnel(const ssh::Jump& jump, std::string_view host, int port,
-                                    std::chrono::milliseconds connect_timeout);
+                                    std::chrono::milliseconds connect_timeout, const std::stop_token& stop = {});
 
 // Why the tunnel whose conn_end is `conn_end` ended: open (not yet, or not a tunnel), closed (its
 // channel closed: the server, the jump host or the Connection ended it), lost (the jump host's
@@ -193,8 +197,9 @@ void forget_failures();
 [[nodiscard]] std::optional<ssh::Error> kept_failure(const ssh::Target& jump);
 
 // Stops every jump-host login now and joins its thread: tunnels end, nothing lingers (a command's
-// end never waits for the linger). One that doesn't end within 3 s (a login stuck in a blocking
-// handshake) is cut with close_all_connections. Called explicitly where the program ends.
+// end never waits for the linger), a login still reaching the jump host given up. One that doesn't end
+// within 3 s (its login's answer awaited) is cut with close_all_connections. Called explicitly where the
+// program ends.
 void stop_all();
 
 // ---- for tests -----------------------------------------------------------------------------------
@@ -223,6 +228,8 @@ void set_options(Options options);
 [[nodiscard]] int logins();
 // Jump-host logins tried since the program started (each try, refused ones too).
 [[nodiscard]] int logins_tried();
+// Requests that wait for another server's first login of the same jump host (for tests).
+[[nodiscard]] int onlookers();
 // Cuts every jump-host login's link now (its socket shut down), as a network that drops it would
 // (the live checks' "login cut mid-transfer").
 void cut_logins();

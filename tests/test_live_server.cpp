@@ -600,7 +600,7 @@ TEST_CASE("live server: what it answers grab's own client, printed only (GRAB_TE
     // The host keys, scanned and compared with the pins; nothing is written.
     if (!util::getenv_utf8("GRAB_TEST_NO_SCAN")) {
         auto started = Clock::now();
-        auto keys = ssh::scan_host_keys(t.host, t.port, std::chrono::seconds(10));
+        auto keys = ssh::scan_host_keys(t.host, t.port);
         if (!keys) {
             say(std::format("host-key scan failed in {:.2f} s: {}", seconds(Clock::now() - started), keys.error().what));
         } else {

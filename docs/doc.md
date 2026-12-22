@@ -3447,7 +3447,7 @@ anything: `[Main] io_timeout: not a time grab can read (such as 30s or 1m30s; 1s
 `io_timeout` has no `off`: a read that waits for ever couldn't be cancelled.
 
 The keys reach every connection to the server: grab's own client, and the host key fetch of
-Trust, Add and Edit (which keeps its own 10 s limit for the handshake).
+Trust, Add and Edit, which waits as long as a login does.
 
 **Tries and waits** (`retries`, Settings → Connection's "Tries again before failing"): a download
 or upload whose connection fails (it breaks, goes silent for `io_timeout`, or can't be made) tries

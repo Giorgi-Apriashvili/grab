@@ -34,6 +34,7 @@
 
 #ifdef _WIN32
 #include "fake_proxy.hpp"
+#include "one_shot_server.hpp"
 
 #include <windows.h> // IWYU pragma: keep (LockFileEx, SetFileAttributesW)
 #endif
@@ -2093,6 +2094,92 @@ TEST_CASE("proxies: an Edit offers the proxy a save keeps: the line, a kept one 
     const auto blind = server_ops::edit_proxy(env, "px", unread);
     CHECK(blind.proxy == socks(9050, "alice"));
     CHECK_FALSE(blind.password_saved);
+}
+
+TEST_CASE("a host-key fetch waits as the login after it does: the form's times, the server's, [grab]'s, else grab's own (ADD-SERVER.md 5.3)") {
+    Scratch s;
+    const std::string servers = "\n[Plain]\nhost = plain.example\nuser = u\nauth = agent\n"
+                                "\n[Own]\nhost = own.example\nuser = u\nauth = agent\nconnect_timeout = 5s\nio_timeout = 9s\n"
+                                "\n[Px]\nhost = px.example\nuser = u\nauth = agent\nproxy = socks5://127.0.0.1:9050\n"
+                                "\n[Main]\nhost = main.example\nuser = u\nauth = agent\n"
+                                "\n[Behind]\nhost = behind.example\nuser = u\nauth = agent\njump = Main\n";
+    std::string pins;
+    for (const std::string host : {"plain", "own", "px", "main", "behind"}) {
+        pins += host + ".example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n";
+    }
+    Scratch::pins(pins);
+    using std::chrono::milliseconds;
+    using Times = std::pair<milliseconds, milliseconds>;
+    // As ssh::scan_host_keys takes a Reach: where it says none, a Target's own.
+    const auto fetch_times = [](const ssh::Reach& r) {
+        return Times{r.connect_timeout.value_or(ssh::Target{}.connect_timeout), r.io_timeout.value_or(ssh::Target{}.timeout)};
+    };
+    for (const std::string grab : {"", "connect_timeout = 45s\nio_timeout = 7s\n"}) {
+        CAPTURE(grab);
+        s.write("grab.conf", "[grab]\n" + grab + servers);
+        const auto env = s.env();
+        for (const std::string name : {"Plain", "Own", "Px", "Main", "Behind"}) {
+            CAPTURE(name);
+            const auto ctx = engine::load_context(s.conf, name, false);
+            REQUIRE_MESSAGE(ctx.has_value(), ctx.error_or(""));
+            const auto target = engine::ssh_target(*ctx);
+            REQUIRE_MESSAGE(target.has_value(), target.error_or(""));
+            const Times login{target->connect_timeout, target->timeout};
+            for (const auto purpose : {server_ops::Purpose::trust, server_ops::Purpose::edit}) {
+                const auto reach = server_ops::reach_for(env, name, purpose);
+                REQUIRE_MESSAGE(reach.has_value(), reach.error_or(""));
+                CHECK(fetch_times(*reach) == login);
+            }
+        }
+        // A new server's: [grab]'s times, else grab's own; the form's own win. Directly, through a proxy
+        // (2 min to connect at least, unless the form says) and through a jump host.
+        for (const bool typed : {false, true}) {
+            for (const std::string route : {"directly", "proxy", "jump"}) {
+                CAPTURE(route);
+                auto add = server(Auth::agent, "New");
+                add.proxy = route == "proxy" ? socks(9050) : proxy::Proxy{};
+                add.jump = route == "jump" ? "Main" : "";
+                add.connect = servers::NewServer::ConnectKeys{};
+                if (typed) {
+                    add.connect->connect_timeout = milliseconds(3'000);
+                    add.connect->io_timeout = milliseconds(4'000);
+                }
+                const auto reach = server_ops::reach_for_save(env, add);
+                REQUIRE_MESSAGE(reach.has_value(), reach.error_or(""));
+                const milliseconds connect = route == "proxy" ? engine::proxy_connect_timeout : grab.empty() ? milliseconds(30'000) : milliseconds(45'000);
+                CHECK(fetch_times(*reach) == (typed ? Times{milliseconds(3'000), milliseconds(4'000)} : Times{connect, grab.empty() ? milliseconds(30'000) : milliseconds(7'000)}));
+            }
+        }
+    }
+}
+
+TEST_CASE("a Test that is cancelled while its server says nothing ends then, not after the server's time (ADD-SERVER.md 5.3)") {
+    test::OneShotServer silent("", test::Shot::silent);
+    Scratch s;
+    struct Off {
+        log::Settings before = log::settings();
+        ~Off() { log::configure(before, {}); }
+    } const off;
+    log::configure({.on = true, .file = s.dir / "grab.log", .keep = 1}, s.conf);
+    s.write("grab.conf", std::format("[Box]\nhost = 127.0.0.1\nport = {}\nuser = me\n{}connect_timeout = 60s\nio_timeout = 60s\n",
+                                     silent.port, s.key_login()));
+    Scratch::pins(std::format("[127.0.0.1]:{} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n",
+                              silent.port));
+    const auto env = s.env();
+    std::stop_source stop;
+    std::jthread cancel([&] {
+        for (int i = 0; i < 20'000 && !silent.accepted(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        stop.request_stop();
+    });
+    const auto began = std::chrono::steady_clock::now();
+    const auto tested = server_ops::test_connection(env, "Box", stop.get_token());
+    CHECK(silent.accepted());
+    CHECK(tested.error_or("") == "cancelled");
+    CHECK(std::chrono::steady_clock::now() - began < std::chrono::seconds(60));
+    // grab.log has the login given up as that, no failure.
+    const std::string text = s.read("grab.log");
+    CHECK_MESSAGE(text.contains(std::format("\tlogin\tBox\tme@127.0.0.1:{}\tdirectly\tcancelled\n", silent.port)), text);
+    CHECK_FALSE(text.contains("failed"));
 }
 
 TEST_CASE("proxies: the host-key fetch of grab server add and edit goes through the proxy given, its password as the save keeps it") {

@@ -208,6 +208,17 @@ struct Problem {
 // connection. Never a failure on this PC, nor a host key not trusted yet, which never connects.
 [[nodiscard]] bool held(const Problem& problem);
 
+// Whoever waits for a connection (ADD-SERVER.md 5.3): how it gives up, and what it is told meanwhile.
+struct Watch {
+    // Cancel: once requested, the wait under way ends within a quarter of a second (the name's lookup, the
+    // connect, a proxy's handshake, a jump host's tunnel, the SSH handshake) with cancelled_error(). The
+    // thread that made a socket closes it, never the one that asks. The login itself, once begun, goes on to
+    // its end: what the server answers to it counts there, and is remembered here.
+    std::stop_token stop;
+    // Told on the connecting thread which address, as numbers, is tried now, when the name has several.
+    std::function<void(const std::string& address)> trying;
+};
+
 // How the login sends a password (5.9: once): by "password" when the server lists it, else by
 // keyboard-interactive when it lists that, else not at all. `methods`: the server's list, comma-separated.
 enum class PasswordWay { none, password, keyboard_interactive };
@@ -272,6 +283,8 @@ struct Error : std::runtime_error {
     // Thrown by a pool from its memory (Pool::Remembered), or by a jump host's kept refusal
     // (jump::tunnel): no login was made for it.
     bool remembered = false;
+    // Nobody waits for it any more (Watch::stop): nothing failed, so nothing is learned from it.
+    bool cancelled = false;
     // When the login was refused, on a failure that is remembered (held): the login's own error and
     // each one thrown from memory say the same time, which tells one refusal from the next.
     std::optional<std::chrono::system_clock::time_point> refused_at;
@@ -347,8 +360,8 @@ class Connection {
 public:
     // Connects, checks the host key, logs in. Throws Error. `server`: the saved server's name, for the
     // words of a server that can't be reached ("Box (u123@box.example:23) didn't answer within 30 s");
-    // empty: its host alone.
-    explicit Connection(const Target& target, std::string_view server = {});
+    // empty: its host alone. `watch`: whoever waits for it.
+    explicit Connection(const Target& target, std::string_view server = {}, const Watch& watch = {});
     ~Connection();
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
@@ -416,13 +429,14 @@ public:
         // A read before the hello waits until then at most (the session's time from the handshake on;
         // max: no limit).
         std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max();
+        std::stop_token stop; // Watch's: such a read gives up then too
         HeadRead* first = nullptr; // Windows: the first read, posted before grab's hello went out
         // The socket call that just failed: -EAGAIN when it only has to wait, else the link is lost.
         long long failed();
     };
 
 private:
-    void open(const Target& target, std::string_view server);
+    void open(const Target& target, std::string_view server, const Watch& watch);
     void close();
     // Throws failure(kind, what).
     [[noreturn]] void fail(budget::Failure kind, std::string_view what) const;
@@ -534,6 +548,19 @@ enum class KnownHost {
 [[nodiscard]] KnownHost check_known_host(std::string_view known_hosts_text, std::string_view host, int port,
                                          std::string_view blob);
 
+// Pauses before each new try of a login the server turned away, for a caller a person waits on (Browse,
+// a search, a list, a Test: Pool::acquire's `retry_refused`), and of a host-key scan's handshakes: a busy
+// server, such as a full Storage Box, doesn't fail it at once.
+inline constexpr std::array<std::chrono::milliseconds, 4> interactive_retry{
+    std::chrono::milliseconds{500}, std::chrono::milliseconds{1000}, std::chrono::milliseconds{2000},
+    std::chrono::milliseconds{4000}};
+
+// Of a name with several addresses, each but the last is waited for this long at most (less when
+// connect_timeout is shorter), the last one all of connect_timeout: a dead first address, such as an IPv6
+// one with no route, doesn't take it all. One that took a connection of the same scan has all of it
+// too, wherever it comes. Through a proxy connect_timeout covers them all.
+inline constexpr std::chrono::seconds address_wait{10};
+
 // The host key algorithms a scan asks for, best first: one handshake gets the first of them the
 // server has, the next one the first of those left, and so on.
 inline constexpr std::array<std::string_view, 6> scan_algorithms{
@@ -543,22 +570,27 @@ inline constexpr std::array<std::string_view, 6> scan_algorithms{
 // One scanning handshake's outcome: the blob of the host key the server showed for `offer`, else
 // why not; `no_match` when libssh2 says it ended for want of an algorithm both sides know, which it
 // also says of a link that went meanwhile (`lost`). `problem`: its words where grab has them
-// (ssh_words.hpp), else (Kind::other, no detail) libssh2's in `what`.
+// (ssh_words.hpp), else (Kind::other, no detail) libssh2's in `what`. `turned_away`: the server took the
+// connection and closed it, which may pass. Never for the way to it: a jump host that turns grab away has
+// been tried again by itself, and a proxy's refusal is its answer (as a pool takes them).
 struct ShakeError {
     bool no_match = false;
     bool lost = false;
     Problem problem;
+    bool turned_away = false;
 };
 using Shake = std::function<std::expected<std::string, ShakeError>(std::string_view offer)>;
 
 // How a scan reaches the server: from the server's `bind` address (empty: any; `bind_from` names
-// the setting in messages) within its connect_timeout (nullopt: the scan's own time), through its
-// proxy or its jump host (none: directly), as its connections do. Through a jump host each
+// the setting in messages) within its connect_timeout, then each wait within its io_timeout (nullopt:
+// a Target's own times, as a login's), through its proxy or its jump host (none: directly), as its
+// connections do. Through a jump host each
 // handshake is a channel of the one jump-host login (JUMPHOSTS.md 3.4).
 struct Reach {
     std::string bind;
     std::string bind_from = "--bind";
     std::optional<std::chrono::milliseconds> connect_timeout;
+    std::optional<std::chrono::milliseconds> io_timeout{};
     proxy::Proxy proxy;
     JumpRef jump;
     // The saved server the keys are read for and its login, for messages, as Connection says them
@@ -570,24 +602,30 @@ struct Reach {
 // Every host key `host`:`port` has of the types grab checks (scan_algorithms), read without a
 // login and without looking at any known_hosts: handshakes one after another, each offering the
 // algorithms whose key wasn't found yet (an RSA key covers both rsa-sha2 ones); the first one the
-// server can't agree on ends the scan (Main: 2 handshakes, a Storage Box 4, at most 6). Each
-// handshake has `timeout` (and so has its connection, unless `reach` sets one); `stop` is looked
-// at between them ("cancelled"). Nothing is written. An error when no key could be read (the
+// server can't agree on ends the scan (Main: 2 handshakes, a Storage Box 4, at most 6). Each waits as
+// a login does (`reach`'s times); an address of the server's that took one is tried first by the next.
+// One that is turned away (closed before the server showed a key, with its words or without) is tried
+// again after `pauses`, all of them for the whole scan, not for each handshake. `watch`: its stop ends
+// the scan ("cancelled") in every wait. Nothing is written. An error when no key could be read (the
 // server has only key types or key exchanges grab doesn't support: SHA-1 ssh-rsa, DSA, old
 // Diffie-Hellman) or a handshake fails for another reason: a server that can't be reached, or that
 // isn't an SSH server, in a connection's own words (its Problem); anything else after "can't read the
 // host keys of ...". `what` is never empty.
 [[nodiscard]] std::expected<std::vector<HostKey>, Problem> scan_host_keys(const std::string& host, int port,
-                                                                         std::chrono::milliseconds timeout,
-                                                                         std::stop_token stop = {},
-                                                                         const Reach& reach = {});
-// The same over any handshake (exposed for tests); `where` ("host:port") is for messages.
-[[nodiscard]] std::expected<std::vector<HostKey>, Problem> scan_host_keys(const Shake& shake, std::string_view where,
-                                                                         const std::stop_token& stop = {});
+                                                                         const Watch& watch = {},
+                                                                         const Reach& reach = {},
+                                                                         std::span<const std::chrono::milliseconds> pauses =
+                                                                             interactive_retry);
+// The same over any handshake (exposed for tests); `where` ("host:port") is for messages, and nothing is
+// tried again without `pauses`.
+[[nodiscard]] std::expected<std::vector<HostKey>, Problem>
+scan_host_keys(const Shake& shake, std::string_view where, const std::stop_token& stop = {},
+               std::span<const std::chrono::milliseconds> pauses = {});
 
 // How the connections find and reach a server, for the tests, which never depend on this PC's own
 // network (set_network): what a name's lookup and the connect to one of its addresses end with.
-// nullopt, or a function that isn't set: as the system does it.
+// nullopt, or a function that isn't set: as the system does it. Lookups are asked on a thread of their
+// own, which goes on by itself when whoever waits for it gives up.
 struct Network {
     struct Looked {
         int error = 0;                      // getaddrinfo's code; 0: `addresses`
@@ -625,5 +663,10 @@ void close_tracked_socket(std::uintptr_t s);
 [[nodiscard]] bool connections_closing();
 // Error(fatal, closing_text): what a connection cut by close_all_connections ends with.
 [[nodiscard]] Error closing_error();
+// Error(fatal, "cancelled") with Error::cancelled: what a connection nobody waits for any more ends with
+// (Watch::stop).
+[[nodiscard]] Error cancelled_error();
+// The connections' sockets open now, a jump host's pairs too (for tests: one given up leaves none).
+[[nodiscard]] std::size_t open_sockets();
 
 } // namespace grab::ssh

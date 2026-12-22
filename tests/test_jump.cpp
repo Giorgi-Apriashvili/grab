@@ -737,6 +737,256 @@ TEST_CASE("jump: an open whose requester gave up is driven to its end and its ch
     host->with([](test::FakeJumpHost& h) { CHECK(h.logins == 1); });
 }
 
+TEST_CASE("jump: Cancel ends a request's wait for the login, for another server's first login and for its channel; the login goes on for the next (ADD-SERVER.md 5.3)") {
+    auto host = std::make_shared<test::FakeJumpHost>();
+    // The jump host's login takes until it is let go.
+    std::atomic<bool> let_go{false};
+    auto options = fake_options(host);
+    options.log_in = [&let_go, inner = host->log_in()](const ssh::Jump& jump) {
+        while (!let_go && !ssh::connections_closing()) std::this_thread::sleep_for(1ms);
+        return inner(jump);
+    };
+    JumpOptions o(options);
+    struct LetGo { // a check that fails leaves no login held
+        std::atomic<bool>& flag;
+        ~LetGo() { flag = true; }
+    } const at_end{let_go};
+    const auto j = fake_jump();
+    jump::forget_failures(); // what earlier cases' logins left is reaped
+    const auto open = ssh::open_sockets();
+    // Asks for a tunnel and gives up once `when` holds: what it ended with.
+    const auto given_up = [&](const std::string& server, const std::function<bool()>& when) {
+        std::stop_source stop;
+        std::optional<ssh::Error> ended;
+        std::atomic<bool> over{false};
+        std::jthread requester([&] {
+            try {
+                close_end(jump::tunnel(j, server, 22, 0ms, stop.get_token()));
+            } catch (const ssh::Error& e) {
+                ended = e;
+            }
+            over = true;
+        });
+        CHECK(eventually(when, 10s));
+        stop.request_stop();
+        const bool stopped = eventually([&] { return over.load(); }, 10s);
+        CHECK(stopped);
+        if (!stopped) { // it waits on: let it end some other way
+            let_go = true;
+            host->with([](test::FakeJumpHost& h) { h.open_after = {}; });
+        }
+        requester.join();
+        return ended.value_or(ssh::Error(budget::Failure::other, "opened"));
+    };
+    CHECK(given_up("10.0.0.5", [] { return jump::logins() == 1; }).cancelled); // its own login under way
+    CHECK(jump::logins() == 1); // which goes on
+    // Another server's request waits for that first login's outcome.
+    CHECK(given_up("10.0.0.6", [] { return true; }).cancelled);
+    CHECK(jump::logins() == 1);
+    // Up now, it carries the next request, and closes what the one given up had asked for.
+    let_go = true;
+    close_end(jump::tunnel(j, "10.0.0.5", 22, 10s));
+    host->with([](test::FakeJumpHost& h) {
+        CHECK(h.logins == 1);
+        CHECK(h.opens_done == 1); // the request given up opened nothing
+        h.open_after = Clock::now() + 1h;
+    });
+    // The channel's open, which the jump host doesn't answer.
+    CHECK(given_up("10.0.0.5", [&] { return jump::logins() == 1; }).cancelled);
+    host->with([](test::FakeJumpHost& h) { h.open_after = {}; });
+    close_end(jump::tunnel(j, "10.0.0.5", 22, 10s));
+    host->with([](test::FakeJumpHost& h) { CHECK(h.logins == 1); });
+    // No end of a pair is left, once the login has ended and its thread is reaped (forget_failures).
+    jump::stop_all();
+    jump::forget_failures();
+    CHECK(ssh::open_sockets() == open);
+}
+
+TEST_CASE("jump: a login still reaching the jump host is given up once nobody waits for it, and logs in after all for who came since") {
+    auto host = std::make_shared<test::FakeJumpHost>();
+    auto options = fake_options(host);
+    // The first try is held until it is let go, then ends as one that was cut; the next ones log in.
+    std::atomic<int> tries{0};
+    std::atomic<bool> let_go{false};
+    options.log_in = [&tries, &let_go, inner = host->log_in()](const ssh::Jump& jump) {
+        if (++tries > 1) return inner(jump);
+        while (!let_go && !ssh::connections_closing()) std::this_thread::sleep_for(1ms);
+        throw ssh::cancelled_error();
+    };
+    JumpOptions o(options);
+    struct LetGo {
+        std::atomic<bool>& flag;
+        ~LetGo() { flag = true; }
+    } const at_end{let_go};
+    const auto j = fake_jump();
+    std::stop_source stop;
+    bool cancelled = false;
+    std::jthread first([&] {
+        try {
+            close_end(jump::tunnel(j, "10.0.0.5", 22, 0ms, stop.get_token()));
+        } catch (const ssh::Error& e) {
+            cancelled = e.cancelled;
+        }
+    });
+    CHECK(eventually([&] { return tries == 1; }, 10s));
+    stop.request_stop();
+    first.join();
+    CHECK(cancelled);
+    SUBCASE("nobody: no login is left, none is tried again, and the next request makes its own") {
+        let_go = true;
+        CHECK(eventually([] { return jump::logins() == 0; }, 10s));
+        CHECK(tries == 1);
+        close_end(jump::tunnel(j, "10.0.0.5", 22, 10s));
+        CHECK(tries == 2);
+    }
+    SUBCASE("a request that came while it was ending gets its tunnel, not the first one's Cancel") {
+        std::string said = "opened";
+        std::atomic<bool> asking{false};
+        std::jthread next([&] {
+            asking = true;
+            try {
+                close_end(jump::tunnel(j, "10.0.0.5", 22, 10s));
+            } catch (const ssh::Error& e) {
+                said = e.what();
+            }
+        });
+        CHECK(eventually([&] { return asking.load(); }, 10s));
+        let_go = true;
+        next.join();
+        CHECK(said == "opened");
+        CHECK(tries == 2);
+    }
+}
+
+namespace {
+
+// known_hosts pinning some key for 127.0.0.1:port, and the jump host "Main" there: a login way that can
+// work here, with waits far longer than a case may take.
+struct SilentJump {
+    std::filesystem::path known_hosts = std::filesystem::temp_directory_path() / "grab-test-jump-given-up-known_hosts";
+    ssh::Jump jump{.name = "Main", .target = {}, .server = "Box"};
+    explicit SilentJump(int port) {
+        REQUIRE(util::write_file_atomic(known_hosts, std::format("[127.0.0.1]:{} ssh-ed25519 "
+                                                                 "AAAAC3NzaC1lZDI1NTE5AAAAIB6Bsa4oXG6xHsftTM6N3ppyaddx/DT22OmQ7A6jE8Tq\n",
+                                                                 port)));
+        jump.target.host = "127.0.0.1";
+        jump.target.port = port;
+        jump.target.user = "u";
+        jump.target.password = "fake-pw";
+        jump.target.known_hosts = known_hosts;
+        jump.target.connect_timeout = 60s;
+        jump.target.timeout = 60s;
+    }
+    ~SilentJump() {
+        std::error_code ec;
+        std::filesystem::remove(known_hosts, ec);
+    }
+    SilentJump(const SilentJump&) = delete;
+    SilentJump& operator=(const SilentJump&) = delete;
+};
+
+} // namespace
+
+TEST_CASE("jump: Cancel leaves no connection to a jump host that says nothing") {
+    test::OneShotServer silent("", test::Shot::silent);
+    const SilentJump s(silent.port);
+    Allow allow;
+    jump::forget_failures(); // what earlier cases' logins left is reaped
+    const auto open = ssh::open_sockets();
+    std::stop_source stop;
+    bool cancelled = false;
+    std::jthread requester([&] {
+        try {
+            close_end(jump::tunnel(s.jump, "10.0.0.5", 22, 0ms, stop.get_token()));
+        } catch (const ssh::Error& e) {
+            cancelled = e.cancelled;
+        }
+    });
+    CHECK(eventually([&] { return silent.accepted(); }, 20s));
+    CHECK(jump::logins() == 1);
+    stop.request_stop();
+    requester.join();
+    CHECK(cancelled);
+    CHECK(eventually([] { return jump::logins() == 0 && jump::running() == 0; }, 20s)); // the wait was for 60 s
+    jump::forget_failures();
+    CHECK(ssh::open_sockets() == open);
+}
+
+TEST_CASE("jump: a login another server's request waits for goes on when the one that began it is cancelled") {
+    auto host = std::make_shared<test::FakeJumpHost>();
+    auto options = fake_options(host);
+    std::atomic<int> tries{0};
+    std::atomic<bool> let_go{false};
+    options.log_in = [&tries, &let_go, inner = host->log_in()](const ssh::Jump& jump) {
+        if (++tries > 1) return inner(jump);
+        while (!let_go && !ssh::connections_closing()) std::this_thread::sleep_for(1ms);
+        throw ssh::cancelled_error(); // as one that was cut would end
+    };
+    JumpOptions o(options);
+    struct LetGo {
+        std::atomic<bool>& flag;
+        ~LetGo() { flag = true; }
+    } const at_end{let_go};
+    const auto j = fake_jump();
+    std::stop_source stop;
+    std::string box;
+    std::string other;
+    const auto ask = [&j](std::string& said, const char* server, std::stop_token cancel) {
+        return std::jthread([&j, &said, server, cancel = std::move(cancel)] {
+            try {
+                close_end(jump::tunnel(j, server, 22, 20s, cancel));
+                said = "opened";
+            } catch (const ssh::Error& e) {
+                said = e.what();
+            }
+        });
+    };
+    auto first = ask(box, "10.0.0.5", stop.get_token());
+    CHECK(eventually([&] { return tries == 1; }, 20s));
+    auto second = ask(other, "10.0.0.6", {});
+    CHECK(eventually([] { return jump::onlookers() == 1; }, 20s));
+    stop.request_stop();
+    first.join();
+    CHECK(box == "cancelled");
+    let_go = true;
+    second.join();
+    CHECK(other == "opened");
+    CHECK(jump::onlookers() == 0);
+    CHECK(tries == 3); // that login again, as it was waited for, and then the other server's own
+}
+
+TEST_CASE("jump: the program's end gives up a login still reaching a jump host that says nothing, without closing every connection") {
+    test::OneShotServer silent("", test::Shot::silent);
+    const auto known_hosts = std::filesystem::temp_directory_path() / "grab-test-jump-silent-known_hosts";
+    REQUIRE(util::write_file_atomic(known_hosts, std::format("[127.0.0.1]:{} ssh-ed25519 "
+                                                             "AAAAC3NzaC1lZDI1NTE5AAAAIB6Bsa4oXG6xHsftTM6N3ppyaddx/DT22OmQ7A6jE8Tq\n",
+                                                             silent.port)));
+    Allow allow;
+    ssh::Jump j{.name = "Main", .target = {}, .server = "Box"};
+    j.target.host = "127.0.0.1";
+    j.target.port = silent.port;
+    j.target.user = "u";
+    j.target.password = "fake-pw"; // a login way that can work here: else nothing is dialled at all
+    j.target.known_hosts = known_hosts;
+    j.target.connect_timeout = 60s;
+    j.target.timeout = 60s;
+    std::string said;
+    std::jthread requester([&] {
+        try {
+            close_end(jump::tunnel(j, "10.0.0.5", 22, 0ms));
+        } catch (const ssh::Error& e) {
+            said = e.what();
+        }
+    });
+    REQUIRE(eventually([&] { return silent.accepted(); }, 10s));
+    jump::stop_all(); // its login is in the handshake
+    requester.join();
+    CHECK(said == ssh::closing_text);
+    CHECK_FALSE(ssh::connections_closing()); // it didn't have to be cut with everything else
+    std::error_code ec;
+    std::filesystem::remove(known_hosts, ec);
+}
+
 TEST_CASE("jump: an address with a zone, a bad port or a control character is refused before anything is made") {
     auto host = std::make_shared<test::FakeJumpHost>();
     JumpOptions o(fake_options(host));
@@ -1296,7 +1546,7 @@ TEST_CASE("jump: Trust's scan, a key login, SFTP and a read through the pump, to
     t.jump = ssh::JumpRef(fake_jump());
     // Trust's scan: each handshake a channel of the one login.
     const ssh::Reach reach{.bind = "", .bind_from = "--bind", .connect_timeout = std::nullopt, .proxy = {}, .jump = t.jump};
-    const auto keys = ssh::scan_host_keys(t.host, t.port, 10s, {}, reach);
+    const auto keys = ssh::scan_host_keys(t.host, t.port, {}, reach);
     REQUIRE_MESSAGE(keys, keys.error_or(ssh::Problem{}).what);
     REQUIRE(keys->size() == 1);
     CHECK(keys->front().key == sftp_server.host_key);
@@ -1328,6 +1578,74 @@ TEST_CASE("jump: Trust's scan, a key login, SFTP and a read through the pump, to
         CHECK(h.opens_done == 3);
         CHECK(h.zero_writes == 0);
     });
+}
+
+TEST_CASE("jump: a jump host that turns grab away is tried again by its own login, never again by the scan through it (ADD-SERVER.md 5.3)") {
+    auto host = std::make_shared<test::FakeJumpHost>();
+    auto o = fake_options(host);
+    std::atomic<int> tries{0};
+    o.log_in = [&tries](const ssh::Jump&) -> std::unique_ptr<jump::Session> {
+        ++tries;
+        throw ssh::Error(budget::Failure::refused, {.stage = ssh::Stage::reach, .kind = ssh::Kind::closed_early,
+                                                    .what = "jump.invalid:22 closed the connection before saying anything"});
+    };
+    const auto once = static_cast<int>(o.retry_refused.size()) + 1;
+    JumpOptions with(o);
+    ssh::Reach reach;
+    reach.jump = ssh::JumpRef(fake_jump());
+    const auto keys = ssh::scan_host_keys("10.0.0.5", 22, {}, reach);
+    REQUIRE_FALSE(keys.has_value());
+    CHECK(keys.error().what == "the jump host Main: jump.invalid:22 closed the connection before saying anything");
+    CHECK(tries == once);
+}
+
+TEST_CASE("jump: Cancel reaches the jump host from a server's host-key scan and from its login (ADD-SERVER.md 5.3)") {
+    auto host = std::make_shared<test::FakeJumpHost>();
+    host->with([](test::FakeJumpHost& h) { h.open_after = Clock::now() + 1h; }); // logs in, never opens the channel
+    JumpOptions o(fake_options(host));
+    jump::forget_failures();
+    const auto open = ssh::open_sockets();
+    const ssh::JumpRef via(fake_jump());
+    // Stops once the jump host's login is there; a wait nothing stops would be let through after 20 s.
+    const auto stop_it = [&](std::stop_source& stop, std::atomic<bool>& over) {
+        return std::jthread([&stop, &over, host] {
+            (void)eventually([] { return jump::logins() == 1; }, 10s);
+            stop.request_stop();
+            if (!eventually([&] { return over.load(); }, 20s)) jump::stop_all();
+        });
+    };
+    {
+        std::stop_source stop;
+        std::atomic<bool> over{false};
+        const auto stopper = stop_it(stop, over);
+        ssh::Reach reach;
+        reach.jump = via;
+        reach.connect_timeout = 60s;
+        const auto keys = ssh::scan_host_keys("10.0.0.5", 22, {.stop = stop.get_token(), .trying = {}}, reach);
+        over = true;
+        REQUIRE_FALSE(keys.has_value());
+        CHECK(keys.error().what == "cancelled");
+        CHECK(jump::logins() == 1); // it was Cancel that ended it
+    }
+    {
+        const SilentJump pinned(2222); // a pin for the server, so its login gets as far as the network
+        ssh::Target t = pinned.jump.target;
+        t.jump = via;
+        std::stop_source stop;
+        std::atomic<bool> over{false};
+        const auto stopper = stop_it(stop, over);
+        bool cancelled = false;
+        try {
+            const ssh::Connection c(t, "Box", {.stop = stop.get_token(), .trying = {}});
+        } catch (const ssh::Error& e) {
+            cancelled = e.cancelled;
+        }
+        over = true;
+        CHECK(cancelled);
+    }
+    jump::stop_all();
+    jump::forget_failures();
+    CHECK(ssh::open_sockets() == open);
 }
 
 TEST_CASE("jump: a jump host lost during the server's own login, or under an SFTP request, is said as lost") {

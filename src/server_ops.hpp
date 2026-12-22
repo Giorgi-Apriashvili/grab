@@ -116,18 +116,19 @@ struct HostKeys {
 };
 
 // The server's host keys and their fingerprints, read by grab's own client (ssh::scan_host_keys:
-// handshakes with no login, nothing written): no ssh-keyscan, ssh.exe or ssh-keygen. 10 s for each
-// handshake; `reach`: the server's bind, connect_timeout and proxy (reach_for). Why not, in its words
+// handshakes with no login, nothing written): no ssh-keyscan, ssh.exe or ssh-keygen. `watch`: whoever
+// waits for it. `reach`: the server's bind, times and proxy (reach_for). Why not, in its words
 // (ssh::Problem: what happened, a hint, the library's own text), which also go to grab.log.
 [[nodiscard]] std::expected<HostKeys, ssh::Problem> scan_host_keys(const std::string& host, int port,
-                                                                   std::stop_token stop = {}, const ssh::Reach& reach = {});
-// How server `name`'s host-key fetch (Trust, Add, Edit) connects: its bind and connect_timeout as
-// every connection takes them (engine::connect_settings with [grab]'s defaults, which refuses a
-// bind left in an old key; engine::connect_time), and its proxy with the proxy's password
+                                                                   const ssh::Watch& watch = {},
+                                                                   const ssh::Reach& reach = {});
+// How server `name`'s host-key fetch (Trust, Add, Edit) connects: its bind, connect_timeout and
+// io_timeout as every connection takes them (engine::connect_settings with [grab]'s defaults, which
+// refuses a bind left in an old key; engine::connect_time), and its proxy with the proxy's password
 // (guard::route), or its jump host (its `jump` line: JUMPHOSTS.md 3.4), whose own Target as its
 // connections take it carries each handshake, once that jump host is one grab connects to and is
 // trusted ("[Box] goes through Main, whose host key isn't trusted yet: trust Main first ...");
-// [grab]'s connect time alone for a server grab.conf doesn't have yet (Add's form
+// [grab]'s times alone for a server grab.conf doesn't have yet (Add's form
 // gives its own). Refused, before anything connects, for a server the
 // guard keeps grab off (guard::text says why and how to clear it; phase 9 step 6): a key pinned
 // for a server grab won't use gains nothing, and the fetch would connect past its route; also
@@ -147,8 +148,8 @@ enum class Purpose { trust, edit };
 // given, else the section's `jump` line; never beside a proxy or a bind), else through that proxy
 // (none: directly), with its password as typed,
 // else, for a server grab.conf has, the one saved for that very proxy and user (update_server
-// keeps it), and the connect time as engine::connect_time gives it. The form's own connection keys
-// (`wanted.connect`) take the section's place for the bind and the time. The guard as
+// keeps it), and the times as a login's (engine::connect_time, io_timeout). The form's own connection
+// keys (`wanted.connect`) take the section's place for the bind and the times. The guard as
 // Purpose::edit has it, but neither the proxies grab's store keeps for the server nor a `proxy`
 // line grab can't read: the save replaces them with `wanted.proxy`. A new server has only the
 // environment's guard settings.
@@ -437,7 +438,8 @@ struct TestSeat {
 };
 using TestOn = std::function<std::expected<TestSeat, std::string>(const std::stop_token& stop)>;
 // `on`: the window's seat; empty: a pool of the test's own, one connection (`grab server test`,
-// add and edit: nothing else of that command is connected).
+// add and edit: nothing else of that command is connected). `stop`: Cancel, which ends the connection
+// being made too ("cancelled"); a login already begun is waited for, as what it comes to counts.
 [[nodiscard]] std::expected<TestResult, std::string> test_connection(const Env& env, std::string_view name,
                                                                      std::stop_token stop = {}, const TestOn& on = {});
 

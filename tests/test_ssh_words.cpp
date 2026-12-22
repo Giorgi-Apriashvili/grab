@@ -77,7 +77,10 @@ int unrefused(int port) {
 }
 
 ssh::Problem scanned(const std::string& host, int port, milliseconds timeout = 5s, const ssh::Reach& reach = {}) {
-    const auto keys = ssh::scan_host_keys(host, port, timeout, {}, reach);
+    ssh::Reach timed = reach;
+    timed.connect_timeout = timeout;
+    timed.io_timeout = timeout;
+    const auto keys = ssh::scan_host_keys(host, port, {}, timed, {}); // each of these servers takes one connection
     REQUIRE_FALSE(keys.has_value());
     return keys.error_or(ssh::Problem{});
 }
@@ -569,8 +572,16 @@ TEST_CASE("ssh reach: a port that isn't an SSH server's says so in a scan and in
     }
     SUBCASE("a hello, then a close: an SSH server all the same") {
         OneShotServer closing("", Shot::banner_then_close);
-        CHECK(refused_by("127.0.0.1", closing.port).what() == std::string("SSH handshake with 127.0.0.1 failed: "
-                                                                          "Unable to exchange encryption keys"));
+        const auto login = refused_by("127.0.0.1", closing.port, "Box");
+        CHECK(std::string(login.what()) == std::format("Box (u123@{}) closed the connection during the SSH handshake", at(closing)));
+        CHECK(login.problem.kind == Kind::closed_early);
+        CHECK(login.problem.hint.starts_with("Is this the SSH port?"));
+        CHECK(login.problem.detail.starts_with("libssh2 -"));
+        // What a pool makes of it is as it was: turned away, after the hello, with nothing said.
+        CHECK(login.kind == budget::Failure::refused);
+        CHECK_FALSE(login.before_hello);
+        CHECK(login.said.empty());
+        CHECK_FALSE(ssh::held(login.problem));
         // The scan's: closed, not a server with no key grab can check.
         OneShotServer again("", Shot::banner_then_close);
         const auto scan = scanned("127.0.0.1", again.port);

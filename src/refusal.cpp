@@ -65,6 +65,10 @@ std::string_view advice(budget::Failure kind, const ssh::Problem& problem, budge
     return {};
 }
 
+bool ask_again(const Shown& shown, std::string_view server, bool refused) {
+    return !refused && shown.server == server && shown.answered == shown.asked && shown.unreached;
+}
+
 Said::End Said::ended(const std::string& server, const ssh::Refused& r, bool moved) {
     if (said_.emplace(server, r.at).second) return End{.words = std::nullopt, .notify = true};
     if (moved) return End{.words = std::nullopt, .notify = false};

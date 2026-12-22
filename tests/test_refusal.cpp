@@ -55,6 +55,19 @@ ssh::Refused refused_password(std::chrono::system_clock::time_point at) {
 
 } // namespace
 
+TEST_CASE("refusal: Browse asks once more by itself only for the server on screen, its request over, when it was out of reach (ADD-SERVER.md 5.3)") {
+    const refusal::Shown shown{.server = "Box", .asked = 7, .answered = 7, .unreached = true};
+    CHECK(refusal::ask_again(shown, "Box", false));
+    CHECK_FALSE(refusal::ask_again(shown, "Box", true));   // its login is still refused
+    CHECK_FALSE(refusal::ask_again(shown, "Main", false)); // another server's folder is shown
+    auto other = shown;
+    other.answered = 6; // a request is under way
+    CHECK_FALSE(refusal::ask_again(other, "Box", false));
+    other = shown;
+    other.unreached = false; // it was listed, or it isn't there
+    CHECK_FALSE(refusal::ask_again(other, "Box", false));
+}
+
 TEST_CASE("refusal: a queue's other items say they weren't tried, when the login was refused and what to do") {
     const auto at = at_19_37();
     CHECK(refusal::clock_time(at) == "19:37");

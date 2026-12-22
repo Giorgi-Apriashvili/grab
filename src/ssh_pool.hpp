@@ -50,12 +50,8 @@ namespace grab::ssh {
 // Pauses before each new try of a login the server turned away (budget::Failure::refused), for
 // one call of Pool::acquire; nullopt: the pool's own (Options::retry_refused).
 using Retry = std::optional<std::span<const std::chrono::milliseconds>>;
-// Those of a caller a person waits on (Browse, a search, a list): a busy server, such as a full
-// Storage Box, doesn't fail it at once. Downloads take none: fetch backs off across all its
-// streams and learns the server's limit (conn_budget).
-inline constexpr std::array<std::chrono::milliseconds, 4> interactive_retry{
-    std::chrono::milliseconds{500}, std::chrono::milliseconds{1000}, std::chrono::milliseconds{2000},
-    std::chrono::milliseconds{4000}};
+// Those of a caller a person waits on are interactive_retry (ssh.hpp). Downloads take none: fetch backs
+// off across all its streams and learns the server's limit (conn_budget).
 
 // One pooled login and what borrowers use of it.
 class Session {
@@ -105,7 +101,9 @@ struct Report {
 // The same, with the login written to grab's log (log.hpp) as `server`'s: user@host:port, the
 // route (directly, or through which proxy: never its password), what it agreed to and its time,
 // or why it failed and the failure's kind. The pools of both programs log in through this one.
-[[nodiscard]] std::unique_ptr<Session> open_session(const Target& target, std::string_view server);
+// `watch`: whoever waits for it.
+[[nodiscard]] std::unique_ptr<Session> open_session(const Target& target, std::string_view server,
+                                                    const Watch& watch = {});
 
 // What a server answered grab's find check (ssh_find.hpp): whether its GNU find works as grab
 // needs it, and what it said, in a few words for -v and errors.
@@ -177,6 +175,9 @@ class Pool {
 public:
     using Clock = std::chrono::steady_clock;
     using Connect = std::function<std::unique_ptr<Session>()>; // throws Error
+    // The same, given the stop of the caller it logs in for when that one may cut it short (acquire_new's
+    // Test; else one that never stops): Watch::stop.
+    using StoppableConnect = std::function<std::unique_ptr<Session>(const std::stop_token& stop)>;
 
     struct Options {
         int limit = 4;
@@ -225,6 +226,7 @@ public:
     using Others = std::function<bool()>;
 
     Pool(Connect connect, Options options);
+    Pool(StoppableConnect connect, Options options);
     // Every Lease must be gone first.
     ~Pool();
     Pool(const Pool&) = delete;
@@ -307,7 +309,9 @@ public:
     // pool is full, its oldest idle connection is closed to make room (idle ones count toward the
     // limit); else as acquire. `past_refusal`: a Test the person asked for (5.9), which logs in past
     // a refusal the pool remembers (Remembered): one that works ends it, another refusal is kept
-    // with its new time.
+    // with its new time. Its `stop` also cuts the connection it is making (Watch::stop): nothing is
+    // learned or remembered of that one, and callers waiting behind it log in themselves. Any other
+    // caller's goes on, as the pool keeps it for the next.
     [[nodiscard]] std::optional<Lease> acquire_new(std::stop_token stop = {}, Retry retry_refused = std::nullopt,
                                                    bool past_refusal = false);
     // As acquire, for the window's previews and Play (ssh_read.hpp), which must not log in again
@@ -449,9 +453,11 @@ private:
     [[nodiscard]] Clock::duration holds(const HashCheck& check) const;
     // A new login under the lock, which it gives up while logging in. None made, with `over` set,
     // when the limit dropped below what is open while it waited its turn (one at a time, or between
-    // its tries): its caller looks again, for an idle connection or "not now".
+    // its tries): its caller looks again, for an idle connection or "not now". `cut`: `stop` ends the
+    // connection being made too, not only the waits around it.
     [[nodiscard]] std::optional<Lease> log_in(std::unique_lock<std::mutex>& lock, const std::stop_token& stop,
-                                              std::span<const std::chrono::milliseconds> pauses, bool& over);
+                                              std::span<const std::chrono::milliseconds> pauses, bool& over,
+                                              bool cut = false);
     void give_back(std::unique_ptr<Session> session, bool broken);
     // Tells on_busy's hook when the pool went from no connections to some, or back, since it last
     // did. Takes the lock; never called under it.
@@ -511,7 +517,7 @@ private:
     // others_connected's answer now (false without one). Takes the lock to copy it; asks outside it.
     [[nodiscard]] bool others_there();
 
-    Connect connect_;
+    StoppableConnect connect_;
     Options options_;
     mutable std::mutex mutex_;
     std::condition_variable_any changed_;

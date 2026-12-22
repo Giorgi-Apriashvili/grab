@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <stop_token>
@@ -79,6 +80,34 @@ private:
 #ifndef _WIN32
     std::jthread watcher_;
 #endif
+};
+
+// While it lives, says once that grab still waits for a server, after `after` (ADD-SERVER.md 5.3): calls
+// `say` from a thread of its own, never once it is being destroyed.
+class StillWaiting {
+public:
+    explicit StillWaiting(std::function<void()> say, std::chrono::milliseconds after = std::chrono::seconds(5));
+    StillWaiting(const StillWaiting&) = delete;
+    StillWaiting& operator=(const StillWaiting&) = delete;
+    ~StillWaiting() = default;
+
+private:
+    std::jthread thread_; // stops and joins
+};
+
+// While it lives, says once that grab is still ending, `after` its `stop` was requested: a login already
+// begun is waited for, and without a word Ctrl+C would look ignored.
+class StillStopping {
+public:
+    StillStopping(const std::stop_token& stop, std::function<void()> say,
+                  std::chrono::milliseconds after = std::chrono::seconds(1));
+    StillStopping(const StillStopping&) = delete;
+    StillStopping& operator=(const StillStopping&) = delete;
+    ~StillStopping() = default;
+
+private:
+    std::optional<StillWaiting> waiting_; // before asked_, whose end waits for a callback under way
+    std::stop_callback<std::function<void()>> asked_;
 };
 
 // Follows the speed schedule's limits for `dir` (downloads ↓, or uploads ↑) while they run: when

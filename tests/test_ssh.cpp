@@ -253,7 +253,7 @@ TEST_CASE("ssh: a scan offers the key types not found yet and ends at the first 
 
 TEST_CASE("ssh: a scan of a port nobody listens on fails without waiting for its time") {
     const auto started = std::chrono::steady_clock::now();
-    auto keys = ssh::scan_host_keys("127.0.0.1", 1, std::chrono::seconds(10));
+    auto keys = ssh::scan_host_keys("127.0.0.1", 1);
     REQUIRE_FALSE(keys);
     CHECK(keys.error().what == "127.0.0.1 refused the connection on port 1");
     CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(8));
@@ -459,7 +459,7 @@ TEST_CASE("ssh: a handshake the two sides can't agree on is fatal with its own t
     OneShotServer closing("", Shot::banner_then_close);
     const auto closed = failure(closing);
     CHECK(closed.first == budget::Failure::refused);
-    CHECK(closed.second.starts_with("SSH handshake with 127.0.0.1 failed"));
+    CHECK(closed.second == std::format("127.0.0.1:{} closed the connection during the SSH handshake", closing.port));
     CHECK(closed.second.find("engine = rclone") == std::string::npos);
     std::filesystem::remove(known_hosts);
 }
@@ -640,7 +640,7 @@ TEST_CASE("ssh: closing grab ends a login stuck in the handshake at once, and ev
     }
     CHECK(std::chrono::steady_clock::now() - again < std::chrono::milliseconds(500));
     // So does a host-key scan (Trust, Add).
-    const auto scanned = ssh::scan_host_keys("127.0.0.1", silent.port, std::chrono::seconds(60));
+    const auto scanned = ssh::scan_host_keys("127.0.0.1", silent.port);
     REQUIRE_FALSE(scanned.has_value());
     CHECK(scanned.error().what.find(ssh::closing_text) != std::string::npos);
 
@@ -1242,7 +1242,7 @@ TEST_CASE("ssh: live, a host-key scan finds the keys pinned for the server (GRAB
         return;
     }
     const auto started = std::chrono::steady_clock::now();
-    auto keys = ssh::scan_host_keys(t->host, t->port, std::chrono::seconds(10));
+    auto keys = ssh::scan_host_keys(t->host, t->port);
     REQUIRE_MESSAGE(keys, keys.error_or(ssh::Problem{}).what);
     MESSAGE("scan: " << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() << " s");
     const std::string pinned = util::read_file(t->known_hosts).value_or("");

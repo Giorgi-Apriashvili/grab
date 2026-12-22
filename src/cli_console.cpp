@@ -6,9 +6,13 @@
 #include "util.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <format>
+#include <functional>
+#include <mutex>
 #include <print>
+#include <stop_token>
 #include <utility>
 
 #ifdef _WIN32
@@ -163,6 +167,20 @@ StopOnCtrlC::~StopOnCtrlC() {
 #endif
     stopping = nullptr;
 }
+
+// ---- StillWaiting --------------------------------------------------------------------------------
+
+StillWaiting::StillWaiting(std::function<void()> say, std::chrono::milliseconds after)
+    : thread_([say = std::move(say), after](const std::stop_token& stop) {
+          std::mutex mutex;
+          std::condition_variable_any woken;
+          std::unique_lock lock(mutex);
+          woken.wait_for(lock, stop, after, [] { return false; });
+          if (!stop.stop_requested()) say();
+      }) {}
+
+StillStopping::StillStopping(const std::stop_token& stop, std::function<void()> say, std::chrono::milliseconds after)
+    : asked_(stop, [this, say = std::move(say), after] { waiting_.emplace(say, after); }) {}
 
 // ---- ScheduleFollower ----------------------------------------------------------------------------
 

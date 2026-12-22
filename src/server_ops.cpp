@@ -784,13 +784,13 @@ std::vector<ServerInfo> list_servers(const Env& env) {
 
 // ---- host keys -----------------------------------------------------------------------------
 
-std::expected<HostKeys, ssh::Problem> scan_host_keys(const std::string& host, int port, std::stop_token stop,
+std::expected<HostKeys, ssh::Problem> scan_host_keys(const std::string& host, int port, const ssh::Watch& watch,
                                                      const ssh::Reach& reach) {
     // A Trust or a save of a server through a jump host tries a refused login of it again (3.3).
     if (reach.jump) jump::forget_failure(reach.jump->target);
-    auto scanned = ssh::scan_host_keys(host, port, std::chrono::seconds(10), stop, reach);
+    auto scanned = ssh::scan_host_keys(host, port, watch, reach);
     if (!scanned) {
-        if (!stop.stop_requested()) {
+        if (!watch.stop.stop_requested()) {
             std::vector<std::string> line{"host key not read"};
             for (auto& field : ssh::log_fields("", scanned.error())) line.push_back(std::move(field));
             log::write("server", line);
@@ -868,6 +868,13 @@ std::vector<guard::Reason> guard_of(const Env& env, std::string_view name, Purpo
 
 namespace {
 
+// A host-key fetch waits as a login does (ADD-SERVER.md 5.3): engine::connect_time to connect, then the
+// io timeout for each answer.
+void set_times(ssh::Reach& out, const engine::ConnectSettings& reach, bool proxied) {
+    out.connect_timeout = engine::connect_time(reach, proxied);
+    out.io_timeout = reach.io_timeout;
+}
+
 // The settings a host-key fetch of server `name` connects with: its section's (none yet: blank),
 // with the form's own connection keys in their place when it gives them.
 RemoteSettings fetch_settings(const Env& env, std::string_view name, const servers::NewServer* wanted) {
@@ -933,7 +940,7 @@ std::expected<ssh::Reach, std::string> reach_of(const Env& env, std::string_view
             if (!via) return util::fail(via.error());
             out.jump = std::move(*via);
         }
-        out.connect_timeout = engine::connect_time(*reach, false);
+        set_times(out, *reach, false);
         return out;
     }
 
@@ -970,14 +977,14 @@ std::expected<ssh::Reach, std::string> reach_of(const Env& env, std::string_view
         auto via = fetch_jump(env, name, jump);
         if (!via) return util::fail(via.error());
         out.jump = std::move(*via);
-        out.connect_timeout = engine::connect_time(*reach, false);
+        set_times(out, *reach, false);
         return out;
     }
     if (reach->bind) {
         out.bind = *reach->bind;
         out.bind_from = reach->bind_from;
     }
-    out.connect_timeout = engine::connect_time(*reach, out.proxy.kind != proxy::Kind::none);
+    set_times(out, *reach, out.proxy.kind != proxy::Kind::none);
     return out;
 }
 
@@ -1021,7 +1028,7 @@ std::expected<ssh::Reach, std::string> reach_for_save(const Env& env, const serv
         if (!via) return util::fail(via.error());
         ssh::Reach out;
         out.jump = std::move(*via);
-        out.connect_timeout = engine::connect_time(*reach, false);
+        set_times(out, *reach, false);
         return out;
     }
     if (!wanted.proxy && !wanted.connect) return reach_of(env, wanted.name, Purpose::edit, jump);
@@ -1033,7 +1040,7 @@ std::expected<ssh::Reach, std::string> reach_for_save(const Env& env, const serv
         if (!reach) return util::fail(reach.error());
         out->bind = reach->bind.value_or("");
         out->bind_from = reach->bind ? reach->bind_from : std::string("--bind");
-        out->connect_timeout = engine::connect_time(*reach, out->proxy.kind != proxy::Kind::none);
+        set_times(*out, *reach, out->proxy.kind != proxy::Kind::none);
         return out;
     }
     if (const auto blocked = guard_of(env, wanted.name, Purpose::edit, true); !blocked.empty()) {
@@ -1056,7 +1063,7 @@ std::expected<ssh::Reach, std::string> reach_for_save(const Env& env, const serv
     }
     // A new server's name may still have what a removed one left in the store: Add never uses it.
     if (out.proxy.user.empty()) out.proxy.password.clear(); // sent only with a user
-    out.connect_timeout = engine::connect_time(*reach, out.proxy.kind != proxy::Kind::none);
+    set_times(out, *reach, out.proxy.kind != proxy::Kind::none);
     return out;
 }
 
@@ -2074,15 +2081,17 @@ void test_grab(const Env& env, engine::Context& ctx, const std::filesystem::path
         options.limit = 1;
         options.idle_timer = false;
         seated.pool = std::make_shared<ssh::Pool>(
-            [target = *target, name = ctx.settings.name] { return ssh::open_session(target, name); }, options);
+            [target = *target, name = ctx.settings.name](const std::stop_token& cancel) {
+                return ssh::open_session(target, name, ssh::Watch{.stop = cancel, .trying = {}});
+            },
+            options);
     }
     ssh::Pool& pool = *seated.pool;
     try {
         // A new login, never one the window's pool kept: the Test proves the login works now (at
         // the limit, the oldest idle connection is closed to make room), also past a refusal the
-        // pool remembers (ADD-SERVER.md 5.9), which ends once it works.
-        auto lease =
-            on ? pool.acquire_new(stop, ssh::interactive_retry, true) : pool.acquire(stop, ssh::interactive_retry);
+        // pool remembers (ADD-SERVER.md 5.9), which ends once it works. Cancel cuts it short (5.3).
+        auto lease = pool.acquire_new(stop, ssh::interactive_retry, true);
         if (!lease) return;
         // What it agreed to (decision 3), for the window's line.
         if (const auto* c = (*lease)->connection()) result.agreed = c->agreed();

@@ -24,8 +24,8 @@
 //                 filesAccount, filesDone, filesProgress, pins, saveTo,
 //                 Settings' answers to its changes: verify, updateCheck, parallel, schedule, setting (and theme, uploadExisting),
 //                 locale (Windows' date patterns again, after a change in Region settings),
-//                 settings: servers, settingsBusy, hostKeys, serverSaved, serverTested, limitForgotten,
-//                 serverError, filePicked, importBanner,
+//                 settings: servers, settingsBusy, serverReaching, serverCancelled, hostKeys, serverSaved,
+//                 serverTested, limitForgotten, serverError, filePicked, importBanner,
 //                 logging: fileSaved, logStatus, logsCleared,
 //                 updates' last check: updateStatus; about: licence, versionInfoCopied
 
@@ -10401,6 +10401,10 @@ const settings = {
   tests: {},      // server name -> serverTested message, or { pending: true }
   busy: false,
   status: '',
+  // The server whose host keys are being read (onServerReaching), or null; `cancelling`: Cancel was
+  // pressed, and what runs hasn't ended yet.
+  wait: null,
+  cancelling: false,
   // The backend's answers awaited for changes made here (their message types), and what the head
   // says of the last one for a moment: { ok, text } ("✓ Saved", "Not saved: why").
   asked: new Set(),
@@ -11215,17 +11219,76 @@ $('#settings-banner').addEventListener('click', (ev) => {
 });
 
 function setStatus(text) {
+  endWait();
   settings.status = text;
   renderStatus();
 }
 
-// The head's status: what runs (with a spinner while busy), else the last change's answer.
+const WAIT_COUNTS_S = 5; // a wait this long says how long it has been
+const CANCELLED_MS = 3000; // "Cancelled." in the head
+
+// A server's host keys are being read, for a Save or Trust… (ADD-SERVER.md 5.3): the head says so until
+// the answer. `through`: its route ("Main", "the SOCKS5 proxy"; '' directly); `address`: the one being
+// tried, when the server's name has several, which comes in further messages.
+function onServerReaching(msg) {
+  if (settings.cancelling) return;
+  if (!settings.wait) settings.wait = { from: performance.now(), timer: setInterval(renderStatus, 250) };
+  Object.assign(settings.wait, { at: hostPort(msg.host, msg.port), through: msg.through || '', address: msg.address || '' });
+  settings.status = '';
+  renderStatus();
+}
+
+function endWait() {
+  if (settings.wait) clearInterval(settings.wait.timer);
+  settings.wait = null;
+}
+
+// What the head says of a wait after `seconds` of it: its words, and the seconds once it counts them.
+function waitWords(w, seconds) {
+  const where = `${w.at}${w.address ? ` (${w.address})` : ''}${w.through ? ` through ${w.through}` : ''}…`;
+  return seconds < WAIT_COUNTS_S ? [`Connecting to ${where}`, ''] : [`Still waiting for ${where}`, ` ${seconds} s`];
+}
+
+// Cancel, the head's and an open form's: the backend stops waiting within a quarter of a second and
+// answers "serverCancelled" (a login it has begun is waited for all the same).
+function cancelServer() {
+  settings.cancelling = true;
+  clearTimeout(settings.savedTimer); // the last answer still said, an earlier Cancel's say, is over
+  settings.saved = null;
+  setStatus('');
+  send({ type: 'serverCancel' });
+}
+
+function onServerCancelled(msg) {
+  setStatus('');
+  clearTimeout(settings.savedTimer);
+  settings.saved = { ok: null, text: msg.test ? 'Test cancelled.' : 'Cancelled.' };
+  renderStatus();
+  settings.savedTimer = setTimeout(() => {
+    settings.saved = null;
+    renderStatus();
+  }, CANCELLED_MS);
+}
+
+let statusHtml = ''; // the head's status as last written: the seconds alone change without it
+
+// The head's status: what runs (with a spinner while busy), else the last change's answer. The seconds
+// of a wait are left out of what a screen reader is told: it would read every one of them.
 function renderStatus() {
   const el = $('#settings-status');
-  const text = settings.status || (settings.busy ? 'Working…' : '');
+  const w = settings.wait;
+  const [words, waited] = w ? waitWords(w, Math.floor((performance.now() - w.from) / 1000)) : ['', ''];
   const s = settings.saved;
-  el.innerHTML = text ? `${settings.busy ? '<span class="spinner"></span>' : ''}${esc(text)}`
-    : s ? `<span class="${s.ok ? 'good' : 'bad'}">${esc(s.text)}</span>` : '';
+  const text = words || settings.status || (!settings.busy ? '' : !settings.cancelling ? 'Working…' : s ? '' : 'Cancelling…');
+  const look = s && s.ok !== null ? ` class="${s.ok ? 'good' : 'bad'}"` : '';
+  const html = text ? `${settings.busy ? '<span class="spinner"></span>' : ''}${esc(text)}<span class="waited" aria-hidden="true"></span>`
+    : s ? `<span${look}>${esc(s.text)}</span>` : '';
+  if (html !== statusHtml) {
+    el.innerHTML = html;
+    statusHtml = html;
+  }
+  const seconds = el.querySelector('.waited');
+  if (seconds && seconds.textContent !== waited) seconds.textContent = waited;
   $('#settings-cancel').hidden = !settings.busy;
   $('#form-save').disabled = settings.busy;
   $('#add-server').disabled = settings.busy || !!settings.form;
@@ -11407,8 +11470,12 @@ function renderConnsHint() {
 // hint's Forget, follow the busy state.
 function onSettingsBusy(msg) {
   settings.busy = msg.busy;
-  if (!msg.busy) {
+  settings.cancelling = false;
+  if (msg.busy) {
+    if (settings.saved && settings.saved.ok === null) settings.saved = null; // the Cancel before this is over
+  } else {
     settings.status = '';
+    endWait();
     // A test still "pending" now was cancelled: its result comes before this message.
     for (const k of Object.keys(settings.tests)) if (settings.tests[k].pending) delete settings.tests[k];
   }
@@ -11527,8 +11594,6 @@ function setAuth(auth) {
 // line, else a proxy grab's store keeps for it, said where from), never a saved password, only
 // that one is saved; when the save can't keep its route as it is (routeStart) no choice is on until
 // one is made.
-
-const PROXY_KIND = { socks5: 'SOCKS5', http: 'HTTP' };
 
 // The proxy's host as typed, an IPv6 address without its brackets (grab.conf's form).
 function proxyHostOf() {
@@ -11864,8 +11929,7 @@ function submitForm() {
   send(msg);
   $('#f-secret').value = ''; // the backend holds it until the host key is trusted
   $('#f-proxy-secret').value = '';
-  setStatus(through ? `Checking the host key through ${through}…`
-    : via ? `Checking the host key through the ${PROXY_KIND[settings.proxy]} proxy…` : 'Checking the host key…');
+  setStatus(''); // "serverReaching" says when the server is asked
 }
 
 // ---- modal -------------------------------------------------------------------------------
@@ -11934,6 +11998,11 @@ function returnFromModal() {
 }
 
 function onHostKeys(msg) {
+  if (settings.cancelling) { // Cancel and the keys crossed on the way: the answer is no
+    send({ type: 'serverConfirm', trust: false });
+    onServerCancelled({});
+    return;
+  }
   setStatus('');
   const rows = msg.fingerprints.length
     ? msg.fingerprints.map((f) => `<tr><td>${esc(f.type)}</td><td><code>${esc(f.hash)}</code></td></tr>`).join('')
@@ -11999,10 +12068,7 @@ function onSettingsAction(act, name) {
     renderServers();
     return send({ type: 'serverTest', name });
   }
-  if (act === 'trust') {
-    setStatus('Checking the host key…');
-    return send({ type: 'serverTrust', name });
-  }
+  if (act === 'trust') return send({ type: 'serverTrust', name });
   if (act === 'default') return send({ type: 'serverDefault', name });
   // What grab learned of its connections (LIMITS.md 3.2): answered "limitForgotten", then the list.
   if (act === 'forget-limit') return send({ type: 'serverForgetLimit', name });
@@ -12085,6 +12151,8 @@ if (webview) {
         break;
       case 'limitForgotten': onLimitForgotten(msg); break;
       case 'settingsBusy': onSettingsBusy(msg); break;
+      case 'serverReaching': onServerReaching(msg); break;
+      case 'serverCancelled': onServerCancelled(msg); break;
       case 'hostKeys': onHostKeys(msg); break;
       case 'serverSaved': onServerSaved(msg); break;
       case 'serverTested': settings.tests[msg.name] = msg; renderServers(); break;
@@ -13325,10 +13393,10 @@ $('#conns-hint').addEventListener('click', (ev) => {
 });
 $('#server-form').addEventListener('submit', (ev) => { ev.preventDefault(); submitForm(); });
 $('#form-cancel').addEventListener('click', () => {
-  if (settings.busy) send({ type: 'serverCancel' });
+  if (settings.busy) cancelServer();
   closeForm();
 });
-$('#settings-cancel').addEventListener('click', () => send({ type: 'serverCancel' }));
+$('#settings-cancel').addEventListener('click', cancelServer);
 $('#f-auth').addEventListener('click', (ev) => {
   const b = ev.target.closest('button[data-auth]');
   if (b) setAuth(b.dataset.auth);

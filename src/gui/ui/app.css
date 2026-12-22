@@ -1270,6 +1270,8 @@ button.strip-x:hover:not(:disabled) { background: color-mix(in srgb, var(--text)
 /* settings ------------------------------------------------------------------------------ */
 .in-settings .remote, .in-settings #remote-info { visibility: hidden; } /* search-only controls */
 .settings-head .title { font-weight: 600; font-size: 14px; }
+/* A long host name breaks, so Cancel beside it stays in the window; its seconds don't move the words. */
+#settings-status { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 #settings-status .good, #settings-status .bad { user-select: text; }
 /* SETTINGS.md 3.1: the categories (176 px) and one page beside them, each scrolling on its own, so
    a short Settings view above a tall Downloads panel still reaches everything. The body is what

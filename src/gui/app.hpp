@@ -563,9 +563,10 @@ private:
     // `path` was typed in the address bar (a file's path opens its folder; an error leaves the
     // folder on screen as it was); `pin`: `path` is a pin's from Quick access, taken exactly as
     // saved, never through browse::address_path, and otherwise opened as a typed one (PINS.md 3.3).
-    // The answer says which (`typed`, `pin`).
+    // The answer says which (`typed`, `pin`). `list_after`: once the server answered, its file list is
+    // fetched too (list_again).
     void run_browse(int id, const std::string& remote, const std::string& path, bool top, Listing listing, bool update,
-                    bool typed, bool pin);
+                    bool typed, bool pin, bool list_after = false);
     // Folder names for the address bar's suggestions, from the list and this session's live
     // listings; never from the server. Without a list it starts fetching one ("later": ask again).
     void suggest(const std::string& remote, const std::string& path);
@@ -606,6 +607,15 @@ private:
     // ahead even while a failed one waits to be tried again.
     void start_refresh(const std::string& server, bool asked = false);
     void on_list_refreshed(const std::string& server); // UI thread: shows the last search again
+    // After `server` was saved by an Edit, or a Test of it worked (`works`): what Browse shows of it, or
+    // of a server that goes through it, as refused or out of reach is asked again (list_again), and once
+    // it works, a file list whose refresh had failed may be fetched again. Not while a login there is
+    // still refused. Settings thread.
+    void browse_again(const std::string& server, bool works);
+    // UI thread: the folder on screen, when it is `server`'s and refusal::ask_again says so, listed as it
+    // was asked for; with `list_too`, that server's file list after it, or now when only the last search
+    // or a folder that needs no new listing shows it. A server that isn't on screen starts nothing.
+    void list_again(const std::string& server, bool list_too);
     // UI thread, instead, for a refresh that failed on a refused login: neither Browse nor the last
     // search runs again (ADD-SERVER.md 5.9: no other way in would work either). The page is told why
     // and that it ended: "listFailed" {remote, error, refused}.
@@ -768,10 +778,18 @@ private:
     [[nodiscard]] std::expected<server_ops::Env, std::string> load_env() const;
     void post_servers(const server_ops::Env& env) const;
     void post_host_keys(const Pending& p) const;
+    // Whoever waits for the host keys of host:port, reached as `reach` says: Cancel (the task's `stop`),
+    // and the page, told that it begins and which of the server's addresses is tried ("serverReaching").
+    [[nodiscard]] ssh::Watch watch_reach(std::stop_token stop, const std::string& host, int port,
+                                         const ssh::Reach& reach) const;
+    // The task ended by Cancel, for the page to say so; `test`: a Test was, the server being saved.
+    void post_cancelled(bool test = false) const;
+    // The keys fetched for `pending` go to the user to trust, unless Cancel came meanwhile.
+    void ask_trust(Pending pending, const std::stop_token& stop);
     void servers_changed(); // settings thread: refresh the settings list, the search view and the pins
     void save_server(const json::Value& msg);
     void apply_pending(Pending pending, std::stop_token stop);
-    void test_server(const std::string& name, std::stop_token stop);
+    bool test_server(const std::string& name, std::stop_token stop); // whether it worked
     void cancel_pending();
 
     // Updates (UI thread unless noted). The banner's state, sent to the page as "update".
@@ -1291,6 +1309,14 @@ private:
     mutable std::mutex browse_mutex_;
     LastBrowse last_browse_;  // the last request, again after a list refresh
     LastBrowse shown_browse_; // the folder the window shows: where a failed typed path leaves it
+    // The last request that got its answer; whether the folder shown couldn't be listed for want of a
+    // connection (its server refuses the login, or can't be reached), and how it was asked for:
+    // browse_again's.
+    struct BrowseEnd {
+        int id = 0;
+        bool unreached = false;
+        Listing listing = Listing::newest;
+    } browse_end_;
     std::map<std::pair<std::string, std::string>, LiveFolder> live_folders_; // (server, folder)
     // When a server last couldn't list a folder the file list shows empty, or one opened while
     // Settings → Interface lists each folder (Listing::fresh), for want of a connection (Unix

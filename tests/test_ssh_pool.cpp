@@ -185,6 +185,85 @@ struct Heard {
 
 } // namespace
 
+TEST_CASE("ssh pool: Cancel cuts only a Test's own login; the caller waiting behind it then logs in itself, and nothing is learned (ADD-SERVER.md 5.3)") {
+    Logins logins;
+    std::atomic<int> connects{0};
+    std::atomic<bool> stoppable{false}; // the last connect was given a stop that can come
+    std::atomic<bool> held{false};      // a connect that never answers is under way
+    std::atomic<bool> answers{false};   // the server answers
+    const auto connect = [&, make = logins.connect()](const std::stop_token& stop) -> std::unique_ptr<ssh::Session> {
+        ++connects;
+        stoppable = stop.stop_possible();
+        const auto end = std::chrono::steady_clock::now() + 20s;
+        while (!answers) {
+            held = true;
+            if (stop.stop_requested()) throw ssh::cancelled_error();
+            if (std::chrono::steady_clock::now() > end) throw ssh::Error(budget::Failure::other, "no answer");
+            std::this_thread::sleep_for(1ms);
+        }
+        return make();
+    };
+    auto o = options(4);
+    o.one_until_worked = true;
+    ssh::Pool pool(ssh::Pool::StoppableConnect(connect), o);
+    Heard heard;
+    pool.on_refusal(heard.hook());
+    std::stop_source cancel;
+    bool test_ended_empty = false;
+    Outcome behind;
+    const auto eventually = [](const std::function<bool()>& done) {
+        for (const auto end = std::chrono::steady_clock::now() + 20s; !done() && std::chrono::steady_clock::now() < end;) {
+            std::this_thread::sleep_for(1ms);
+        }
+        return done();
+    };
+    {
+        std::jthread test([&] { test_ended_empty = !pool.acquire_new(cancel.get_token(), std::nullopt, true).has_value(); });
+        CHECK(eventually([&] { return held.load(); }));
+        CHECK(stoppable);
+        const std::stop_source of_its_own; // it could stop too: a folder closed, a download paused
+        std::jthread browse([&] { behind = outcome_of([&] { return pool.acquire(of_its_own.get_token()); }); });
+        CHECK(eventually([&] { return pool.waiting() > 0; }));
+        cancel.request_stop();
+        test.join();
+        CHECK(test_ended_empty);
+        CHECK(eventually([&] { return connects >= 2; })); // the one behind it goes on by itself
+        CHECK_FALSE(stoppable); // and its login is never cut: the pool keeps it for the next caller
+        answers = true;
+    }
+    CHECK(behind.leased);
+    CHECK(heard.count() == 0);
+    CHECK_FALSE(pool.remembered().has_value());
+    CHECK_FALSE(pool.trouble("cancelled").has_value());
+    CHECK(pool.open() == 1);
+}
+
+TEST_CASE("ssh pool: a Test that is cancelled leaves the refusal remembered before it as it was") {
+    Logins logins;
+    std::atomic<bool> refuses{true};
+    std::stop_source cancel;
+    ssh::Pool pool(ssh::Pool::StoppableConnect([&](const std::stop_token&) -> std::unique_ptr<ssh::Session> {
+                       if (!refuses) {
+                           cancel.request_stop();
+                           throw ssh::cancelled_error();
+                       }
+                       ssh::Error e(budget::Failure::fatal, "it refused the password");
+                       e.problem = {.stage = ssh::Stage::login, .kind = ssh::Kind::password_refused};
+                       throw e;
+                   }),
+                   options(4));
+    CHECK_THROWS_AS((void)pool.acquire(), ssh::Error);
+    const auto kept = [&pool] {
+        const auto r = pool.remembered();
+        return r ? std::pair{r->at, std::string(r->error.what())} : std::pair{std::chrono::system_clock::time_point{}, std::string("none")};
+    };
+    const auto before = kept();
+    CHECK(before.second == "it refused the password");
+    refuses = false;
+    CHECK_FALSE(pool.acquire_new(cancel.get_token(), std::nullopt, true).has_value());
+    CHECK(kept() == before);
+}
+
 TEST_CASE("ssh pool: a returned connection is used again, not logged in anew") {
     Logins logins;
     ssh::Pool pool(logins.connect(), options(4));

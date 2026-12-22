@@ -1,11 +1,13 @@
 #include "server_cli.hpp"
 
+#include "cli_console.hpp"
 #include "config.hpp"
 #include "conn_budget.hpp"
 #include "guard.hpp"
 #include "gui_state.hpp"
 #include "learned_limit.hpp"
 #include "notices.hpp"
+#include "process.hpp"
 #include "proxy.hpp"
 #include "saveto.hpp"
 #include "server_conf.hpp"
@@ -68,17 +70,32 @@ std::string through(const proxy::Proxy& p) {
     return p.kind == proxy::Kind::none ? std::string() : " through " + proxy::said(p);
 }
 
-// Scans the server's host keys, shows their fingerprints and asks to trust them. Nothing is
-// written before the yes. `reach`: the server's bind, connect time and proxy
+// Scans the server's host keys, shows their fingerprints and asks to trust them; else the exit code,
+// with why printed. Nothing is written before the yes; Ctrl+C while the server is asked says so
+// (`nothing`: "nothing was added") and is 130. `reach`: the server's bind, times and proxy
 // (server_ops::reach_for, reach_for_save, which refuse a server grab doesn't connect to), or its
 // jump host; a key read through a proxy or a jump host that grab's known_hosts doesn't hold yet
 // gets the note to compare it.
-std::expected<server_ops::HostKeys, ssh::Problem> fetch_host_key(const Env& env, const std::string& host, int port,
-                                                                 const ssh::Reach& reach) {
-    std::println(stderr, "Fetching the host key of {}{} ...", proxy::address(host, port),
+std::expected<server_ops::HostKeys, int> fetch_host_key(const Env& env, const std::string& host, int port,
+                                                        const ssh::Reach& reach, std::string_view nothing) {
+    std::println(stderr, "Connecting to {}{} ...", proxy::address(host, port),
                  reach.jump ? " through the jump host " + reach.jump->name : through(reach.proxy));
-    auto keys = server_ops::scan_host_keys(host, port, {}, reach);
-    if (!keys) return keys;
+    std::expected<server_ops::HostKeys, ssh::Problem> keys;
+    {
+        const StopOnCtrlC ctrl_c;
+        {
+            const StillWaiting waiting([] { std::println(stderr, "still waiting (Ctrl+C stops) ..."); });
+            keys = server_ops::scan_host_keys(host, port, ssh::Watch{.stop = ctrl_c.token(), .trying = {}}, reach);
+        }
+        if (ctrl_c.token().stop_requested()) {
+            std::println(stderr, "\n{}", nothing);
+            return std::unexpected(proc::exit_stopped);
+        }
+    }
+    if (!keys) {
+        error(keys.error());
+        return std::unexpected(exit_config);
+    }
 
     std::println(stderr, "\nThe server presents these keys:");
     for (const auto& f : keys->fingerprints) std::println(stderr, "  {:<8} {}", f.type, f.hash);
@@ -88,9 +105,10 @@ std::expected<server_ops::HostKeys, ssh::Problem> fetch_host_key(const Env& env,
         std::println(stderr, "{}\n", note);
     }
     if (!confirm("Trust this server?")) {
-        return std::unexpected(ssh::Problem{.what = "host key not trusted; nothing was changed"});
+        error("host key not trusted; nothing was changed");
+        return std::unexpected(exit_config);
     }
-    return keys;
+    return std::move(*keys);
 }
 
 // The server called `name` as `grab server list` shows it, or nullopt with the error printed;
@@ -293,9 +311,16 @@ bool ask_details(const Env& env, servers::NewServer& s, std::optional<std::strin
 }
 
 // The connection test, printed: the same path searches, downloads, previews, Play and
-// verification use. exit_ok when it passed.
+// verification use. exit_ok when it passed, exit_stopped when Ctrl+C ended it.
 int print_test(const Env& env, const std::string& name) {
-    auto test = server_ops::test_connection(env, name);
+    const StopOnCtrlC ctrl_c;
+    auto test = [&] {
+        const StillStopping said(ctrl_c.token(), [] {
+            std::println(stderr, "\nstopping: waiting for the server's answer (Ctrl+C again ends grab now) ...");
+        });
+        return server_ops::test_connection(env, name, ctrl_c.token());
+    }();
+    if (ctrl_c.token().stop_requested()) return proc::exit_stopped;
     if (!test) {
         error(test.error());
         return exit_config;
@@ -321,7 +346,12 @@ int test_saved(const Env& env, const std::string& name) {
         if (!fresh->old_files_recorded) std::println(stderr, "grab: note: {}", fresh->old_files);
         for (const auto& n : notices::take_fresh(fresh->grab_conf)) std::println(stderr, "grab: note: {}", n.text);
     }
-    if (print_test(*fresh, name) == exit_ok) {
+    const int rc = print_test(*fresh, name);
+    if (rc == proc::exit_stopped) {
+        std::println(stderr, "\nThe test was stopped; {} is saved. Test it with: grab server test {}", name, name);
+        return rc;
+    }
+    if (rc == exit_ok) {
         // A jump-only server is never searched or downloaded from (-r refuses it).
         if (s != saved.end() && s->jump_only) std::println(stderr, "\nReady: other servers can go through {}.", name);
         else std::println(stderr, "\nReady:  grab -r {} WORDS [DEST]", name);
@@ -362,11 +392,8 @@ int server_add(const Env& env, const std::string& prefill) {
         error(reach.error());
         return exit_config;
     }
-    auto keys = fetch_host_key(env, s.host, s.port, *reach);
-    if (!keys) {
-        error(keys.error());
-        return exit_config;
-    }
+    auto keys = fetch_host_key(env, s.host, s.port, *reach, "nothing was added");
+    if (!keys) return keys.error();
 
     auto added = server_ops::add_server(env, s, secret, *keys);
     if (!added) {
@@ -402,11 +429,8 @@ int server_edit(const Env& env, const std::string& name) {
             error(reach.error());
             return exit_config;
         }
-        auto fetched = fetch_host_key(env, s.host, s.port, *reach);
-        if (!fetched) {
-            error(fetched.error());
-            return exit_config;
-        }
+        auto fetched = fetch_host_key(env, s.host, s.port, *reach, "nothing was changed");
+        if (!fetched) return fetched.error();
         keys = std::move(*fetched);
     }
     auto done = server_ops::update_server(env, s, secret, keys);
@@ -433,6 +457,10 @@ int server_test(const Env& env, const std::string& name, const std::vector<std::
     std::println(stderr, "Testing {} ({}@{}){}{} ...", name, s->user, proxy::address(s->host, s->port),
                  route.empty() ? std::string() : " " + route, s->jump_only ? ", used only as a jump host: the login" : "");
     const int rc = print_test(env, name);
+    if (rc == proc::exit_stopped) {
+        std::println(stderr, "\nThe test was stopped.");
+        return rc;
+    }
     // A connection limit grab learned, only while it applies (LIMITS.md 3.9).
     if (const auto learned = server_ops::learned_limit(env, *s)) {
         std::println(stderr, "  {}", learned::test_text(name, *learned, s->max_connections.has_value()));
@@ -463,11 +491,8 @@ int server_trust(const Env& env, const std::string& name) {
         error(reach.error());
         return exit_config;
     }
-    auto keys = fetch_host_key(env, s->host, s->port, *reach);
-    if (!keys) {
-        error(keys.error());
-        return exit_config;
-    }
+    auto keys = fetch_host_key(env, s->host, s->port, *reach, "nothing was changed");
+    if (!keys) return keys.error();
     if (auto trusted = server_ops::trust_server(env, name, *keys); !trusted) {
         error(trusted.error());
         return exit_config;

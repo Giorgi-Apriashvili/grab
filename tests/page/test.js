@@ -2864,7 +2864,10 @@ try {
     check('form: Save sends the route: its kind, the host without brackets, the port, the user and the password typed',
       routeOf(lastSave()), ['socks5', '::1', 1080, 'alice', 'fake-typed-pw']);
     check('form: the typed passwords go with the message, the fields are emptied', [$('#f-proxy-secret').value, $('#f-secret').value], ['', '']);
-    check('form: the status says the host key is read through the proxy', settings.status, 'Checking the host key through the SOCKS5 proxy…');
+    const before = $('#settings-status').textContent;
+    onServerReaching({ type: 'serverReaching', host: 'x.example', port: 2222, through: 'the SOCKS5 proxy', address: '' });
+    check('form: the status says the server is reached through the proxy, once the host says it begins',
+      [before, $('#settings-status').textContent], ['', 'Connecting to x.example:2222 through the SOCKS5 proxy…']);
     setStatus('');
     type('#f-proxy-port', '');
     submitForm();
@@ -3122,10 +3125,11 @@ try {
     check('jump form: the hint follows the name typed', $('#jump-hint').textContent.includes('connects to Nw2 from there'), true);
     submitForm();
     const saved = lastSave();
+    onServerReaching({ type: 'serverReaching', host: '10.0.0.9', port: 22, through: 'Main', address: '' });
     check('jump form: Save sends the jump host, no proxy, no bind and not jump-only; the status says the fetch goes through it',
       [saved.proxyKind, saved.jump, saved.proxyHost, saved.proxyPort, saved.proxyUser, saved.proxySecret, saved.bind, saved.jumpOnly,
-        settings.status],
-      ['jump', 'Main', '', 0, '', '', '', false, 'Checking the host key through Main…']);
+        $('#settings-status').textContent],
+      ['jump', 'Main', '', 0, '', '', '', false, 'Connecting to 10.0.0.9:22 through Main…']);
     setStatus('');
     $('#f-proxy button[data-proxy="none"]').click();
     check('jump form: another way puts back what Connect from and the switch held, and hides Through',
@@ -12482,6 +12486,15 @@ try {
     const folderSays = rowsPlace();
     onBrowseResult({ type: 'browseResult', id: 77, remote: 'Main', path: '/srv', top: false, items: [] });
     const folderThen = $('#empty').textContent.includes(closedPort.message);
+    // Browse asked again by itself after an Edit or a Test that works (5.3): the same request's answer, as an update.
+    onBrowseResult({ type: 'browseResult', id: 77, remote: 'Main', path: '/srv', top: false, items: [], error: closedPort.message, hint: closedPort.hint });
+    const againFrom = rowsPlace();
+    onBrowseResult({ type: 'browseResult', id: 77, remote: 'Main', path: '/srv', top: false, update: true, source: 'live', age: 0,
+      items: [{ name: 'back.mkv', path: '/srv/back.mkv', size: 1 }] });
+    const againTo = [state.browse.error, state.browse.items.map((it) => it.name), $('#results').textContent.includes('back.mkv'),
+      $('#browse-status').textContent];
+    check('server words: a folder that was out of reach is shown once its server answers a new request made by itself',
+      [againFrom.length > 0, againTo], [true, ['', ['back.mkv'], true, 'listed from the server']]);
     [state.searchId, state.browse, state.hits] = place;
     renderEmpty();
     renderBrowseBar();
@@ -12494,6 +12507,110 @@ try {
     check('server: what a server said is shown as text, its bidi controls marked', [asText, gone],
       [[0, ['x:1 answered, but not as an SSH server: it said "<b>⟨U+202E⟩gnp.exe</b>"', 'problem-hint|<i>h</i>|block',
         'problem-detail|Details: <i>⟨U+202E⟩d</i>|block']], ['']]);
+
+    // A server being reached for its host keys (ADD-SERVER.md 5.3): what the head says while it waits, and
+    // Cancel. The clock is the page's own, moved by hand.
+    const statusEl = $('#settings-status');
+    const says = () => statusEl.textContent;
+    const waited = (s) => { settings.wait.from = performance.now() - s * 1000 - 50; renderStatus(); return says(); };
+    const reaching = (over) => onServerReaching({ type: 'serverReaching', host: 'box.example', port: 23, through: '', address: '', ...over });
+    openSettings(true);
+    onSettingsBusy({ type: 'settingsBusy', busy: true });
+    reaching();
+    const waitSays = [says(), waited(4), waited(5), waited(12)];
+    const spinning = [!!statusEl.querySelector('.spinner'), $('#settings-cancel').hidden, $('#form-save').disabled];
+    check('server wait: the head says where grab connects, and from 5 s on that it still waits, counting; Cancel is there, Save is not',
+      [waitSays, spinning], [['Connecting to box.example:23…', 'Connecting to box.example:23…', 'Still waiting for box.example:23… 5 s',
+        'Still waiting for box.example:23… 12 s'], [true, false, true]]);
+    // A second more changes the seconds alone, which a screen reader isn't told.
+    const wordsNode = statusEl.firstChild;
+    waited(13);
+    const secs = statusEl.querySelector('.waited');
+    check('server wait: only the seconds change, hidden from the live region',
+      [statusEl.firstChild === wordsNode, secs.textContent, secs.getAttribute('aria-hidden')], [true, ' 13 s', 'true']);
+    // Several addresses: the one being tried is named, the count going on; an IPv6 host has its brackets.
+    reaching({ address: '2001:db8::1' });
+    const named = [says()];
+    reaching({ address: '203.0.113.7' });
+    named.push(says());
+    endWait();
+    reaching({ host: '2001:db8::1', port: 22 });
+    named.push(says());
+    reaching({ host: '<b>x</b>', port: 22, through: '<i>y</i>' });
+    named.push(says(), statusEl.querySelectorAll('b, i').length);
+    check('server wait: the address being tried is named, with the seconds going on; text is text', named,
+      ['Still waiting for box.example:23 (2001:db8::1)… 13 s', 'Still waiting for box.example:23 (203.0.113.7)… 13 s',
+        'Connecting to [2001:db8::1]:22…', 'Connecting to <b>x</b>:22 through <i>y</i>…', 0]);
+    // Cancel: said at once, asked of the host once; what comes of the wait meanwhile isn't shown any more.
+    endWait();
+    reaching();
+    sent.length = 0;
+    $('#settings-cancel').click();
+    const pressed = [says(), sent.map((m) => m.type)];
+    reaching({ address: '203.0.113.7' });
+    pressed.push(says(), settings.wait);
+    onServerCancelled({ type: 'serverCancelled', test: false });
+    const cancelledSays = [says()];
+    onSettingsBusy({ type: 'settingsBusy', busy: false });
+    cancelledSays.push(says(), !!statusEl.querySelector('.good, .bad, .spinner'), $('#settings-cancel').hidden, $('#form-save').disabled,
+      !!settings.form);
+    check('server wait: Cancel says Cancelling… at once, then Cancelled.; the form stays and Save works again', [pressed, cancelledSays],
+      [['Cancelling…', ['serverCancel'], 'Cancelling…', null], ['Cancelled.', 'Cancelled.', false, true, false, true]]);
+    $('#f-name').value = 'Again';
+    $('#f-host').value = 'box.example';
+    $('#f-user').value = 'u';
+    $('#f-secret').value = 'fake-pw';
+    sent.length = 0;
+    submitForm();
+    check('server wait: Save after a Cancel sends the form again', sent.map((m) => [m.type, m.name]), [['serverSave', 'Again']]);
+    // The keys that crossed a Cancel on the way: no question, and the host is told no. What the Cancel
+    // before said goes as this one begins, and doesn't come back as its wait ends.
+    onSettingsBusy({ type: 'settingsBusy', busy: true });
+    reaching();
+    const nextSays = [says()];
+    onSettingsBusy({ type: 'settingsBusy', busy: false });
+    check('server wait: an earlier Cancelled. is gone once something runs again', [...nextSays, says()], ['Connecting to box.example:23…', '']);
+    onSettingsBusy({ type: 'settingsBusy', busy: true });
+    reaching();
+    $('#settings-cancel').click();
+    sent.length = 0;
+    onHostKeys({ type: 'hostKeys', kind: 'add', name: 'Again', host: 'box.example', port: 23, fingerprints: [{ type: 'ED25519', hash: 'SHA256:x' }],
+      lines: [], note: '' });
+    check('server wait: host keys that come after Cancel ask nothing and trust nothing', [$('#modal').hidden, sent, says()],
+      [true, [{ type: 'serverConfirm', trust: false }], 'Cancelled.']);
+    onSettingsBusy({ type: 'settingsBusy', busy: false });
+    // The next thing that runs is not a cancelled one: its keys are asked about.
+    onHostKeys({ type: 'hostKeys', kind: 'add', name: 'Again', host: 'box.example', port: 23, fingerprints: [{ type: 'ED25519', hash: 'SHA256:x' }],
+      lines: [], note: '' });
+    check('server wait: the next Save\'s keys are asked about', $('#modal').hidden, false);
+    closeModal(false);
+    // A failure ends the wait; so does whatever else ends the task. The form's own Cancel stops it too.
+    onSettingsBusy({ type: 'settingsBusy', busy: true });
+    reaching();
+    onServerError({ type: 'serverError', message: 'box.example refused the connection on port 23' });
+    const afterFailure = settings.wait;
+    showSettingsBanner('');
+    reaching();
+    onSettingsBusy({ type: 'settingsBusy', busy: false });
+    const afterEnd = settings.wait;
+    onSettingsBusy({ type: 'settingsBusy', busy: true });
+    reaching();
+    settings.saved = { ok: true, text: '✓ Saved' }; // another setting's answer, still said: the Cancel's comes first
+    sent.length = 0;
+    $('#form-cancel').click();
+    const formCancel = [sent.map((m) => m.type), !!settings.form, settings.wait, says()];
+    // A Test that was stopped: the server is saved, so it says what was stopped. Trust… sends its name only.
+    onServerCancelled({ type: 'serverCancelled', test: true });
+    onSettingsBusy({ type: 'settingsBusy', busy: false });
+    const testCancelled = says();
+    sent.length = 0;
+    onSettingsAction('trust', 'Main');
+    check('server wait: a failure or the end of the task ends it, the form\'s Cancel stops it, a stopped Test says so',
+      [afterFailure, afterEnd, formCancel, testCancelled, sent, settings.wait],
+      [null, null, [['serverCancel'], false, null, 'Cancelling…'], 'Test cancelled.', [{ type: 'serverTrust', name: 'Main' }], null]);
+    clearTimeout(settings.savedTimer);
+    settings.saved = null;
+    closeSettings();
 
     // The update banner: × in each of its states but while an update runs; Later stays. The × hides
     // it until the backend's next word ('update', also sent on every page load), not until a queue

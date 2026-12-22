@@ -19,6 +19,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -34,7 +35,8 @@ namespace {
 // client, channel, login.
 class SshSession : public Session {
 public:
-    explicit SshSession(const Target& target, std::string_view server = {}) : connection_(target, server) {}
+    explicit SshSession(const Target& target, std::string_view server = {}, const Watch& watch = {})
+        : connection_(target, server, watch) {}
     sftp::Client& sftp() override {
         if (!client_) start_sftp();
         return *client_;
@@ -83,13 +85,13 @@ std::expected<ExecResult, ExecError> Session::exec(std::string_view /*command*/,
 
 std::unique_ptr<Session> open_session(const Target& target) { return std::make_unique<SshSession>(target); }
 
-std::unique_ptr<Session> open_session(const Target& target, std::string_view server) {
+std::unique_ptr<Session> open_session(const Target& target, std::string_view server, const Watch& watch) {
     // Plain parts only: the login (no secret in user@host:port) and the route as route_said says
     // it (never the proxy's password; a jump host by its name and login).
     const std::string who = std::format("{}@{}", target.user, proxy::address(target.host, target.port));
     const std::string route = route_said(target);
     try {
-        std::unique_ptr<Session> session = std::make_unique<SshSession>(target, server);
+        std::unique_ptr<Session> session = std::make_unique<SshSession>(target, server, watch);
         std::string agreed;
         std::chrono::milliseconds took{0};
         if (const Connection* c = session->connection()) {
@@ -102,6 +104,10 @@ std::unique_ptr<Session> open_session(const Target& target, std::string_view ser
                              session->hello()});
         return session;
     } catch (const Error& e) {
+        if (e.cancelled) {
+            log::write("login", {server, who, route, "cancelled"});
+            throw;
+        }
         const char* kind = e.kind == budget::Failure::refused ? "refused"
                            : e.kind == budget::Failure::fatal ? "fatal"
                                                               : "other";
@@ -115,7 +121,11 @@ std::unique_ptr<Session> open_session(const Target& target, std::string_view ser
 
 int hashes_at_once_for(std::string_view host) { return budget::is_storage_box(host) ? 2 : 1; }
 
-Pool::Pool(Connect connect, Options options) : connect_(std::move(connect)), options_(std::move(options)) {
+Pool::Pool(Connect connect, Options options)
+    : Pool(StoppableConnect([connect = std::move(connect)](const std::stop_token& /*stop*/) { return connect(); }),
+           std::move(options)) {}
+
+Pool::Pool(StoppableConnect connect, Options options) : connect_(std::move(connect)), options_(std::move(options)) {
     options_.limit = std::max(options_.limit, 1);
     options_.logins_at_once = std::max(options_.logins_at_once, 1);
     options_.hashes_at_once = std::max(options_.hashes_at_once, 1);
@@ -270,7 +280,7 @@ std::optional<Pool::Lease> Pool::acquire_new(std::stop_token stop, Retry retry_r
         }
         if (room()) {
             bool over = false;
-            auto lease = log_in(lock, stop, pauses, over);
+            auto lease = log_in(lock, stop, pauses, over, past_refusal);
             if (!over) return lease;
             continue; // as acquire's
         }
@@ -528,7 +538,7 @@ void Pool::report(const Error& e, Try& t, bool end) {
 }
 
 std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, const std::stop_token& stop,
-                                        std::span<const std::chrono::milliseconds> pauses, bool& over) {
+                                        std::span<const std::chrono::milliseconds> pauses, bool& over, bool cut) {
     // A new login, outside the lock: it takes a second or more.
     ++logging_in_;
     const std::uint64_t forgets = forgets_; // a refusal after Trust or a save began isn't kept
@@ -557,10 +567,15 @@ std::optional<Pool::Lease> Pool::log_in(std::unique_lock<std::mutex>& lock, cons
         // Held back, no login made: the caller's next pause, or the refusal once they run out.
         if (!t->held) {
             try {
-                session = connect_();
+                session = connect_(cut ? stop : std::stop_token());
                 failed = nullptr;
                 break; // its try ends below, with its outcome
             } catch (Error& e) {
+                if (e.cancelled) { // its caller gave up: no outcome at all, for it or for those behind it
+                    try_open = true;
+                    failed = nullptr;
+                    break;
+                }
                 if (e.kind != budget::Failure::refused) {
                     try_open = true;
                     // Not the jump host's own: jump.cpp remembers that, and its Trust or save ends it.
@@ -965,7 +980,11 @@ std::shared_ptr<Pool> Pools::get(const std::string& server, const Target& target
     }
     auto options = download_options(limit);
     options.hashes_at_once = hashes_at_once_for(target.host);
-    auto pool = std::make_shared<Pool>([target, server] { return open_session(target, server); }, std::move(options));
+    auto pool = std::make_shared<Pool>(
+        [target = Target(target), server = std::string(server)](const std::stop_token& stop) {
+            return open_session(target, server, Watch{.stop = stop, .trying = {}});
+        },
+        std::move(options));
     // Each refusal once in the log, by the pool where it happened, then to the program's hook.
     pool->on_refusal([hook = hook_, name = std::make_shared<const std::string>(server)](const Report& r) {
         log::write("connections", refusal_logged(*name, r));

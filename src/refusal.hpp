@@ -54,6 +54,18 @@ namespace grab::refusal {
 // a jump host's is put right by editing that server, not the one behind it.
 [[nodiscard]] std::string_view advice(budget::Failure kind, const ssh::Problem& problem, budget::From from);
 
+// The folder Browse shows, as its last request left it.
+struct Shown {
+    std::string_view server;
+    int asked = 0;          // the last request
+    int answered = 0;       // the last one that got its answer
+    bool unreached = false; // that answer: the folder couldn't be listed for want of a connection
+};
+// Whether that folder is listed once more by itself, now that `server` was saved by an Edit or its Test
+// worked (5.3): only when it is that server's, its request over, and it was refused or out of reach;
+// never while `refused`, a refusal of `server` that is still kept.
+[[nodiscard]] bool ask_again(const Shown& shown, std::string_view server, bool refused);
+
 // The refusals the window's queue has said already.
 class Said {
 public:

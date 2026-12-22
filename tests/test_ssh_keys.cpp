@@ -185,7 +185,7 @@ TEST_CASE("ssh: Trust's scan, a key login and SFTP through SOCKS5 and HTTP proxi
         test::FakeProxy fake(script);
         t.proxy = fake.proxy("alice", "fake-proxy-pw");
         const ssh::Reach reach{.bind = "", .bind_from = "--bind", .connect_timeout = std::nullopt, .proxy = t.proxy, .jump = {}};
-        const auto keys = ssh::scan_host_keys(t.host, t.port, std::chrono::seconds(10), {}, reach);
+        const auto keys = ssh::scan_host_keys(t.host, t.port, {}, reach);
         REQUIRE_MESSAGE(keys, keys.error_or(ssh::Problem{}).what);
         REQUIRE(keys->size() == 1);
         CHECK(keys->front().key == host_pub[1]);

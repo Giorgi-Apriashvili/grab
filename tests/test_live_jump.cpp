@@ -669,7 +669,7 @@ TEST_CASE("jump: live, point 8: Trust's scan through the jump host: 2 handshakes
     const ssh::Reach reach{.bind = "", .bind_from = "--bind", .connect_timeout = std::nullopt, .proxy = {},
                            .jump = r->server.jump};
     const auto started = Clock::now();
-    const auto keys = ssh::scan_host_keys(r->server.host, r->server.port, 30s, {}, reach);
+    const auto keys = ssh::scan_host_keys(r->server.host, r->server.port, {}, reach);
     REQUIRE_MESSAGE(keys, keys.error_or(ssh::Problem{}).what);
     say(std::format("scan through the jump host: {:.2f} s, {} key(s), {} jump-host login(s)", seconds(Clock::now() - started),
                     keys->size(), jump::logins_tried() - tried));

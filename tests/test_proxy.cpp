@@ -836,7 +836,7 @@ TEST_CASE("proxy: a proxy closing before it answers, or the tunnel before the se
               "the proxy connected, then the connection closed before x.invalid said anything: is the server up on port 2222?");
         // Trust's host-key scan, the first contact with a new server, says the same.
         const ssh::Reach reach{.bind = "", .bind_from = "--bind", .connect_timeout = std::nullopt, .proxy = drops.proxy(), .jump = {}};
-        const auto keys = ssh::scan_host_keys("x.invalid", 2222, std::chrono::seconds(10), {}, reach);
+        const auto keys = ssh::scan_host_keys("x.invalid", 2222, {}, reach);
         REQUIRE_FALSE(keys);
         CHECK(keys.error().what == "can't read the host keys of x.invalid:2222: the proxy connected, then the connection "
                                    "closed before x.invalid said anything: is the server up on port 2222?");
@@ -847,7 +847,7 @@ TEST_CASE("proxy: Trust's host-key scan goes through the proxy, every handshake"
     for (const Kind kind : {Kind::socks5, Kind::http}) {
         test::FakeProxy fake(serving(kind));
         const ssh::Reach reach{.bind = "", .bind_from = "--bind", .connect_timeout = std::nullopt, .proxy = fake.proxy(), .jump = {}};
-        const auto keys = ssh::scan_host_keys("x.invalid", 2222, std::chrono::seconds(10), {}, reach);
+        const auto keys = ssh::scan_host_keys("x.invalid", 2222, {}, reach);
         REQUIRE_FALSE(keys);
         MESSAGE(keys.error().what);
         // The server's KEXINIT came through the proxy: it was the key exchange that failed.
@@ -860,7 +860,7 @@ TEST_CASE("proxy: Trust's host-key scan goes through the proxy, every handshake"
     // A dead proxy: the scan fails with the proxy's reason, nothing direct.
     const proxy::Proxy dead{.kind = Kind::socks5, .host = "127.0.0.1", .port = dead_port(), .user = "", .password = ""};
     const ssh::Reach through{.bind = "", .bind_from = "--bind", .connect_timeout = std::nullopt, .proxy = dead, .jump = {}};
-    const auto keys = ssh::scan_host_keys("x.invalid", 2222, std::chrono::seconds(10), {}, through);
+    const auto keys = ssh::scan_host_keys("x.invalid", 2222, {}, through);
     REQUIRE_FALSE(keys);
     CHECK(keys.error().what.find("can't reach the proxy 127.0.0.1:") != std::string::npos);
 }
