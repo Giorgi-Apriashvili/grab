@@ -411,6 +411,86 @@ function Invoke-CountdownSetting {
     return $out
 }
 
+# The server form's Save after a refused login (ADD-SERVER.md 5.5, 5.7) with real input, once test.js is done:
+# passwords typed into the box (umlauts, Georgian, quotes, emoji, a space at each end), Enter in a field, Enter held
+# down, clicks and double-clicks on Try again and Save anyway. test.js's formTest answers as the host. PASS/FAIL lines.
+function Invoke-FormPass {
+    $out = [Collections.Generic.List[string]]::new()
+    if (-not (Invoke-PageOrThrow '(() => !!window.formTest)()')) {
+        $out.Add('FAIL server form real input: test.js left no formTest')
+        return $out
+    }
+    [void](Invoke-Cdp 'Emulation.setFocusEmulationEnabled' @{ enabled = $true })
+    $click = {
+        param([string]$sel, [int]$count = 1)
+        $xy = Invoke-PageOrThrow "JSON.stringify(formTest.at('$sel'))" | ConvertFrom-Json
+        Send-Press @{ x = $xy[0]; y = $xy[1]; button = 'left'; mods = @(); count = $count }
+    }
+    $type = { param([string]$sel, [string]$text) & $click $sel 3; [void](Invoke-Cdp 'Input.insertText' @{ text = $text }) }
+    $enter = { Send-KeyPress @{ key = 'Enter'; code = 'Enter'; vk = 13; text = "`r"; mods = @(); count = 1 } }
+    $space = { Send-KeyPress @{ key = ' '; code = 'Space'; vk = 32; text = ' '; mods = @(); count = 1 } }
+    $refuse = { [void](Invoke-PageOrThrow 'formTest.refuse(0)') }
+    $verdict = {
+        param([string]$name, [string]$want)
+        $got = (Invoke-PageOrThrow 'formTest.take()') | ConvertTo-Json # as a string of the page's
+        $out.Add((Invoke-PageOrThrow "formTest.verdict('$name', $got, $want)"))
+    }
+    $again = "['Try again', true]"
+    try {
+        [void](Invoke-PageOrThrow 'formTest.open()')
+        & $type '#f-name' 'box'
+        & $type '#f-host' 'box.example'
+        & $type '#f-user' 'tester'
+        $umlauts = "Gr$([char]0xFC)$([char]0xDF)e"
+        $georgian = "$([char]0x10E2)$([char]0x10D4)$([char]0x10E1)$([char]0x10E2)$([char]0x10D8)"
+        $emoji = [char]::ConvertFromUtf32(0x1F511)
+        foreach ($pw in $umlauts, $georgian, 'a"b''c\d <e> & %F%', $emoji, ' at both ends ') {
+            & $type '#f-secret' $pw
+            & $enter
+            $js = $pw | ConvertTo-Json
+            & $verdict "a password of $($pw.Length) characters typed and Enter: one Save with it" "{ sent: [['serverSave', false, $js, 'box.example']], typed: $js }"
+            & $refuse
+        }
+        $last = "' at both ends '"
+        for ($i = 0; $i -lt 3; $i++) { & $enter }
+        & $verdict 'Enter after the refusal, three times: nothing sent, the refusal still under the password' "{ sent: [], focus: 'f-secret', says: ['secret'], save: $again, typed: $last }"
+        & $click '#f-name'
+        for ($i = 0; $i -lt 12; $i++) {
+            [void](Invoke-Cdp 'Input.dispatchKeyEvent' @{ type = 'keyDown'; key = 'Enter'; code = 'Enter'; windowsVirtualKeyCode = 13; nativeVirtualKeyCode = 13; text = "`r"; unmodifiedText = "`r"; autoRepeat = ($i -gt 0) })
+        }
+        [void](Invoke-Cdp 'Input.dispatchKeyEvent' @{ type = 'keyUp'; key = 'Enter'; code = 'Enter'; windowsVirtualKeyCode = 13; nativeVirtualKeyCode = 13 })
+        & $verdict 'Enter held down after the refusal: nothing sent' "{ sent: [], says: ['secret'], save: $again }"
+        & $click '#form-save'
+        & $verdict 'a click on Try again: one login' "{ sent: [['serverSave', true, $last, 'box.example']], typed: $last }"
+        & $refuse
+        # A double-click, the refusal back before its second press: as from a server beside this PC.
+        [void](Invoke-PageOrThrow 'formTest.refuseEach(0)')
+        & $click '#form-save' 2
+        & $verdict 'a double-click on Try again, refused in between: one login' "{ sent: [['serverSave', true, $last, 'box.example']], save: $again }"
+        & $type '#f-secret' 'other'
+        & $click '#form-save' 2
+        & $verdict 'a double-click on Save, refused in between: one login' "{ sent: [['serverSave', false, 'other', 'box.example']], save: $again }"
+        [void](Invoke-PageOrThrow 'delete sent.push')
+        [void](Invoke-PageOrThrow "document.querySelector('#form-save').focus()")
+        & $enter
+        & $verdict 'Enter on Try again itself: nothing sent' "{ sent: [], says: ['secret'], save: $again }"
+        [void](Invoke-PageOrThrow "document.querySelector('#form-save').focus()")
+        & $space
+        & $verdict 'Space on Try again: one login' "{ sent: [['serverSave', true, 'other', 'box.example']] }"
+        & $refuse
+        & $type '#f-host' 'other.example'
+        & $verdict 'another host typed: Save anyway is gone, Save is Save' "{ save: ['Save', false], typed: 'other' }"
+        & $type '#f-host' 'box.example'
+        & $click '#form-anyway' 2
+        & $verdict 'typed back, a double-click on Save anyway: one' "{ sent: [['serverSaveAnyway', false, 'other', 'box.example']] }"
+    } catch {
+        $out.Add("FAIL server form real input: $_")
+    } finally {
+        try { [void](Invoke-PageOrThrow 'formTest.end()') } catch { $out.Add("FAIL server form real input: the page put back: $_") }
+    }
+    return $out
+}
+
 # Browse's list in the accessibility tree Edge builds (SELECTION.md 3.13), read over DevTools as a
 # screen reader gets it: a grid named "Files", multiselectable, the cursor row its active
 # descendant, the ticked rows "selected" (a new list's first row, nothing picked, not); the live region a polite
@@ -715,6 +795,7 @@ try {
         $realStart = $clock.Elapsed.TotalSeconds
         try { $realLines = @(Invoke-RealPass) } catch { $realLines = @("FAIL selection real input: $_") }
         try { $realLines += @(Invoke-CountdownSetting) } catch { $realLines += "FAIL countdown setting real input: $_" }
+        try { $realLines += @(Invoke-FormPass) } catch { $realLines += "FAIL server form real input: $_" }
         $realLines += 'INFO selection real input: {0:0.0} s' -f ($clock.Elapsed.TotalSeconds - $realStart)
     }
 

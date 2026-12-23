@@ -346,6 +346,12 @@ struct Error : std::runtime_error {
 
 // `e`'s Problem, with the Error's own words in `what` where it has none.
 [[nodiscard]] Problem problem_of(const Error& e);
+// `e`, about the form's `field` (Problem::field): the proxy's, whose errors have no words of their own there.
+[[nodiscard]] Error about_field(Error e, std::string_view field);
+// Why the login of `target` can't work on this PC, whatever the server answers: the check every connection makes
+// before it connects, for whoever would ask the server something else first. nullopt: one of its ways can. `stop`:
+// ends the wait for an agent that doesn't answer (it is unreachable then).
+[[nodiscard]] std::optional<Problem> stuck_here(const Target& target, const About& about, const std::stop_token& stop);
 
 // A login refused in a way that is remembered for every caller (held), as it goes from the
 // connection that met it to who says it: the queue's rows and its one notification, the command,

@@ -357,8 +357,8 @@ void schemes_of(std::string_view value, std::vector<std::string>& out) {
                                                          "proxies with Basic only",
                                                          util::join(named, ", "), schemes.size() > most ? ", ..." : ""));
         }
-        throw ssh::Error(Failure::fatal, login ? "the proxy turned down the user name and password"
-                                               : "the proxy wants a user name and password");
+        throw login ? ssh::about_field({Failure::fatal, "the proxy turned down the user name and password"}, "proxySecret")
+                    : ssh::about_field({Failure::fatal, "the proxy wants a user name and password"}, "proxyUser");
     }
     if (code == 502 || code == 503)
         throw not_reached(std::format("the proxy couldn't reach {} ({})", hp, status));
@@ -560,9 +560,10 @@ void socks5_connect(std::uintptr_t socket, const Proxy& proxy, std::string_view 
     if (chosen[0] != '\x05') not_socks5(line, chosen);
     const auto method = static_cast<unsigned char>(chosen[1]);
     if (method == 0xFF) {
-        throw ssh::Error(Failure::fatal, login ? "the proxy takes none of the logins grab offers (none, or a user name and "
-                                                 "password)"
-                                               : "the proxy wants a user name and password");
+        throw ssh::about_field({Failure::fatal, login ? "the proxy takes none of the logins grab offers (none, or a user name and "
+                                                        "password)"
+                                                      : "the proxy wants a user name and password"},
+                               "proxyUser");
     }
     if (method == 0x02 && login) {
         // A user without a password sends an empty one (Tor's way of keeping streams apart).
@@ -576,7 +577,7 @@ void socks5_connect(std::uintptr_t socket, const Proxy& proxy, std::string_view 
         request.bytes += proxy.password;
         line.send(request.bytes);
         const std::string status = line.read(2, "during the login");
-        if (status[1] != '\0') throw ssh::Error(Failure::fatal, "the proxy turned down the user name and password");
+        if (status[1] != '\0') throw ssh::about_field({Failure::fatal, "the proxy turned down the user name and password"}, "proxySecret");
     } else if (method != 0x00) {
         throw ssh::Error(Failure::fatal, std::format("{} chose a login grab didn't offer ({:02X})", line.where(), method));
     }

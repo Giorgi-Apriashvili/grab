@@ -61,6 +61,7 @@ add_library(grab_core STATIC
     src/servers.cpp
     src/server_ops.cpp
     src/server_prompt.cpp
+    src/server_form.cpp
     src/server_files.cpp
     src/conn_budget.cpp
     src/learned_limit.cpp

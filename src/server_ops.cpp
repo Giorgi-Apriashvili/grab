@@ -24,6 +24,7 @@
 #include "ssh_find.hpp"
 #include "ssh_hash.hpp"
 #include "ssh_pool.hpp"
+#include "ssh_target.hpp"
 #include "ssh_words.hpp"
 #include "util.hpp"
 
@@ -2732,6 +2733,18 @@ std::expected<ssh::Target, std::string> target_after(const Env& env, Save save, 
     const auto ctx = unsaved(env, save, wanted, secret, keys);
     if (!ctx) return util::fail(ctx.error());
     return engine::ssh_target(*ctx);
+}
+
+std::optional<ssh::Problem> agent_stuck(const Env& env, Save save, const servers::NewServer& wanted,
+                                        const std::optional<std::string>& secret, const std::stop_token& stop) {
+    if (wanted.auth != servers::Auth::agent) return std::nullopt;
+    // What isn't the agent's to say (a name taken, a store that can't be read) is the login's, later.
+    const auto ctx = unsaved(env, save, wanted, secret, std::nullopt);
+    if (!ctx || !ctx->store) return std::nullopt;
+    const auto& c = ctx->connection;
+    const auto target = ssh::target_for(wanted.name, c, *ctx->store, {});
+    if (!target) return std::nullopt;
+    return ssh::stuck_here(*target, {.server = {}, .user = c.user, .host = c.host, .port = c.port}, stop);
 }
 
 Anyway may_save_anyway(const ssh::Problem& why, bool trusted) {

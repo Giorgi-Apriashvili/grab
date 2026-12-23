@@ -50,6 +50,10 @@ field and on its card), one being reached (the head's Connecting to… and Still
 and the address being tried, Cancel, the keys that cross it on the way, Save again after it),
 a changed host key (its line on every card at the address and behind it, Host key… and what it says, the
 dialog's words, keys one under the other, Cancel first, Copy fingerprints; the same key on Add asking nothing),
+the login before a server is saved (each failure under its field, or beside Save, in the middle of the view, with the
+block warning and what a screen reader is told; only the form's own area scrolling, long words wrapping; both passwords kept through failures and Cancel, emptied when the form is left, saved or the window
+hidden; Save anyway and Try again going and coming back with the login's fields; the question's Yes sending the form
+again; late answers of a closed form; again with real typing, Enter, Enter held, clicks and double-clicks),
 the message strips' × (the banners over Browse and Settings, the update banner, the import notice:
 the button, keys and pointer (a press keeps the keys where they were), where the keys go on, shown again by the next message, the update banner's buttons kept across queue changes),
 Browse's selection (SELECTION.md 3.16: the behaviour table's rows in `selection-cases.json`, presses,

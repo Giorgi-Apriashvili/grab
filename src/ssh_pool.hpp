@@ -278,6 +278,9 @@ public:
         std::chrono::system_clock::time_point at;
     };
     [[nodiscard]] std::optional<Remembered> remembered() const;
+    // `kept`: the refusal this very login met outside the pool, in the login test before a Save anyway
+    // (ADD-SERVER.md 5.5). Remembered as one of the pool's own: no login is made until someone acts.
+    void remember(Remembered kept);
     // Why the last login couldn't be made, when `error` says so in its words: its hint and details, for
     // the window's searches and folders. nullopt: `error` is about something else.
     [[nodiscard]] std::optional<Problem> trouble(std::string_view error) const;
@@ -413,6 +416,9 @@ public:
     // engine = rclone server, whose rclone can't see them, once the seats that counted them went
     // back (the window's viewer).
     void trim_idle(int keep);
+    // Closes idle connections until one more, made outside the pool on a seat of its server's (an Edit's login
+    // test, ADD-SERVER.md 5.5), stays within the limit beside those in use and logging in.
+    void leave_room();
 
     // The find check of this pool's server, asked once: `check` runs on the first call (one at a
     // time: a second caller waits for the first one's answer, or until its `stop`, then nullopt)
@@ -645,6 +651,10 @@ public:
     // one previews and Play keep (Pool::acquire_remembered): after a Test that logged in, Trust, or
     // the server saved.
     void forget_login_failure(const std::string& server);
+    // A server saved although its login test was refused (Save anyway, ADD-SERVER.md 5.5): `kept`, in the pool of
+    // `server` for the login `target` it was saved with, and for a login of it as a jump host, so that nothing of
+    // the program makes that login again until someone acts. After the save, and all that a save has forgotten.
+    void remember(const std::string& server, const Target& target, int limit, const Pool::Remembered& kept);
     // A click that asks for one more login to the server (Pool::try_again): its pool's remembered
     // refusal goes, and its jump host's kept one, wherever the program keeps it: the jump host's own pool, its
     // logins for other servers (jump::forget_failure).

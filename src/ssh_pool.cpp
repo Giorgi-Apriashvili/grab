@@ -5,6 +5,7 @@
 #include "limit_mark.hpp"
 #include "local_name.hpp"
 #include "log.hpp"
+#include "login_turn.hpp"
 #include "proxy.hpp"
 #include "ssh.hpp"
 #include "ssh_words.hpp"
@@ -414,6 +415,18 @@ void Pool::try_again() {
 std::optional<Pool::Remembered> Pool::remembered() const {
     std::scoped_lock lock(mutex_);
     return refused_;
+}
+
+void Pool::remember(Remembered kept) {
+    {
+        std::scoped_lock lock(mutex_);
+        worked_at_.reset();
+        ++refusals_met_;
+        trouble_ = kept.error.problem;
+        refused_ = std::move(kept);
+        ++refusals_kept_;
+    }
+    changed_.notify_all();
 }
 
 std::optional<Problem> Pool::trouble(std::string_view error) const {
@@ -851,6 +864,15 @@ void Pool::trim_idle(int keep) {
     }
 }
 
+void Pool::leave_room() {
+    int keep = 0;
+    {
+        std::scoped_lock lock(mutex_);
+        keep = options_.limit - 1 - leased_ - logging_in_;
+    }
+    trim_idle(keep);
+}
+
 template <class Check>
 std::optional<Check> Pool::ask(Asked<Check>& asked, const std::stop_token& stop,
                                const std::function<std::optional<Check>()>& check) {
@@ -1086,6 +1108,17 @@ void Pools::forget_login_failure(const std::string& server) {
     }
     jump::forget_failure(own); // as a jump host of others, and any login of it
     if (pool) pool->forget_login_failure();
+}
+
+void Pools::remember(const std::string& server, const Target& target, int limit, const Pool::Remembered& kept) {
+    // In the words of the server as it was saved: its name may have been typed anew since the login.
+    const bool direct = target.proxy.kind == proxy::Kind::none && !target.jump;
+    Pool::Remembered own{.error = said_for({.server = server, .user = target.user, .host = target.host, .port = target.port, .direct = direct},
+                                           kept.error),
+                         .at = kept.at};
+    own.error.refused_at = own.at;
+    keep_refusal(target, own.error);
+    get(server, target, limit)->remember(std::move(own));
 }
 
 void Pools::try_again(const std::string& server) {

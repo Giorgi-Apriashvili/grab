@@ -50,6 +50,9 @@ private:
 
 // Before anything connects for the login of `t`: throws the refusal kept for it, in the words of `a`.
 void check_refused(const Target& t, const About& a);
+// `e`, a refusal the login of `t` met before its server was saved so (ADD-SERVER.md 5.5: Save anyway), whose save
+// forgot it: kept again, as LoginTurn::failed keeps one.
+void keep_refusal(const Target& t, const Error& e);
 // A Test, Trust, a save or a click on the server, or on one behind it: its login is made again
 // (jump::forget_failure and Pools say so).
 void forget_refusal(const Target& t);

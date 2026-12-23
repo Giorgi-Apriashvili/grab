@@ -903,7 +903,9 @@ them.
     searches, Verify, changes on the server, the account check and the server's Test in
     Settings. When downloads hold all of them, the Test waits for one as Browse does (a download
     above its share steps aside for it), and it leaves the one it logged in on for Browse and the
-    account check after it: adding a server with `max_connections` 2 logs in twice at most.
+    account check after it. The login before a save (Add, or an Edit that changes how grab logs in)
+    is a connection of its own, closed before Browse opens the server; an Edit's waits for one of
+    the server's connections as the Test does.
   - Play takes up to 8 connections of a Storage Box's budget (2 elsewhere), ahead of
     downloads, while a video plays (see Previews). Previews take one connection of the budget,
     ahead of downloads, and only free ones beyond it.
@@ -1845,9 +1847,13 @@ the window is open (Servers at first).
   each server's card Test, Trust… (Host key… once its key is pinned: it reads the key again and
   says whether it is the trusted one), Edit, Make default and Remove (Remove drops the server's pins
   in Quick access and its save-to rules too, as its dialog says, and its Save-to folder; Edit
-  keeps them all). Adding a server, or changing its
-  address, shows the host key fingerprints and writes nothing until you trust them, unless the key
-  there is one grab trusts already; a changed key gets a warning instead. A saved
+  keeps them all). Adding a server, or changing how grab logs in to one, logs in once with what you
+  typed and writes nothing until that works. A new address shows its host key fingerprints first,
+  unless the key there is one grab trusts already; a changed key gets a warning instead. When the
+  login fails, the form says why under the field at fault and stays as you typed it: change it and
+  Save, or choose **Try again** for the same details (Enter doesn't log in with them again, as
+  servers count failed logins). **Save anyway** saves the server all the same, also one that is
+  down right now. A saved
   password stays with the user, host and port it was typed for: changing any of them asks for it
   again. A server without connection details (one grab couldn't import, see
   [Servers](#servers)) opens with Edit to fill them in. A server grab won't connect to says "Not
@@ -1860,7 +1866,8 @@ the window is open (Servers at first).
   [GUI](#gui)), and the settings' one-time notes (see
   [Notes about settings](#notes-about-settings)) show once in the notice above the search.
 - **The form** (Add or Edit) is a page of its own, "Servers › Add a server" or "Servers › Edit
-  Main", with Save and Cancel. It stays as you typed it while you look at another category; Esc
+  Main", with Save and Cancel. It stays as you typed it while you look at another category (its
+  passwords go when the window is hidden to the tray); Esc
   or ← Back cancels it, from any category. It holds the login, the route (the Connect row:
   Directly, SOCKS5 proxy, HTTP proxy or Another server, see [Through a proxy](#through-a-proxy)
   and [Through a jump host](#through-a-jump-host)), the search folders, the depth and the

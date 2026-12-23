@@ -41,6 +41,7 @@ add_executable(grab_tests
     test_server_ops.cpp
     test_try_login.cpp
     test_server_prompt.cpp
+    test_server_form.cpp
     test_fetch.cpp
     test_learned_limit.cpp
     test_limit_mark.cpp

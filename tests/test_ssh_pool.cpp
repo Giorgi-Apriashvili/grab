@@ -1826,6 +1826,42 @@ TEST_CASE("ssh pool: a login refused on another path of the program is kept with
     CHECK(kept_by(pool).at == then);
 }
 
+TEST_CASE("ssh pool: a refusal met before the server was saved is every caller's from then on, with no login, until someone acts") {
+    Failing logins;
+    logins.failing(refused_password);
+    ssh::Pool pool(logins.connect(), program_options(4));
+    ssh::Error e(budget::Failure::fatal, refused_password);
+    const auto then = std::chrono::system_clock::now() - 1min;
+    e.refused_at = then;
+    pool.remember({.error = e, .at = then});
+    CHECK(kept_by(pool).at == then);
+    for (const auto& told : {refusal_of([&] { return pool.acquire(); }), refusal_of([&] { return pool.acquire_remembered(); })}) {
+        CHECK(told.remembered);
+        CHECK(told.problem == refused_password);
+    }
+    CHECK(logins.made == 0);
+    pool.forget_login_failure();
+    CHECK(error_of([&] { return pool.acquire(); }));
+    CHECK(logins.made == 1);
+}
+
+TEST_CASE("ssh pool: room is made for one login outside it: idle connections go, down to one less than the limit with those in use") {
+    Failing logins;
+    ssh::Pool pool(logins.connect(), program_options(3));
+    const auto idle_with = [&](int used) {
+        std::vector<std::optional<ssh::Pool::Lease>> all;
+        for (int i = 0; i < 3; ++i) all.push_back(pool.acquire());
+        while (std::cmp_greater(all.size(), used)) all.pop_back();
+        pool.leave_room();
+        return pool.idle();
+    };
+    CHECK(idle_with(0) == 2);
+    CHECK(idle_with(1) == 1);
+    CHECK(idle_with(2) == 0);
+    CHECK(idle_with(3) == 0); // none idle: those in use are left alone
+    CHECK(pool.idle() == 3);
+}
+
 TEST_CASE("ssh pool: a server without SFTP: what to do is kept after the login that worked, and given once, for its own words only") {
     // As SshSession's when the subsystem is refused.
     struct NoSftp final : Logins::Fake {

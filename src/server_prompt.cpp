@@ -202,8 +202,8 @@ std::vector<std::string> changed_warning(std::string_view host, int port, const 
         out.push_back(std::format("  {:<9} {}", r.trusted ? "trusted:" : "now:", key));
     }
     out.emplace_back("Either the server's keys were replaced, or something else is answering at this address.");
-    // It is replaced as soon as it is answered. Chunk 5 (ADD-SERVER.md 5.5) logs in first and replaces it with
-    // the save: for add and edit these words change with it.
+    // It is replaced as soon as it is answered. The window's Add and Edit log in first and replace it with the save
+    // (ADD-SERVER.md 5.5, chunk 6): these words change once the command's do too (chunk 7).
     out.push_back(std::format("Ask the server's owner before you trust it. Trusting replaces the old key{}.",
                               servers.empty() ? std::string() : " for: " + key_check::names(servers)));
     return out;

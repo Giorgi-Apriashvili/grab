@@ -42,6 +42,7 @@
 #include "resources.hpp"
 #include "saveto.hpp"
 #include "schedule.hpp"
+#include "server_form.hpp"
 #include "server_ops.hpp"
 #include "space.hpp"
 #include "speed.hpp"
@@ -142,43 +143,67 @@ bool bool_of(const Value& msg, std::string_view key) {
     return v != nullptr && v->kind == Value::Kind::boolean && v->boolean;
 }
 
-// The route the server form gives (PROXIES.md 3.5): "proxyKind" none (directly), socks5 or http,
-// with "proxyHost", "proxyPort" and "proxyUser" as typed; its password ("proxySecret") is read
-// apart. nullopt: no kind chosen (an Edit whose proxy grab can't offer has to choose one).
-std::optional<proxy::Proxy> proxy_of(const Value& msg) {
-    const std::string kind = msg.string_of("proxyKind").value_or("");
-    if (kind == "none") return proxy::Proxy{};
-    if (kind != "socks5" && kind != "http") return std::nullopt;
-    return proxy::Proxy{.kind = kind == "socks5" ? proxy::Kind::socks5 : proxy::Kind::http,
-                        .host = std::string(util::trim_typed(msg.string_of("proxyHost").value_or(""))),
-                        .port = int_of(msg, "proxyPort"),
-                        .user = std::string(util::trim_typed(msg.string_of("proxyUser").value_or(""))),
-                        .password = {}};
-}
-
-// A server change with its proxy's password, typed in the form, put back for the one call that
-// needs it (the checks, the host-key fetch, the save); wiped when it goes.
-class WithProxyPassword {
-public:
-    WithProxyPassword(servers::NewServer s, const std::string& password) : s_(std::move(s)) {
-        if (s_.proxy) s_.proxy->password = password;
-    }
-    ~WithProxyPassword() {
-        if (s_.proxy) SecureZeroMemory(s_.proxy->password.data(), s_.proxy->password.size());
-    }
-    WithProxyPassword(const WithProxyPassword&) = delete;
-    WithProxyPassword& operator=(const WithProxyPassword&) = delete;
-    WithProxyPassword(WithProxyPassword&&) = delete;
-    WithProxyPassword& operator=(WithProxyPassword&&) = delete;
-    [[nodiscard]] const servers::NewServer& get() const { return s_; }
-
-private:
-    servers::NewServer s_;
-};
-
 // "socks5", "http", or "none".
 const char* proxy_kind_name(proxy::Kind kind) {
     return kind == proxy::Kind::socks5 ? "socks5" : kind == proxy::Kind::http ? "http" : "none";
+}
+
+// A server's proxy as the page's Connecting… names it: "the SOCKS5 proxy"; "" for none.
+std::string through_proxy(const proxy::Proxy& p) {
+    return p.kind == proxy::Kind::none ? std::string() : std::format("the {} proxy", proxy::kind_name(p.kind));
+}
+
+// "serverTested": what a login to server `name` came to, for its card's line, a Test's or the one before a save.
+Value tested_message(const std::string& name, const server_ops::TestResult& r) {
+    Value v = Value::make_object();
+    v.set("type", str("serverTested"));
+    v.set("name", str(name));
+    v.set("ok", Value::make_bool(r.ok()));
+    // grab's login, how searches go ("with find (GNU find)"), and whether downloads can be
+    // verified ("checksums: md5sum"); or why grab doesn't connect to it at all.
+    v.set("grabOk", r.grab_ok ? Value::make_bool(*r.grab_ok) : Value{});
+    v.set("grabError", str(r.grab_error));
+    // What to check then, and the library's own text (the card's Details line).
+    v.set("grabHint", str(r.grab_hint));
+    // Its host key, or its jump host's, is what failed: the line goes once that key is settled.
+    v.set("keyFailed", Value::make_bool(r.grab_kind == ssh::Kind::host_key_changed));
+    v.set("grabDetail", str(r.grab_detail));
+    v.set("unusable", str(r.unusable));
+    v.set("grabSearch", str(r.grab_search));
+    v.set("checksums", str(r.checksums));
+    // The route the login went through (never a proxy's password): "the SOCKS5 proxy
+    // 127.0.0.1:9050", or the jump host's name (JUMPHOSTS.md 3.11), also when it refused first.
+    v.set("through", str(!r.jump.empty() ? r.jump : proxy::said(r.proxy)));
+    // A server used only as a jump host (decision 5): its Test only logged in.
+    v.set("loginOnly", Value::make_bool(r.login_only));
+    // It logged in with nothing sent, as the server asks for none; and the search folder listed in place
+    // of a home folder that can't be.
+    if (r.without_password) v.set("withoutPassword", Value::make_bool(true));
+    if (!r.listed.empty()) v.set("listed", str(r.listed));
+    // What the server agreed to (decision 3): its key exchange, host key, cipher and MAC
+    // ("" where the cipher carries its own integrity).
+    if (!r.agreed.kex.empty()) {
+        Value agreed = Value::make_object();
+        agreed.set("kex", str(r.agreed.kex));
+        agreed.set("hostKey", str(r.agreed.host_key));
+        agreed.set("cipher", str(r.agreed.cipher));
+        agreed.set("mac", str(r.agreed.mac));
+        v.set("agreed", std::move(agreed));
+    }
+    return v;
+}
+
+// The same line for a server saved although `why` stopped its login: "✗ Not working yet: ..." (ADD-SERVER.md 5.5).
+Value not_working_message(const std::string& name, const ssh::Problem& why) {
+    Value v = Value::make_object();
+    v.set("type", str("serverTested"));
+    v.set("name", str(name));
+    v.set("ok", Value::make_bool(false));
+    v.set("notYet", Value::make_bool(true));
+    v.set("grabError", str(why.what));
+    v.set("grabHint", str(why.hint));
+    v.set("grabDetail", str(why.detail));
+    return v;
 }
 
 // "line" (grab.conf's `proxy` line), "kept" (grab's store, in rclone's form), or "" (directly).
@@ -1048,6 +1073,11 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
         page_ready_ = true;
         watches_.clear();
         totals_posted_.reset();
+        close_form(0); // the form the page before had open, and its numbers
+        {
+            std::scoped_lock lock(settings_mutex_);
+            open_form_.reset();
+        }
         {
             // Quick access as the file has it now: another grab's `grab server remove` or add may
             // have changed it since.
@@ -1336,18 +1366,12 @@ void App::on_message(const std::string& text, std::vector<std::filesystem::path>
             if (auto env = load_env()) post_servers(*env);
             else settings_error(env.error());
         });
-    } else if (type == "serverSave") {
-        save_server(*msg);
+    } else if (type == "serverSave" || type == "serverSaveAnyway") {
+        save_server(*msg, type == "serverSaveAnyway");
+    } else if (type == "serverFormClosed") {
+        if (const int form = int_of(*msg, "form"); form > 0) close_form(form);
     } else if (type == "serverConfirm") {
-        std::optional<Pending> pending;
-        {
-            std::lock_guard lock(settings_mutex_);
-            pending.swap(pending_);
-        }
-        if (!pending || !bool_of(*msg, "trust")) return; // not trusted: the secret is wiped here
-        settings_task([this, p = std::make_shared<Pending>(std::move(*pending))](std::stop_token stop) {
-            apply_pending(std::move(*p), stop);
-        });
+        answer_trust(bool_of(*msg, "trust"));
     } else if (type == "serverCancel") {
         cancel_pending();
     } else if (type == "serverTrust" || type == "serverHostKey") {
@@ -3091,6 +3115,7 @@ void App::post_host_keys(const Pending& p) const {
     Value msg = Value::make_object();
     msg.set("type", str("hostKeys"));
     msg.set("kind", str(p.kind == Pending::Kind::add ? "add" : p.kind == Pending::Kind::edit ? "edit" : "trust"));
+    msg.set("form", num(p.form));
     msg.set("name", str(p.server.name));
     msg.set("host", str(p.server.host));
     msg.set("port", num(p.server.port));
@@ -3131,14 +3156,15 @@ void App::post_host_keys(const Pending& p) const {
     post(msg);
 }
 
-void App::post_known_keys(const Pending& p, const std::string& text) const {
+void App::post_known_keys(const std::string& name, int form, const server_form::KnownKeys& keys) const {
     Value msg = Value::make_object();
     msg.set("type", str("hostKeys"));
-    msg.set("kind", str(p.kind == Pending::Kind::add ? "add" : p.kind == Pending::Kind::edit ? "edit" : "trust"));
-    msg.set("name", str(p.server.name));
+    msg.set("kind", str(form != 0 ? "form" : "trust"));
+    msg.set("form", num(form));
+    msg.set("name", str(name));
     msg.set("known", Value::make_bool(true));
-    msg.set("said", str(text));
-    msg.set("detail", str(key_check::beside_text(p.check)));
+    msg.set("said", str(keys.said));
+    msg.set("detail", str(keys.beside));
     post(msg);
 }
 
@@ -3154,7 +3180,8 @@ void App::read_host_key(const std::string& name, const std::stop_token& stop) {
     auto reach = server_ops::reach_for(*env, name);
     if (!reach) return settings_error(reach.error());
     auto stopped = pools_.stopped_by_key(it->host, it->port);
-    auto read = server_ops::read_host_keys(*env, it->host, it->port, watch_reach(stop, it->host, it->port, *reach), *reach);
+    auto read = server_ops::read_host_keys(*env, it->host, it->port,
+                                           watch_reach(stop, it->host, it->port, reach->jump ? reach->jump->name : through_proxy(reach->proxy)), *reach);
     SecureZeroMemory(reach->proxy.password.data(), reach->proxy.password.size());
     if (stop.stop_requested()) return post_cancelled();
     if (!read) return settings_error(read.error());
@@ -3171,7 +3198,7 @@ void App::read_host_key(const std::string& name, const std::stop_token& stop) {
         const auto written = server_ops::trust_server(*env, name, p.keys);
         if (!written) return settings_error(written.error());
         if (*written) forget_server_previews(name);
-        post_known_keys(p, key_check::checked_text(p.check));
+        post_known_keys(name, 0, {.said = key_check::checked_text(p.check), .beside = key_check::beside_text(p.check)});
         // The page may still show the card without its pin, which another grab made since: only it knows.
         post_servers(*env);
         for (const auto& other : let_again(it->host, it->port, std::move(stopped))) browse_again(other, false);
@@ -3215,171 +3242,221 @@ void App::servers_changed() {
     host_.defer([this] { send_init(); }); // the search view's server list; state_ is UI-thread only
 }
 
-void App::save_server(const Value& msg) {
-    const bool editing = bool_of(msg, "editing");
-    servers::NewServer s;
-    // Typed or pasted: one trim for the window and `grab server` (never for a password). A saved server's
-    // name, an Edit's or the jump host's, comes as grab.conf has it, whatever it begins or ends with.
-    s.name = server_ops::form_name(msg.string_of("name").value_or(""), editing);
-    s.host = std::string(util::trim_typed(msg.string_of("host").value_or("")));
-    s.user = std::string(util::trim_typed(msg.string_of("user").value_or("")));
-    s.port = int_of(msg, "port");
-    s.max_depth = int_of(msg, "depth");
-    const std::string auth = msg.string_of("auth").value_or("password");
-    s.auth = server_conf::parse_auth(auth).value_or(servers::Auth::password);
-    if (s.auth == servers::Auth::key) s.key_file = std::string(util::trim_typed(msg.string_of("keyFile").value_or("")));
-    if (const Value* roots = msg.find("roots"); roots != nullptr && roots->kind == Value::Kind::array) {
-        for (const auto& r : roots->items) {
-            if (r.kind == Value::Kind::string && !util::trim(r.str).empty()) {
-                s.search_roots.push_back(normalize_root(r.str));
-            }
-        }
-    }
-    // Shared so the task below stays copyable; wiped whichever way this ends.
-    auto secret = std::make_shared<Secret>(msg.string_of("secret").value_or(""));
-    // The route, always given (PROXIES.md decision 5, as `grab server` asks it): directly, a proxy, or
-    // "jump", another saved server as the jump host (JUMPHOSTS.md decision 4; "" none). The proxy's
-    // password apart from `s`, which is copied around.
-    const bool through = msg.string_of("proxyKind") == "jump";
-    const std::string jump = through ? server_ops::form_name(msg.string_of("jump").value_or(""), true) : std::string();
-    s.proxy = through ? std::optional(proxy::Proxy{}) : proxy_of(msg);
-    s.jump = jump;
-    // Used only as a jump host (decision 5), always given by the form.
-    s.jump_only = bool_of(msg, "jumpOnly");
-    auto proxy_secret = std::make_shared<Secret>(msg.string_of("proxySecret").value_or(""));
-    if (!s.proxy || s.proxy->kind == proxy::Kind::none || s.proxy->user.empty()) proxy_secret->wipe(); // sent only with a user
+void App::form_error(int form, const ssh::Problem& why, bool over) const {
+    Value v = Value::make_object();
+    v.set("type", str("serverError"));
+    v.set("form", num(form));
+    v.set("field", str(why.field));
+    if (over) v.set("failureOver", Value::make_bool(true));
+    v.set("message", str(why.what));
+    if (!why.hint.empty()) v.set("hint", str(why.hint));
+    if (!why.detail.empty()) v.set("detail", str(why.detail));
+    post(v);
+}
 
-    // Under its field: what is wrong there, a hint of what to do and the library's own text, if any.
-    auto wrong = [this](const ssh::Problem& why) {
-        Value v = Value::make_object();
-        v.set("type", str("serverError"));
-        v.set("field", str(why.field));
-        v.set("message", str(why.what));
-        if (!why.hint.empty()) v.set("hint", str(why.hint));
-        if (!why.detail.empty()) v.set("detail", str(why.detail));
-        post(v);
-    };
-    auto invalid = [wrong](const char* field, const std::string& message) { wrong({.what = message, .field = field}); };
-    if (!editing) {
-        if (auto why = servers::validate_name(s.name)) {
-            const bool hidden = !local::hidden_character(s.name).empty();
-            return wrong({.what = *why, .hint = hidden ? std::string(ssh::retype_hint) : std::string(), .field = "name"});
-        }
+void App::close_form(int form) {
+    bool running = false;
+    {
+        std::scoped_lock lock(settings_mutex_);
+        const int closed = form != 0 ? form : open_form_.form();
+        running = open_form_.running(closed);
+        open_form_.close(closed);
+        if (pending_ && pending_->form != 0 && pending_->form <= closed) pending_.reset();
+        form_stopped_ = {};
     }
-    if (!s.proxy) {
-        return invalid("connect", "choose how grab connects to it: Directly, SOCKS5 proxy, HTTP proxy or Another server");
-    }
-    if (through && jump.empty()) return invalid("jump", "choose the server to go through");
-    if (s.max_depth < 1 || s.max_depth > 64) return invalid("depth", "a number from 1 to 64");
-    if (const int conns = int_of(msg, "connections"); conns != 0) { // 0 or missing: automatic
-        if (conns < 1 || conns > 64) return invalid("connections", "a number from 1 to 64, or blank for automatic");
-        s.max_connections = conns;
-    }
-    // The Connection group (SETTINGS.md 3.3), always given by the form: blank (null) leaves the
-    // line out, so [grab]'s value applies, else grab's own. Seconds, whole.
-    if (msg.find("bind") != nullptr) {
-        servers::NewServer::ConnectKeys keys;
-        if (const auto bind = msg.string_of("bind"); bind && !util::trim(*bind).empty()) keys.bind = std::string(util::trim(*bind));
-        // The field's seconds (whole or to the millisecond, as grab.conf may hold them), null for
-        // blank; nullopt when the form's field has none of those (said under it).
-        auto seconds = [&](const char* field) -> std::optional<std::optional<std::chrono::milliseconds>> {
-            const int least = std::string_view(field) == "ioTimeout" ? 1 : 0;
-            const Value* v = msg.find(field);
-            if (v == nullptr || v->kind == Value::Kind::null) return std::optional<std::chrono::milliseconds>{};
-            if (v->kind != Value::Kind::number || !(v->number >= least && v->number <= 86400)) {
-                invalid(field, least == 0 ? "a number of seconds from 0 (no limit) to 86400 (24 hours), or blank"
-                                          : "a number of seconds from 1 to 86400 (24 hours), or blank");
-                return std::nullopt;
-            }
-            return std::optional(std::chrono::milliseconds(std::llround(v->number * 1000)));
-        };
-        const auto connect = seconds("connectTimeout");
-        if (!connect) return;
-        const auto io = seconds("ioTimeout");
-        if (!io) return;
-        keys.connect_timeout = *connect;
-        keys.io_timeout = *io;
-        s.connect = keys;
-        // A time the section holds in another form that means the same ("1m30s") stays as written.
-    }
-    // The checks grab.conf's details get everywhere (G5, G28), the proxy's password's length and
-    // the Connection group's address included: after it is read, so a bad one is said under its field.
-    // An Edit's user is compared with the saved one below: one left as it was isn't refused for a character
-    // that doesn't show.
-    if (auto problem = server_ops::check_server(WithProxyPassword(s, proxy_secret->value()).get(),
-                                                editing ? std::string_view(s.user) : std::string_view())) {
-        return wrong({.what = problem->why, .hint = problem->hint, .field = problem->field});
-    }
+    if (running) settings_thread_.request_stop();
+}
 
-    settings_task([this, editing, s, secret, proxy_secret, wrong, invalid](std::stop_token stop) {
-        auto env = load_env();
-        if (!env) return settings_error(env.error());
-        Pending p;
-        p.server = s;
-        p.secret = std::move(*secret);
-        p.proxy_secret = std::move(*proxy_secret);
-        bool need_keys = true;
-        if (editing) {
-            p.kind = Pending::Kind::edit;
-            const auto list = server_ops::list_servers(*env);
-            auto it = std::ranges::find(list, s.name, &server_ops::ServerInfo::name);
-            if (it == list.end()) return settings_error("no server called " + s.name);
-            if (auto problem = server_ops::check_server(s, it->user)) {
-                return wrong({.what = problem->why, .hint = problem->hint, .field = problem->field});
+void App::window_hidden() {
+    close_form(0);
+    // The page's part: what was typed as a password goes, and its form is another from now on.
+    Value v = Value::make_object();
+    v.set("type", str("windowHidden"));
+    post(v);
+}
+
+void App::save_server(const Value& msg, bool anyway) {
+    // Shared so that the task stays copyable; its passwords are wiped as the task ends.
+    auto sent = std::make_shared<server_form::Sent>(server_form::read(msg));
+    std::optional<server_form::Failed> past;
+    {
+        std::scoped_lock lock(settings_mutex_);
+        if (open_form_.running(sent->form)) return; // sent twice
+        if (settings_busy_) return form_error(sent->form, {.what = "Another server change is still running; wait for it to finish."});
+        if (anyway) {
+            past = open_form_.start_anyway(*sent);
+            if (!past) {
+                if (open_form_.is(sent->form)) form_error(sent->form, {.what = "The details changed since that login: choose Save to log in with them."}, true);
+                return;
             }
-            if (p.secret.empty() && server_ops::edit_needs_password(*it, s)) {
-                const bool saved = it->error.empty() && it->auth == servers::Auth::password && it->secret_saved == true;
-                return invalid("secret", saved ? "enter the password again for the new user, host or port"
-                                               : "enter the password");
-            }
-            need_keys = server_ops::edit_needs_host_key(*it, s);
-            p.moved = it->host != s.host || it->port != s.port || it->user != s.user;
         } else {
-            p.kind = Pending::Kind::add;
-            if (auto why = server_ops::name_taken(*env, s.name)) return invalid("name", *why);
-            if (s.auth == servers::Auth::password && p.secret.empty()) return invalid("secret", "enter the password");
-        }
-        // Its key file, opened here with its passphrase: one that can't log in is said before the server is
-        // asked anything (ADD-SERVER.md 5.2).
-        if (auto why = server_ops::check_key(*env, s, p.secret.value())) return wrong(*why);
-        // The jump host chosen, as the fetch through it and the save take it (JUMPHOSTS.md 3.11): a
-        // saved server grab connects to, with no jump host of its own, its key trusted first.
-        if (s.jump && !s.jump->empty()) {
-            if (auto problem = server_ops::check_jump_field(*env, s.name, *s.jump)) {
-                return invalid(problem->field.c_str(), problem->why);
+            switch (open_form_.start(*sent)) {
+            case server_form::Open::Start::no: return;
+            case server_form::Open::Start::same: return post(server_form::failed_message(sent->form, *open_form_.last()));
+            case server_form::Open::Start::yes: break;
             }
         }
-        if (!need_keys) return apply_pending(std::move(p), stop);
-
-        // The server's bind and connect time, through the jump host the form gives, or through the
-        // proxy it gives with the password typed (else, for an Edit, the one saved for that very
-        // proxy and user); refused for a server grab doesn't connect to (an inherited
-        // RCLONE_SFTP_SOCKS_PROXY covers a new one too), before anything dials. An Edit sets an
-        // unreadable store aside, so that doesn't stop its fetch.
-        auto reach = server_ops::reach_for_save(*env, WithProxyPassword(p.server, p.proxy_secret.value()).get());
-        if (!reach) return settings_error(reach.error());
-        p.stopped = pools_.stopped_by_key(s.host, s.port);
-        auto read = server_ops::read_host_keys(*env, s.host, s.port, watch_reach(stop, s.host, s.port, *reach), *reach);
-        SecureZeroMemory(reach->proxy.password.data(), reach->proxy.password.size());
-        if (stop.stop_requested()) return post_cancelled();
-        if (!read) return settings_error(read.error());
-        p.keys = std::move(read->keys);
-        p.check = std::move(read->check);
-        p.sharing = std::move(read->servers);
-        // The key trusted there already: no question. (It is still read: this form saves first and tests after.)
-        if (p.check.is == key_check::Case::same) {
-            post_known_keys(p, key_check::same_text(p.sharing, s.host, s.port));
-            return apply_pending(std::move(p), stop);
-        }
-        p.note = server_ops::fetch_note(env->known_hosts, s.host, s.port, p.keys, *reach);
-        ask_trust(std::move(p), stop);
+    }
+    settings_task([this, sent, past = std::move(past)](const std::stop_token& stop) {
+        save_form(*sent, past, stop);
+        sent->wipe();
+        std::scoped_lock lock(settings_mutex_);
+        open_form_.ended(sent->form);
     });
 }
 
-ssh::Watch App::watch_reach(std::stop_token stop, const std::string& host, int port, const ssh::Reach& reach) const {
-    std::string through;
-    if (reach.jump) through = reach.jump->name;
-    else if (reach.proxy.kind != proxy::Kind::none) through = std::format("the {} proxy", proxy::kind_name(reach.proxy.kind));
+void App::save_form(const server_form::Sent& sent, const std::optional<server_form::Failed>& past, const std::stop_token& stop) {
+    const servers::NewServer& s = sent.server;
+    auto env = load_env();
+    if (!env) return form_error(sent.form, {.what = env.error()});
+    if (const auto why = server_form::check(*env, sent)) return form_error(sent.form, *why);
+
+    SavedForm saved;
+    if (sent.save == server_ops::Save::edit) {
+        const auto list = server_ops::list_servers(*env);
+        if (const auto it = std::ranges::find(list, s.name, &server_ops::ServerInfo::name); it != list.end()) {
+            saved.moved = it->host != s.host || it->port != s.port || it->user != s.user;
+            // The server's ceiling and route before this Save, for what grab learned of it (decision 1).
+            if (it->error.empty()) saved.under_before = server_ops::limit_under(*it);
+        }
+    }
+    std::optional<server_ops::HostKeys> keys; // the ones trusted in this form
+    bool first = false;
+    {
+        auto stopped = pools_.stopped_by_key(s.host, s.port);
+        std::scoped_lock lock(settings_mutex_);
+        keys = open_form_.keys(sent);
+        first = open_form_.first_there(sent);
+        if (form_stopped_.host != s.host || form_stopped_.port != s.port) form_stopped_ = {.host = s.host, .port = s.port, .names = {}};
+        for (auto& name : stopped) {
+            if (!std::ranges::contains(form_stopped_.names, name)) form_stopped_.names.push_back(std::move(name));
+        }
+    }
+
+    std::expected<std::string, std::string> done;
+    if (past) {
+        done = server_form::save_anyway(*env, sent, keys, *past);
+        saved.anyway = past;
+    } else {
+        server_ops::Findings found;
+        if (server_form::needs_login(*env, sent)) {
+            const std::string through = s.jump && !s.jump->empty() ? *s.jump : s.proxy ? through_proxy(*s.proxy) : std::string();
+            server_form::Waits waits{.watch = [&] { return watch_reach(stop, s.host, s.port, through); }, .seat = {}, .known = {}};
+            if (sent.save == server_ops::Save::edit) waits.seat = edit_seat(s.name);
+            if (first) waits.known = [&](const server_form::KnownKeys& met) { post_known_keys(s.name, sent.form, met); };
+            auto went = server_form::go(*env, sent, keys, waits);
+            switch (went.how) {
+            case server_form::Went::How::cancelled: return post_cancelled(false, sent.form);
+            case server_form::Went::How::ask: {
+                Pending p;
+                p.kind = sent.save == server_ops::Save::edit ? Pending::Kind::edit : Pending::Kind::add;
+                p.form = sent.form;
+                p.server = s;
+                p.keys = std::move(went.read.keys);
+                p.check = std::move(went.read.check);
+                p.sharing = std::move(went.read.servers);
+                p.note = std::move(went.note);
+                return ask_trust(std::move(p), stop);
+            }
+            case server_form::Went::How::failed: {
+                const Value said = server_form::failed_message(sent.form, went.failed);
+                {
+                    std::scoped_lock lock(settings_mutex_);
+                    open_form_.failed(sent, std::move(went.failed));
+                }
+                return post(said);
+            }
+            case server_form::Went::How::logged_in: break;
+            }
+            keys = std::move(went.keys);
+            found = std::move(went.tested.found);
+            saved.tested = std::move(went.tested.result);
+            std::scoped_lock lock(settings_mutex_);
+            open_form_.worked(sent.form);
+        }
+        if (stop.stop_requested()) return post_cancelled(false, sent.form);
+        done = server_form::save(*env, sent, keys, found);
+    }
+    if (!done) return form_error(sent.form, {.what = done.error()}, saved.tested.has_value());
+    saved.note = std::move(*done);
+    // Pinned now, or met by the login.
+    saved.key_settled = saved.tested.has_value() || (keys.has_value() && !(past && past->anyway == server_ops::Anyway::without_key));
+    after_save(sent, std::move(saved));
+}
+
+void App::after_save(const server_form::Sent& sent, SavedForm saved) {
+    const servers::NewServer& s = sent.server;
+    if (!saved.note.empty()) settings_error(saved.note);
+    // A new server starts with no Save to (server_ops dropped one left in gui.json under its name):
+    // the window's copy goes too, or its next save would write it back, and the page's (SAVETO.md
+    // 3.10; also after a `grab server remove` while the window ran, when no init said it).
+    if (sent.save == server_ops::Save::add) {
+        host_.defer([this, name = s.name] { drop_destination(name); });
+    }
+    // Its previews kept may be another server's files now, and a login that failed may work; a
+    // server at another login also loses what grab learned for the old one (G122).
+    if (saved.moved) forget_server(s.name);
+    else forget_server_previews(s.name);
+    // The servers a changed key at that address had stopped go on once it is settled.
+    std::vector<std::string> stopped;
+    {
+        std::scoped_lock lock(settings_mutex_);
+        stopped = std::exchange(form_stopped_, {}).names;
+        open_form_.close(sent.form); // saved: what was trusted and tried in it is over
+    }
+    if (saved.key_settled) {
+        for (auto& name : pools_.stopped_by_key(s.host, s.port)) { // some while the dialog was open
+            if (!std::ranges::contains(stopped, name)) stopped.push_back(std::move(name));
+        }
+        stopped = let_again(s.host, s.port, std::move(stopped));
+    } else {
+        stopped.clear();
+    }
+    // What grab learned of its connections stays through a Save that keeps its number and route;
+    // another number (or route) drops it, so grab tries that one (decision 1).
+    if (auto now = load_env()) {
+        const auto list = server_ops::list_servers(*now);
+        if (const auto it = std::ranges::find(list, s.name, &server_ops::ServerInfo::name); it != list.end() && it->error.empty()) {
+            limits_.saved(s.name, saved.under_before, server_ops::limit_under(*it));
+            report_limits();
+        }
+    }
+    const bool worked = saved.tested.has_value();
+    if (worked) {
+        // The login asked the find and checksum checks: the window goes by its answers, now saved, not by the ones
+        // the server's pool kept.
+        pools_.forget_find_check(s.name);
+        pools_.forget_hash_check(s.name);
+    }
+    // The last of it, before Browse can open the server: what was just refused is refused for all of the program.
+    if (saved.anyway && saved.anyway->refused) keep_refusal(s.name, *saved.anyway->refused);
+
+    Value v = Value::make_object();
+    v.set("type", str("serverSaved"));
+    v.set("form", num(sent.form));
+    v.set("name", str(s.name));
+    post(v);
+    if (worked) post(tested_message(s.name, *saved.tested));
+    else if (saved.anyway) post(not_working_message(s.name, server_form::said_after_save(*saved.anyway, s)));
+    servers_changed();
+    // An Edit may have put right what Browse shows, also one saved with no login; and so may a changed key's
+    // trust, for every server it had stopped.
+    if (worked || sent.save == server_ops::Save::edit) browse_again(s.name, worked);
+    for (const auto& name : stopped) {
+        if (name != s.name) browse_again(name, false);
+    }
+}
+
+void App::keep_refusal(const std::string& name, const ssh::Pool::Remembered& kept) {
+    const auto ctx = engine::load_context(config_path_, name, true, true); // a jump-only one too
+    if (!ctx) return; // grab doesn't connect to it at all
+    const auto target = engine::ssh_target(*ctx);
+    if (!target) return;
+    connections_.configure(name, connection_budget(name, *ctx));
+    pools_.remember(name, *target, connections_.budget(name), kept);
+}
+
+ssh::Watch App::watch_reach(std::stop_token stop, const std::string& host, int port, std::string through) const {
     // `address`: the one tried now, when the server's name has several.
     auto reaching = [this, host = std::string(host), port, through = std::move(through)](const std::string& address) {
         Value v = Value::make_object();
@@ -3394,10 +3471,11 @@ ssh::Watch App::watch_reach(std::stop_token stop, const std::string& host, int p
     return ssh::Watch{.stop = std::move(stop), .trying = std::move(reaching)};
 }
 
-void App::post_cancelled(bool test) const {
+void App::post_cancelled(bool test, int form) const {
     Value v = Value::make_object();
     v.set("type", str("serverCancelled"));
     v.set("test", Value::make_bool(test));
+    v.set("form", num(form));
     post(v);
 }
 
@@ -3405,93 +3483,53 @@ void App::ask_trust(Pending pending, const std::stop_token& stop) {
     // Under the lock cancel_pending takes after its stop: either it is seen here, or that one drops
     // what is kept here (the page then answers no to the keys it was sent).
     std::scoped_lock lock(settings_mutex_);
-    if (stop.stop_requested()) return post_cancelled();
+    if (stop.stop_requested()) return post_cancelled(false, pending.form);
     post_host_keys(pending);
     pending_ = std::move(pending);
 }
 
-void App::apply_pending(Pending p, std::stop_token stop) {
+void App::answer_trust(bool trusted) {
+    std::optional<Pending> pending;
+    {
+        std::scoped_lock lock(settings_mutex_);
+        pending.swap(pending_);
+        if (!pending || !trusted) return;
+        if (pending->form != 0) {
+            // Kept in the form, for the Save the page now sends again: its login comes first (ADD-SERVER.md 5.5).
+            return open_form_.trust(pending->form, pending->server, std::move(pending->keys));
+        }
+    }
+    settings_task([this, p = std::make_shared<Pending>(std::move(*pending))](std::stop_token stop) {
+        apply_trust(std::move(*p), std::move(stop));
+    });
+}
+
+void App::apply_trust(Pending p, std::stop_token stop) {
     auto env = load_env();
     if (!env) return settings_error(env.error());
-    // Plain into grab's store (encrypted there), and wiped here once handed over.
-    std::optional<std::string> secret;
-    if (!p.secret.empty()) secret = p.secret.value();
-    p.secret.wipe();
-    // The server's ceiling and route before this Save, for what grab learned of it (decision 1).
-    std::optional<budget::Under> under_before;
-    if (p.kind == Pending::Kind::edit) {
-        const auto list = server_ops::list_servers(*env);
-        if (const auto it = std::ranges::find(list, p.server.name, &server_ops::ServerInfo::name);
-            it != list.end() && it->error.empty()) {
-            under_before = server_ops::limit_under(*it);
-        }
-    }
+    const std::string& name = p.server.name;
     // The servers a changed key at that address had stopped: they go on once it is settled.
     std::vector<std::string> stopped = std::move(p.stopped);
-    if (!p.keys.lines.empty()) {
-        for (auto& name : pools_.stopped_by_key(p.server.host, p.server.port)) { // some while the dialog was open
-            if (!std::ranges::contains(stopped, name)) stopped.push_back(std::move(name));
-        }
+    for (auto& other : pools_.stopped_by_key(p.server.host, p.server.port)) { // some while the dialog was open
+        if (!std::ranges::contains(stopped, other)) stopped.push_back(std::move(other));
     }
-    std::expected<std::string, std::string> done; // a note to show, when it worked
-    {
-        // The proxy's password too, typed or not: empty keeps the one saved for the same proxy
-        // and user.
-        const WithProxyPassword wanted(p.server, p.proxy_secret.value());
-        p.proxy_secret.wipe();
-        switch (p.kind) {
-        case Pending::Kind::add:
-            done = server_ops::add_server(*env, wanted.get(), secret, p.keys);
-            break;
-        case Pending::Kind::edit:
-            done = server_ops::update_server(*env, wanted.get(), secret,
-                                             p.keys.lines.empty() ? std::nullopt : std::optional(p.keys));
-            break;
-        case Pending::Kind::trust:
-            done = server_ops::trust_server(*env, p.server.name, p.keys).transform([](bool) { return std::string{}; });
-            break;
-        }
-    }
-    if (secret) std::fill(secret->begin(), secret->end(), '\0');
-    if (!done) return settings_error(done.error());
-    if (!done->empty()) settings_error(*done);
-    // A new server starts with no Save to (server_ops dropped one left in gui.json under its name):
-    // the window's copy goes too, or its next save would write it back, and the page's (SAVETO.md
-    // 3.10; also after a `grab server remove` while the window ran, when no init said it).
-    if (p.kind == Pending::Kind::add) {
-        host_.defer([this, name = p.server.name] { drop_destination(name); });
-    }
-    // Its previews kept may be another server's files now, and a login that failed may work; a
-    // server at another login also loses what grab learned for the old one (G122).
-    if (p.moved) forget_server(p.server.name);
-    else forget_server_previews(p.server.name);
-    if (!p.keys.lines.empty()) stopped = let_again(p.server.host, p.server.port, std::move(stopped));
-    // What grab learned of its connections stays through a Save that keeps its number and route;
-    // another number (or route) drops it, so grab tries that one (decision 1).
-    if (p.kind != Pending::Kind::trust) {
-        if (auto now = load_env()) {
-            const auto list = server_ops::list_servers(*now);
-            if (const auto it = std::ranges::find(list, p.server.name, &server_ops::ServerInfo::name);
-                it != list.end() && it->error.empty()) {
-                limits_.saved(p.server.name, under_before, server_ops::limit_under(*it));
-                report_limits();
-            }
-        }
-    }
+    if (const auto done = server_ops::trust_server(*env, name, p.keys); !done) return settings_error(done.error());
+    // A login that failed may work.
+    forget_server_previews(name);
+    stopped = let_again(p.server.host, p.server.port, std::move(stopped));
 
     Value v = Value::make_object();
     v.set("type", str("serverSaved"));
-    v.set("name", str(p.server.name));
+    v.set("name", str(name));
+    v.set("testing", Value::make_bool(true));
     post(v);
     servers_changed();
-    // An Edit may have put right what Browse shows, also where its Test then failed or was stopped; and so may
-    // a changed key's trust, for every server it had stopped. (A Test that worked asked for this one's.)
-    const bool worked = test_server(p.server.name, stop);
-    if (!worked && (p.kind == Pending::Kind::edit || std::ranges::contains(stopped, p.server.name))) {
-        browse_again(p.server.name, false);
-    }
-    for (const auto& name : stopped) {
-        if (name != p.server.name) browse_again(name, false);
+    // The trust may have put right what Browse shows, for every server the changed key had stopped, also where
+    // its Test then failed or was stopped. (A Test that worked asked for this one's.)
+    const bool worked = test_server(name, std::move(stop));
+    if (!worked && std::ranges::contains(stopped, name)) browse_again(name, false);
+    for (const auto& other : stopped) {
+        if (other != name) browse_again(other, false);
     }
 }
 
@@ -3501,9 +3539,6 @@ bool App::test_server(const std::string& name, std::stop_token stop) {
         settings_error(env.error());
         return false;
     }
-    Value v = Value::make_object();
-    v.set("type", str("serverTested"));
-    v.set("name", str(name));
     // On a seat of the server's own connections, its login left there for Browse or the account
     // check (LIMITS.md decision 4).
     auto result = server_ops::test_connection(*env, name, stop, test_seat(name));
@@ -3519,44 +3554,16 @@ bool App::test_server(const std::string& name, std::stop_token stop) {
         pools_.forget_hash_check(name);
         pools_.forget_login_failure(name);
     }
-    if (!result) {
+    if (result) {
+        post(tested_message(name, *result));
+    } else {
+        Value v = Value::make_object();
+        v.set("type", str("serverTested"));
+        v.set("name", str(name));
         v.set("ok", Value::make_bool(false));
         v.set("error", str(result.error()));
-    } else {
-        v.set("ok", Value::make_bool(result->ok()));
-        // grab's login, how searches go ("with find (GNU find)"), and whether downloads can be
-        // verified ("checksums: md5sum"); or why grab doesn't connect to it at all.
-        v.set("grabOk", result->grab_ok ? Value::make_bool(*result->grab_ok) : Value{});
-        v.set("grabError", str(result->grab_error));
-        // What to check then, and the library's own text (the card's Details line).
-        v.set("grabHint", str(result->grab_hint));
-        // Its host key, or its jump host's, is what failed: the line goes once that key is settled.
-        v.set("keyFailed", Value::make_bool(result->grab_kind == ssh::Kind::host_key_changed));
-        v.set("grabDetail", str(result->grab_detail));
-        v.set("unusable", str(result->unusable));
-        v.set("grabSearch", str(result->grab_search));
-        v.set("checksums", str(result->checksums));
-        // The route the login went through (never a proxy's password): "the SOCKS5 proxy
-        // 127.0.0.1:9050", or the jump host's name (JUMPHOSTS.md 3.11), also when it refused first.
-        v.set("through", str(!result->jump.empty() ? result->jump : proxy::said(result->proxy)));
-        // A server used only as a jump host (decision 5): its Test only logged in.
-        v.set("loginOnly", Value::make_bool(result->login_only));
-        // It logged in with nothing sent, as the server asks for none; and the search folder listed in place
-        // of a home folder that can't be.
-        if (result->without_password) v.set("withoutPassword", Value::make_bool(true));
-        if (!result->listed.empty()) v.set("listed", str(result->listed));
-        // What the server agreed to (decision 3): its key exchange, host key, cipher and MAC
-        // ("" where the cipher carries its own integrity).
-        if (!result->agreed.kex.empty()) {
-            Value agreed = Value::make_object();
-            agreed.set("kex", str(result->agreed.kex));
-            agreed.set("hostKey", str(result->agreed.host_key));
-            agreed.set("cipher", str(result->agreed.cipher));
-            agreed.set("mac", str(result->agreed.mac));
-            v.set("agreed", std::move(agreed));
-        }
+        post(v);
     }
-    post(v);
     const bool worked = result && result->ok();
     if (worked) browse_again(name, true);
     return worked;
@@ -3565,7 +3572,7 @@ bool App::test_server(const std::string& name, std::stop_token stop) {
 void App::cancel_pending() {
     if (settings_busy_) settings_thread_.request_stop(); // a host key scan, a Test: they end at once
     std::lock_guard lock(settings_mutex_);
-    pending_.reset(); // wipes its secret
+    pending_.reset();
 }
 
 // ---- download queue -------------------------------------------------------------------------
@@ -5504,6 +5511,16 @@ void App::limits_tick() {
         if (retune->probe) pool->probe(*retune->probe);
         else pool->end_probe();
     }
+}
+
+server_ops::TakeSeat App::edit_seat(const std::string& name) {
+    return [this, name = std::string(name)](const std::stop_token& stop) -> std::expected<std::shared_ptr<void>, std::string> {
+        // One whose details grab can't read, or doesn't connect to, has no connection of the program's open.
+        if (const auto ctx = engine::load_context(config_path_, name, true, true)) {
+            connections_.configure(name, connection_budget(name, *ctx));
+        }
+        return server_form::login_seat(connections_, pools_, name, stop);
+    };
 }
 
 server_ops::TestOn App::test_seat(const std::string& name) {

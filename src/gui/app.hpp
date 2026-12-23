@@ -26,6 +26,7 @@
 #include "saveto.hpp"
 #include "schedule.hpp"
 #include "server_files.hpp"
+#include "server_form.hpp"
 #include "server_ops.hpp"
 #include "servers.hpp"
 #include "space.hpp"
@@ -137,6 +138,9 @@ public:
     // Manager): closing gives a stopped copy only its cleanup's time, as for a restart. Whatever
     // it can't remove then is saved with the leftovers for the next start.
     void will_end_session() { ending_session_ = true; }
+    // UI thread: the window went to the tray. A server form open in it is closed as by Back, but for what is typed:
+    // its login stops, the keys trusted in it and both passwords go (ADD-SERVER.md 5.7).
+    void window_hidden();
     // UI thread: Windows asks whether the session may end (WM_QUERYENDSESSION): a queue-end choice
     // and its countdown are dropped, so nothing sleeps or hibernates the PC in the middle of someone's
     // restart or sign-out (3.15). If the end is cancelled, it stays Do nothing: someone was at the PC.
@@ -282,48 +286,26 @@ private:
     // `first`: ahead of the jobs queued already (the preview shown now).
     void queue_preview(std::function<void()> job, bool first = false);
     void run_preview_jobs(const std::stop_token& stop);
-    // A plaintext password or passphrase, overwritten when it is dropped.
-    class Secret {
-    public:
-        Secret() = default;
-        explicit Secret(std::string s) : s_(std::move(s)) {}
-        ~Secret() { wipe(); }
-        Secret(Secret&& o) noexcept : s_(o.s_) { o.wipe(); } // copy, then wipe: no stray bytes
-        Secret& operator=(Secret&& o) noexcept {
-            if (this != &o) {
-                wipe();
-                s_ = o.s_;
-                o.wipe();
-            }
-            return *this;
-        }
-        Secret(const Secret&) = delete;
-        Secret& operator=(const Secret&) = delete;
-        [[nodiscard]] const std::string& value() const { return s_; }
-        [[nodiscard]] bool empty() const { return s_.empty(); }
-        void wipe() {
-            SecureZeroMemory(s_.data(), s_.size());
-            s_.clear();
-        }
-
-    private:
-        std::string s_;
-    };
-
-    // A server change waiting for the user to trust the host key.
+    // The keys a server showed, waiting for the user's answer: those of a saved server (Trust…, Host key…) are
+    // pinned on a yes, those of the open form are kept in it (open_form_) for the Save the page then sends again.
     struct Pending {
         enum class Kind { add, edit, trust } kind = Kind::add;
-        servers::NewServer server; // its proxy's password left out: in proxy_secret
-        Secret secret;
-        Secret proxy_secret; // the proxy's password as typed in the form
+        int form = 0;              // the form's number; 0 for trust
+        servers::NewServer server; // what the form holds, never a password; a saved server's name and address
         server_ops::HostKeys keys;
         key_check::Check check;           // beside the keys trusted at that address: what the dialog shows
         std::vector<std::string> sharing; // the saved servers there, whose key a changed one replaces
-        std::vector<std::string> stopped; // Pools::stopped_by_key before the keys were read
+        std::vector<std::string> stopped; // trust: Pools::stopped_by_key before the keys were read
         // Beside the fingerprints: the keys were read through a proxy and one isn't pinned yet
         // (server_ops::fetch_note).
         std::string note;
-        bool moved = false; // an edit to another user, host or port
+    };
+    // The servers a changed key at host:port had stopped (Pools::stopped_by_key), seen while a form was open: a
+    // reading of the keys forgets some of them before its save lets them go on.
+    struct Stopped {
+        std::string host;
+        int port = 0;
+        std::vector<std::string> names;
     };
     enum class Status { queued, running, paused, done, failed, cancelled, skipped };
     // What a running download does besides fetching, for its Status (DOWNLOADS-UI.md 5.3): a
@@ -784,9 +766,9 @@ private:
     [[nodiscard]] std::expected<server_ops::Env, std::string> load_env() const;
     void post_servers(const server_ops::Env& env) const;
     void post_host_keys(const Pending& p) const;
-    // The keys read for `p` are the ones trusted already: nothing is asked (ADD-SERVER.md 5.4), and the page
-    // says `text` beside Save (Add, Edit) or the card's buttons; another kind of key shown is in the Details.
-    void post_known_keys(const Pending& p, const std::string& text) const;
+    // The keys of server `name` are the ones trusted already: nothing is asked (ADD-SERVER.md 5.4), and the page
+    // says so beside Save (Add, Edit: the form's number) or the card's buttons (0).
+    void post_known_keys(const std::string& name, int form, const server_form::KnownKeys& keys) const;
     // Trust… and Host key…: reads the keys of server `name` and says they are the ones trusted, or asks.
     // Settings thread.
     void read_host_key(const std::string& name, const std::stop_token& stop);
@@ -795,17 +777,44 @@ private:
     // forgot what the jump-host registry kept). A login refused for another reason stays refused. The servers,
     // for browse_again. Any thread.
     std::vector<std::string> let_again(const std::string& host, int port, std::vector<std::string> stopped);
-    // Whoever waits for the host keys of host:port, reached as `reach` says: Cancel (the task's `stop`),
-    // and the page, told that it begins and which of the server's addresses is tried ("serverReaching").
-    [[nodiscard]] ssh::Watch watch_reach(std::stop_token stop, const std::string& host, int port,
-                                         const ssh::Reach& reach) const;
+    // Whoever waits for host:port's keys or its login, `through` a proxy or a jump host as the page says it (""
+    // directly): Cancel (the task's `stop`), and the page, told that it begins and which of the server's addresses
+    // is tried ("serverReaching").
+    [[nodiscard]] ssh::Watch watch_reach(std::stop_token stop, const std::string& host, int port, std::string through) const;
     // The task ended by Cancel, for the page to say so; `test`: a Test was, the server being saved.
-    void post_cancelled(bool test = false) const;
+    // `form`: the form whose Save it was (0: none).
+    void post_cancelled(bool test = false, int form = 0) const;
     // The keys fetched for `pending` go to the user to trust, unless Cancel came meanwhile.
     void ask_trust(Pending pending, const std::stop_token& stop);
+    // The question's answer. UI thread.
+    void answer_trust(bool trusted);
     void servers_changed(); // settings thread: refresh the settings list, the search view and the pins
-    void save_server(const json::Value& msg);
-    void apply_pending(Pending pending, std::stop_token stop);
+    // "serverSave" and "serverSaveAnyway" (ADD-SERVER.md 5.5): what the open form says of it first
+    // (server_form::Open), then save_form on the settings thread. UI thread.
+    void save_server(const json::Value& msg, bool anyway);
+    // The form's checks, its login where it needs one, and the save; `past`: Save anyway's failure, for a save
+    // without one. Settings thread.
+    void save_form(const server_form::Sent& sent, const std::optional<server_form::Failed>& past, const std::stop_token& stop);
+    // What a form's save came to, for all that follows it.
+    struct SavedForm {
+        std::string note; // the save's
+        bool moved = false; // an Edit to another user, host or port
+        std::optional<budget::Under> under_before; // the server's ceiling and route before an Edit
+        bool key_settled = false; // the address's keys were pinned, or a login met the trusted one
+        std::optional<server_ops::TestResult> tested; // the login before the save: the card's line
+        std::optional<server_form::Failed> anyway;    // or what Save anyway went on from
+    };
+    void after_save(const server_form::Sent& sent, SavedForm saved);
+    // The refusal a Save anyway went on from, given to the pool every use of the server goes by from now on: none
+    // of them logs in until someone acts. After all that a save forgets.
+    void keep_refusal(const std::string& name, const ssh::Pool::Remembered& kept);
+    // Why the form's Save can't go on, under its field, or beside Save for one with none.
+    // `over`: the login that failed before isn't kept any more: neither Try again nor Save anyway is for it.
+    void form_error(int form, const ssh::Problem& why, bool over = false) const;
+    // Form `form` is closed (or any open one: 0): its keys, its question and what failed in it go, and what runs
+    // for it is stopped. UI thread.
+    void close_form(int form);
+    void apply_trust(Pending pending, std::stop_token stop);
     bool test_server(const std::string& name, std::stop_token stop); // whether it worked
     void cancel_pending();
 
@@ -954,6 +963,8 @@ private:
     void forget_limit(const std::string& name);
     // The window's Test on a seat of the server's own connections (LIMITS.md decision 4).
     [[nodiscard]] server_ops::TestOn test_seat(const std::string& name);
+    // The same for the login test of its Edit, which connects outside its pool (server_form::login_seat).
+    [[nodiscard]] server_ops::TakeSeat edit_seat(const std::string& name);
     // Reports the window's failed saves of limits.json, once (report_save).
     void report_limits();
     // A download's row for the page; `position`: its place among the waiting ones (0: none).
@@ -1395,8 +1406,10 @@ private:
     std::atomic<bool> stopped_by_user_{false};
     queue_end::Summary summary_;
 
-    std::mutex settings_mutex_; // guards pending_
+    std::mutex settings_mutex_; // guards pending_, open_form_ and form_stopped_
     std::optional<Pending> pending_;
+    server_form::Open open_form_;
+    Stopped form_stopped_;
     std::atomic<bool> settings_busy_{false};
     std::jthread settings_thread_;
 

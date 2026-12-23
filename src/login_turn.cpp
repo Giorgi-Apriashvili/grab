@@ -143,6 +143,15 @@ void check_refused(const Target& t, const About& a) {
     if (it != turns.all.end() && it->second->refused) throw_kept(*it->second->refused, a);
 }
 
+void keep_refusal(const Target& t, const Error& e) {
+    if (!e.login || !server_counted(e.problem.kind)) return;
+    auto& turns = LoginTurns::get();
+    std::scoped_lock lock(turns.mutex);
+    auto& entry = *turns.of(login_key(t));
+    entry.worked_at.reset();
+    entry.refused = e;
+}
+
 void forget_refusal(const Target& t) {
     auto& turns = LoginTurns::get();
     std::scoped_lock lock(turns.mutex);

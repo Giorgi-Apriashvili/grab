@@ -459,7 +459,7 @@ socket_t connect_tcp(const Target& t, const About& about, const Watch& watch, st
     const auto net = network();
     const Addresses found = look_up(net, proxied ? via.host : t.host, proxied ? via.port : t.port, watch.stop);
     if (found.error != 0) {
-        if (proxied) throw Error(budget::Failure::other, std::format("can't find the proxy {}", via.host));
+        if (proxied) throw about_field({budget::Failure::other, std::format("can't find the proxy {}", via.host)}, "proxy");
         throw Error(budget::Failure::other, lookup_problem(about, found.error, online(*net)));
     }
     Addresses local;
@@ -525,14 +525,16 @@ socket_t connect_tcp(const Target& t, const About& about, const Watch& watch, st
         }
         const int failed_with = tried.empty() ? 0 : tried.back().error;
         if (!tried.empty() && failed_with == 0) {
-            throw Error(budget::Failure::other, std::format("the proxy {} didn't answer within {}", proxy_at,
-                                                            proxy::say_time(std::chrono::milliseconds(ms))));
+            throw about_field({budget::Failure::other, std::format("the proxy {} didn't answer within {}", proxy_at,
+                                                                   proxy::say_time(std::chrono::milliseconds(ms)))},
+                              "proxy");
         }
         const std::string why = tried.empty() ? "no address" : std::format("connection failed ({})", failed_with);
         const std::string from = t.bind.empty() ? std::string() : std::format(" from {} ({})", t.bind, t.bind_from);
-        throw Error(budget::Failure::other,
-                    std::format("can't reach the proxy {}{}: {}", proxy_at, from,
-                                failed_with == connection_refused ? "connection refused (is it running?)" : why));
+        const bool refused = failed_with == connection_refused;
+        throw about_field({budget::Failure::other, std::format("can't reach the proxy {}{}: {}", proxy_at, from,
+                                                               refused ? "connection refused (is it running?)" : why)},
+                          refused ? "proxyPort" : "proxy");
     }
     if (!proxied) set_blocking(s, true); // a proxy's handshake runs non-blocking first
     int one = 1;
@@ -552,6 +554,8 @@ socket_t connect_tcp(const Target& t, const About& about, const Watch& watch, st
             check_wanted(watch.stop);
             // The proxy's own answer (SOCKS 02, HTTP 403 or 405, a close before it answered).
             if (e.kind == budget::Failure::refused) e.from = budget::From::proxy;
+            // About the proxy, but for a server it couldn't reach.
+            if (e.problem.field.empty() && e.problem.kind != Kind::not_reached_onward) e.problem.field = "proxy";
             throw;
         } catch (...) {
             close_tracked(s);
@@ -1472,8 +1476,10 @@ std::expected<std::vector<HostKey>, Problem> scan_host_keys(const Shake& shake, 
                 rest(pauses[again++], stop);
                 continue;
             }
-            // libssh2's own words, or a proxy's or jump host's, say what failed only with this before them.
-            if ((why.kind == Kind::other || why.kind == Kind::not_reached_onward) && why.detail.empty()) why.what = std::format("can't read the host keys of {}: {}", where, why.what);
+            // libssh2's own words, or a proxy's or jump host's about the server, say what failed only with this
+            // before them; not a proxy that failed itself, whose words name it.
+            const bool other = why.kind == Kind::other || why.kind == Kind::not_reached_onward;
+            if (other && why.detail.empty() && !why.field.starts_with("proxy")) why.what = std::format("can't read the host keys of {}: {}", where, why.what);
             return std::unexpected(std::move(why));
         }
         auto key = host_key(*blob);
@@ -1515,6 +1521,21 @@ void set_network(Network network) {
     auto& h = network_hook();
     std::scoped_lock lock(h.mutex);
     h.network = std::make_shared<const Network>(std::move(network));
+}
+
+Error about_field(Error e, std::string_view field) {
+    e.problem.field = field;
+    return e;
+}
+
+std::optional<Problem> stuck_here(const Target& target, const About& about, const std::stop_token& stop) {
+    start_library();
+    const std::unique_ptr<LIBSSH2_SESSION, decltype(&libssh2_session_free)> session(
+        libssh2_session_init_ex(nullptr, nullptr, nullptr, nullptr), &libssh2_session_free);
+    if (!session) return std::nullopt; // the connection says so
+    AgentKeys agent(session.get(), stop);
+    LoginKeys keys;
+    return no_way_in(target, about, agent, keys).transform([](const Error& e) { return problem_of(e); });
 }
 
 Problem problem_of(const Error& e) {

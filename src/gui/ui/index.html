@@ -241,20 +241,23 @@
             <label for="f-name">Name</label>
             <div><input id="f-name" type="text" spellcheck="false" placeholder="e.g. home">
               <div class="hint">Shown in the server list; also used with <code>grab -r NAME</code>.</div>
-              <div class="field-error" data-for="name"></div></div>
+              <div class="field-error" id="error-name" data-for="name" role="alert"></div></div>
 
             <label for="f-host">Host</label>
-            <div class="inline">
-              <div class="grow"><input id="f-host" type="text" spellcheck="false" placeholder="server.example.com or 203.0.113.10">
-                <div class="field-error" data-for="host"></div></div>
-              <label for="f-port" class="inner-label">Port</label>
-              <div><input id="f-port" type="text" inputmode="numeric" class="num" value="22">
-                <div class="field-error" data-for="port"></div></div>
+            <!-- What is wrong with either goes across the row: a login's hint and Details would squeeze the host. -->
+            <div>
+              <div class="inline">
+                <div class="grow"><input id="f-host" type="text" spellcheck="false" placeholder="server.example.com or 203.0.113.10"></div>
+                <label for="f-port" class="inner-label">Port</label>
+                <input id="f-port" type="text" inputmode="numeric" class="num" value="22">
+              </div>
+              <div class="field-error" id="error-host" data-for="host" role="alert"></div>
+              <div class="field-error" id="error-port" data-for="port" role="alert"></div>
             </div>
 
             <label for="f-user">User</label>
             <div><input id="f-user" type="text" spellcheck="false">
-              <div class="field-error" data-for="user"></div></div>
+              <div class="field-error" id="error-user" data-for="user" role="alert"></div></div>
 
             <span class="grid-label">Log in with</span>
             <div>
@@ -264,19 +267,20 @@
                 <button type="button" data-auth="agent" role="radio">ssh-agent</button>
               </div>
               <div class="hint" id="auth-hint"></div>
+              <div class="field-error" id="error-auth" data-for="auth" role="alert"></div>
             </div>
 
             <label for="f-key" data-auth-only="key">Key file</label>
             <div class="inline" data-auth-only="key">
               <div class="grow"><input id="f-key" type="text" spellcheck="false" placeholder="C:\Users\you\.ssh\id_ed25519">
-                <div class="field-error" data-for="keyFile"></div></div>
+                <div class="field-error" id="error-keyFile" data-for="keyFile" role="alert"></div></div>
               <button id="f-key-browse" type="button">Browse…</button>
             </div>
 
             <label for="f-secret" id="secret-label" data-auth-only="password key">Password</label>
             <div data-auth-only="password key"><input id="f-secret" type="password" spellcheck="false">
               <div class="hint" id="secret-hint"></div>
-              <div class="field-error" data-for="secret"></div></div>
+              <div class="field-error" id="error-secret" data-for="secret" role="alert"></div></div>
 
             <!-- The route (PROXIES.md 3.5, JUMPHOSTS.md 3.11): directly, through a SOCKS5 or HTTP proxy,
                  or through another saved server (the jump host), none of which grab ever goes around. An
@@ -291,7 +295,7 @@
               </div>
               <div class="hint" id="jump-why" hidden></div>
               <div class="hint proxy-from" id="proxy-from" hidden></div>
-              <div class="field-error" data-for="connect"></div>
+              <div class="field-error" id="error-connect" data-for="connect" role="alert"></div>
             </div>
 
             <!-- Through another server (JUMPHOSTS.md decision 4): one of the saved servers, never this one;
@@ -299,27 +303,29 @@
             <label for="f-jump" data-through-only>Through</label>
             <div data-through-only><select id="f-jump" aria-describedby="jump-hint"></select>
               <div class="hint" id="jump-hint"></div>
-              <div class="field-error" data-for="jump"></div></div>
+              <div class="field-error" id="error-jump" data-for="jump" role="alert"></div></div>
 
             <label for="f-proxy-host" data-proxy-only>Proxy</label>
-            <div class="inline" data-proxy-only>
-              <div class="grow"><input id="f-proxy-host" type="text" spellcheck="false" placeholder="127.0.0.1 or proxy.example.com">
-                <div class="field-error" data-for="proxy"></div></div>
-              <label for="f-proxy-port" class="inner-label">Port</label>
-              <div><input id="f-proxy-port" type="text" inputmode="numeric" class="num">
-                <div class="field-error" data-for="proxyPort"></div></div>
+            <div data-proxy-only>
+              <div class="inline">
+                <div class="grow"><input id="f-proxy-host" type="text" spellcheck="false" placeholder="127.0.0.1 or proxy.example.com"></div>
+                <label for="f-proxy-port" class="inner-label">Port</label>
+                <input id="f-proxy-port" type="text" inputmode="numeric" class="num">
+              </div>
+              <div class="field-error" id="error-proxy" data-for="proxy" role="alert"></div>
+              <div class="field-error" id="error-proxyPort" data-for="proxyPort" role="alert"></div>
             </div>
 
             <label for="f-proxy-user" data-proxy-only>Proxy user</label>
             <div data-proxy-only><input id="f-proxy-user" type="text" spellcheck="false" placeholder="Only if the proxy wants a login">
-              <div class="field-error" data-for="proxyUser"></div></div>
+              <div class="field-error" id="error-proxyUser" data-for="proxyUser" role="alert"></div></div>
 
             <label for="f-proxy-secret" data-proxy-only>Proxy password</label>
             <div data-proxy-only><input id="f-proxy-secret" type="password" spellcheck="false">
               <div class="hint" id="proxy-hint">grab never goes around the proxy: if it fails, so does the connection. The proxy
                 looks up the server's name. User names and passwords reach the proxy unencrypted: use them only with a
                 proxy on this PC or a network you trust. Ports: Tor 9050, <code>ssh -D</code> often 1080, Squid 3128.</div>
-              <div class="field-error" data-for="proxySecret"></div></div>
+              <div class="field-error" id="error-proxySecret" data-for="proxySecret" role="alert"></div></div>
 
             <label for="f-roots">Search in</label>
             <div><textarea id="f-roots" rows="3" spellcheck="false" placeholder="One folder per line, e.g. /srv/media or downloads. Blank = the login home."></textarea></div>
@@ -327,14 +333,14 @@
             <label for="f-depth">Depth</label>
             <div><input id="f-depth" type="text" inputmode="numeric" class="num" value="4">
               <span class="hint inline-hint">folder levels below each search folder</span>
-              <div class="field-error" data-for="depth"></div></div>
+              <div class="field-error" id="error-depth" data-for="depth" role="alert"></div></div>
 
             <label for="f-conns">Connections</label>
             <div><input id="f-conns" type="text" inputmode="numeric" class="num">
               <span class="hint inline-hint" id="conns-hint">blank = automatic</span>
               <div class="hint">How many connections downloads may open to this server at once. More is faster on
                 servers that limit each connection; too many get refused. Automatic learns from refusals.</div>
-              <div class="field-error" data-for="connections"></div></div>
+              <div class="field-error" id="error-connections" data-for="connections" role="alert"></div></div>
 
             <!-- SETTINGS.md 3.3: this server's own; blank is Settings → Connection's value (grab.conf [grab]),
                  else grab's own. Written into its section as "45s" ("off" for 0), blank removes the line. -->
@@ -344,17 +350,17 @@
             <label for="f-bind">Connect from</label>
             <div><input id="f-bind" type="text" spellcheck="false" placeholder="any address" aria-describedby="bind-hint">
               <div class="hint" id="bind-hint">The address on this PC its connections leave from, such as a VPN's (blank: any).</div>
-              <div class="field-error" data-for="bind"></div></div>
+              <div class="field-error" id="error-bind" data-for="bind" role="alert"></div></div>
 
             <label for="f-connect-timeout">Connecting</label>
             <div><span class="form-text">Give up after</span> <input id="f-connect-timeout" type="text" inputmode="numeric" class="num">
               <span class="hint inline-hint" id="f-connect-hint">seconds</span>
-              <div class="field-error" data-for="connectTimeout"></div></div>
+              <div class="field-error" id="error-connectTimeout" data-for="connectTimeout" role="alert"></div></div>
 
             <label for="f-io-timeout">No data</label>
             <div><span class="form-text">Give up if nothing comes for</span> <input id="f-io-timeout" type="text" inputmode="numeric" class="num">
               <span class="hint inline-hint" id="f-io-hint">seconds</span>
-              <div class="field-error" data-for="ioTimeout"></div></div>
+              <div class="field-error" id="error-ioTimeout" data-for="ioTimeout" role="alert"></div></div>
 
             <!-- JUMPHOSTS.md decision 5: grab.conf's jump_only. Greyed while this server goes through another
                  itself (grab takes one jump host). -->
@@ -369,9 +375,14 @@
             </div>
           </div>
           <div class="form-actions">
-            <span id="form-key" class="muted small" role="status">Saving first checks the server's host key.</span>
-            <span class="spacer"></span>
+            <!-- What a Save does, or that the host key is one trusted already; in its place, an error of no field
+                 above. -->
+            <div class="form-said">
+              <span id="form-key" class="muted small" role="status"></span>
+              <div class="field-error" id="error-form" data-for="form" role="alert" tabindex="-1"></div>
+            </div>
             <button id="form-cancel" type="button">Cancel</button>
+            <button id="form-anyway" type="button" hidden>Save anyway</button>
             <button id="form-save" type="submit" class="primary">Save</button>
           </div>
         </form>

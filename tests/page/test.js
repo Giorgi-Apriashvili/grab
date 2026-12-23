@@ -44,6 +44,12 @@ const setPicks = (idx, ticking = false) => {
 };
 const pickedNow = () => state.hits.flatMap((h, i) => (state.picks.keys.has(rowKey(h)) ? [i] : []));
 
+// The server form's Save, and the end of the host's work on it.
+const saveForm = () => {
+  submitForm();
+  onSettingsBusy({ type: 'settingsBusy', busy: false });
+};
+
 (async () => {
 try {
   // formats
@@ -2921,31 +2927,31 @@ try {
     check('form: with a user, its password may be typed', [$('#f-proxy-secret').disabled, $('#f-proxy-secret').placeholder], [false, 'Only if the proxy wants one']);
     $('#f-proxy-secret').value = 'fake-typed-pw';
     sent.length = 0;
-    submitForm();
+    saveForm();
     check('form: Save sends the route: its kind, the host without brackets, the port, the user and the password typed',
       routeOf(lastSave()), ['socks5', '::1', 1080, 'alice', 'fake-typed-pw']);
-    check('form: the typed passwords go with the message, the fields are emptied', [$('#f-proxy-secret').value, $('#f-secret').value], ['', '']);
+    check('form: the typed password goes with the message and stays typed', $('#f-proxy-secret').value, 'fake-typed-pw');
     const before = $('#settings-status').textContent;
     onServerReaching({ type: 'serverReaching', host: 'x.example', port: 2222, through: 'the SOCKS5 proxy', address: '' });
     check('form: the status says the server is reached through the proxy, once the host says it begins',
       [before, $('#settings-status').textContent], ['', 'Connecting to x.example:2222 through the SOCKS5 proxy…']);
     setStatus('');
     type('#f-proxy-port', '');
-    submitForm();
+    saveForm();
     const blankPort = lastSave().proxyPort;
     type('#f-proxy-port', 'abc');
-    submitForm();
+    saveForm();
     check('form: a blank port goes as 0, one that isn\'t a number as -1: the backend names the field', [blankPort, lastSave().proxyPort], [0, -1]);
     $('#f-proxy button[data-proxy="http"]').click();
     type('#f-proxy-port', '3128');
     $('#f-proxy-secret').value = 'fake-typed-pw';
     type('#f-proxy-user', '');
-    submitForm();
+    saveForm();
     check('form: HTTP without a user: no password goes', [routeOf(lastSave()), $('#f-proxy-secret').disabled], [['http', '::1', 3128, '', ''], true]);
     type('#f-proxy-user', 'alice');
     $('#f-proxy-secret').value = 'fake-typed-pw';
     $('#f-proxy button[data-proxy="none"]').click();
-    submitForm();
+    saveForm();
     check('form: Directly: nothing of the proxy\'s fields goes, and they hide', [routeOf(lastSave()), proxyShown().some(Boolean)],
       [['none', '', 0, '', ''], false]);
     setStatus('');
@@ -2956,7 +2962,7 @@ try {
     for (const [field, input] of [['proxy', '#f-proxy-host'], ['proxyPort', '#f-proxy-port'], ['proxyUser', '#f-proxy-user'],
       ['proxySecret', '#f-proxy-secret'], ['connect', '#f-proxy button']]) {
       clearFieldErrors();
-      onServerError({ type: 'serverError', field, message: `fake ${field} problem` });
+      onServerError({ type: 'serverError', form: settings.form.id, field, message: `fake ${field} problem` });
       besides.push([$(`.field-error[data-for="${field}"]`).textContent, document.activeElement === $(input)]);
     }
     check('form: each of the route\'s problems is said beside its field, which takes the focus', besides,
@@ -2984,7 +2990,7 @@ try {
     check('edit: another port, user, host or kind: the saved password stays with the one it was typed for', holds,
       [again, again, again, again, 'Leave blank to keep the saved password']);
     sent.length = 0;
-    submitForm();
+    saveForm();
     check('edit: Save with nothing typed: the same route, no password (the backend keeps the saved one)',
       [lastSave().editing, lastSave().name, routeOf(lastSave())], [true, 'px', ['socks5', '127.0.0.1', 9050, 'alice', '']]);
     setStatus('');
@@ -3004,12 +3010,12 @@ try {
     closeForm();
     openForm('two');
     sent.length = 0;
-    submitForm();
+    saveForm();
     check('edit: Save with no Connect chosen is refused beside it, nothing sent',
       [sent.length, $('.field-error[data-for="connect"]').textContent, document.activeElement === $('#f-proxy button')],
       [0, 'choose how grab connects to it: Directly, SOCKS5 proxy, HTTP proxy or Another server', true]);
     $('#f-proxy button[data-proxy="none"]').click();
-    submitForm();
+    saveForm();
     check('edit: once chosen it goes', routeOf(lastSave()), ['none', '', 0, '', '']);
     setStatus('');
     closeForm();
@@ -3172,7 +3178,7 @@ try {
         'this server\'s own (10.0.0.2) out.', true, false,
         'A server that goes through another can\'t be a jump host itself (grab takes one jump host). Saving turns this off.']);
     sent.length = 0;
-    submitForm();
+    saveForm();
     check('jump form: Save with no server chosen is refused beside the list, which takes the focus; nothing sent',
       [sent.length, $('.field-error[data-for="jump"]').textContent, document.activeElement === $('#f-jump')],
       [0, 'choose the server to go through', true]);
@@ -3184,7 +3190,7 @@ try {
         'set on Main']);
     type('#f-name', 'Nw2');
     check('jump form: the hint follows the name typed', $('#jump-hint').textContent.includes('connects to Nw2 from there'), true);
-    submitForm();
+    saveForm();
     const saved = lastSave();
     onServerReaching({ type: 'serverReaching', host: '10.0.0.9', port: 22, through: 'Main', address: '' });
     check('jump form: Save sends the jump host, no proxy, no bind and not jump-only; the status says the fetch goes through it',
@@ -3197,7 +3203,7 @@ try {
       [throughShown(), $('#f-bind').disabled, $('#f-bind').value, $('#f-bind').placeholder, $('#f-jump-only').disabled,
         $('#f-jump-only').checked, $('#jump-only-hint').textContent],
       [[false, false], false, '10.0.0.2', 'any address', false, true, 'Kept out of Browse, All servers and searches; Test only logs in.']);
-    submitForm();
+    saveForm();
     check('jump form: directly: no jump host goes, the bind and the switch do', [lastSave().proxyKind, lastSave().jump, lastSave().bind,
       lastSave().jumpOnly], ['none', '', '10.0.0.2', true]);
     setStatus('');
@@ -3205,7 +3211,7 @@ try {
     check('jump form: chosen again, the list keeps Main', [$('#f-jump').value, $('#f-bind').value], ['Main', '']);
     // The backend's words for the jump host beside the list (an untrusted one, as check_jump_field says it).
     const untrusted = 'Main\'s host key isn\'t trusted yet: Trust Main first (Trust… on Main\'s card)';
-    onServerError({ type: 'serverError', field: 'jump', message: untrusted });
+    onServerError({ type: 'serverError', form: settings.form.id, field: 'jump', message: untrusted });
     check('jump form: the backend\'s problem with the jump host beside the list, which takes the focus',
       [$('.field-error[data-for="jump"]').textContent, document.activeElement === $('#f-jump')], [untrusted, true]);
     clearFieldErrors();
@@ -3217,7 +3223,7 @@ try {
       [kindOn(), $('#f-jump').value, options().map((o) => o[0]), $('#proxy-from').hidden, $('#jump-why').hidden],
       [['jump'], 'Main', ['Main', 'Lab', 'Pi'], true, true]);
     sent.length = 0;
-    submitForm();
+    saveForm();
     check('edit jump: Save with nothing changed keeps it', [lastSave().editing, lastSave().name, lastSave().proxyKind, lastSave().jump],
       [true, 'Box', 'jump', 'Main']);
     setStatus('');
@@ -3230,7 +3236,7 @@ try {
     check('edit jump: a greyed Another server can\'t be chosen', kindOn(), ['none']);
     $('#f-jump-only').checked = true;
     sent.length = 0;
-    submitForm();
+    saveForm();
     check('edit jump: the jump-only switch goes with the save', [lastSave().proxyKind, lastSave().jumpOnly], ['none', true]);
     setStatus('');
     closeForm();
@@ -3256,7 +3262,7 @@ try {
     check('edit jump: a jump host that isn\'t a saved server any more is shown greyed, so the save says why',
       [kindOn(), $('#f-jump').value, options()[0]], [['jump'], 'Old', ['Old', 'Old (not one to go through)', true]]);
     sent.length = 0;
-    submitForm();
+    saveForm();
     check('edit jump: ... and goes to the backend to say it', lastSave().jump, 'Old');
     setStatus('');
     closeForm();
@@ -3618,7 +3624,7 @@ try {
     $('#update-auto').focus();
     check('settings: Esc with the form left on Servers and another category shown cancels the form first: the Save stopped, the secret cleared',
       [press('Escape'), settings.open, settings.form, sent.map((m) => m.type), $('#f-secret').value, page(), $('#server-list').hidden, at()],
-      [true, true, null, ['serverCancel'], '', 'updates|page-updates', false, 'tab-updates']);
+      [true, true, null, ['serverCancel', 'serverFormClosed'], '', 'updates|page-updates', false, 'tab-updates']);
     settings.busy = false;
     sent.length = 0;
     check('settings: ... and Esc again closes Settings', [press('Escape'), settings.open], [true, false]);
@@ -4118,19 +4124,19 @@ try {
     $('#f-io-timeout').value = '';
     $('#f-bind').value = ' 10.0.0.3 ';
     sent.length = 0;
-    submitForm();
+    saveForm();
     const saved = sent.find((m) => m.type === 'serverSave');
     check('connection: the form shows the server\'s own bind and times, blank as in Connection; Save sends them, blank as null',
       [shownForm, saved && [saved.bind, saved.connectTimeout, saved.ioTimeout]],
       [['10.0.0.2', '', '20', '60', 'seconds; blank: as in Connection (20 s, 120 s through a proxy); 0: no limit', 'server-form'],
         ['10.0.0.3', 15, null]]);
-    onServerError({ type: 'serverError', field: 'ioTimeout', message: 'a whole number of seconds from 1 to 86400 (24 hours), or blank' });
+    onServerError({ type: 'serverError', form: settings.form.id, field: 'ioTimeout', message: 'a whole number of seconds from 1 to 86400 (24 hours), or blank' });
     check('connection: a refused time is said under its field, which takes the focus',
       [document.querySelector('.field-error[data-for="ioTimeout"]').textContent, document.activeElement.id],
       ['a whole number of seconds from 1 to 86400 (24 hours), or blank', 'f-io-timeout']);
     $('#f-io-timeout').value = 'soon';
     sent.length = 0;
-    submitForm();
+    saveForm();
     check('connection: what isn\'t a number goes as -1, for the backend\'s words', sent.find((m) => m.type === 'serverSave').ioTimeout, -1);
     clearFieldErrors();
     closeForm();
@@ -12522,7 +12528,7 @@ try {
     const mutedNow = [...$('#settings-banner .banner-text').children].map((x) => getComputedStyle(x).color === getComputedStyle($('.muted')).color);
     onServerError({ type: 'serverError', message: 'no server called Box' });
     const without = linesOf('#settings-banner .banner-text');
-    onServerError({ ...closedPort, field: 'port' });
+    onServerError({ ...closedPort, form: settings.form.id, field: 'port' });
     const underField = [linesOf('.field-error[data-for="port"]'), document.activeElement === $('#f-port')];
     clearFieldErrors();
     const cleared = linesOf('.field-error[data-for="port"]');
@@ -12629,7 +12635,7 @@ try {
     $('#f-user').value = 'u';
     $('#f-secret').value = 'fake-pw';
     sent.length = 0;
-    submitForm();
+    saveForm();
     check('server wait: Save after a Cancel sends the form again', sent.map((m) => [m.type, m.name]), [['serverSave', 'Again']]);
     // The keys that crossed a Cancel on the way: no question, and the host is told no. What the Cancel
     // before said goes as this one begins, and doesn't come back as its wait ends.
@@ -12642,14 +12648,14 @@ try {
     reaching();
     $('#settings-cancel').click();
     sent.length = 0;
-    onHostKeys({ type: 'hostKeys', kind: 'add', name: 'Again', host: 'box.example', port: 23, fingerprints: [{ type: 'ED25519', hash: 'SHA256:x' }],
-      lines: [], note: '' });
+    onHostKeys({ type: 'hostKeys', kind: 'add', form: settings.form.id, name: 'Again', host: 'box.example', port: 23,
+      fingerprints: [{ type: 'ED25519', hash: 'SHA256:x' }], lines: [], note: '' });
     check('server wait: host keys that come after Cancel ask nothing and trust nothing', [$('#modal').hidden, sent, says()],
       [true, [{ type: 'serverConfirm', trust: false }], 'Cancelled.']);
     onSettingsBusy({ type: 'settingsBusy', busy: false });
     // The next thing that runs is not a cancelled one: its keys are asked about.
-    onHostKeys({ type: 'hostKeys', kind: 'add', name: 'Again', host: 'box.example', port: 23, fingerprints: [{ type: 'ED25519', hash: 'SHA256:x' }],
-      lines: [], note: '' });
+    onHostKeys({ type: 'hostKeys', kind: 'add', form: settings.form.id, name: 'Again', host: 'box.example', port: 23,
+      fingerprints: [{ type: 'ED25519', hash: 'SHA256:x' }], lines: [], note: '' });
     check('server wait: the next Save\'s keys are asked about', $('#modal').hidden, false);
     closeModal(false);
     // A failure ends the wait; so does whatever else ends the task. The form's own Cancel stops it too.
@@ -12675,7 +12681,7 @@ try {
     onSettingsAction('trust', 'Main');
     check('server wait: a failure or the end of the task ends it, the form\'s Cancel stops it, a stopped Test says so',
       [afterFailure, afterEnd, formCancel, testCancelled, sent, settings.wait],
-      [null, null, [['serverCancel'], false, null, 'Cancelling…'], 'Test cancelled.', [{ type: 'serverTrust', name: 'Main' }], null]);
+      [null, null, [['serverCancel', 'serverFormClosed'], false, null, 'Cancelling…'], 'Test cancelled.', [{ type: 'serverTrust', name: 'Main' }], null]);
 
     // A changed host key (ADD-SERVER.md 5.4): the cards, Host key…, its dialog, and the keys trusted already.
     const keyServers = settings.servers;
@@ -12759,23 +12765,24 @@ try {
     refusals.push(sent.map((m) => [m.type, m.trust]));
     check('changed key: Esc and the focused Cancel trust nothing, a click beside it does nothing, OK trusts', refusals,
       [[[['serverConfirm', false]], true], [[['serverConfirm', false]], true], [0, false], [['serverConfirm', true]]]);
+    openForm(null);
     const kinds = ['add', 'edit'].map((kind) => {
-      onHostKeys(changedMsg({ kind, name: 'Fresh', note: 'Read through Main.', servers: kind === 'add' ? ['Box', '<i>T</i>'] : [] }));
+      onHostKeys(changedMsg({ kind, form: settings.form.id, name: 'Fresh', note: 'Read through Main.', servers: kind === 'add' ? ['Box', '<i>T</i>'] : [] }));
       const said = [$('#modal-ok').textContent, lines()[0], lines()[2], lines()[3], $('#modal-body').querySelectorAll('i').length];
       closeModal(false);
       return said;
     });
     check('changed key: on Add and Edit, and with no server saved there; a note stays, names are text', kinds,
-      [['Trust the new key and add', 'box.example:23 presents a different host key than the one grab trusted for Box, <i>T</i>.', 'Read through Main.',
-        'Trusting replaces the old key for every server at this address: Box, <i>T</i>.', 0],
-      ['Trust the new key and save', 'box.example:23 presents a different host key than the one grab trusted there.', 'Read through Main.',
-        'Trusting replaces the old key of this address.', 0]]);
+      [['Trust the new key and log in', 'box.example:23 presents a different host key than the one grab trusted for Box, <i>T</i>.', 'Read through Main.',
+        'grab logs in with the new key first. When this server is saved, it replaces the old key for every server at this address: Box, <i>T</i>.', 0],
+      ['Trust the new key and log in', 'box.example:23 presents a different host key than the one grab trusted there.', 'Read through Main.',
+        'grab logs in with the new key first. When this server is saved, it replaces the old key of this address.', 0]]);
     // Keys that arrive while another question is open are not asked over it: its OK never trusts a key.
     const over = [['trust', 'Box', {}], ['add', 'Fresh', {}], ['trust', 'New', { case: 'new' }]].map(([kind, name, more]) => {
       let deleted = 0;
       showModal({ title: 'Delete 2 downloads?', html: '<p>x</p>', ok: 'Delete', onOk: () => { deleted++; } });
       sent.length = 0;
-      onHostKeys(changedMsg({ kind, name, ...more }));
+      onHostKeys(changedMsg({ kind, name, ...(kind === 'add' ? { form: settings.form.id } : {}), ...more }));
       const still = $('#modal-title').textContent;
       $('#modal-ok').click();
       const said = [still, sent.map((m) => [m.type, m.trust]), deleted, $('#modal').hidden, $('#settings-banner .banner-text').textContent];
@@ -12787,28 +12794,450 @@ try {
       ['Host key… on Box\'s card', 'Save', 'Trust… on New\'s card'].map((x) =>
         ['Delete 2 downloads?', [['serverConfirm', false]], 1, true, `${wasRead}${x} again.`]));
     // A new key's dialog: not the warning's look any more, and its own Copy fingerprints.
-    onHostKeys({ type: 'hostKeys', kind: 'add', name: 'Fresh', host: '2001:db8::1', port: 22, case: 'new',
+    onHostKeys({ type: 'hostKeys', kind: 'add', form: settings.form.id, name: 'Fresh', host: '2001:db8::1', port: 22, case: 'new',
       fingerprints: [{ type: 'ED25519', hash: 'SHA256:x' }, { type: 'RSA', hash: 'SHA256:y' }], lines: [], note: '' });
     sent.length = 0;
     $('#modal-body .copy-prints').click();
     check('host key: a new key\'s dialog copies its fingerprints too, with no alarm left', [sent[0] && sent[0].text, $('#modal .modal').classList.contains('alarm'),
-      $('#modal-ok').classList.contains('danger'), $('#modal-ok').textContent], ['[2001:db8::1]:22\nED25519 SHA256:x\nRSA SHA256:y', false, false, 'Trust and add']);
+      $('#modal-ok').classList.contains('danger'), $('#modal-ok').textContent], ['[2001:db8::1]:22\nED25519 SHA256:x\nRSA SHA256:y', false, false, 'Trust and log in']);
     closeModal(false);
     // Add: the keys are trusted already for another server there: no question; beside Save, then on the card.
     openForm(null);
+    const willSave = 'Saving checks the host key, then logs in once. Nothing is saved until that works.';
     const before = $('#form-key').textContent;
     const sameSaid = 'Host key: the one already trusted for Box.';
     sent.length = 0;
-    onHostKeys({ type: 'hostKeys', kind: 'add', name: 'Twin', known: true, said: sameSaid, detail: '' });
-    const besideSave = [before, $('#modal').hidden, sent.length, $('#form-key').textContent, says()];
-    onServerSaved({ type: 'serverSaved', name: 'Twin' });
+    onHostKeys({ type: 'hostKeys', kind: 'form', form: settings.form.id - 1, name: 'Twin', known: true, said: 'Host key: another form\'s.', detail: '' });
+    const notOurs = $('#form-key').textContent;
+    onHostKeys({ type: 'hostKeys', kind: 'form', form: settings.form.id, name: 'Twin', known: true, said: sameSaid, detail: '' });
+    const besideSave = [before, notOurs, $('#modal').hidden, sent.length, $('#form-key').textContent];
+    onServerSaved({ type: 'serverSaved', form: settings.form.id, name: 'Twin' });
     const onCard = cardOf('Twin').querySelector('.key-said').textContent;
     openForm(null);
     check('host key: the same key on Add asks nothing, and is said beside Save, then on the card', [besideSave, onCard, $('#form-key').textContent],
-      [['Saving first checks the server\'s host key.', true, 0, `✓ ${sameSaid}`, 'Saving…'], `✓ ${sameSaid}`, before]);
+      [[willSave, willSave, true, 0, `✓ ${sameSaid}`], `✓ ${sameSaid}`, willSave]);
     closeForm();
     check('host key: Browse names a jump host\'s key, not its login', ['jumpKeyChanged', 'jumpKey', 'jump'].map((w) => refusedWords('Box', w)),
       ['the host key of Box’s jump host has changed', 'grab can’t check the host key of Box’s jump host', 'the login of Box’s jump host was refused']);
+    {
+      // The login before the save (ADD-SERVER.md 5.5, 5.7): a failure under its field, both passwords kept, Save anyway,
+      // Try again, and what ends a form. `fail`: the host's word on the login the form just sent.
+      const slotOf = (field) => $(`#server-form .field-error[data-for="${field}"]`);
+      const slotsSaying = () => [...document.querySelectorAll('#server-form .field-error')].filter((x) => x.textContent).map((x) => x.dataset.for);
+      const passwords = () => [$('#f-secret').value, $('#f-proxy-secret').value];
+      const beside = () => [$('#form-save').textContent, !$('#form-anyway').hidden];
+      const put = (id, v) => { $(id).value = v; $(id).dispatchEvent(new Event('input', { bubbles: true })); };
+      const fill = (name = 'box') => {
+        openForm(null);
+        put('#f-name', name);
+        put('#f-host', 'box.example');
+        put('#f-user', 'tester');
+        put('#f-secret', ' fake-wrong ');
+        $('#f-proxy button[data-proxy="socks5"]').click();
+        put('#f-proxy-host', '127.0.0.1');
+        put('#f-proxy-port', '1080');
+        put('#f-proxy-user', 'pu');
+        put('#f-proxy-secret', ' fake-proxy ');
+        sent.length = 0;
+      };
+      const refusal = { field: 'secret', what: 'box.example:22 didn\'t accept this user name and password', hint: 'Check both.', detail: 'libssh2 -18: x',
+        warning: 'Many servers block an address for a while.', saveAnyway: true, refused: true };
+      const fail = (over) => onServerLoginFailed({ type: 'serverLoginFailed', form: settings.form.id, ...refusal, ...over });
+      const saveFails = (over) => { submitForm(true); fail(over); onSettingsBusy({ type: 'settingsBusy', busy: false }); };
+      const typesSent = () => sent.map((m) => m.type);
+
+      // Every failure under the field it is about, the focus there; the rest beside Save.
+      fill();
+      const under = ['name', 'host', 'port', 'user', 'secret', 'auth', 'proxy', 'proxyPort', 'proxyUser', 'proxySecret'].map((field) => {
+        saveFails({ field, what: `fake ${field}`, refused: false });
+        const el = document.activeElement;
+        return [slotsSaying().join(), linesOf(`#server-form .field-error[data-for="${field}"]`)[0], el.id || el.dataset.auth];
+      });
+      check('login first: each failure is under the field at fault, which takes the focus', under,
+        [['name', 'f-name'], ['host', 'f-host'], ['port', 'f-port'], ['user', 'f-user'], ['secret', 'f-secret'], ['auth', 'password'], ['proxy', 'f-proxy-host'],
+          ['proxyPort', 'f-proxy-port'], ['proxyUser', 'f-proxy-user'], ['proxySecret', 'f-proxy-secret']].map(([f, id]) => [f, `fake ${f}`, id]));
+      $('#f-auth button[data-auth="key"]').click();
+      saveFails({ field: 'keyFile', what: 'fake keyFile' });
+      const keyField = [slotsSaying(), document.activeElement.id];
+      const nowhere = ['', 'jump', 'keyFile2'].map((field) => {
+        saveFails({ field, what: 'fake <b>slot</b>', hint: 'h', detail: 'd', warning: '' });
+        return [slotsSaying(), linesOf('#server-form .field-error[data-for="form"]'), document.activeElement === slotOf('form'),
+          getComputedStyle($('#form-key')).display];
+      });
+      const wantSlot = [['form'], ['fake <b>slot</b>', 'problem-hint|h|block', 'problem-detail|Details: d|block'], true, 'none'];
+      check('login first: a key file\'s under it; one with no field, or a field that isn\'t shown, beside Save in place of what a Save does', [keyField, nowhere],
+        [[['keyFile'], 'f-key'], [wantSlot, wantSlot, wantSlot]]);
+      $('#f-auth button[data-auth="password"]').click();
+      // What happened, what to check, the block warning, then the library's words; the field in the middle of the view.
+      const scroller = (() => {
+        let e = $('#server-form').parentElement;
+        while (e && !/auto|scroll/.test(getComputedStyle(e).overflowY)) e = e.parentElement;
+        return e;
+      })();
+      const heightWas = scroller.style.maxHeight;
+      scroller.style.maxHeight = '360px';
+      scroller.scrollTop = 0;
+      saveFails({ field: 'connections', what: 'fake low' });
+      const view = scroller.getBoundingClientRect();
+      const lowAt = $('#f-conns').getBoundingClientRect();
+      const middle = Math.abs((lowAt.top + lowAt.bottom) / 2 - (view.top + view.bottom) / 2) <= 2;
+      scroller.style.maxHeight = heightWas;
+      const pageAt = () => [document.scrollingElement.scrollTop, document.body.scrollTop, Math.round($('#settings-back').getBoundingClientRect().top)];
+      const pageWas = pageAt();
+      const fits = document.scrollingElement.scrollHeight <= innerHeight;
+      const tall = document.createElement('div'); // the page could scroll now
+      tall.style.cssText = 'position: absolute; top: 0; width: 1px; height: 5000px';
+      document.body.append(tall);
+      const pageAfter = ['name', 'secret', 'connections', 'ioTimeout', ''].map((field) => { saveFails({ field, what: 'fake' }); return pageAt(); });
+      tall.remove();
+      check('login first: only the form\'s own area scrolls to a failure, never the page', [fits, pageAfter], [true, pageAfter.map(() => pageWas)]);
+      // Text of a proxy or a server may be one long word; an error of the port's leaves the host's box as wide.
+      const wide = () => ['#f-host', '#f-proxy-host'].map((id) => Math.round($(id).getBoundingClientRect().width));
+      const wideWas = wide();
+      const long = ['port', 'proxyPort', 'secret', ''].map((field) => {
+        saveFails({ field, what: 'x'.repeat(400), hint: `${'y'.repeat(300)} is anything listening there?`, detail: 'z'.repeat(400), warning: 'w'.repeat(300) });
+        const slot = slotOf(field || 'form');
+        return [JSON.stringify(wide()) === JSON.stringify(wideWas), slot.scrollWidth <= slot.clientWidth, scroller.scrollWidth <= scroller.clientWidth];
+      });
+      check('login first: a long error wraps under its field and squeezes nothing', long, long.map(() => [true, true, true]));
+      saveFails();
+      check('login first: a refused password says what to check and that servers block, its Details last; the field is in the middle of the view',
+        [linesOf('#server-form .field-error[data-for="secret"]'), getComputedStyle($('#server-form .problem-warning')).color === getComputedStyle($('.warn')).color, middle],
+        [[refusal.what, 'problem-hint|Check both.|block', `problem-warning|${refusal.warning}|block`, 'problem-detail|Details: libssh2 -18: x|block'],
+          true, true]);
+      // What a screen reader is told; and the user is marked with a refused password, as servers don't say which it was.
+      const marks = (...ids) => ids.map((id) => [$(id).getAttribute('aria-invalid'), $(id).getAttribute('aria-describedby')]);
+      saveFails({ userToo: true });
+      const marked = [marks('#f-secret', '#f-user'), slotOf('secret').getAttribute('role'),
+        getComputedStyle($('#f-user')).borderTopColor === getComputedStyle(slotOf('secret')).color];
+      const saidNode = slotOf('secret').firstChild;
+      submitForm(); // Enter: said again, as new text
+      marked.push(slotOf('secret').firstChild !== saidNode, marks('#f-secret', '#f-user'));
+      put('#f-user', 'other');
+      marked.push(marks('#f-user'));
+      put('#f-user', 'tester');
+      marked.push(marks('#f-user'));
+      saveFails({ field: 'port', userToo: false });
+      marked.push(marks('#f-secret', '#f-user', '#f-port'));
+      submitForm(true);
+      marked.push(marks('#f-port'));
+      onSettingsBusy({ type: 'settingsBusy', busy: false });
+      const [on, off, user] = [['true', 'error-secret'], [null, null], ['true', null]];
+      check('login first: the field at fault says so to a screen reader, and the user with a refused password, until they change', marked,
+        [[on, user], 'alert', true, true, [on, user], [off], [user], [off, off, ['true', 'error-port']], [off]]);
+      // The passphrase shares the password's box: a refused password isn't said of a key file, and is again of the password.
+      saveFails();
+      const auth = (to) => { $(`#f-auth button[data-auth="${to}"]`).click(); return [slotsSaying(), $('#f-secret').value, beside()]; };
+      check('login first: another way to log in takes a refused password\'s error away, and back again it is said', [auth('key'), auth('password')],
+        [[[], ' fake-wrong ', ['Save', false]], [['secret'], ' fake-wrong ', ['Try again', true]]]);
+      // The host keeps no failure any more: its login worked since and then the save failed, or it was for other details.
+      saveFails();
+      submitForm(true);
+      onServerError({ type: 'serverError', form: settings.form.id, message: 'a server named box exists already', failureOver: true });
+      onSettingsBusy({ type: 'settingsBusy', busy: false });
+      const over = [beside(), slotsSaying()];
+      sent.length = 0;
+      submitForm();
+      check('login first: once its login worked, a save that failed is tried again by any Save, with no Save anyway', [over, typesSent()],
+        [[['Save', false], ['form']], ['serverSave']]);
+      onSettingsBusy({ type: 'settingsBusy', busy: false });
+      saveFails();
+
+      // Both passwords stay typed after a failure, an error and a Cancel; Save anyway sends the whole form with them.
+      const typedBoth = [' fake-wrong ', ' fake-proxy '];
+      const stay = [passwords()];
+      submitForm(true);
+      onServerError({ type: 'serverError', form: settings.form.id, field: 'name', message: 'taken' });
+      onSettingsBusy({ type: 'settingsBusy', busy: false });
+      stay.push(passwords());
+      onSettingsBusy({ type: 'settingsBusy', busy: false });
+      submitForm(true);
+      onSettingsBusy({ type: 'settingsBusy', busy: true });
+      const whileRuns = [$('#form-save').disabled, $('#form-anyway').disabled, slotsSaying()];
+      $('#settings-cancel').click();
+      onServerCancelled({ type: 'serverCancelled', test: false });
+      onSettingsBusy({ type: 'settingsBusy', busy: false });
+      stay.push(passwords());
+      check('login first: both passwords stay typed after a failure, an error and a Cancel, with the refusal said again', [stay, whileRuns, beside(), slotsSaying()],
+        [[typedBoth, typedBoth, typedBoth], [true, true, []], ['Try again', true], ['secret']]);
+      sent.length = 0;
+      submitForm(true);
+      const saveMsg = sent[0];
+      onSettingsBusy({ type: 'settingsBusy', busy: false });
+      sent.length = 0;
+      $('#form-anyway').click();
+      $('#form-anyway').click();
+      const anywayMsg = sent[0];
+      check('login first: Save anyway sends the whole form once, its passwords as typed and no key',
+        [sent.length, anywayMsg.type, JSON.stringify({ ...anywayMsg, type: '', again: false }) === JSON.stringify({ ...saveMsg, type: '', again: false }),
+          anywayMsg.secret, anywayMsg.proxySecret, anywayMsg.form === settings.form.id, /SHA256|ssh-/.test(JSON.stringify(anywayMsg))],
+        [1, 'serverSaveAnyway', true, ' fake-wrong ', ' fake-proxy ', true, false]);
+      // A save that couldn't be written: beside Save, all as it was, to be tried once more.
+      onServerError({ type: 'serverError', form: settings.form.id, message: 'grab.conf couldn’t be written: access denied' });
+      onSettingsBusy({ type: 'settingsBusy', busy: false });
+      check('login first: a save that couldn\'t be written leaves the form as it was, its reason beside Save', [slotsSaying(), beside(), passwords(), $('#settings-banner').hidden],
+        [['form'], ['Try again', true], typedBoth, true]);
+
+      // Save anyway and Try again are for the login that failed: each of its fields withdraws them, and typed back they return.
+      const withdrawn = [['#f-host', 'other.example'], ['#f-port', '23'], ['#f-user', 'other'], ['#f-secret', 'fake-wrong'], ['#f-proxy-host', '::1'], ['#f-proxy-port', '1081'],
+        ['#f-proxy-user', 'other'], ['#f-proxy-secret', 'x'], ['#f-bind', '127.0.0.1']].map(([id, v]) => {
+        const was = $(id).value;
+        put(id, v);
+        const changed = beside();
+        put(id, was);
+        return [changed, beside()];
+      });
+      const clicked = [['#f-auth button[data-auth="agent"]', '#f-auth button[data-auth="password"]'], ['#f-proxy button[data-proxy="none"]', '#f-proxy button[data-proxy="socks5"]']].map(([to, back]) => {
+        $(to).click();
+        const changed = beside();
+        $(back).click();
+        return [changed, beside()];
+      });
+      check('login first: Save anyway and Try again go as soon as a login field changes, and come back with it',
+        [...withdrawn, ...clicked].every((x) => JSON.stringify(x) === '[["Save",false],["Try again",true]]'), true);
+      // A key file, typed or chosen with Browse; a jump host chosen from the list.
+      $('#f-auth button[data-auth="key"]').click();
+      put('#f-key', 'C:/k1');
+      saveFails({ field: 'keyFile' });
+      const byKey = [beside()];
+      put('#f-key', 'C:/k2');
+      byKey.push(beside());
+      onFilePicked({ type: 'filePicked', path: 'C:/k1' });
+      byKey.push(beside());
+      onFilePicked({ type: 'filePicked', path: 'C:/k3' });
+      byKey.push(beside());
+      $('#f-auth button[data-auth="password"]').click();
+      $('#f-proxy button[data-proxy="jump"]').click();
+      const through = (name) => {
+        const list = $('#f-jump');
+        if (![...list.options].some((o) => o.value === name)) list.append(new Option(name, name));
+        list.value = name;
+        list.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      through('Hop1');
+      saveFails({ field: 'jump' });
+      const byJump = [beside(), $('#f-jump').getAttribute('aria-describedby')];
+      through('Hop2');
+      byJump.push(beside());
+      through('Hop1');
+      byJump.push(beside());
+      clearFieldErrors();
+      byJump.push($('#f-jump').getAttribute('aria-describedby'));
+      check('login first: ... so do another key file, typed or chosen, and another jump host', [byKey, byJump],
+        [[['Try again', true], ['Save', false], ['Try again', true], ['Save', false]],
+          [['Try again', true], 'error-jump jump-hint', ['Save', false], ['Try again', true], 'jump-hint']]);
+      $('#f-proxy button[data-proxy="socks5"]').click();
+      saveFails();
+      put('#f-name', 'box2');
+      put('#f-depth', '9');
+      put('#f-conns', '3');
+      put('#f-roots', '/srv');
+      check('login first: ... the name, the depth, the connections and the folders are no login\'s', beside(), ['Try again', true]);
+      put('#f-name', 'box');
+      // One that can't be saved so; one that is down, which any Save asks again.
+      saveFails({ saveAnyway: false });
+      const refusedOnly = beside();
+      saveFails({ field: 'host', refused: false, warning: '' });
+      const down = beside();
+      sent.length = 0;
+      submitForm();
+      onSettingsBusy({ type: 'settingsBusy', busy: false });
+      check('login first: a failure that can\'t be saved shows no Save anyway; after one the server didn\'t refuse, Enter goes again', [refusedOnly, down, typesSent()],
+        [['Try again', false], ['Save', true], ['serverSave']]);
+
+      // Enter after a refused login says it again and sends nothing; a click does, marked as one.
+      saveFails();
+      sent.length = 0;
+      clearFieldErrors();
+      for (let i = 0; i < 3; i++) submitForm();
+      const byEnter = [sent.length, slotsSaying(), passwords(), document.activeElement.id];
+      submitForm(true);
+      submitForm(true); // once more before the answer
+      check('login first: Enter after a refused login says it again and never logs in; Try again does, once',
+        [byEnter, sent.map((m) => [m.type, m.again])], [[0, ['secret'], typedBoth, 'f-secret'], [['serverSave', true]]]);
+      fail();
+      onSettingsBusy({ type: 'settingsBusy', busy: false });
+      // A double click whose first login was refused before its second click.
+      sent.length = 0;
+      const clickAs = (detail) => $('#form-save').dispatchEvent(new MouseEvent('click', { detail, bubbles: true, cancelable: true }));
+      clickAs(2);
+      const bySecond = sent.length;
+      clickAs(1);
+      check('login first: the second click of a double click never makes another login', [bySecond, typesSent()], [0, ['serverSave']]);
+      fail();
+      onSettingsBusy({ type: 'settingsBusy', busy: false });
+      // Enter held down is one Enter, also where the login that failed isn't one the server counted.
+      const goesOn = (field, repeat) => $(field).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat, bubbles: true, cancelable: true }));
+      check('login first: a held Enter saves once; in the folders\' box it goes on making lines',
+        [goesOn('#f-secret', false), goesOn('#f-secret', true), goesOn('#f-roots', true)], [true, false, true]);
+      document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }));
+      put('#f-secret', 'fake-other');
+      sent.length = 0;
+      submitForm();
+      check('login first: another password goes by Enter too, as a new try', sent.map((m) => [m.type, m.again, m.secret]), [['serverSave', false, 'fake-other']]);
+      onSettingsBusy({ type: 'settingsBusy', busy: false });
+
+      // The question: a No leaves the form as it was; a Yes answers, then sends the whole form again (never a key).
+      const ask = (over) => onHostKeys({ type: 'hostKeys', kind: 'add', form: settings.form.id, name: 'box', host: 'box.example', port: 22, case: 'new',
+        fingerprints: [{ type: 'ED25519', hash: 'SHA256:x' }], lines: [], note: '', ...over });
+      saveFails();
+      submitForm(true);
+      ask();
+      const newWords = [$('#modal-title').textContent, $('#modal-ok').textContent, lines().slice(-1)[0]];
+      sent.length = 0;
+      closeModal(false);
+      onSettingsBusy({ type: 'settingsBusy', busy: false });
+      const no = [sent.map((m) => [m.type, m.trust]), passwords(), beside(), slotsSaying()];
+      submitForm(true);
+      ask();
+      onSettingsBusy({ type: 'settingsBusy', busy: false });
+      sent.length = 0;
+      closeModal(true);
+      const yes = [sent.map((m) => [m.type, m.trust, m.again]), sent[1].secret, sent[1].proxySecret, JSON.stringify(sent).includes('SHA256')];
+      check('login first: Trust and log in answers, then sends the form again; Cancel leaves it as typed', [newWords, no, yes],
+        [['Trust this server?', 'Trust and log in', 'grab logs in next, and keeps the key when this server is saved. From then on, searches and downloads refuse a ' +
+          'server that presents another key.'], [[['serverConfirm', false]], [' fake-other', ' fake-proxy '].map((x, i) => (i ? x : 'fake-other')), ['Try again', true], ['secret']],
+        [[['serverConfirm', true, null], ['serverSave', null, true]], 'fake-other', ' fake-proxy ', false]]);
+      onSettingsBusy({ type: 'settingsBusy', busy: false });
+
+      // A form that is left: both passwords empty, the host told which one; its late answers change nothing.
+      const leave = [['Back', () => $('#settings-back').click()], ['Esc', () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))],
+        ['Cancel', () => $('#form-cancel').click()], ['Settings closed', closeSettings], ['another form', () => openForm('Box')]].map(([, act]) => {
+        if (!settings.open) openSettings();
+        fill();
+        submitForm(true);
+        onSettingsBusy({ type: 'settingsBusy', busy: true });
+        const { id } = settings.form;
+        sent.length = 0;
+        act();
+        const told = [typesSent().slice(0, 2), sent[1] && sent[1].form === id, passwords()];
+        onSettingsBusy({ type: 'settingsBusy', busy: false });
+        return told;
+      });
+      check('login first: Back, Esc, Cancel, closing Settings and another form empty both passwords, stop what runs and tell the host',
+        leave, leave.map(() => [['serverCancel', 'serverFormClosed'], true, ['', '']]));
+      fill();
+      const late = settings.form.id - 1;
+      onServerLoginFailed({ type: 'serverLoginFailed', form: late, ...refusal });
+      onServerError({ type: 'serverError', form: late, field: 'name', message: 'late' });
+      onServerSaved({ type: 'serverSaved', form: late, name: 'Late' });
+      onHostKeys({ type: 'hostKeys', kind: 'add', form: late, name: 'Late', host: 'x', port: 22, case: 'new', fingerprints: [], lines: [], note: '' });
+      setStatus('');
+      onServerCancelled({ type: 'serverCancelled', test: false, form: late });
+      const lateCancel = says();
+      onServerCancelled({ type: 'serverCancelled', test: false, form: settings.form.id });
+      check('login first: Cancelled. of a form left before isn\'t said in the next one', [lateCancel, says()], ['', 'Cancelled.']);
+      setStatus('');
+      check('login first: late answers of a closed form change nothing in the next, and its keys aren\'t trusted',
+        [!!settings.form, slotsSaying(), beside(), passwords(), $('#modal').hidden, $('#settings-banner').hidden, sent.map((m) => [m.type, m.trust])],
+        [true, [], ['Save', false], typedBoth, true, true, [['serverConfirm', false]]]);
+
+      // Hidden to the tray: the passwords go, the rest stays, and the form is another one for the host.
+      saveFails();
+      submitForm(true);
+      ask();
+      const hid = settings.form.id;
+      sent.length = 0;
+      onWindowHidden();
+      onSettingsBusy({ type: 'settingsBusy', busy: false });
+      const hidden = [typesSent(), sent[0].form === hid, passwords(), $('#modal').hidden, slotsSaying(), beside(), $('#f-host').value, $('#f-user').value,
+        settings.form.id > hid];
+      fail({ form: hid });
+      check('login first: the window hidden to the tray empties both passwords, ends the question and the failure, and keeps the rest as typed',
+        [hidden, slotsSaying()], [[['serverFormClosed'], true, ['', ''], true, [], ['Save', false], 'box.example', 'tester', true], []]);
+
+      // Passwords go as typed, whatever they hold.
+      const odd = ['Grüße-äöü', 'ტესტი', 'it\'s "quoted" \\ <b>', '🔑👨‍💻', ' at both ends '].map((pw) => {
+        put('#f-secret', pw);
+        put('#f-proxy-secret', pw);
+        sent.length = 0;
+        submitForm();
+        onSettingsBusy({ type: 'settingsBusy', busy: false });
+        return sent[0].secret === pw && sent[0].proxySecret === pw;
+      });
+      check('login first: umlauts, Georgian, quotes, emoji and spaces at the ends go to the host as typed', odd, [true, true, true, true, true]);
+
+      // Another category in front: the banner says the failure as well, and nothing takes the focus.
+      submitForm();
+      showSettingsPage('updates');
+      $('#update-auto').focus();
+      fail();
+      onSettingsBusy({ type: 'settingsBusy', busy: false });
+      check('login first: with another category shown, the banner says the failure too and the focus stays', [$('#settings-banner .banner-text').firstChild.textContent,
+        document.activeElement.id, slotsSaying()], [refusal.what, 'update-auto', ['secret']]);
+      showSettingsBanner('');
+      showSettingsPage('servers');
+
+      // Saved: the form closes, both passwords gone, and the card has the login's line, with no Test on its way.
+      settings.tests = {};
+      const done = settings.form.id;
+      sent.length = 0;
+      onServerSaved({ type: 'serverSaved', form: done, name: 'Box' });
+      const between = !!settings.tests.Box;
+      settings.tests.Box = { type: 'serverTested', name: 'Box', ok: true, listed: '' };
+      renderServers();
+      const saved = [!!settings.form, passwords(), between, statusOf('Box')[1], typesSent()];
+      settings.tests.Box = { type: 'serverTested', name: 'Box', ok: false, notYet: true, grabError: 'Box didn\'t <i>accept</i> it', grabHint: 'Check both.', grabDetail: 'd' };
+      renderServers();
+      check('login first: a save closes the form with the login\'s line on the card, or why it doesn\'t work yet', [saved, statusOf('Box')[1]],
+        [[false, ['', ''], false, '✓ Connection OK', []], '✗ Not working yet: Box didn\'t <i>accept</i> itCheck both.Details: d']);
+      onServerSaved({ type: 'serverSaved', name: 'Box', testing: true });
+      check('login first: Trust… still says its Test runs', statusOf('Box')[1], 'Testing the connection…');
+      settings.tests = {};
+      openForm('Box');
+      check('login first: Edit says that only a changed login is tried', $('#form-key').textContent,
+        'If you change how grab logs in, saving logs in once first. Nothing is saved until that works.');
+      closeForm();
+
+      // The same with real clicks, keys and typed text: run_page_test.ps1's Invoke-FormPass.
+      window.formTest = {
+        open() {
+          const over = $('#test-out');
+          if (over) over.hidden = true;
+          if (!settings.open) openSettings();
+          settings.servers = [];
+          onSettingsBusy({ type: 'settingsBusy', busy: false });
+          openForm(null);
+          sent.length = 0;
+          return true;
+        },
+        at(sel) {
+          const el = $(sel);
+          el.scrollIntoView({ block: 'nearest' });
+          const r = el.getBoundingClientRect();
+          return [Math.round(r.left + Math.min(r.width / 2, 60)), Math.round(r.top + r.height / 2)];
+        },
+        // The host's word on what the form sent, `ms` later (0: at once).
+        refuse(ms) {
+          const say = () => { fail(); onSettingsBusy({ type: 'settingsBusy', busy: false }); };
+          if (ms) setTimeout(say, ms); else say();
+          return true;
+        },
+        // `ms` after each Save it is refused, as a server beside this PC does.
+        refuseEach(ms) {
+          const push = sent.push.bind(sent);
+          sent.push = (m) => { const n = push(m); if (m.type === 'serverSave') this.refuse(ms); return n; };
+          return true;
+        },
+        take() {
+          const all = sent.splice(0).filter((m) => m.type.startsWith('serverSave'));
+          return JSON.stringify({ sent: all.map((m) => [m.type, m.again, m.secret, m.host]), focus: document.activeElement.id, says: slotsSaying(), save: beside(),
+            typed: $('#f-secret').value });
+        },
+        verdict(name, got, want) {
+          const now = JSON.parse(got);
+          const ok = Object.keys(want).every((k) => JSON.stringify(now[k]) === JSON.stringify(want[k]));
+          return `${ok ? 'PASS' : 'FAIL'} server form real input: ${name}${ok ? '' : `: got ${got}, want ${JSON.stringify(want)}`}`;
+        },
+        end() {
+          delete sent.push;
+          if (settings.open) closeSettings();
+          sent.length = 0;
+          return true;
+        },
+      };
+    }
+
     settings.servers = keyServers;
     settings.tests = keyTests;
     setStatus('');

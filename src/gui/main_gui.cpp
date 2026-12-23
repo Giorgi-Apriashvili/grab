@@ -658,6 +658,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             // leaves by itself when they are done.
             remember_placement(hwnd);
             ShowWindow(hwnd, SW_HIDE);
+            g.app->window_hidden();
             if (!g.in_tray) {
                 g.in_tray = true;
                 const auto notice = grab::tray_notice(g.app->tray_status());

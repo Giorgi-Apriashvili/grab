@@ -310,6 +310,7 @@ struct Ended {
     budget::From from = budget::From::server; // who turned grab away (LIMITS.md 3.3)
     bool before_hello = false;
     ssh::Kind problem = ssh::Kind::other;
+    std::string field; // the server form's, where the window says it
 };
 
 // A login to host:port through `via`, a key pinned for it in a known_hosts of its own.
@@ -336,7 +337,7 @@ Ended log_in(const proxy::Proxy& via, const std::string& host = "x.invalid", int
         out.what = "logged in";
     } catch (const ssh::Error& e) {
         out = Ended{.kind = e.kind, .proxied = e.proxied, .what = e.what(), .took = {}, .from = e.from,
-                    .before_hello = e.before_hello, .problem = e.problem.kind};
+                    .before_hello = e.before_hello, .problem = e.problem.kind, .field = e.problem.field};
     }
     out.took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
     std::filesystem::remove(known_hosts);
@@ -407,6 +408,7 @@ TEST_CASE("proxy: SOCKS5 with a user name and password (RFC 1929); one turned do
     }
     SUBCASE("turned down: fatal, the server never asked for, the password in no message") {
         const auto ended = log_in(fake.proxy("alice", "fake-wrong"));
+        CHECK(ended.field == "proxySecret");
         CHECK(ended.kind == budget::Failure::fatal);
         CHECK(ended.what == "the proxy turned down the user name and password");
         CHECK(ended.what.find("fake-") == std::string::npos);
@@ -439,6 +441,7 @@ TEST_CASE("proxy: SOCKS5 that accepts none of grab's logins (FF), with and witho
     const auto none = log_in(wants.proxy());
     CHECK(none.kind == budget::Failure::fatal);
     CHECK(none.what == "the proxy wants a user name and password");
+    CHECK(none.field == "proxyUser");
     script.method = 0xFF;
     test::FakeProxy neither(script);
     const auto with = log_in(neither.proxy("alice", "fake-secret"));
@@ -491,6 +494,7 @@ TEST_CASE("proxy: each SOCKS5 refusal has its text and kind") {
         const auto ended = log_in(fake.proxy(), r.host);
         // The server is down, or away, behind a proxy that works: Save anyway goes by it (ADD-SERVER.md 5.5).
         CHECK((ended.problem == ssh::Kind::not_reached_onward) == (r.rep >= 0x03 && r.rep <= 0x06));
+        CHECK(ended.field.empty() == (ended.problem == ssh::Kind::not_reached_onward)); // the server's trouble, or the proxy's
         CHECK(ended.kind == r.kind);
         CHECK(ended.proxied == r.proxied);
         CHECK(ended.what == r.what);
@@ -541,6 +545,7 @@ TEST_CASE("proxy: something other than SOCKS5 on the SOCKS5 port") {
     const auto said_4 = log_in(socks4.proxy());
     CHECK(said_4.kind == budget::Failure::fatal);
     CHECK(said_4.what == std::format("127.0.0.1:{} isn't a SOCKS5 proxy", socks4.port));
+    CHECK(said_4.field == "proxy");
 }
 
 TEST_CASE("proxy: HTTP CONNECT without and with a Basic login") {
@@ -575,9 +580,11 @@ TEST_CASE("proxy: HTTP 407, with and without a user, and when only Windows sign-
         CHECK(wrong.kind == budget::Failure::fatal);
         CHECK(wrong.what == "the proxy turned down the user name and password");
         CHECK(wrong.what.find("fake-") == std::string::npos);
+        CHECK(wrong.field == "proxySecret");
         const auto none = log_in(fake.proxy());
         CHECK(none.kind == budget::Failure::fatal);
         CHECK(none.what == "the proxy wants a user name and password");
+        CHECK(none.field == "proxyUser");
         CHECK(fake.requests().size() == 2); // one request each: nothing tried again
     }
     script.challenge = "Proxy-Authenticate: NTLM\r\nproxy-authenticate: Negotiate\r\n";
@@ -650,6 +657,7 @@ TEST_CASE("proxy: each HTTP refusal has its text and kind; a redirect isn't foll
         const auto ended = log_in(fake.proxy());
         const auto code = a.answer.substr(9, 3);
         CHECK((ended.problem == ssh::Kind::not_reached_onward) == (code == "502" || code == "503" || code == "504"));
+        CHECK(ended.field.empty() == (ended.problem == ssh::Kind::not_reached_onward)); // the server's trouble, or the proxy's
         CHECK(ended.kind == a.kind);
         CHECK(ended.proxied == a.proxied);
         CHECK(ended.what == a.what);
@@ -801,6 +809,7 @@ TEST_CASE("proxy: fail closed: a dead or unknown proxy fails the connection and 
         const auto refused = log_in(dead, "127.0.0.1", server.port);
         CHECK(refused.kind == budget::Failure::other);
         CHECK(refused.what == std::format("can't reach the proxy 127.0.0.1:{}: connection refused (is it running?)", nobody));
+        CHECK(refused.field == "proxyPort");
         if (kind == Kind::socks5) { // (each refusal takes Windows a second or two)
             const auto from = log_in(dead, "127.0.0.1", server.port, std::chrono::seconds(10), "127.0.0.1");
             CHECK(from.what == std::format("can't reach the proxy 127.0.0.1:{} from 127.0.0.1 (--bind): connection refused "
@@ -811,6 +820,7 @@ TEST_CASE("proxy: fail closed: a dead or unknown proxy fails the connection and 
         const auto lost = log_in(unknown, "127.0.0.1", server.port);
         CHECK(lost.kind == budget::Failure::other);
         CHECK(lost.what == "can't find the proxy proxy.invalid");
+        CHECK(lost.field == "proxy");
     }
     CHECK_FALSE(server.accepted());
 }
@@ -868,6 +878,8 @@ TEST_CASE("proxy: Trust's host-key scan goes through the proxy, every handshake"
     const ssh::Reach through{.bind = "", .bind_from = "--bind", .connect_timeout = std::nullopt, .proxy = dead, .jump = {}};
     const auto keys = ssh::scan_host_keys("x.invalid", 2222, {}, through);
     REQUIRE_FALSE(keys);
-    CHECK(keys.error().what.find("can't reach the proxy 127.0.0.1:") != std::string::npos);
+    // It names the proxy, under whose port the window says it: nothing of the server's keys before it.
+    CHECK(keys.error().what.starts_with("can't reach the proxy 127.0.0.1:"));
+    CHECK(keys.error().field == "proxyPort");
 }
 #endif

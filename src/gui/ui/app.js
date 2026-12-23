@@ -12,7 +12,7 @@
 //                 Quick access: pinsAdd, pinsRemove, pinsRename, pinsMove, pinsClear,
 //                 save-to rules: saveToAdd, saveToChange, saveToRemove (Browse's menus and Settings → Transfers, SAVETO.md 3.5),
 //                 updates: updateCheckNow, setUpdateCheck, updateStart, updateRestart, updateDismiss, openReleasePage,
-//                 settings: servers, serverSave, serverConfirm, serverCancel, serverTrust, serverHostKey,
+//                 settings: servers, serverSave, serverSaveAnyway, serverFormClosed, serverConfirm, serverCancel, serverTrust, serverHostKey,
 //                 serverTest, serverForgetLimit, serverRemove, serverDefault, pickFile, openConfig, setSetting,
 //                 logging: pickSaveFile, openFolder {which: 'log'}, clearLogs,
 //                 about and What's new: openLink {which}, licence {which}, copyVersionInfo, openFolder {which: 'settings'}
@@ -25,7 +25,8 @@
 //                 Settings' answers to its changes: verify, updateCheck, parallel, schedule, setting (and theme, uploadExisting),
 //                 locale (Windows' date patterns again, after a change in Region settings),
 //                 settings: servers, settingsBusy, serverReaching, serverCancelled, hostKeys, keyChanged, serverSaved,
-//                 serverTested, limitForgotten, serverError, filePicked, importBanner,
+//                 serverLoginFailed, serverTested, limitForgotten, serverError, filePicked, importBanner,
+//                 windowHidden (to the tray: an open server form's passwords go),
 //                 logging: fileSaved, logStatus, logsCleared,
 //                 updates' last check: updateStatus; about: licence, versionInfoCopied
 
@@ -369,10 +370,11 @@ for (const id of ['#banner', '#settings-banner', '#update-banner', '#import-bann
 }
 
 // `text` into `el` and, for a server that can't be reached (ADD-SERVER.md 5.6), what to check under it
-// and the library's own words in a Details line. A server's words may be in any of them.
-function showProblem(el, text, hint = '', detail = '') {
+// and the library's own words in a Details line; `warning`: what to know before trying again. A server's
+// words may be in any of them.
+function showProblem(el, text, hint = '', detail = '', warning = '') {
   el.textContent = bidiVisible(text || '');
-  for (const [cls, line] of [['problem-hint', hint], ['problem-detail', detail && `Details: ${detail}`]]) {
+  for (const [cls, line] of [['problem-hint', hint], ['problem-warning', warning], ['problem-detail', detail && `Details: ${detail}`]]) {
     if (!line) continue;
     const more = document.createElement('span');
     more.className = cls;
@@ -10418,7 +10420,7 @@ const settings = {
   // The category shown, kept while the window runs: Settings opens on it again (Servers at first).
   page: 'servers',
   servers: [],
-  form: null,     // null, or { editing, name, origAuth, ... } while the add/edit form is shown
+  form: null,     // null, or { id, editing, name, origAuth, ... } while the add/edit form is shown
   auth: 'password',
   // The form's Connect choice (PROXIES.md 3.5, JUMPHOSTS.md 3.11): 'none' (directly), 'socks5',
   // 'http', 'jump' (through another server), or null while an Edit has to choose (routeStart).
@@ -11288,6 +11290,8 @@ function cancelServer() {
 }
 
 function onServerCancelled(msg) {
+  if (msg.form && settings.form && !forThisForm(msg)) return; // of the form before: nothing in this one was cancelled
+  if (!msg.test) formStopped();
   setStatus('');
   clearTimeout(settings.savedTimer);
   settings.saved = { ok: null, text: msg.test ? 'Test cancelled.' : 'Cancelled.' };
@@ -11318,7 +11322,7 @@ function renderStatus() {
   const seconds = el.querySelector('.waited');
   if (seconds && seconds.textContent !== waited) seconds.textContent = waited;
   $('#settings-cancel').hidden = !settings.busy;
-  $('#form-save').disabled = settings.busy;
+  renderFormActions();
   $('#add-server').disabled = settings.busy || !!settings.form;
 }
 
@@ -11348,7 +11352,7 @@ function openSettings(addFirst = false, page = '') {
 }
 
 function closeSettings() {
-  settings.form = null;
+  if (settings.form) leaveForm();
   settings.open = false;
   clearFind();
   clearTimeout(settings.savedTimer);
@@ -11362,7 +11366,7 @@ function closeSettings() {
 }
 
 // ← Back, Alt+← and Esc (once Find a setting is empty): an open server form is cancelled first,
-// whichever category shows (a Save checking the host key stops, the secrets are cleared), back to
+// whichever category shows (a Save logging in stops, the secrets are cleared), back to
 // the servers; otherwise Settings closes.
 function settingsBack() {
   if (settings.form) {
@@ -11398,6 +11402,8 @@ function testLine(t, route = '') {
   // What to check then, and the library's own words, each on a line of its own (showProblem's).
   const more = (t.grabHint ? `<span class="problem-hint">${esc(t.grabHint)}</span>` : '') +
     (t.grabDetail ? `<span class="problem-detail">Details: ${esc(t.grabDetail)}</span>` : '');
+  // Saved with Save anyway: what stopped the login before the save (ADD-SERVER.md 5.5).
+  if (t.notYet) return `<span><span class="bad">✗ Not working yet:</span> <span class="detail">${esc(t.grabError || 'failed')}</span>${more}</span>`;
   return `<span><span class="bad">✗ Connection${via} failed:</span> <span class="detail">${esc(t.grabError || 'failed')}</span>${more}</span>`;
 }
 
@@ -11508,6 +11514,7 @@ function onSettingsBusy(msg) {
   } else {
     settings.status = '';
     endWait();
+    if (settings.form) settings.form.sending = false;
     // A test still "pending" now was cancelled: its result comes before this message.
     for (const k of Object.keys(settings.tests)) if (settings.tests[k].pending) delete settings.tests[k];
   }
@@ -11624,6 +11631,7 @@ function setAuth(auth) {
     key: 'Searches use find where the server has it, else grab lists its folders.',
     agent: `Uses the keys loaded in the Windows ssh-agent (ssh-add); ${searches}`,
   }[auth];
+  renderFormActions();
 }
 
 // ---- the route (PROXIES.md 3.5, JUMPHOSTS.md 3.11) ---------------------------------------------
@@ -11647,6 +11655,7 @@ function setProxyKind(kind) {
   for (const el of document.querySelectorAll('[data-through-only]')) el.hidden = kind !== 'jump';
   setProxySecretPlaceholder();
   holdForJump();
+  renderFormActions();
 }
 
 // What an Edit of `s` starts Connect from: { kind, why }; kind null, with why, when the save can't
@@ -11832,16 +11841,32 @@ function renderProxyFrom() {
   el.classList.toggle('warn', choose);
 }
 
-function clearFieldErrors() {
-  for (const el of document.querySelectorAll('.field-error')) el.textContent = '';
+// The open form's errors, or those of `fields` alone, and what they say of their fields.
+function clearFieldErrors(fields = null) {
+  for (const el of document.querySelectorAll('.field-error')) {
+    if (fields && !fields.includes(el.dataset.for)) continue;
+    el.textContent = '';
+    for (const input of document.querySelectorAll(`[aria-describedby~="${el.id}"]`)) markField(input, el, false);
+  }
 }
 
+// For a screen reader: `input`'s text is wrong, and `slot` says why.
+function markField(input, slot, wrong) {
+  const by = (input.getAttribute('aria-describedby') || '').split(' ').filter((id) => id && !id.startsWith('error-'));
+  if (wrong) by.unshift(slot.id);
+  if (by.length) input.setAttribute('aria-describedby', by.join(' ')); else input.removeAttribute('aria-describedby');
+  if (wrong && input.tagName !== 'BUTTON') input.setAttribute('aria-invalid', 'true'); else input.removeAttribute('aria-invalid');
+}
+
+let formId = 0; // the forms are numbered: the host does nothing for one that is closed, and its late answers are nobody's
+
 function openForm(name) {
-  forgetKeySaid();
+  if (settings.form) leaveForm();
   const s = name ? settings.servers.find((x) => x.name === name) : null;
   // A section without connection details (s.error) starts from a blank host and user.
   const known = s && !s.error;
-  settings.form = { editing: !!s, name: s ? s.name : '', origAuth: known ? s.auth : null,
+  formId += 1;
+  settings.form = { id: formId, editing: !!s, name: s ? s.name : '', origAuth: known ? s.auth : null,
     origHost: known ? s.host : '', origUser: known ? s.user : '', origPort: known ? s.port : 22,
     origKey: known ? (s.keyFile || '') : '', secretSaved: !!known && s.secretSaved === true,
     // What Connect starts from: a new server connects directly (PROXIES.md decision 2); an Edit
@@ -11849,7 +11874,11 @@ function openForm(name) {
     proxyOffer: s ? s.proxyOffer || null : null, proxyWhy: s ? s.proxyWhy || '' : '',
     jumpOffer: s ? s.jumpOffer || '' : '', routeWhy: '',
     // Connect from and the jump-only switch as they were before Another server was chosen.
-    held: null };
+    held: null,
+    // A Save's answer is awaited, `sent` the login it went with (loginNow) and `again` whether by Try again;
+    // `failed`: { login, msg } of the last login that failed ("serverLoginFailed"), or null.
+    sending: false, sent: '', again: false, failed: null };
+  forgetKeySaid();
   $('#form-title').textContent = s ? (known ? `Edit ${nameVisible(s.name)}` : `Fill in ${nameVisible(s.name)}'s connection details`) : 'Add a server';
   $('#f-name').value = s ? s.name : '';
   $('#f-name').disabled = !!s;
@@ -11897,6 +11926,39 @@ function closeForm() {
   renderServers();
 }
 
+// The form's Cancel, Back, Esc, Settings closed, another server's form: what runs for it is stopped, and the
+// host drops the keys trusted in it.
+function leaveForm() {
+  const { id } = settings.form;
+  if (modal && modal.keys === 'form') dropModal();
+  if (settings.busy) cancelServer();
+  send({ type: 'serverFormClosed', form: id });
+  forgetKeySaid();
+  closeForm();
+}
+
+// The window went to the tray, where nobody sees that passwords are left typed: they go, and so does what the
+// host knew of the form. The rest stays as typed, for a new number.
+function onWindowHidden() {
+  const f = settings.form;
+  if (!f) return;
+  if (modal && modal.keys === 'form') dropModal();
+  $('#f-secret').value = '';
+  $('#f-proxy-secret').value = '';
+  send({ type: 'serverFormClosed', form: f.id });
+  formId += 1;
+  if (f.sending) settings.cancelling = true;
+  Object.assign(f, { id: formId, sending: false, sent: '', again: false, failed: null });
+  clearFieldErrors();
+  forgetKeySaid();
+  setStatus('');
+}
+
+// Whether `msg`, the host's, is about the form that is open now.
+function forThisForm(msg) {
+  return !!settings.form && settings.form.id === msg.form;
+}
+
 function intOf(id) {
   const v = $(id).value.trim();
   return /^\d{1,6}$/.test(v) ? Number(v) : 0;
@@ -11922,24 +11984,13 @@ function secondsOf(id) {
   return /^\d{1,5}(\.\d{1,3})?$/.test(v) ? Number(v) : -1;
 }
 
-function submitForm() {
-  if (settings.busy || !settings.form) return;
-  clearFieldErrors();
-  showSettingsBanner('');
-  forgetKeySaid();
-  if (!settings.proxy) {
-    onServerError({ field: 'connect', message: 'choose how grab connects to it: Directly, SOCKS5 proxy, HTTP proxy or ' +
-      'Another server' });
-    return;
-  }
+// The form as `type`, "serverSave" or "serverSaveAnyway", takes it to the host, its passwords as typed.
+function formMessage(type) {
   const through = jumpOf();
-  if (settings.proxy === 'jump' && !through) {
-    onServerError({ field: 'jump', message: 'choose the server to go through' });
-    return;
-  }
   const via = settings.proxy === 'socks5' || settings.proxy === 'http';
-  const msg = {
-    type: 'serverSave',
+  return {
+    type,
+    form: settings.form.id,
     editing: settings.form.editing,
     name: settings.form.editing ? settings.form.name : $('#f-name').value.trim(),
     host: $('#f-host').value.trim(),
@@ -11967,10 +12018,140 @@ function submitForm() {
     connectTimeout: secondsOf('#f-connect-timeout'),
     ioTimeout: secondsOf('#f-io-timeout'),
   };
-  send(msg);
-  $('#f-secret').value = ''; // the backend holds it until the host key is trusted
-  $('#f-proxy-secret').value = '';
+}
+
+// What a login goes by, as the form holds it: Save anyway and Try again are for the very login that failed
+// (the host checks it too, server_form::Open).
+function loginNow() {
+  const m = formMessage('');
+  return JSON.stringify([m.host, m.port, m.user, m.auth, m.auth === 'key' ? m.keyFile : '', m.secret, m.proxyKind, m.proxyHost, m.proxyPort,
+    m.proxyUser, m.proxySecret, m.jump, m.bind]);
+}
+
+// The failure of the login the form still holds, or null.
+function failedNow() {
+  const f = settings.form;
+  return f && f.failed && f.failed.login === loginNow() ? f.failed.msg : null;
+}
+
+function onFilePicked(msg) {
+  $('#f-key').value = msg.path;
+  setSecretPlaceholder();
+  renderFormActions();
+}
+
+// Beside Save: Save anyway while the login that failed is what the form holds, and Try again for one the server
+// refused, which only a click makes again (ADD-SERVER.md 5.5).
+function renderFormActions() {
+  const failed = failedNow();
+  const off = settings.busy || (!!settings.form && settings.form.sending);
+  const save = $('#form-save');
+  save.textContent = failed && failed.refused ? 'Try again' : 'Save';
+  save.disabled = off;
+  const anyway = $('#form-anyway');
+  anyway.hidden = !failed || !failed.saveAnyway;
+  anyway.disabled = off;
+  // Servers don't say which of the two is wrong, so the user is marked with a refused password.
+  const said = (field) => $(`#error-${field}`).textContent !== '';
+  if (failed && failed.userToo && said('secret')) $('#f-user').setAttribute('aria-invalid', 'true');
+  else if (!said('user')) $('#f-user').removeAttribute('aria-invalid');
+}
+
+// Save. `click`: by its button, which with Try again on it logs in once more with what was just refused; by
+// Enter the same refusal shows again and nothing is sent, as each login refused may count at the server.
+function submitForm(click = false) {
+  const f = settings.form;
+  if (!f || settings.busy || f.sending) return;
+  const failed = failedNow();
+  const refused = !!failed && !!failed.refused;
+  if (refused && !click) return showFormError(failed);
+  clearFieldErrors();
+  showSettingsBanner('');
+  forgetKeySaid();
+  if (!settings.proxy) {
+    showFormError({ field: 'connect', what: 'choose how grab connects to it: Directly, SOCKS5 proxy, HTTP proxy or Another server' });
+    return;
+  }
+  if (settings.proxy === 'jump' && !jumpOf()) {
+    showFormError({ field: 'jump', what: 'choose the server to go through' });
+    return;
+  }
+  sendForm('serverSave', refused);
+}
+
+// The passwords stay typed until the server is saved or the form is left: a login that fails is tried again
+// with them.
+function sendForm(type, again) {
+  const f = settings.form;
+  Object.assign(f, { sending: true, sent: loginNow(), again });
   setStatus(''); // "serverReaching" says when the server is asked
+  send({ ...formMessage(type), again });
+}
+
+// Saves the server although its login failed.
+function saveAnyway() {
+  const f = settings.form;
+  const failed = failedNow();
+  if (!failed || !failed.saveAnyway || settings.busy || f.sending) return;
+  clearFieldErrors();
+  showSettingsBanner('');
+  forgetKeySaid();
+  sendForm('serverSaveAnyway', false);
+}
+
+// The host key asked about is trusted: it stays with the host for this form, whose Save goes again and logs in.
+function trustInForm() {
+  send({ type: 'serverConfirm', trust: true });
+  sendForm('serverSave', settings.form.again);
+}
+
+// The form's Save ended without an answer of its own (Cancel, a No): as typed, and a login that failed before
+// is still said.
+function formStopped() {
+  const f = settings.form;
+  if (!f || !f.sending) return;
+  f.sending = false;
+  const failed = failedNow();
+  if (failed) showFormError(failed, false);
+  renderFormActions();
+}
+
+const FORM_INPUTS = { name: '#f-name', host: '#f-host', port: '#f-port', user: '#f-user', auth: '#f-auth button[aria-checked="true"]',
+  keyFile: '#f-key', secret: '#f-secret', depth: '#f-depth', connections: '#f-conns', connect: '#f-proxy button',
+  proxy: '#f-proxy-host', proxyPort: '#f-proxy-port', proxyUser: '#f-proxy-user', proxySecret: '#f-proxy-secret', jump: '#f-jump',
+  bind: '#f-bind', connectTimeout: '#f-connect-timeout', ioTimeout: '#f-io-timeout' };
+
+// What is wrong in the open form, under the field at fault, which takes the focus in the middle of the view; one of
+// no field, or of one that isn't shown now, beside Save. With another category in front the banner says it too.
+function showFormError({ field = '', what = '', hint = '', detail = '', warning = '' }, focus = true) {
+  const form = $('#server-form');
+  let slot = field ? form.querySelector(`.field-error[data-for="${CSS.escape(field)}"]`) : null;
+  const folded = slot && slot.closest('[hidden]');
+  if (folded && folded !== form && form.contains(folded)) slot = null;
+  const input = slot && FORM_INPUTS[field] ? form.querySelector(FORM_INPUTS[field]) : null;
+  if (!slot) slot = form.querySelector('.field-error[data-for="form"]');
+  clearFieldErrors();
+  showProblem(slot, what, hint, detail, warning);
+  if (input) markField(input, slot, true);
+  renderFormActions();
+  if (settings.page !== 'servers') showSettingsBanner(what, hint, detail);
+  if (!focus || modal) return;
+  const at = input || slot;
+  at.focus({ preventScroll: true });
+  // The form's own area alone: scrollIntoView would move the whole page with it.
+  const area = form.closest('.settings-page');
+  const [a, v] = [at.getBoundingClientRect(), area.getBoundingClientRect()];
+  area.scrollTop += (a.top + a.bottom - v.top - v.bottom) / 2;
+}
+
+// The login before a save failed: nothing was saved (ADD-SERVER.md 5.5, 5.7).
+function onServerLoginFailed(msg) {
+  if (!forThisForm(msg)) return;
+  const f = settings.form;
+  f.sending = false;
+  f.failed = { login: f.sent, msg };
+  setStatus('');
+  showFormError(msg);
 }
 
 // ---- modal -------------------------------------------------------------------------------
@@ -12040,26 +12221,28 @@ function returnFromModal() {
   if (el && el !== document.body && el.isConnected) el.focus({ preventScroll: true });
 }
 
-// The keys read are the ones trusted already (ADD-SERVER.md 5.4): no question. Add and Edit go on by
+// The server's key is one trusted already (ADD-SERVER.md 5.4): no question. Add and Edit go on by
 // themselves, so theirs is said beside Save and then on the server's card.
-const FORM_KEY = $('#form-key').textContent;
-
 function onKnownKeys(msg) {
+  if (msg.form && !forThisForm(msg)) return;
   settings.keySaid = { name: msg.name, text: msg.said, detail: msg.detail || '' };
-  if (msg.kind === 'trust') {
+  if (msg.form) {
+    $('#form-key').textContent = bidiVisible(`✓ ${msg.said}`);
+  } else {
     setStatus('');
     $('#key-said').textContent = bidiVisible(msg.said);
     renderServers();
-  } else {
-    setStatus('Saving…');
-    $('#form-key').textContent = bidiVisible(`✓ ${msg.said}`);
   }
 }
+
+// What a Save does, beside it.
+const SAVE_ADDS = 'Saving checks the host key, then logs in once. Nothing is saved until that works.';
+const SAVE_EDITS = 'If you change how grab logs in, saving logs in once first. Nothing is saved until that works.';
 
 function forgetKeySaid() {
   settings.keySaid = null;
   $('#key-said').textContent = '';
-  $('#form-key').textContent = FORM_KEY;
+  $('#form-key').textContent = settings.form && settings.form.editing ? SAVE_EDITS : SAVE_ADDS;
 }
 
 // A server's key was met changed, or it is over (trusted, or the trusted one is back): "keyChanged", for
@@ -12095,10 +12278,17 @@ function copyPrints(lines) {
 }
 const COPY_PRINTS = '<button type="button" class="copy-prints">Copy fingerprints</button>';
 
+// The answers to a question about a server's keys, asked by the open form (Add, Edit) or a card.
+function keyAnswers(msg) {
+  return {
+    onOk: msg.form ? trustInForm : () => { setStatus('Saving…'); send({ type: 'serverConfirm', trust: true }); },
+    onCancel: () => { send({ type: 'serverConfirm', trust: false }); formStopped(); setStatus(''); },
+  };
+}
+
 // Another key than the one trusted for that address (ADD-SERVER.md 5.4): Cancel has the focus, so neither
-// Enter nor Esc trusts it. What it says is true of today's save, which pins the key before it logs in: with
-// chunks 5 and 6 (5.5) Add and Edit log in first and pin with the save, and OK's words and the last
-// paragraph's "Trusting replaces" change with that.
+// Enter nor Esc trusts it. Add and Edit log in with it first, and it replaces the old one with the save (5.5);
+// Trust… and Host key… replace it at once.
 function changedKeyDialog(msg) {
   const at = hostPort(msg.host, msg.port);
   const servers = msg.servers || [];
@@ -12119,15 +12309,14 @@ function changedKeyDialog(msg) {
       '<p>Either the server\'s keys were replaced (a reinstall, a move), or something else is answering at this address and ' +
       'could read what grab sends. Ask the server\'s owner before you trust it.</p>' +
       (msg.note ? `<p class="proxy-note">${esc(msg.note)}</p>` : '') +
-      `<p>${servers.length ? `Trusting replaces the old key for every server at this address: ${names(servers)}.`
-        : 'Trusting replaces the old key of this address.'}</p>`,
-    ok: msg.kind === 'add' ? 'Trust the new key and add' : msg.kind === 'edit' ? 'Trust the new key and save' : 'Trust the new key',
+      `<p>${msg.form ? 'grab logs in with the new key first. When this server is saved, it replaces' : 'Trusting replaces'} the old key ${
+        servers.length ? `for every server at this address: ${names(servers)}` : 'of this address'}.</p>`,
+    ok: msg.form ? 'Trust the new key and log in' : 'Trust the new key',
     danger: true,
     alarm: true,
-    onOk: () => { setStatus('Saving…'); send({ type: 'serverConfirm', trust: true }); },
-    onCancel: () => { send({ type: 'serverConfirm', trust: false }); setStatus(''); },
+    ...keyAnswers(msg),
   });
-  modal.keys = true;
+  modal.keys = msg.form ? 'form' : 'card';
   copyPrints([at, ...(msg.rows || []).filter((r) => r.hash).map((r) => `${r.trusted ? 'trusted' : 'now'}: ${r.type} ${r.hash}`)]);
 }
 
@@ -12138,9 +12327,14 @@ function onHostKeys(msg) {
     onServerCancelled({});
     return;
   }
+  if (msg.form && !forThisForm(msg)) { // its form was left meanwhile: no
+    send({ type: 'serverConfirm', trust: false });
+    return;
+  }
   setStatus('');
   if (modal && !modal.keys) { // another question was opened meanwhile: this one isn't asked over it
     send({ type: 'serverConfirm', trust: false });
+    formStopped();
     const s = serverNamed(msg.name);
     const again = msg.kind === 'trust' ? `${s && s.pinned ? 'Host key…' : 'Trust…'} on ${msg.name}'s card` : 'Save';
     return showSettingsBanner(`The host key of ${hostPort(msg.host, msg.port)} was read while another question was open: ` +
@@ -12159,28 +12353,27 @@ function onHostKeys(msg) {
       'If they differ, choose Cancel: something else may be answering at this address.</p>' +
       // Read through a proxy, one of them new: the proxy could have shown its own.
       (msg.note ? `<p class="proxy-note">${esc(msg.note)}</p>` : '') +
-      '<p class="muted">Once trusted, searches and downloads refuse a server that presents another key.</p>',
-    ok: msg.kind === 'add' ? 'Trust and add' : msg.kind === 'edit' ? 'Trust and save' : 'Trust',
-    onOk: () => { setStatus('Saving…'); send({ type: 'serverConfirm', trust: true }); },
-    onCancel: () => { send({ type: 'serverConfirm', trust: false }); setStatus(''); },
+      `<p class="muted">${msg.form ? 'grab logs in next, and keeps the key when this server is saved. From then on, searches'
+        : 'Once trusted, searches'} and downloads refuse a server that presents another key.</p>`,
+    ok: msg.form ? 'Trust and log in' : 'Trust',
+    ...keyAnswers(msg),
   });
-  modal.keys = true;
+  modal.keys = msg.form ? 'form' : 'card';
   copyPrints([hostPort(msg.host, msg.port),
     ...(msg.fingerprints.length ? msg.fingerprints.map((f) => `${f.type} ${f.hash}`) : msg.lines)]);
 }
 
+// What the host couldn't do: with `form`, a Save of that form, said in it.
 function onServerError(msg) {
+  if (msg.form) {
+    if (!forThisForm(msg)) return;
+    settings.form.sending = false;
+    if (msg.failureOver) settings.form.failed = null; // the host keeps none: its login worked since, or was for other details
+    setStatus('');
+    return showFormError({ field: msg.field, what: msg.message, hint: msg.hint, detail: msg.detail });
+  }
   setStatus('');
-  const target = msg.field && settings.form && document.querySelector(`.field-error[data-for="${msg.field}"]`);
-  if (target) {
-    showProblem(target, msg.message, msg.hint, msg.detail);
-    const input = { name: '#f-name', host: '#f-host', port: '#f-port', user: '#f-user', keyFile: '#f-key',
-      secret: '#f-secret', depth: '#f-depth', connections: '#f-conns', connect: '#f-proxy button',
-      proxy: '#f-proxy-host', proxyPort: '#f-proxy-port', proxyUser: '#f-proxy-user',
-      proxySecret: '#f-proxy-secret', jump: '#f-jump', bind: '#f-bind', connectTimeout: '#f-connect-timeout',
-      ioTimeout: '#f-io-timeout' }[msg.field];
-    if (input) $(input).focus();
-  } else if (settings.open) {
+  if (settings.open) {
     showSettingsBanner(msg.message, msg.hint, msg.detail);
   } else {
     showBanner(msg.message, msg.hint, msg.detail);
@@ -12199,9 +12392,10 @@ function onLimitForgotten(msg) {
   }, msg.ok ? SAVED_MS * 2 : NOT_SAVED_MS);
 }
 
+// `testing`: its Test runs next (Trust…); a form's save logged in first and says so by itself ("serverTested").
 function onServerSaved(msg) {
-  if (settings.form) closeForm();
-  settings.tests[msg.name] = { pending: true };
+  if (forThisForm(msg)) closeForm();
+  if (msg.testing) settings.tests[msg.name] = { pending: true };
   setStatus('');
   renderServers();
 }
@@ -12308,9 +12502,11 @@ if (webview) {
       case 'hostKeys': onHostKeys(msg); break;
       case 'keyChanged': onKeyChanged(msg); break;
       case 'serverSaved': onServerSaved(msg); break;
+      case 'serverLoginFailed': onServerLoginFailed(msg); break;
+      case 'windowHidden': onWindowHidden(); break;
       case 'serverTested': settings.tests[msg.name] = msg; renderServers(); break;
       case 'serverError': onServerError(msg); break;
-      case 'filePicked': $('#f-key').value = msg.path; setSecretPlaceholder(); break;
+      case 'filePicked': onFilePicked(msg); break;
       case 'fileSaved': onFileSaved(msg); break;
       case 'logStatus': onLogStatus(msg); break;
       case 'logsCleared': onLogsCleared(msg); break;
@@ -13544,16 +13740,33 @@ $('#conns-hint').addEventListener('click', (ev) => {
   const btn = ev.target instanceof Element ? ev.target.closest('button[data-act="forget-limit"]') : null;
   if (btn && !btn.disabled) onSettingsAction('forget-limit', btn.dataset.name);
 });
-$('#server-form').addEventListener('submit', (ev) => { ev.preventDefault(); submitForm(); });
-$('#form-cancel').addEventListener('click', () => {
-  if (settings.busy) cancelServer();
-  forgetKeySaid();
-  closeForm();
+// Save's click is Enter's too, in any field of the form: what the key went down for tells them apart
+// (`enterDown`). A held Enter counts once, and of a double click the first.
+let enterDown = false;
+document.addEventListener('keydown', (ev) => { enterDown = ev.key === 'Enter'; }, true);
+document.addEventListener('keyup', () => { enterDown = false; }, true);
+document.addEventListener('pointerdown', () => { enterDown = false; }, true);
+$('#server-form').addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter' && ev.repeat && ev.target.tagName !== 'TEXTAREA') ev.preventDefault();
 });
+$('#form-save').addEventListener('click', (ev) => {
+  ev.preventDefault();
+  if (ev.detail < 2) submitForm(!enterDown);
+});
+$('#server-form').addEventListener('submit', (ev) => { ev.preventDefault(); submitForm(); });
+$('#server-form').addEventListener('input', renderFormActions);
+$('#server-form').addEventListener('change', renderFormActions);
+$('#form-anyway').addEventListener('click', saveAnyway);
+$('#form-cancel').addEventListener('click', leaveForm);
 $('#settings-cancel').addEventListener('click', cancelServer);
 $('#f-auth').addEventListener('click', (ev) => {
   const b = ev.target.closest('button[data-auth]');
-  if (b) setAuth(b.dataset.auth);
+  if (!b || b.dataset.auth === settings.auth) return;
+  setAuth(b.dataset.auth);
+  // Password and passphrase share a box: what was wrong with the one isn't said of the other. Back again, the login
+  // that failed is.
+  const failed = failedNow();
+  if (failed) showFormError(failed, false); else clearFieldErrors(['auth', 'keyFile', 'secret']);
 });
 $('#f-host').addEventListener('input', setSecretPlaceholder);
 $('#f-user').addEventListener('input', setSecretPlaceholder);

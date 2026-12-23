@@ -552,6 +552,12 @@ enum class Anyway {
 // (in this form or run, or by known_hosts).
 [[nodiscard]] Anyway may_save_anyway(const ssh::Problem& why, bool trusted);
 
+// Why ssh-agent can't log in the server typed in `wanted`, as the login itself says it before it connects (decision
+// 6: said before the server is asked for its keys): no agent, none of its keys, not the one the server uses.
+// nullopt: it can, a password kept beside it can, or `wanted` doesn't log in with it.
+[[nodiscard]] std::optional<ssh::Problem> agent_stuck(const Env& env, Save save, const servers::NewServer& wanted,
+                                                      const std::optional<std::string>& secret, const std::stop_token& stop);
+
 // What a login test came to. Nothing was written by it.
 struct Tried {
     // As Test has it, for its line (test_lines): what it agreed to, its search and checksums, or what failed.
