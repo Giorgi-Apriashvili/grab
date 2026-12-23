@@ -1755,29 +1755,32 @@ void forget(std::uintptr_t conn_end) {
     r.ends.erase(conn_end);
 }
 
-void forget_failure(const ssh::Target& jump) {
-    ssh::forget_refusal(jump); // what its own pool, or a Test, was told too
+// The kept refusals `which` picks leave the registry. Such a login's thread has ended or is ending: it is
+// among the ended ones at once, as in drop_from_registry, so that stop_all waits for it too.
+template <typename Which>
+static void drop_kept(Which which) {
     auto& r = registry();
     {
-        // A kept refusal's thread has ended or is ending: retire joins it. Whichever server's
-        // request it came with (decision 7), it goes for every one.
         std::scoped_lock lock(r.mutex);
         std::erase_if(r.live, [&](const std::shared_ptr<Bastion>& b) {
-            return b->jump().target == jump && b->kept().has_value();
+            if (!b->kept().has_value() || !which(*b)) return false;
+            if (std::ranges::find(r.ended, b) == r.ended.end()) r.ended.push_back(b);
+            return true;
         });
     }
     reap();
 }
 
+void forget_failure(const ssh::Target& jump) {
+    ssh::forget_refusal(jump); // what its own pool, or a Test, was told too
+    // Whichever server's request it came with (decision 7), it goes for every one.
+    drop_kept([&](const Bastion& b) { return b.jump().target == jump; });
+}
+
 std::optional<ssh::Error> kept_failure(const ssh::Target& jump) { return kept_for(jump); }
 
 void forget_failures() {
-    auto& r = registry();
-    {
-        std::scoped_lock lock(r.mutex);
-        std::erase_if(r.live, [](const std::shared_ptr<Bastion>& b) { return b->kept().has_value(); });
-    }
-    reap();
+    drop_kept([](const Bastion&) { return true; });
 }
 
 void stop_all() {

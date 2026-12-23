@@ -1143,7 +1143,8 @@ TEST_CASE("jump: a jump host's login failing on this PC is never kept: the next 
         CHECK(e.problem.kind == ssh::Kind::agent_unreachable);
         CHECK(std::string(e.what()) == "the jump host Main: grab can't reach an SSH agent on this PC");
     }
-    CHECK(jump::logins() == 0); // nothing kept
+    // Nothing kept; the request has its answer a moment before the login leaves the list.
+    CHECK(eventually([] { return jump::logins() == 0; }, 5s));
     const auto ok = jump::tunnel(j, "server.invalid", 22, 5s); // the agent back: it logs in
     host->with([](test::FakeJumpHost& h) { CHECK(h.logins == 2); });
     close_end(ok);
@@ -1164,6 +1165,7 @@ TEST_CASE("jump: a jump host's login failing on this PC is never kept: the next 
     CHECK(jump::logins() == 1); // the refusal, kept
     jump::forget_failure(j.target);
     jump::stop_all();
+    CHECK(jump::running() == 0); // also the forgotten one, which may have been ending still
 }
 
 TEST_CASE("jump: one login per server behind the jump host; an open that never answers holds up no other server's") {
